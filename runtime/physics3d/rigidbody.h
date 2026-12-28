@@ -80,7 +80,74 @@ public:
     bool empty() const;
     bool generation_changed() const;
     BodyId id(const Rigidbody* rb) const;
-    void attach(Rigidbody* rb, Transform* t, Attachment part, const Vector3* known_root_scale = nullptr);
+    struct RootAttachCache {
+        void* entry = nullptr;
+        const Transform* root = nullptr;
+        Vector3 root_pos{};
+        Quaternion inv_root_rot{0, 0, 0, 1};
+        Vector3 root_scale{1, 1, 1};
+    };
+    struct SubtreeColliderRef {
+        Component* comp = nullptr;
+        Transform* tr = nullptr;
+        GameObject* go = nullptr;
+        ClassID class_id = ClassID::Object;
+        uint32_t comp_creation = 0;
+        bool go_trigger_listen = false;
+        bool owner_synced = false;
+        // Per-item cached attachment & body-relative pose (valid while rel_tver, root_geom_epoch,
+        // collider params, layer, mask, trigger, material, and trigger_listen are unchanged).
+        uint64_t cached_rel_tver = ~uint64_t(0);
+        uint64_t cached_root_geom_epoch = 0;
+        Vector3 cached_center{};
+        Vector3 cached_params{};
+        int32_t cached_direction = 0;
+        int32_t cached_material_id = 0;
+        bool cached_has_part = false;
+        bool cached_geometry_ok = false;
+        Attachment cached_part{};
+        Pose cached_rel{};
+    };
+    struct SubtreeCache {
+        bool valid = false;
+        bool has_nested_rb_or_cc = false;
+        const Transform* root = nullptr;
+        uint32_t root_subtree_ver = 0;
+        uint64_t global_structure_epoch = 0;
+        uint64_t reparent_epoch = 0;
+        uint64_t retire_epoch = 0;
+        uint64_t contact_listen_epoch = 0;
+        uint64_t colliders_reset_epoch = 0;
+        uint64_t box_cgen = 0;
+        uint64_t sphere_cgen = 0;
+        uint64_t capsule_cgen = 0;
+        uint64_t mesh_cgen = 0;
+        uint64_t rb_cgen = 0;
+        uint64_t rb_act_epoch = 0;
+        uint64_t cc_cgen = 0;
+        uint64_t cc_act_epoch = 0;
+        uint64_t cached_root_chain_tver = ~uint64_t(0);
+        uint64_t root_geom_epoch = 1;
+        Vector3 cached_root_scale{1, 1, 1};
+        Vector3 cached_root_local_scale{1, 1, 1};
+        bool cached_root_uniform_anc = false;
+        std::vector<SubtreeColliderRef> items;
+    };
+    void prepare_root_attach_cache(Rigidbody* rb, RootAttachCache& cache);
+    SubtreeCache* subtree_cache(const RootAttachCache& cache);
+    void invalidate_subtree_cache(Rigidbody* rb);
+    bool can_fast_dirty_child_shape(const Rigidbody& rb, uint64_t global_struct, uint64_t reparent,
+                                    uint64_t retire, uint64_t contact_listen, uint64_t col_reset,
+                                    uint64_t box_cgen, uint64_t sphere_cgen, uint64_t capsule_cgen,
+                                    uint64_t mesh_cgen, uint64_t rb_cgen, uint64_t rb_act_epoch,
+                                    uint64_t cc_cgen, uint64_t cc_act_epoch) const;
+    void clear_pending(const RootAttachCache& cache);
+    void attach_cached(const RootAttachCache& cache, Transform* t, const Attachment& part, const Pose& rel);
+    void attach_precomputed(const RootAttachCache& cache, Transform* t, Attachment part,
+                            Vector3 child_world_center, Quaternion child_world_rot,
+                            Attachment* out_part = nullptr, Pose* out_rel = nullptr);
+    void attach(Rigidbody* rb, Transform* t, Attachment part, const Vector3* known_root_scale = nullptr,
+                const RootAttachCache* root_cache = nullptr);
     Vector3 root_scale(const Rigidbody& rb, uint64_t transform_ver) const;
     Vector3 collider_scale(const Rigidbody& rb, uint64_t transform_ver) const;
     BodyId synced_dynamic(const Rigidbody& rb) const;
@@ -156,6 +223,7 @@ private:
         bool pending_shear_sensitive = false;
         bool has_child_colliders = false;
         bool pending_has_child_colliders = false;
+        bool anc_non_uniform = false;
         bool seen = false;
         uint8_t contact_listen = kContactListenAll;
         Dynamics dynamics;
@@ -183,6 +251,7 @@ private:
         Pose simulation_pose(Pose current) const;
         std::vector<Attachment> shapes, pending;
         std::vector<Pose> relative_poses, pending_relative;
+        SubtreeCache subtree_cache;
         void update_query_layer_mask() {
             uint32_t m = 0;
             if (id && detect_collisions) {

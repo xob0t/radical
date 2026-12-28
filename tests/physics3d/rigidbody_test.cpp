@@ -3213,6 +3213,531 @@ int main(int argc, char** argv) {
     point_velocity_and_simple_move();
     in_place_animated_child_colliders_and_convex_hulls();
     in_place_review_regressions();
+
+    // Verify per-item SubtreeCache skipping, dirty_shape_mask partial updates, ancestor uniform &
+    // non-uniform scale invalidation, nested Rigidbody guard, and 2-step write_back suppression
+    // vs inter-step script Transform edits.
+    {
+        physics3d::shutdown();
+        auto* anc = player::create_game_object("FastSyncAnc");
+        anc->transform()->set_position({0, 10, 0});
+        auto* root = player::create_game_object("FastSyncRoot");
+        player::set_parent(root->transform(), anc->transform(), false);
+        auto* rb = component<Rigidbody>(root);
+        rb->dynamics.use_gravity = false;
+        rb->dynamics.constraints = Dynamics::freeze_rotation;
+
+        auto* b1_go = player::create_game_object("FastSyncBox1");
+        player::set_parent(b1_go->transform(), root->transform(), false);
+        b1_go->transform()->set_local_position({-3, 0, 0});
+        auto* b1 = component<BoxCollider>(b1_go);
+        b1->size = {1, 1, 1};
+
+        auto* s1_go = player::create_game_object("FastSyncSphere1");
+        player::set_parent(s1_go->transform(), root->transform(), false);
+        s1_go->transform()->set_local_position({0, 0, 0});
+        auto* s1 = component<SphereCollider>(s1_go);
+        s1->shape.radius = 0.5f;
+
+        auto* c1_go = player::create_game_object("FastSyncCapsule1");
+        player::set_parent(c1_go->transform(), root->transform(), false);
+        c1_go->transform()->set_local_position({3, 0, 0});
+        auto* c1 = component<CapsuleCollider>(c1_go);
+        c1->shape.radius = 0.4f;
+        c1->shape.height = 1.6f;
+
+        auto expect_ray_hit = [](Vector3 origin, Vector3 dir, float dist, uint32_t expected_collider, const char* msg) {
+            auto hit = query_scene()->raycast(origin, dir, dist);
+            expect(hit.has_value() && hit->collider == expected_collider, msg);
+        };
+
+        // Prime SubtreeCache and initial actor.
+        fixed_update(dt);
+        expect_ray_hit({-3, 12, 0}, {0, -1, 0}, 4.f, b1->creation, "fast_sync: initial box hit");
+        expect_ray_hit({0, 12, 0}, {0, -1, 0}, 4.f, s1->creation, "fast_sync: initial sphere hit");
+        expect_ray_hit({3, 12, 0}, {0, -1, 0}, 4.f, c1->creation, "fast_sync: initial capsule hit");
+
+        // Partial child-shape move: move ONLY b1_go; s1 and c1 hit SubtreeCache item cache and
+        // dirty_shape_mask updates strictly 1 shape instead of 3.
+        const uint64_t su_before = query_scene()->shape_pose_updates_for_test();
+        b1_go->transform()->set_local_position({-5, 0, 0});
+        fixed_update(dt);
+        expect(query_scene()->shape_pose_updates_for_test() == su_before + 1u,
+               "fast_sync: partial child move updates strictly 1 PhysX shape");
+        expect_ray_hit({-5, 12, 0}, {0, -1, 0}, 4.f, b1->creation, "fast_sync: moved child box updated");
+        expect_ray_hit({0, 12, 0}, {0, -1, 0}, 4.f, s1->creation, "fast_sync: unchanged sibling sphere preserved");
+        expect_ray_hit({3, 12, 0}, {0, -1, 0}, 4.f, c1->creation, "fast_sync: unchanged sibling capsule preserved");
+
+        // Ancestor uniform scale invalidates cached per-item attachments immediately.
+        anc->transform()->local_scale = {2, 2, 2};
+        anc->transform()->mark_transform_changed();
+        fixed_update(dt);
+        expect_ray_hit({-10, 14, 0}, {0, -1, 0}, 8.f, b1->creation,
+                       "fast_sync: ancestor uniform scale invalidates item cache for box");
+        expect_ray_hit({6, 14, 0}, {0, -1, 0}, 8.f, c1->creation,
+                       "fast_sync: ancestor uniform scale invalidates item cache for capsule");
+
+        // Ancestor non-uniform scale + root rotation invalidates root_geom_invariant cleanly.
+        anc->transform()->local_scale = {3, 1, 1};
+        anc->transform()->mark_transform_changed();
+        root->transform()->set_local_rotation({0, 0.70710678f, 0, 0.70710678f});
+        fixed_update(dt);
+        // Under 90-deg Y rotation + X*3 ancestor scale, local (-5, 0, 0) maps to world (0, 10, 5).
+        expect_ray_hit({0, 14, 5}, {0, -1, 0}, 8.f, b1->creation,
+                       "fast_sync: non-uniform ancestor scale + root rotation invalidates item cache");
+
+        // Reset scale/rotation and test nested child Rigidbody guard (has_nested_rb_or_cc).
+        anc->transform()->local_scale = {1, 1, 1};
+        anc->transform()->mark_transform_changed();
+        root->transform()->set_local_rotation({0, 0, 0, 1});
+        auto* nested_go = player::create_game_object("FastSyncNestedRB");
+        player::set_parent(nested_go->transform(), b1_go->transform(), false);
+        nested_go->transform()->set_local_position({0, 0, 4});
+        auto* nested_rb = component<Rigidbody>(nested_go);
+        nested_rb->dynamics.kinematic = true;
+        auto* nested_box = component<BoxCollider>(nested_go);
+        nested_box->size = {1, 1, 1};
+        fixed_update(dt);
+        expect_ray_hit({-5, 12, 4}, {0, -1, 0}, 4.f, nested_box->creation,
+                       "fast_sync: nested Rigidbody synced initially");
+
+        // Move b1_go (parent of nested_rb): nested_rb MUST still move (fast direct shortcut
+        // must be disabled because has_nested_rb_or_cc is true).
+        b1_go->transform()->set_local_position({-6, 0, 0});
+        fixed_update(dt);
+        expect_ray_hit({-6, 12, 4}, {0, -1, 0}, 4.f, nested_box->creation,
+                       "fast_sync: nested Rigidbody moves when intermediate bone moves");
+
+        anc->set_active_self(false);
+    }
+
+    // Dynamic nested Rigidbody attachment on an already-synchronized child collider and on an
+    // intermediate ancestor above existing colliders must invalidate and enqueue the former
+    // ancestor Rigidbody so no ghost collider remains on the parent actor.
+    {
+        physics3d::shutdown();
+        auto* root = player::create_game_object("DynNestedRoot");
+        root->transform()->set_position({0, 10, 0});
+        auto* root_rb = component<Rigidbody>(root);
+        root_rb->dynamics.kinematic = true;
+        auto* root_box = component<BoxCollider>(root);
+        root_box->size = {1, 1, 1};
+
+        auto* child = player::create_game_object("DynNestedChild");
+        player::set_parent(child->transform(), root->transform(), false);
+        child->transform()->set_local_position({4, 0, 0});
+        auto* child_box = component<BoxCollider>(child);
+        child_box->size = {1, 1, 1};
+
+        auto* mid = player::create_game_object("DynNestedMid");
+        player::set_parent(mid->transform(), root->transform(), false);
+        mid->transform()->set_local_position({-4, 0, 0});
+        auto* grand = player::create_game_object("DynNestedGrand");
+        player::set_parent(grand->transform(), mid->transform(), false);
+        grand->transform()->set_local_position({0, 0, 2});
+        auto* grand_box = component<BoxCollider>(grand);
+        grand_box->size = {1, 1, 1};
+
+        fixed_update(dt);
+        auto h_init_child = query_scene()->raycast({4, 12, 0}, {0, -1, 0}, 4.f);
+        expect(h_init_child.has_value() && h_init_child->collider == child_box->creation,
+               "dyn_nested_rb: child collider initially synced on root Rigidbody");
+        auto h_init_grand = query_scene()->raycast({-4, 12, 2}, {0, -1, 0}, 4.f);
+        expect(h_init_grand.has_value() && h_init_grand->collider == grand_box->creation,
+               "dyn_nested_rb: grandchild collider initially synced on root Rigidbody");
+
+        // 1. Dynamically attach a Rigidbody directly to the synchronized child collider, then move it.
+        auto* child_rb = component<Rigidbody>(child);
+        child_rb->dynamics.kinematic = true;
+        child->transform()->set_local_position({12, 0, 0});
+        fixed_update(dt);
+        auto h_new_child = query_scene()->raycast({12, 12, 0}, {0, -1, 0}, 4.f);
+        auto h_old_child = query_scene()->raycast({4, 12, 0}, {0, -1, 0}, 4.f);
+        expect(h_new_child.has_value() && h_new_child->collider == child_box->creation,
+               "dyn_nested_rb: attached child Rigidbody hits at new location");
+        expect(!h_old_child.has_value(),
+               "dyn_nested_rb: no ghost collider left at former location on ancestor Rigidbody");
+
+        // 2. Dynamically insert a Rigidbody on an intermediate ancestor above an existing collider.
+        auto* mid_rb = component<Rigidbody>(mid);
+        mid_rb->dynamics.kinematic = true;
+        mid->transform()->set_local_position({-12, 0, 0});
+        fixed_update(dt);
+        auto h_new_grand = query_scene()->raycast({-12, 12, 2}, {0, -1, 0}, 4.f);
+        auto h_old_grand = query_scene()->raycast({-4, 12, 2}, {0, -1, 0}, 4.f);
+        expect(h_new_grand.has_value() && h_new_grand->collider == grand_box->creation,
+               "dyn_nested_rb: intermediate Rigidbody takes ownership of grandchild collider");
+        expect(!h_old_grand.has_value(),
+               "dyn_nested_rb: no ghost grandchild collider left on root Rigidbody");
+
+        // 3. Destroying the nested Rigidbody returns ownership cleanly to root_rb.
+        player::destroy_immediate(child_rb);
+        child->transform()->set_local_position({6, 0, 0});
+        fixed_update(dt);
+        auto h_ret_child = query_scene()->raycast({6, 12, 0}, {0, -1, 0}, 4.f);
+        auto h_ret_old = query_scene()->raycast({12, 12, 0}, {0, -1, 0}, 4.f);
+        expect(h_ret_child.has_value() && h_ret_child->collider == child_box->creation,
+               "dyn_nested_rb: destroying child Rigidbody returns collider ownership to root");
+        expect(!h_ret_old.has_value(),
+               "dyn_nested_rb: destroyed child Rigidbody leaves no ghost collider");
+
+        player::destroy_immediate(root);
+    }
+
+    // Cumulative sub-1e-5 geometry resize regression: sibling A grows by 6e-6 half-extent per
+    // update while sibling B moves substantially, tested for both <= 64 and > 64 shapes, and
+    // with simultaneous local pose motion on A.
+    for (int shape_count : {2, 65}) {
+        physics3d::shutdown();
+        auto* root = player::create_game_object("CumResizeRoot");
+        root->transform()->set_position({0, 10, 0});
+        auto* rb = component<Rigidbody>(root);
+        rb->dynamics.kinematic = true;
+
+        auto* go_a = player::create_game_object("CumResizeA");
+        player::set_parent(go_a->transform(), root->transform(), false);
+        go_a->transform()->set_local_position({0, 0, 0});
+        auto* box_a = component<BoxCollider>(go_a);
+        box_a->size = {1.f, 1.f, 1.f};
+
+        std::vector<GameObject*> siblings;
+        for (int i = 1; i < shape_count; ++i) {
+            auto* g = player::create_game_object("CumResizeSib");
+            player::set_parent(g->transform(), root->transform(), false);
+            g->transform()->set_local_position({10.f + float(i) * 2.f, 0.f, 0.f});
+            auto* b = component<BoxCollider>(g);
+            b->size = {0.5f, 0.5f, 0.5f};
+            siblings.push_back(g);
+        }
+        GameObject* go_b = siblings.back();
+
+        fixed_update(dt);
+        expect(!query_scene()->raycast({0.5015f, 12.f, 0.f}, {0.f, -1.f, 0.f}, 4.f).has_value(),
+               "cum_resize: ray outside initial box A misses");
+
+        // Each update grows box_a half-extent by 6e-6 (< 1e-5 threshold) while moving sibling B
+        // and nudging A's local Z pose (verifying pose updates never clobber unapplied geom deltas).
+        for (int step = 1; step <= 400; ++step) {
+            box_a->size.x = 1.f + float(step) * 1.2e-5f;  // +6e-6 half-extent per step -> +0.0024 total
+            go_a->transform()->set_local_position({0.f, 0.f, (step & 1) ? 0.01f : 0.f});
+            go_b->transform()->set_local_position({10.f + float(shape_count) * 2.f, 0.f, float(step & 7)});
+            fixed_update(dt);
+        }
+        go_a->transform()->set_local_position({0.f, 0.f, 0.f});
+        fixed_update(dt);
+        auto hit_grown = query_scene()->raycast({0.5015f, 12.f, 0.f}, {0.f, -1.f, 0.f}, 4.f);
+        expect(hit_grown.has_value() && hit_grown->collider == box_a->creation,
+               "cum_resize: cumulative sub-1e-5 half-extent growth eventually updates PhysX geometry");
+
+        player::destroy_immediate(root);
+    }
+
+    // Rotated unparented Rigidbody root precision regression matching queries_test.cpp:1610-1639:
+    // near-unit rotation projects root->lossy_scale() slightly above local_scale on X/Y, and
+    // negated identity rotation (0, 0, 0, -1) matches local_scale identically.
+    {
+        physics3d::shutdown();
+        auto* go = player::create_game_object("RotatedRootPrec");
+        auto* t = go->transform();
+        const Quaternion q{0.f, 0.f, -0.685310066f, -0.728251457f};
+        t->local_rotation = q;
+        t->local_scale = {1.6f, 1.6f, 1.6f};
+        t->mark_transform_changed();
+        auto* rb = component<Rigidbody>(go);
+        rb->dynamics.kinematic = true;
+        auto* sc = component<SphereCollider>(go);
+        sc->shape.radius = 10000.f;
+
+        // Trigger sync_body_subtree_shapes() incremental path on the unparented rotated root.
+        auto* dummy_child = player::create_game_object("RotatedRootDummy");
+        player::set_parent(dummy_child->transform(), t, false);
+        dummy_child->transform()->set_local_position({0.f, 500.f, 0.f});
+        auto* dummy_bc = component<BoxCollider>(dummy_child);
+        dummy_bc->size = {1.f, 1.f, 1.f};
+
+        fixed_update(dt);
+        dummy_child->transform()->set_local_position({0.f, 501.f, 0.f});
+        fixed_update(dt);
+        const Vector3 ls = t->lossy_scale();
+        expect(ls.x > 1.6000003f, "rotated_root_prec: lossy_scale projects above 1.6 on X");
+        // Sphere radius is 10000 * ls.x (~16000.0039), vs 16000.0 if raw local_scale were used.
+        // Casting from X=16001 hits at ~0.9961 m with lossy_scale vs 1.0000 m with local_scale.
+        const float expected_dist = 16001.f - 10000.f * ls.x;
+        auto hit = query_scene()->raycast({16001.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, 2.f);
+        expect(hit.has_value() && hit->collider == sc->creation,
+               "rotated_root_prec: ray hits rotated unparented Rigidbody sphere");
+        expect(hit.has_value() && std::abs(hit->distance - expected_dist) < 5e-4f,
+               "rotated_root_prec: root collider uses root->lossy_scale() rather than raw local_scale");
+
+        // Negated identity rotation (0, 0, 0, -1) still preserves exact local_scale.
+        t->local_rotation = {0.f, 0.f, 0.f, -1.f};
+        t->local_scale = {2.f, 1.f, 1.f};
+        t->mark_transform_changed();
+        sc->shape.radius = 1.f;
+        fixed_update(dt);
+        auto hit_neg_id = query_scene()->raycast({1.9f, 4.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+        expect(hit_neg_id.has_value() && hit_neg_id->collider == sc->creation,
+               "rotated_root_prec: (0,0,0,-1) identity rotation preserves local_scale");
+
+        player::destroy_immediate(go);
+    }
+
+    // RectTransform layout edits (sizeDelta / pivot) on a compound Rigidbody root must schedule
+    // child-shape synchronization and move anchored child RectTransform colliders in PhysX.
+    {
+        physics3d::shutdown();
+        auto* root_go = new GameObject();
+        root_go->name = "RectRBRoot";
+        auto* root_rt = new RectTransform();
+        root_rt->set_local_position({0.f, 100.f, 0.f});
+        root_rt->size_delta = {10.f, 10.f};
+        root_rt->pivot = {0.5f, 0.5f};
+        root_go->add_component(root_rt);
+        auto* root_rb = component<Rigidbody>(root_go);
+        root_rb->dynamics.kinematic = true;
+
+        auto* child_go = new GameObject();
+        child_go->name = "RectRBChild";
+        auto* child_rt = new RectTransform();
+        child_rt->anchor_min = {1.f, 0.5f};
+        child_rt->anchor_max = {1.f, 0.5f};
+        child_rt->anchored_position = {0.f, 0.f};
+        child_go->add_component(child_rt);
+        player::set_parent(child_rt, root_rt, false);
+        auto* child_box = component<BoxCollider>(child_go);
+        child_box->size = {1.f, 1.f, 1.f};
+
+        // Initial: right-anchored child sits at X = (1 - 0.5) * 10 = 5, Y = 100.
+        fixed_update(dt);
+        auto h0 = query_scene()->raycast({5.f, 104.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+        expect(h0.has_value() && h0->collider == child_box->creation,
+               "rect_transform: initial anchored child collider hit at X=5");
+
+        // sizeDelta edit on root RectTransform shifts child to X = (1 - 0.5) * 20 = 10.
+        root_rt->size_delta = {20.f, 10.f};
+        root_rt->mark_transform_changed();
+        fixed_update(dt);
+        auto h1 = query_scene()->raycast({10.f, 104.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+        auto h1_old = query_scene()->raycast({5.f, 104.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+        expect(h1.has_value() && h1->collider == child_box->creation,
+               "rect_transform: root sizeDelta edit moves anchored child collider to X=10");
+        expect(!h1_old.has_value(),
+               "rect_transform: root sizeDelta edit clears former child collider position");
+
+        // pivot edit on root RectTransform shifts child to X = (1 - 0.0) * 20 = 20.
+        root_rt->pivot = {0.f, 0.5f};
+        root_rt->mark_transform_changed();
+        fixed_update(dt);
+        auto h2 = query_scene()->raycast({20.f, 104.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+        auto h2_old = query_scene()->raycast({10.f, 104.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+        expect(h2.has_value() && h2->collider == child_box->creation,
+               "rect_transform: root pivot edit moves anchored child collider to X=20");
+        expect(!h2_old.has_value(),
+               "rect_transform: root pivot edit clears former child collider position");
+
+        player::destroy_immediate(root_go);
+    }
+
+    // Explicit 32-, 64-, and 65-shape compound Rigidbody end-to-end mask boundary tests.
+    for (int shape_count : {32, 64, 65}) {
+        physics3d::shutdown();
+        auto* root = player::create_game_object("MaskBoundRoot");
+        root->transform()->set_position({0.f, 10.f, 0.f});
+        auto* rb = component<Rigidbody>(root);
+        rb->dynamics.use_gravity = false;
+        rb->dynamics.constraints = Dynamics::freeze_rotation;
+
+        std::vector<GameObject*> children;
+        std::vector<BoxCollider*> boxes;
+        children.reserve(shape_count);
+        boxes.reserve(shape_count);
+        for (int i = 0; i < shape_count; ++i) {
+            auto* ch = player::create_game_object("MaskBoundChild");
+            player::set_parent(ch->transform(), root->transform(), false);
+            ch->transform()->set_local_position({float(i) * 2.f, 0.f, 0.f});
+            auto* bc = component<BoxCollider>(ch);
+            bc->size = {0.5f, 0.5f, 0.5f};
+            children.push_back(ch);
+            boxes.push_back(bc);
+        }
+
+        fixed_update(dt);
+        const int last = shape_count - 1;
+        const uint64_t su_before = query_scene()->shape_pose_updates_for_test();
+        children[last]->transform()->set_local_position({float(last) * 2.f, 0.f, 5.f});
+        fixed_update(dt);
+        expect(query_scene()->shape_pose_updates_for_test() == su_before + 1u,
+               "mask_boundary: moving last child updates strictly 1 PhysX shape");
+        auto hit_new = query_scene()->raycast({float(last) * 2.f, 12.f, 5.f}, {0.f, -1.f, 0.f}, 4.f);
+        auto hit_old = query_scene()->raycast({float(last) * 2.f, 12.f, 0.f}, {0.f, -1.f, 0.f}, 4.f);
+        expect(hit_new.has_value() && hit_new->collider == boxes[last]->creation,
+               "mask_boundary: last child collider moved to new position");
+        expect(!hit_old.has_value(),
+               "mask_boundary: last child collider cleared from old position");
+
+        player::destroy_immediate(root);
+    }
+
+    // Nested CharacterController lifecycle under a compound Rigidbody: add, move intermediate bone,
+    // disable, re-enable, and destroy.
+    {
+        physics3d::shutdown();
+        auto* root = player::create_game_object("NestedCCRoot");
+        root->transform()->set_position({0.f, 10.f, 0.f});
+        auto* rb = component<Rigidbody>(root);
+        rb->dynamics.kinematic = true;
+
+        auto* bone = player::create_game_object("NestedCCBone");
+        player::set_parent(bone->transform(), root->transform(), false);
+        bone->transform()->set_local_position({2.f, 0.f, 0.f});
+        auto* bone_box = component<BoxCollider>(bone);
+        bone_box->size = {1.f, 1.f, 1.f};
+
+        // Prime SubtreeCache with has_nested_rb_or_cc = false.
+        fixed_update(dt);
+        auto h_bone0 = query_scene()->raycast({2.f, 12.f, 0.f}, {0.f, -1.f, 0.f}, 4.f);
+        expect(h_bone0.has_value() && h_bone0->collider == bone_box->creation,
+               "nested_cc: initial bone box synced");
+
+        // Dynamically add a CharacterController under bone: must disable fast direct shortcut.
+        auto* cc_go = player::create_game_object("NestedCCChild");
+        player::set_parent(cc_go->transform(), bone->transform(), false);
+        cc_go->transform()->set_local_position({0.f, 0.f, 4.f});
+        auto* cc = component<CharacterController>(cc_go);
+        cc->shape.radius = 0.5f;
+        cc->shape.height = 2.f;
+        fixed_update(dt);
+        auto h_cc0 = query_scene()->raycast({2.f, 13.f, 4.f}, {0.f, -1.f, 0.f}, 5.f);
+        expect(h_cc0.has_value() && h_cc0->collider == cc->creation,
+               "nested_cc: dynamically added nested CharacterController synced");
+
+        // Move intermediate bone: CharacterController must move with it.
+        bone->transform()->set_local_position({6.f, 0.f, 0.f});
+        fixed_update(dt);
+        auto h_cc1 = query_scene()->raycast({6.f, 13.f, 4.f}, {0.f, -1.f, 0.f}, 5.f);
+        auto h_cc1_old = query_scene()->raycast({2.f, 13.f, 4.f}, {0.f, -1.f, 0.f}, 5.f);
+        expect(h_cc1.has_value() && h_cc1->collider == cc->creation,
+               "nested_cc: moving intermediate bone moves nested CharacterController");
+        expect(!h_cc1_old.has_value(),
+               "nested_cc: old CharacterController position cleared");
+
+        // Disable and re-enable CharacterController.
+        player::set_behaviour_enabled(cc, false);
+        fixed_update(dt);
+        expect(!query_scene()->raycast({6.f, 13.f, 4.f}, {0.f, -1.f, 0.f}, 5.f).has_value(),
+               "nested_cc: disabling CharacterController removes controller from scene");
+        player::set_behaviour_enabled(cc, true);
+        fixed_update(dt);
+        auto h_cc2 = query_scene()->raycast({6.f, 13.f, 4.f}, {0.f, -1.f, 0.f}, 5.f);
+        expect(h_cc2.has_value() && h_cc2->collider == cc->creation,
+               "nested_cc: re-enabling CharacterController restores controller");
+
+        // Destroy CharacterController and verify parent compound continues syncing cleanly.
+        player::destroy_immediate(cc_go);
+        bone->transform()->set_local_position({10.f, 0.f, 0.f});
+        fixed_update(dt);
+        expect(!query_scene()->raycast({6.f, 13.f, 4.f}, {0.f, -1.f, 0.f}, 5.f).has_value(),
+               "nested_cc: destroying CharacterController removes controller");
+        auto h_bone1 = query_scene()->raycast({10.f, 12.f, 0.f}, {0.f, -1.f, 0.f}, 4.f);
+        expect(h_bone1.has_value() && h_bone1->collider == bone_box->creation,
+               "nested_cc: parent compound continues syncing cleanly after controller destroy");
+
+        player::destroy_immediate(root);
+    }
+
+    // Verify 2-step write_back suppression vs inter-step script Transform edit.
+    {
+        physics3d::shutdown();
+        auto* go = player::create_game_object("WriteBackSuppressBody");
+        go->transform()->set_position({0.f, 20.f, 0.f});
+        auto* rb = component<Rigidbody>(go);
+        rb->dynamics.use_gravity = true;
+        auto* box = component<BoxCollider>(go);
+        box->size = {1.f, 1.f, 1.f};
+
+        // Step 1: body falls and write_back updates Transform under Physics3DDirtySuppressGuard.
+        fixed_update(dt);
+        const float y1 = go->transform()->position().y;
+        expect(y1 < 20.f, "wb_suppress: body fell on step 1");
+        expect(!go->transform()->physics3d_dirty(), "wb_suppress: write_back did not mark Transform dirty");
+
+        // Step 2: with no script edits, dirty_syncs/dirty_visits stay 0 (no self-dirty round-trip).
+        reset_sync_stats_for_test();
+        const uint64_t gen_before_step2 = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
+        fixed_update(dt);
+        const auto stats2 = sync_stats_for_test();
+        const float y2 = go->transform()->position().y;
+        expect(y2 < y1, "wb_suppress: body continued falling on step 2");
+        expect(stats2.dirty_syncs == 0 && stats2.dirty_visits == 0,
+               "wb_suppress: step 2 skipped dirty transform sync after step 1 write_back");
+        expect(Transform::physics3d_change_generation.load(std::memory_order_relaxed) == gen_before_step2,
+               "wb_suppress: step 2 write_back did not bump physics3d_change_generation");
+
+        // Inter-step script edit: must mark Transform dirty and immediately teleport body on step 3.
+        go->transform()->set_position({12.f, 50.f, 0.f});
+        expect(go->transform()->physics3d_dirty(), "wb_suppress: inter-step script edit marks Transform dirty");
+        reset_sync_stats_for_test();
+        fixed_update(dt);
+        const auto stats3 = sync_stats_for_test();
+        const Vector3 p3 = go->transform()->position();
+        expect(stats3.dirty_syncs > 0, "wb_suppress: step 3 synced inter-step script edit");
+        expect(std::abs(p3.x - 12.f) < 1e-4f && p3.y > 49.f && p3.y < 50.f,
+               "wb_suppress: step 3 simulated from script-edited position");
+
+        go->set_active_self(false);
+    }
+
+    // Changing an ancestor from nonuniform to uniform scale on a rotated compound Rigidbody must
+    // still compare the previous sheared basis and update the child collider's body-local pose
+    // in place even when canonical relative_poses matches across the transition.
+    // Concrete geometry: 45-deg Z-rotated root with child box at local (1, 0, 0); ancestor scale
+    // (2, 1, 1) -> (1.5, 1.5, 1.5) moves body-local center from (1.5, -0.5, 0) to (1.5, 0, 0)
+    // (world center from (sqrt(2), sqrt(2)/2, 0) to (1.5*sqrt(2)/2, 1.5*sqrt(2)/2, 0)).
+    for (bool kinematic : {true, false}) {
+        physics3d::shutdown();
+        auto* anc = player::create_game_object("NonUniformToUniformAnc");
+        anc->transform()->local_scale = {2.f, 1.f, 1.f};
+        anc->transform()->mark_transform_changed();
+
+        auto* root = player::create_game_object("NonUniformToUniformRoot");
+        player::set_parent(root->transform(), anc->transform(), false);
+        root->transform()->set_local_rotation({0.f, 0.f, 0.38268343f, 0.92387953f});  // 45 deg Z
+        auto* rb = component<Rigidbody>(root);
+        rb->dynamics.kinematic = kinematic;
+        rb->dynamics.use_gravity = false;
+
+        auto* child = player::create_game_object("NonUniformToUniformChild");
+        player::set_parent(child->transform(), root->transform(), false);
+        child->transform()->set_local_position({1.f, 0.f, 0.f});
+        auto* box = component<BoxCollider>(child);
+        box->size = {0.2f, 0.2f, 0.2f};
+
+        const Vector3 old_world{1.41421356f, 0.70710678f, 0.f};
+        const Vector3 new_world{1.06066017f, 1.06066017f, 0.f};
+
+        fixed_update(dt);
+        auto h_init_old = query_scene()->raycast({old_world.x, old_world.y, 2.f}, {0.f, 0.f, -1.f}, 4.f);
+        auto h_init_new = query_scene()->raycast({new_world.x, new_world.y, 2.f}, {0.f, 0.f, -1.f}, 4.f);
+        expect(h_init_old.has_value() && h_init_old->collider == box->creation,
+               "nonuniform_to_uniform: initial sheared child box hit at (sqrt(2), sqrt(2)/2, 0)");
+        expect(!h_init_new.has_value(),
+               "nonuniform_to_uniform: unsheared target position initially clear");
+
+        // Transition ancestor from nonuniform (2, 1, 1) to uniform (1.5, 1.5, 1.5):
+        // canonical relative_poses remains (1.5, 0, 0), so basis comparison must detect the
+        // sheared -> unsheared basis transition and move the child shape in place.
+        anc->transform()->local_scale = {1.5f, 1.5f, 1.5f};
+        anc->transform()->mark_transform_changed();
+        fixed_update(dt);
+        auto h_after_new = query_scene()->raycast({new_world.x, new_world.y, 2.f}, {0.f, 0.f, -1.f}, 4.f);
+        auto h_after_old = query_scene()->raycast({old_world.x, old_world.y, 2.f}, {0.f, 0.f, -1.f}, 4.f);
+        expect(h_after_new.has_value() && h_after_new->collider == box->creation,
+               "nonuniform_to_uniform: child box moves to unsheared position after (2,1,1)->(1.5,1.5,1.5)");
+        expect(!h_after_old.has_value(),
+               "nonuniform_to_uniform: stale sheared child box position cleared after transition");
+
+        player::destroy_immediate(anc);
+    }
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }

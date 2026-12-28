@@ -2264,7 +2264,10 @@ Vector3 Transform::lossy_scale_from_cache() const noexcept {
 }
 
 Vector3 Transform::lossy_scale() const {
-    if (!parent) return local_scale;
+    // A rotated root still projects its basis into the rotation frame.
+    // The single-precision result can differ from localScale and sets the
+    // dimensions PhysX uses for an attached collider.
+    if (!parent && local_rotation.x == 0 && local_rotation.y == 0 && local_rotation.z == 0) return local_scale;
     ensure_world_basis();
     return lossy_scale_from_cache();
 }
@@ -2284,7 +2287,7 @@ void Transform::world_point_rot_lossy_scale(const Vector3& local_p,
     if (!parent) {
         out_wpoint = transform_point_single(this, local_p);
         out_wrot = local_rotation;
-        out_lossy = local_scale;
+        out_lossy = lossy_scale();
         return;
     }
     ensure_world_basis();

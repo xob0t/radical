@@ -162,6 +162,7 @@ struct DirtyCandidate {
     bool shear_risk;
     bool below_rb;
     bool covered;
+    bool dyn_compound;
 };
 
 struct DirtyBodyItem {
@@ -248,8 +249,10 @@ struct ColliderIndex {
     };
     std::vector<Entry> entries;
     std::vector<uint32_t> slots;
+    uint64_t reset_epoch = 0;
 
     void reset(size_t count) {
+        ++reset_epoch;
         size_t capacity = 8;
         while (capacity < count * 2) capacity *= 2;
         slots.assign(capacity, 0);
@@ -291,6 +294,28 @@ struct ColliderIndex {
             entries.push_back({serial, {collider->instance_id, collider, flush}});
             index = static_cast<uint32_t>(entries.size());
         }
+    }
+
+    void ensure_owner_rb(Behaviour* collider, Rigidbody* rb, uint64_t flush) {
+        const auto serial = collider->creation;
+        if (auto* ref = find(serial)) {
+            if (ref->ptr == collider && ref->instance_id == collider->instance_id &&
+                ref->flush_epoch == flush && ref->owner_rb_creation == rb->creation &&
+                ref->owner_rb_ptr == rb && ref->owner_rb_flush == flush) {
+                return;
+            }
+            ref->instance_id = collider->instance_id;
+            ref->ptr = collider;
+            ref->flush_epoch = flush;
+            ref->meta_epoch = 0;
+            ref->owner_rb_creation = rb->creation;
+            ref->owner_rb_id = rb->instance_id;
+            ref->owner_rb_ptr = rb;
+            ref->owner_rb_flush = flush;
+            return;
+        }
+        upsert(collider, flush);
+        set_owner_rb(serial, rb, flush);
     }
 
     void set_owner_rb(uint32_t serial, Rigidbody* rb, uint64_t flush) {
@@ -524,10 +549,12 @@ struct World {
         const Transform* key = nullptr;
         uint32_t stamp = 0;
         uint8_t info = 0;
+        Rigidbody* rb = nullptr;
     };
     std::vector<AncMemoSlot> drain_anc_table;
     uint32_t drain_anc_stamp = 0;
     std::vector<const Transform*> drain_chain;
+    std::vector<Rigidbody*> direct_dirty_body_shapes;
     std::vector<MeshCollider*> dirty_meshes;
     std::vector<BoxCollider*> dirty_boxes;
     std::vector<SphereCollider*> dirty_spheres;
@@ -745,6 +772,15 @@ void on_game_object_activity(GameObject* go) {
         bump_subtree_collider_epochs(go->transform());
         enqueue_struct_subtree(go->transform());
     }
+    if (Transform* t = go->transform()) {
+        if (Rigidbody* anc = attached_rigidbody(t)) world.bodies.invalidate_subtree_cache(anc);
+        if (has_rb && t->parent) {
+            if (Rigidbody* parent_rb = attached_rigidbody(t->parent); parent_rb && !parent_rb->destroyed) {
+                world.bodies.invalidate_subtree_cache(parent_rb);
+                enqueue_struct_dirty_one(parent_rb);
+            }
+        }
+    }
     for (auto* c : go->components) {
         if (!c) continue;
         bump_collider_class_epoch(c->class_id);
@@ -900,8 +936,15 @@ void on_component_attach(Component* c) {
         if (c->class_id == ClassID::Rigidbody) {
             g_rigidbody_activity_epoch.fetch_add(1, std::memory_order_relaxed);
             if (c->game_object) {
-                bump_subtree_collider_epochs(c->game_object->transform());
-                enqueue_struct_subtree(c->game_object->transform());
+                Transform* t = c->game_object->transform();
+                bump_subtree_collider_epochs(t);
+                enqueue_struct_subtree(t);
+                if (t && t->parent) {
+                    if (Rigidbody* anc_rb = attached_rigidbody(t->parent); anc_rb && !anc_rb->destroyed) {
+                        world.bodies.invalidate_subtree_cache(anc_rb);
+                        enqueue_struct_dirty_one(anc_rb);
+                    }
+                }
             }
         }
         if (c->class_id == ClassID::CharacterController)
@@ -945,11 +988,18 @@ void on_physics3d_reparent(Transform* t, Transform* old_parent) {
     g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
     g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
     if (old_parent) {
-        if (Rigidbody* rb = attached_rigidbody(old_parent); rb && !rb->destroyed) enqueue_struct_dirty_one(rb);
+        if (Rigidbody* rb = attached_rigidbody(old_parent); rb && !rb->destroyed) {
+            world.bodies.invalidate_subtree_cache(rb);
+            enqueue_struct_dirty_one(rb);
+        }
     }
     if (t->parent && t->parent != old_parent) {
-        if (Rigidbody* rb = attached_rigidbody(t->parent); rb && !rb->destroyed) enqueue_struct_dirty_one(rb);
+        if (Rigidbody* rb = attached_rigidbody(t->parent); rb && !rb->destroyed) {
+            world.bodies.invalidate_subtree_cache(rb);
+            enqueue_struct_dirty_one(rb);
+        }
     }
+    if (Rigidbody* rb = attached_rigidbody(t); rb && !rb->destroyed) world.bodies.invalidate_subtree_cache(rb);
     // Single-pass subtree walk: bumps collider class epochs, enqueues structural items, and
     // checks for controllers and changes to Rigidbody nesting without per-call heap allocations.
     static std::vector<const Transform*> reparent_stack;
@@ -995,6 +1045,7 @@ void on_physics3d_layer_changed(GameObject* go) {
             bump_collider_class_epoch(c->class_id);
             if (owner_queued) continue;
             if (Rigidbody* rb = attached_rigidbody(go->transform())) {
+                world.bodies.invalidate_subtree_cache(rb);
                 target = rb;
                 owner_queued = true;
             }
@@ -1143,7 +1194,7 @@ Convex convex_geometry(const render::Mesh& mesh, const Transform& t) {
 }
 
 bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidbody* rb, uint64_t version,
-                 bool mark_seen = true, bool* trigger_out = nullptr) {
+                 bool mark_seen = true, bool* trigger_out = nullptr, bool attach_bodies = true) {
     if (rb && rb->persistent_asset) return false;
     auto& entry = world.convexes[c->creation];
     if (mark_seen) entry.seen = true;
@@ -1205,7 +1256,8 @@ bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
     if (!shape.valid()) return hull_changed;
     if (rb) {
         world.colliders.set_owner_rb(c->creation, rb, graveyard_flush_epoch());
-        world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger, surface, listen, trig_listen});
+        if (attach_bodies)
+            world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger, surface, listen, trig_listen});
     } else {
         world.colliders.set_owner_rb(c->creation, nullptr, 0);
         entry.id = world.scene->add({shape, {t->position(), t->rotation()}, Motion::Static,
@@ -1224,7 +1276,8 @@ constexpr uint8_t kSyncMeshTriChanged = 1u << 1;
 // translation and rotation on the PxRigidStatic actor lets moving or rotating static MeshColliders
 // update in-place without re-cooking or recreating the actor.
 uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
-                  std::vector<MeshCollider*>* body_attached = nullptr, bool* trigger_out = nullptr) {
+                  std::vector<MeshCollider*>* body_attached = nullptr, bool* trigger_out = nullptr,
+                  bool attach_bodies = true) {
     auto* t = active_transform(c);
     if (!t) return 0;
     if (!t->physics3d_watched) t->watch_physics3d();
@@ -1244,7 +1297,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
             return 0;
         }
         mesh->watch_physics3d();
-        return sync_convex(c, t, *mesh, rb, version, mark_seen, trigger_out) ? kSyncMeshConvexChanged : 0;
+        return sync_convex(c, t, *mesh, rb, version, mark_seen, trigger_out, attach_bodies) ? kSyncMeshConvexChanged : 0;
     }
     if (c->is_trigger || rb) return 0;
     const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
@@ -1423,7 +1476,8 @@ template<class C, class T>
 void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticCollider<T>>& statics,
                    bool mark_seen = true, std::vector<C*>* body_attached = nullptr, bool* trigger_out = nullptr,
                    const Pose* known_static_pose = nullptr, const Vector3* known_static_scale = nullptr,
-                   uint64_t known_version = 0, bool check_listen = true) {
+                   uint64_t known_version = 0, bool check_listen = true, bool attach_bodies = true,
+                   Rigidbody* known_rb = nullptr, const Rigidbodies::RootAttachCache* root_cache = nullptr) {
     auto* t = active_transform(c);
     if (!t) return;
     if (!t->physics3d_watched) t->watch_physics3d();
@@ -1438,16 +1492,26 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     part.local.position = shape.center;
     uint64_t version = known_version;
     if (!known_static_pose) {
-        if (auto* rb = attached_body_and_version(t, version)) {
+        Rigidbody* rb = known_rb;
+        if (!rb) {
+            rb = attached_body_and_version(t, version);
+        } else if (t == rb->transform() && version == 0) {
+            uint64_t v = t->transform_version;
+            for (const Transform* p = t->parent; p; p = p->parent)
+                if (p->transform_version > v) v = p->transform_version;
+            version = v;
+        }
+        if (rb) {
             world.colliders.set_owner_rb(c->creation, rb, graveyard_flush_epoch());
             if (body_attached) body_attached->push_back(c);
-            if (!rb->persistent_asset) {
+            if (attach_bodies && !rb->persistent_asset) {
                 part.trigger_listen = part.trigger
                     ? (trigger_listen_for(c->game_object) || trigger_listen_for(rb->game_object))
                     : trigger_listen_for(rb->game_object);
                 const bool same_root = (t == rb->transform());
                 const Vector3 ls = same_root ? world.bodies.collider_scale(*rb, version) : t->lossy_scale();
-                if (geometry(shape, ls, part)) world.bodies.attach(rb, t, part, same_root ? &ls : nullptr);
+                if (geometry(shape, ls, part))
+                    world.bodies.attach(rb, t, part, same_root ? &ls : nullptr, root_cache);
             }
             return;
         }
@@ -2017,8 +2081,15 @@ void note_disabled(const Component* c) {
         g_rigidbody_activity_epoch.fetch_add(1, std::memory_order_relaxed);
         const_cast<Rigidbody*>(static_cast<const Rigidbody*>(c))->forces = {};
         if (c->game_object) {
-            bump_subtree_collider_epochs(c->game_object->transform());
-            enqueue_struct_subtree(c->game_object->transform());
+            Transform* t = c->game_object->transform();
+            bump_subtree_collider_epochs(t);
+            enqueue_struct_subtree(t);
+            if (t && t->parent) {
+                if (Rigidbody* anc_rb = attached_rigidbody(t->parent); anc_rb && !anc_rb->destroyed) {
+                    world.bodies.invalidate_subtree_cache(anc_rb);
+                    enqueue_struct_dirty_one(anc_rb);
+                }
+            }
         }
     }
     if (world.scene) world.removals.disabled(c->creation);
@@ -2030,8 +2101,15 @@ void note_state_changed(const Component* c) {
     bump_collider_class_epoch(c->class_id);
     enqueue_struct_dirty_one(c);
     if (c->class_id == ClassID::Rigidbody && c->game_object) {
-        bump_subtree_collider_epochs(c->game_object->transform());
-        enqueue_struct_subtree(c->game_object->transform());
+        Transform* t = c->game_object->transform();
+        bump_subtree_collider_epochs(t);
+        enqueue_struct_subtree(t);
+        if (t && t->parent) {
+            if (Rigidbody* anc_rb = attached_rigidbody(t->parent); anc_rb && !anc_rb->destroyed) {
+                world.bodies.invalidate_subtree_cache(anc_rb);
+                enqueue_struct_dirty_one(anc_rb);
+            }
+        }
     }
     if (c->class_id == ClassID::CharacterController)
         g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -2150,6 +2228,7 @@ static void clear_pending_dirty() {
     world.pending_bodies_idx.clear();
     world.pending_body_shapes.clear();
     world.pending_controllers.clear();
+    world.direct_dirty_body_shapes.clear();
     world.pending_dirty_layers = 0;
     world.subtree_layers.clear();
 }
@@ -2180,6 +2259,8 @@ static void mark_dirty_subtree_collider_classes(Transform* root, bool& m_dirty, 
             if (ch) world.subtree_stack.push_back(ch);
     }
 }
+
+static bool sync_body_subtree_shapes(Rigidbody* rb, bool transforms_only = false);
 
 static void sync_world(bool simulate, bool force_all = false) {
     ++g_sync_stats.full_syncs;
@@ -2300,11 +2381,9 @@ static void sync_world(bool simulate, bool force_all = false) {
         world.has_triggers_meshes = false;
         const auto& act_meshes = world.active_meshes.get(live_meshes, meshes.generation(), cur_mesh_act);
         for (auto* mesh : act_meshes)
-            sync_mesh(mesh, true, cur_flush, &world.body_attached_meshes, &world.has_triggers_meshes);
+            sync_mesh(mesh, true, cur_flush, &world.body_attached_meshes, &world.has_triggers_meshes, false);
         world.removals.collect(world.meshes);
         world.removals.collect(world.convexes);
-    } else {
-        for (auto* mesh : world.body_attached_meshes) sync_mesh(mesh, false, cur_flush);
     }
     if (run_boxes) {
         world.body_attached_boxes.clear();
@@ -2312,11 +2391,8 @@ static void sync_world(bool simulate, bool force_all = false) {
         const auto& act_boxes = world.active_boxes.get(live_boxes, boxes.generation(), cur_box_act);
         for (auto* box : act_boxes)
             sync_collider(box, BoxShape{box->center, box->size}, world.boxes, true,
-                          &world.body_attached_boxes, &world.has_triggers_boxes);
+                          &world.body_attached_boxes, &world.has_triggers_boxes, nullptr, nullptr, 0, true, false);
         world.removals.collect(world.boxes);
-    } else {
-        for (auto* box : world.body_attached_boxes)
-            sync_collider(box, BoxShape{box->center, box->size}, world.boxes, false);
     }
     if (run_spheres) {
         world.body_attached_spheres.clear();
@@ -2324,11 +2400,8 @@ static void sync_world(bool simulate, bool force_all = false) {
         const auto& act_spheres = world.active_spheres.get(live_spheres, spheres.generation(), cur_sphere_act);
         for (auto* sphere : act_spheres)
             sync_collider(sphere, sphere->shape, world.spheres, true,
-                          &world.body_attached_spheres, &world.has_triggers_spheres);
+                          &world.body_attached_spheres, &world.has_triggers_spheres, nullptr, nullptr, 0, true, false);
         world.removals.collect(world.spheres);
-    } else {
-        for (auto* sphere : world.body_attached_spheres)
-            sync_collider(sphere, sphere->shape, world.spheres, false);
     }
     if (run_capsules) {
         world.body_attached_capsules.clear();
@@ -2336,18 +2409,22 @@ static void sync_world(bool simulate, bool force_all = false) {
         const auto& act_capsules = world.active_capsules.get(live_capsules, capsules.generation(), cur_capsule_act);
         for (auto* capsule : act_capsules)
             sync_collider(capsule, capsule->shape, world.capsules, true,
-                          &world.body_attached_capsules, &world.has_triggers_capsules);
+                          &world.body_attached_capsules, &world.has_triggers_capsules, nullptr, nullptr, 0, true, false);
         world.removals.collect(world.capsules);
-    } else {
-        for (auto* capsule : world.body_attached_capsules)
-            sync_collider(capsule, capsule->shape, world.capsules, false);
     }
     world.has_triggers = world.has_triggers_meshes | world.has_triggers_boxes |
                          world.has_triggers_spheres | world.has_triggers_capsules;
+    bool body_convex_changed = false;
+    for (Rigidbody* rb : objects_of_class<Rigidbody>(ClassID::Rigidbody)) {
+        if (!rb || rb->destroying || rb->persistent_asset || !rb->game_object ||
+            !player::active_in_hierarchy_for_scripts(rb->game_object) || rb->game_object->destroying)
+            continue;
+        body_convex_changed |= sync_body_subtree_shapes(rb);
+    }
     world.bodies.sync(*world.scene, simulate, world.removals);
-    if (run_meshes) {
+    if (run_meshes || body_convex_changed) {
         prune_unused_hulls();
-        prune_unused_tri_meshes();
+        if (run_meshes) prune_unused_tri_meshes();
     }
     world.joints.sync(*world.scene, world.bodies, world.removals);
     world.instance_epoch = cur_instance;
@@ -2401,13 +2478,268 @@ static Rigidbody* own_rigidbody(GameObject* go) {
     return nullptr;
 }
 
-static bool sync_body_subtree_shapes(Rigidbody* rb, bool transforms_only = false) {
+static bool is_uniform_scale_vec(Vector3 s);
+
+static uint64_t rel_transform_version_to_root(const Transform* t, const Transform* root, bool& out_has_rect) {
+    uint64_t v = 0;
+    out_has_rect = (root->class_id == ClassID::RectTransform);
+    for (const Transform* p = t; p && p != root; p = p->parent) {
+        if (p->transform_version > v) v = p->transform_version;
+        if (p->class_id == ClassID::RectTransform) out_has_rect = true;
+    }
+    return v;
+}
+
+static bool sync_body_subtree_shapes(Rigidbody* rb, bool transforms_only) {
+    if (!rb || rb->destroyed || rb->destroying || rb->persistent_asset) return false;
     Transform* root = rb->transform();
-    if (!root) return false;
-    world.dirty_meshes.clear();
-    world.dirty_boxes.clear();
-    world.dirty_spheres.clear();
-    world.dirty_capsules.clear();
+    if (!root || !rb->game_object || rb->game_object->destroying ||
+        !player::active_in_hierarchy_for_scripts(rb->game_object))
+        return false;
+    const uint64_t cur_flush = graveyard_flush_epoch();
+    const uint32_t cur_root_subver = root->subtree_structure_version;
+    const uint64_t cur_global_struct = g_global_structure_epoch.load(std::memory_order_relaxed);
+    const uint64_t cur_reparent = physics3d_reparent_generation();
+    const uint64_t cur_contact = g_contact_listen_epoch.load(std::memory_order_relaxed);
+    const uint64_t cur_col_reset = world.colliders.reset_epoch;
+    const uint64_t cur_box_cgen = class_generation(ClassID::BoxCollider);
+    const uint64_t cur_sphere_cgen = class_generation(ClassID::SphereCollider);
+    const uint64_t cur_capsule_cgen = class_generation(ClassID::CapsuleCollider);
+    const uint64_t cur_mesh_cgen = class_generation(ClassID::MeshCollider);
+    const uint64_t cur_rb_cgen = class_generation(ClassID::Rigidbody);
+    const uint64_t cur_rb_act = g_rigidbody_activity_epoch.load(std::memory_order_relaxed);
+    const uint64_t cur_cc_cgen = class_generation(ClassID::CharacterController);
+    const uint64_t cur_cc_act = g_controller_activity_epoch.load(std::memory_order_relaxed);
+    Vector3 root_pos, root_scale;
+    Quaternion root_rot;
+    uint64_t root_chain_tver = root->transform_version;
+    bool root_uniform_anc = true;
+    if (!root->parent && root->class_id == ClassID::Transform) {
+        root_pos = root->local_position;
+        root_rot = root->local_rotation;
+        const bool ident_rot = (root_rot.x == 0.f && root_rot.y == 0.f && root_rot.z == 0.f);
+        root_scale = ident_rot ? root->local_scale : root->lossy_scale();
+    } else {
+        for (const Transform* p = root->parent; p; p = p->parent) {
+            if (p->transform_version > root_chain_tver) root_chain_tver = p->transform_version;
+            const Vector3& ps = p->local_scale;
+            if ((ps.x != ps.y || ps.y != ps.z) && !is_uniform_scale_vec(ps)) root_uniform_anc = false;
+        }
+        root->world_point_rot_lossy_scale({0, 0, 0}, root_pos, root_rot, root_scale);
+    }
+    Rigidbodies::RootAttachCache root_cache;
+    root_cache.root = root;
+    root_cache.root_pos = root_pos;
+    root_cache.inv_root_rot = unity_math::inverse(root_rot);
+    root_cache.root_scale = root_scale;
+    world.bodies.prepare_root_attach_cache(rb, root_cache);
+    const bool rb_trig_listen = trigger_listen_for(rb->game_object);
+    const auto& s = settings();
+    const auto& layer_masks = s.layers;
+    const int32_t def_mat_id = s.default_material_id;
+    const Surface def_surface = (def_mat_id == 0) ? s.default_material : surface_of(0);
+    auto fast_surface_of = [&](int32_t mat_id) -> Surface {
+        return (mat_id == 0) ? def_surface : surface_of(mat_id);
+    };
+
+    Rigidbodies::SubtreeCache* scache = world.bodies.subtree_cache(root_cache);
+    if (transforms_only && scache && scache->valid && scache->root == root &&
+        scache->root_subtree_ver == cur_root_subver && scache->global_structure_epoch == cur_global_struct &&
+        scache->reparent_epoch == cur_reparent && scache->retire_epoch == cur_flush &&
+        scache->contact_listen_epoch == cur_contact && scache->colliders_reset_epoch == cur_col_reset &&
+        scache->box_cgen == cur_box_cgen && scache->sphere_cgen == cur_sphere_cgen &&
+        scache->capsule_cgen == cur_capsule_cgen && scache->mesh_cgen == cur_mesh_cgen &&
+        scache->rb_cgen == cur_rb_cgen && scache->rb_act_epoch == cur_rb_act &&
+        scache->cc_cgen == cur_cc_cgen && scache->cc_act_epoch == cur_cc_act) {
+        const bool root_geom_invariant =
+            (root_chain_tver == scache->cached_root_chain_tver) ||
+            (root_uniform_anc && scache->cached_root_uniform_anc &&
+             same(root_scale, scache->cached_root_scale) &&
+             same(root->local_scale, scache->cached_root_local_scale));
+        if (!root_geom_invariant) {
+            ++scache->root_geom_epoch;
+            scache->cached_root_scale = root_scale;
+            scache->cached_root_local_scale = root->local_scale;
+            scache->cached_root_uniform_anc = root_uniform_anc;
+        }
+        scache->cached_root_chain_tver = root_chain_tver;
+        const uint64_t cur_geom_epoch = scache->root_geom_epoch;
+        bool ok = true;
+        bool cached_convex_changed = false;
+        for (auto& item : scache->items) {
+            Component* comp = item.comp;
+            Transform* t = item.tr;
+            GameObject* go = item.go;
+            if (!comp || comp->destroyed || comp->destroying || comp->creation != item.comp_creation ||
+                !t || t->destroyed || t->destroying || !go || go->destroying ||
+                (t != root && !go->active_self())) {
+                ok = false;
+                break;
+            }
+            auto emit_cached = [&](auto* c, const auto& shape, Vector3 center, Vector3 params, int32_t dir) {
+                if (!c->enabled || c->persistent_asset) return;
+                if (!t->physics3d_watched) t->watch_physics3d();
+                if (!item.owner_synced) {
+                    world.colliders.ensure_owner_rb(c, rb, cur_flush);
+                    item.owner_synced = true;
+                }
+                const unsigned layer = unsigned(go->layer);
+                const uint32_t mask = layer_masks[layer];
+                const bool trig = c->is_trigger;
+                const bool trig_listen = trig ? (rb_trig_listen || item.go_trigger_listen) : rb_trig_listen;
+                const int32_t mat_id = c->material_id;
+                world.has_triggers |= trig;
+                bool chain_has_rect = (root->class_id == ClassID::RectTransform);
+                const uint64_t rel_tver =
+                    (t == root) ? 0ull : rel_transform_version_to_root(t, root, chain_has_rect);
+                if (!chain_has_rect && item.cached_has_part && item.cached_root_geom_epoch == cur_geom_epoch &&
+                    item.cached_rel_tver == rel_tver &&
+                    same(item.cached_center, center) && same(item.cached_params, params) &&
+                    item.cached_direction == dir && item.cached_material_id == mat_id &&
+                    item.cached_part.layer == layer && item.cached_part.collision_mask == mask &&
+                    item.cached_part.trigger == trig && item.cached_part.trigger_listen == trig_listen) {
+                    if (item.cached_geometry_ok)
+                        world.bodies.attach_cached(root_cache, t, item.cached_part, item.cached_rel);
+                    return;
+                }
+                Attachment part;
+                part.layer = layer;
+                part.collision_mask = mask;
+                part.collider = item.comp_creation;
+                part.trigger = trig;
+                part.surface = fast_surface_of(mat_id);
+                part.local.position = center;
+                part.trigger_listen = trig_listen;
+                item.cached_rel_tver = rel_tver;
+                item.cached_root_geom_epoch = cur_geom_epoch;
+                item.cached_center = center;
+                item.cached_params = params;
+                item.cached_direction = dir;
+                item.cached_material_id = mat_id;
+                item.cached_has_part = !chain_has_rect;
+                Vector3 wcenter, ls;
+                Quaternion wrot;
+                if (t == root) {
+                    ls = root_scale;
+                    wcenter = root_pos;
+                    wrot = root_rot;
+                } else {
+                    t->world_point_rot_lossy_scale(center, wcenter, wrot, ls);
+                }
+                if (geometry(shape, ls, part)) {
+                    item.cached_geometry_ok = true;
+                    world.bodies.attach_precomputed(root_cache, t, part, wcenter, wrot, &item.cached_part,
+                                                    &item.cached_rel);
+                } else {
+                    item.cached_geometry_ok = false;
+                    item.cached_part = part;
+                    item.cached_rel = {};
+                }
+            };
+            switch (item.class_id) {
+                case ClassID::MeshCollider: {
+                    auto* mc = static_cast<MeshCollider*>(comp);
+                    if (mc->enabled && !mc->persistent_asset && mc->convex) {
+                        if (!item.owner_synced) {
+                            world.colliders.ensure_owner_rb(mc, rb, cur_flush);
+                            item.owner_synced = true;
+                        }
+                        cached_convex_changed |= (sync_mesh(mc, false, cur_flush) & kSyncMeshConvexChanged) != 0;
+                    }
+                    break;
+                }
+                case ClassID::BoxCollider: {
+                    auto* bc = static_cast<BoxCollider*>(comp);
+                    emit_cached(bc, BoxShape{bc->center, bc->size}, bc->center, bc->size, 0);
+                    break;
+                }
+                case ClassID::SphereCollider: {
+                    auto* sc = static_cast<SphereCollider*>(comp);
+                    emit_cached(sc, sc->shape, sc->shape.center, {sc->shape.radius, 0.f, 0.f}, 0);
+                    break;
+                }
+                case ClassID::CapsuleCollider: {
+                    auto* cc = static_cast<CapsuleCollider*>(comp);
+                    emit_cached(cc, cc->shape, cc->shape.center, {cc->shape.radius, cc->shape.height, 0.f},
+                                cc->shape.direction);
+                    break;
+                }
+                default:
+                    ok = false;
+                    break;
+            }
+            if (!ok) break;
+        }
+        if (ok) return cached_convex_changed;
+        scache->valid = false;
+        world.bodies.clear_pending(root_cache);
+    }
+
+    if (scache) {
+        scache->valid = false;
+        scache->has_nested_rb_or_cc = false;
+        scache->items.clear();
+        ++scache->root_geom_epoch;
+        scache->cached_root_chain_tver = root_chain_tver;
+        scache->cached_root_scale = root_scale;
+        scache->cached_root_local_scale = root->local_scale;
+        scache->cached_root_uniform_anc = root_uniform_anc;
+    }
+    const uint64_t init_geom_epoch = scache ? scache->root_geom_epoch : 0;
+    auto attach_prim = [&](auto* c, Transform* t, GameObject* go, const auto& shape, bool go_trig,
+                           Rigidbodies::SubtreeColliderRef* cache_ref, Vector3 center, Vector3 params, int32_t dir) {
+        if (!t->physics3d_watched) t->watch_physics3d();
+        if (transforms_only) {
+            world.colliders.ensure_owner_rb(c, rb, cur_flush);
+        } else {
+            world.colliders.upsert(c, cur_flush);
+            world.colliders.set_owner_rb(c->creation, rb, cur_flush);
+        }
+        Attachment part;
+        part.layer = go->layer;
+        part.collision_mask = layer_masks[part.layer];
+        part.collider = c->creation;
+        part.trigger = c->is_trigger;
+        part.surface = fast_surface_of(c->material_id);
+        world.has_triggers |= part.trigger;
+        part.local.position = center;
+        part.trigger_listen = part.trigger ? (rb_trig_listen || go_trig) : rb_trig_listen;
+        Vector3 wcenter, ls;
+        Quaternion wrot;
+        if (t == root) {
+            ls = root_scale;
+            wcenter = root_pos;
+            wrot = root_rot;
+        } else {
+            t->world_point_rot_lossy_scale(center, wcenter, wrot, ls);
+        }
+        if (cache_ref) {
+            bool chain_has_rect = (root->class_id == ClassID::RectTransform);
+            cache_ref->cached_rel_tver =
+                (t == root) ? 0ull : rel_transform_version_to_root(t, root, chain_has_rect);
+            cache_ref->cached_root_geom_epoch = init_geom_epoch;
+            cache_ref->cached_center = center;
+            cache_ref->cached_params = params;
+            cache_ref->cached_direction = dir;
+            cache_ref->cached_material_id = c->material_id;
+            cache_ref->cached_has_part = !chain_has_rect;
+        }
+        if (geometry(shape, ls, part)) {
+            if (cache_ref) {
+                cache_ref->cached_geometry_ok = true;
+                world.bodies.attach_precomputed(root_cache, t, part, wcenter, wrot, &cache_ref->cached_part,
+                                                &cache_ref->cached_rel);
+            } else {
+                world.bodies.attach_precomputed(root_cache, t, part, wcenter, wrot);
+            }
+        } else if (cache_ref) {
+            cache_ref->cached_geometry_ok = false;
+            cache_ref->cached_part = part;
+            cache_ref->cached_rel = {};
+        }
+    };
+    bool convex_changed = false;
+    bool found_nested_rb_or_cc = false;
     world.subtree_stack.clear();
     world.subtree_stack.push_back(root);
     while (!world.subtree_stack.empty()) {
@@ -2415,30 +2747,79 @@ static bool sync_body_subtree_shapes(Rigidbody* rb, bool transforms_only = false
         world.subtree_stack.pop_back();
         if (!node || node->destroyed || node->destroying) continue;
         GameObject* go = node->game_object;
-        if (!go || !player::active_in_hierarchy_for_scripts(go) || go->destroying) continue;
-        if (node != root && own_rigidbody(go)) continue;
+        if (!go || go->destroying || (node != root && !go->active_self())) continue;
+        if (node != root && own_rigidbody(go)) {
+            found_nested_rb_or_cc = true;
+            continue;
+        }
         if (go->has_activity_observer(GameObject::kObserverPhysics3D)) {
+            int8_t go_trig_cached = -1;
+            auto get_go_trig = [&]() -> bool {
+                if (go_trig_cached < 0) go_trig_cached = trigger_listen_for(go) ? 1 : 0;
+                return go_trig_cached != 0;
+            };
             for (Component* comp : go->components) {
                 if (!comp || comp->destroyed || comp->destroying) continue;
                 switch (comp->class_id) {
+                    case ClassID::CharacterController: {
+                        auto* ctrl = static_cast<CharacterController*>(comp);
+                        if (!ctrl->persistent_asset) found_nested_rb_or_cc = true;
+                        break;
+                    }
                     case ClassID::MeshCollider: {
                         auto* mc = static_cast<MeshCollider*>(comp);
-                        if (mc->enabled && !mc->persistent_asset && mc->convex) world.dirty_meshes.push_back(mc);
+                        if (!mc->persistent_asset) {
+                            const bool en = mc->enabled && mc->convex;
+                            if (en) {
+                                if (transforms_only) world.colliders.ensure_owner_rb(mc, rb, cur_flush);
+                                else world.colliders.upsert(mc, cur_flush);
+                                convex_changed |= (sync_mesh(mc, false, cur_flush) & kSyncMeshConvexChanged) != 0;
+                            }
+                            if (scache) scache->items.push_back({mc, node, go, ClassID::MeshCollider, mc->creation, false, en});
+                        }
                         break;
                     }
                     case ClassID::BoxCollider: {
                         auto* bc = static_cast<BoxCollider*>(comp);
-                        if (bc->enabled && !bc->persistent_asset) world.dirty_boxes.push_back(bc);
+                        if (!bc->persistent_asset) {
+                            const bool en = bc->enabled;
+                            const bool gt = get_go_trig();
+                            Rigidbodies::SubtreeColliderRef* ref = nullptr;
+                            if (scache) {
+                                scache->items.push_back({bc, node, go, ClassID::BoxCollider, bc->creation, gt, en});
+                                ref = &scache->items.back();
+                            }
+                            if (en) attach_prim(bc, node, go, BoxShape{bc->center, bc->size}, gt, ref, bc->center, bc->size, 0);
+                        }
                         break;
                     }
                     case ClassID::SphereCollider: {
                         auto* sc = static_cast<SphereCollider*>(comp);
-                        if (sc->enabled && !sc->persistent_asset) world.dirty_spheres.push_back(sc);
+                        if (!sc->persistent_asset) {
+                            const bool en = sc->enabled;
+                            const bool gt = get_go_trig();
+                            Rigidbodies::SubtreeColliderRef* ref = nullptr;
+                            if (scache) {
+                                scache->items.push_back({sc, node, go, ClassID::SphereCollider, sc->creation, gt, en});
+                                ref = &scache->items.back();
+                            }
+                            if (en) attach_prim(sc, node, go, sc->shape, gt, ref, sc->shape.center, {sc->shape.radius, 0.f, 0.f}, 0);
+                        }
                         break;
                     }
                     case ClassID::CapsuleCollider: {
                         auto* cc = static_cast<CapsuleCollider*>(comp);
-                        if (cc->enabled && !cc->persistent_asset) world.dirty_capsules.push_back(cc);
+                        if (!cc->persistent_asset) {
+                            const bool en = cc->enabled;
+                            const bool gt = get_go_trig();
+                            Rigidbodies::SubtreeColliderRef* ref = nullptr;
+                            if (scache) {
+                                scache->items.push_back({cc, node, go, ClassID::CapsuleCollider, cc->creation, gt, en});
+                                ref = &scache->items.back();
+                            }
+                            if (en) attach_prim(cc, node, go, cc->shape, gt, ref, cc->shape.center,
+                                                {cc->shape.radius, cc->shape.height, 0.f}, cc->shape.direction);
+                        }
                         break;
                     }
                     default: break;
@@ -2447,31 +2828,30 @@ static bool sync_body_subtree_shapes(Rigidbody* rb, bool transforms_only = false
         }
         // Structural sync discovers new attachments and watches their entire ancestor chain.
         // A later pose/scale edit only needs the branches that can already own a collider.
-        for (Transform* ch : node->children)
+        // Push children in reverse so pre-order DFS matches Unity's hierarchy attachment order.
+        for (size_t ci = node->children.size(); ci-- > 0;) {
+            Transform* ch = node->children[ci];
             if (ch && (!transforms_only || ch->physics3d_watched)) world.subtree_stack.push_back(ch);
+        }
     }
-    auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
-    if (world.dirty_meshes.size() > 1) std::sort(world.dirty_meshes.begin(), world.dirty_meshes.end(), by_creation);
-    if (world.dirty_boxes.size() > 1) std::sort(world.dirty_boxes.begin(), world.dirty_boxes.end(), by_creation);
-    if (world.dirty_spheres.size() > 1) std::sort(world.dirty_spheres.begin(), world.dirty_spheres.end(), by_creation);
-    if (world.dirty_capsules.size() > 1) std::sort(world.dirty_capsules.begin(), world.dirty_capsules.end(), by_creation);
-    const uint64_t cur_flush = graveyard_flush_epoch();
-    bool convex_changed = false;
-    for (auto* mc : world.dirty_meshes) {
-        world.colliders.upsert(mc, cur_flush);
-        convex_changed |= (sync_mesh(mc, false, cur_flush) & kSyncMeshConvexChanged) != 0;
-    }
-    for (auto* bc : world.dirty_boxes) {
-        world.colliders.upsert(bc, cur_flush);
-        sync_collider(bc, BoxShape{bc->center, bc->size}, world.boxes, false);
-    }
-    for (auto* sc : world.dirty_spheres) {
-        world.colliders.upsert(sc, cur_flush);
-        sync_collider(sc, sc->shape, world.spheres, false);
-    }
-    for (auto* cc : world.dirty_capsules) {
-        world.colliders.upsert(cc, cur_flush);
-        sync_collider(cc, cc->shape, world.capsules, false);
+    if (scache) {
+        scache->valid = true;
+        scache->has_nested_rb_or_cc = found_nested_rb_or_cc;
+        scache->root = root;
+        scache->root_subtree_ver = cur_root_subver;
+        scache->global_structure_epoch = cur_global_struct;
+        scache->reparent_epoch = cur_reparent;
+        scache->retire_epoch = cur_flush;
+        scache->contact_listen_epoch = cur_contact;
+        scache->colliders_reset_epoch = cur_col_reset;
+        scache->box_cgen = cur_box_cgen;
+        scache->sphere_cgen = cur_sphere_cgen;
+        scache->capsule_cgen = cur_capsule_cgen;
+        scache->mesh_cgen = cur_mesh_cgen;
+        scache->rb_cgen = cur_rb_cgen;
+        scache->rb_act_epoch = cur_rb_act;
+        scache->cc_cgen = cur_cc_cgen;
+        scache->cc_act_epoch = cur_cc_act;
     }
     return convex_changed;
 }
@@ -2734,6 +3114,7 @@ static bool drain_dirty_transforms(uint64_t query_layers) {
         return true;
     }
     world.dirty_candidates.clear();
+    world.direct_dirty_body_shapes.clear();
     world.drain_had_overlap_risk = false;
     if (world.dirty_buf.empty()) {
         world.transform_epoch = gen;
@@ -2762,6 +3143,31 @@ static bool drain_dirty_transforms(uint64_t query_layers) {
         }
     }
     const uint64_t cur_flush = graveyard_flush_epoch();
+    bool fast_epochs_loaded = false;
+    uint64_t cur_global_struct = 0, cur_reparent = 0, cur_contact = 0, cur_col_reset = 0;
+    uint64_t cur_box_cgen = 0, cur_sphere_cgen = 0, cur_capsule_cgen = 0, cur_mesh_cgen = 0;
+    uint64_t cur_rb_cgen = 0, cur_rb_act = 0, cur_cc_cgen = 0, cur_cc_act = 0;
+    auto ensure_fast_epochs = [&]() {
+        if (fast_epochs_loaded) return;
+        fast_epochs_loaded = true;
+        cur_global_struct = g_global_structure_epoch.load(std::memory_order_relaxed);
+        cur_reparent = physics3d_reparent_generation();
+        cur_contact = g_contact_listen_epoch.load(std::memory_order_relaxed);
+        cur_col_reset = world.colliders.reset_epoch;
+        cur_box_cgen = class_generation(ClassID::BoxCollider);
+        cur_sphere_cgen = class_generation(ClassID::SphereCollider);
+        cur_capsule_cgen = class_generation(ClassID::CapsuleCollider);
+        cur_mesh_cgen = class_generation(ClassID::MeshCollider);
+        cur_rb_cgen = class_generation(ClassID::Rigidbody);
+        cur_rb_act = g_rigidbody_activity_epoch.load(std::memory_order_relaxed);
+        cur_cc_cgen = class_generation(ClassID::CharacterController);
+        cur_cc_act = g_controller_activity_epoch.load(std::memory_order_relaxed);
+    };
+    auto push_direct_body_shape = [&](Rigidbody* rb) {
+        for (Rigidbody* existing : world.direct_dirty_body_shapes)
+            if (existing == rb) return;
+        world.direct_dirty_body_shapes.push_back(rb);
+    };
     // Deduplicate dirty Transforms while physics3d_dirty() flags are still set.
     // Memoize ancestor summary bits (covered / rb-at-or-before-dirty / non-uniform-at-or-before-dirty)
     // when multiple transforms are dirty so sibling bones in a skeleton never re-walk shared ancestors.
@@ -2787,20 +3193,21 @@ static bool drain_dirty_transforms(uint64_t query_layers) {
         const uintptr_t x = reinterpret_cast<uintptr_t>(p) >> 4;
         return size_t((x * 2654435761u) & memo_mask);
     };
-    auto memo_find = [&](const Transform* p, uint8_t& out) -> bool {
+    auto memo_find = [&](const Transform* p, uint8_t& out, Rigidbody*& out_rb) -> bool {
         size_t idx = memo_hash(p);
         for (size_t probes = 0; probes < 16; ++probes) {
             const auto& slot = world.drain_anc_table[idx];
             if (slot.stamp != memo_stamp) return false;
             if (slot.key == p) {
                 out = slot.info;
+                out_rb = slot.rb;
                 return true;
             }
             idx = (idx + 1) & memo_mask;
         }
         return false;
     };
-    auto memo_put = [&](const Transform* p, uint8_t info) {
+    auto memo_put = [&](const Transform* p, uint8_t info, Rigidbody* rb) {
         size_t idx = memo_hash(p);
         for (size_t probes = 0; probes < 16; ++probes) {
             auto& slot = world.drain_anc_table[idx];
@@ -2808,6 +3215,7 @@ static bool drain_dirty_transforms(uint64_t query_layers) {
                 slot.key = p;
                 slot.stamp = memo_stamp;
                 slot.info = info;
+                slot.rb = rb;
                 return;
             }
             idx = (idx + 1) & memo_mask;
@@ -2816,19 +3224,25 @@ static bool drain_dirty_transforms(uint64_t query_layers) {
     constexpr uint8_t kAncCovered = 1u;
     constexpr uint8_t kAncRb = 2u;
     constexpr uint8_t kAncNonUniform = 4u;
+    constexpr uint8_t kAncDynCompound = 8u;
 
     for (Transform* t : world.dirty_buf) {
         if (!t || t->destroyed || t->destroying || !t->physics3d_watched) continue;
         GameObject* tgo = t->game_object;
         if (!tgo || tgo->destroying || tgo->persistent_asset) continue;
         uint8_t anc_info = 0;
+        Rigidbody* anc_rb = nullptr;
         if (!use_memo) {
             bool seen_rb = false;
             for (Transform* p = t->parent; p; p = p->parent) {
                 if (!seen_rb) {
                     if (Rigidbody* prb = own_rigidbody(p->game_object)) {
                         seen_rb = true;
-                        if (world.bodies.has_child_colliders(*prb)) anc_info |= kAncRb;
+                        if (world.bodies.has_child_colliders(*prb)) {
+                            anc_info |= kAncRb;
+                            anc_rb = prb;
+                            if (!prb->dynamics.kinematic) anc_info |= kAncDynCompound;
+                        }
                     }
                 }
                 const Vector3& s = p->local_scale;
@@ -2841,16 +3255,22 @@ static bool drain_dirty_transforms(uint64_t query_layers) {
         } else {
             world.drain_chain.clear();
             for (const Transform* p = t->parent; p; p = p->parent) {
-                if (memo_find(p, anc_info)) break;
+                if (memo_find(p, anc_info, anc_rb)) break;
                 if (p->physics3d_dirty() && !p->destroyed && !p->destroying) {
                     uint8_t info = kAncCovered;
+                    Rigidbody* drb = nullptr;
                     if (Rigidbody* prb = own_rigidbody(p->game_object)) {
-                        if (world.bodies.has_child_colliders(*prb)) info |= kAncRb;
+                        if (world.bodies.has_child_colliders(*prb)) {
+                            info |= kAncRb;
+                            drb = prb;
+                            if (!prb->dynamics.kinematic) info |= kAncDynCompound;
+                        }
                     }
                     const Vector3& s = p->local_scale;
                     if ((s.x != s.y || s.y != s.z) && !is_uniform_scale_vec(s)) info |= kAncNonUniform;
-                    memo_put(p, info);
+                    memo_put(p, info, drb);
                     anc_info = info;
+                    anc_rb = drb;
                     break;
                 }
                 world.drain_chain.push_back(p);
@@ -2858,28 +3278,58 @@ static bool drain_dirty_transforms(uint64_t query_layers) {
             for (size_t ci = world.drain_chain.size(); ci-- > 0;) {
                 const Transform* p = world.drain_chain[ci];
                 if (Rigidbody* prb = own_rigidbody(p->game_object)) {
-                    anc_info = (anc_info & ~kAncRb) | (world.bodies.has_child_colliders(*prb) ? kAncRb : 0u);
+                    anc_info &= ~(kAncRb | kAncDynCompound);
+                    anc_rb = nullptr;
+                    if (world.bodies.has_child_colliders(*prb)) {
+                        anc_info |= kAncRb;
+                        anc_rb = prb;
+                        if (!prb->dynamics.kinematic) anc_info |= kAncDynCompound;
+                    }
                 }
                 const Vector3& s = p->local_scale;
                 if ((s.x != s.y || s.y != s.z) && !is_uniform_scale_vec(s)) anc_info |= kAncNonUniform;
-                memo_put(p, anc_info);
+                memo_put(p, anc_info, anc_rb);
             }
         }
         const bool covered = (anc_info & kAncCovered) != 0;
-        const bool need_below_rb = ((anc_info & kAncRb) != 0) && (own_rigidbody(tgo) == nullptr);
+        Rigidbody* self_rb = own_rigidbody(tgo);
+        const bool need_below_rb = ((anc_info & kAncRb) != 0) && (self_rb == nullptr);
+        const bool dyn_compound =
+            (self_rb && !self_rb->dynamics.kinematic && world.bodies.has_child_colliders(*self_rb)) ||
+            (need_below_rb && ((anc_info & kAncDynCompound) != 0));
         // When a dirty ancestor covers this Transform and it does not need dirty_below_rb
         // propagation for an ancestor Rigidbody, walking that dirty ancestor already visits
         // this Transform with up-to-date shear_risk (and skips inactive subtrees).
         if (covered && !need_below_rb) continue;
         if (!tgo->active_in_hierarchy()) continue;
+        // Fast-path for animated bones under a compound Rigidbody whose SubtreeCache is valid
+        // and contains no nested Rigidbodies or CharacterControllers: enqueue the owning body
+        // directly instead of walking the bone subtree through dirty_candidates/walk_stack.
+        // For narrow-layer queries (!direct_all), only dynamic compounds (whose layer mask is
+        // already kAllSyncLayers) bypass pending_roots so kinematic per-bone layer deferral stays exact.
+        if ((direct_all || dyn_compound) && need_below_rb && anc_rb && !anc_rb->persistent_asset) {
+            ensure_fast_epochs();
+            if (world.bodies.can_fast_dirty_child_shape(*anc_rb, cur_global_struct, cur_reparent, cur_flush,
+                                                        cur_contact, cur_col_reset, cur_box_cgen, cur_sphere_cgen,
+                                                        cur_capsule_cgen, cur_mesh_cgen, cur_rb_cgen, cur_rb_act,
+                                                        cur_cc_cgen, cur_cc_act)) {
+                if (direct_all) {
+                    push_direct_body_shape(anc_rb);
+                } else {
+                    world.pending_dirty_layers |= kAllSyncLayers;
+                    add_pending_comp(world.pending_body_shapes, anc_rb, cur_flush, kAllSyncLayers);
+                }
+                continue;
+            }
+        }
         const bool need_shear_risk = (anc_info & kAncNonUniform) != 0;
         if (covered) world.drain_had_overlap_risk = true;
-        world.dirty_candidates.push_back({t, need_shear_risk, need_below_rb, covered});
+        world.dirty_candidates.push_back({t, need_shear_risk, need_below_rb, covered, dyn_compound});
     }
     clear_physics3d_dirty_flags(world.dirty_buf);
     if (!direct_all) {
         for (const auto& cand : world.dirty_candidates) {
-            const uint64_t layers = cached_subtree_layers(cand.t);
+            const uint64_t layers = cand.dyn_compound ? kAllSyncLayers : cached_subtree_layers(cand.t);
             add_pending_root(cand.t, cur_flush, layers, cand.shear_risk, cand.below_rb);
         }
         world.dirty_candidates.clear();
@@ -3118,6 +3568,18 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
     const size_t ctrl_count = live_ctrls.size();
     const GameObject* single_ctrl_go = (ctrl_count == 1 && live_ctrls[0]) ? live_ctrls[0]->game_object : nullptr;
     const bool filter_layers = (query_layers != kAllSyncLayers);
+    const uint64_t flush_global_struct = !filter_layers ? g_global_structure_epoch.load(std::memory_order_relaxed) : 0;
+    const uint64_t flush_reparent = !filter_layers ? physics3d_reparent_generation() : 0;
+    const uint64_t flush_contact = !filter_layers ? g_contact_listen_epoch.load(std::memory_order_relaxed) : 0;
+    const uint64_t flush_col_reset = !filter_layers ? world.colliders.reset_epoch : 0;
+    const uint64_t flush_box_cgen = !filter_layers ? class_generation(ClassID::BoxCollider) : 0;
+    const uint64_t flush_sphere_cgen = !filter_layers ? class_generation(ClassID::SphereCollider) : 0;
+    const uint64_t flush_capsule_cgen = !filter_layers ? class_generation(ClassID::CapsuleCollider) : 0;
+    const uint64_t flush_mesh_cgen = !filter_layers ? class_generation(ClassID::MeshCollider) : 0;
+    const uint64_t flush_rb_cgen = !filter_layers ? class_generation(ClassID::Rigidbody) : 0;
+    const uint64_t flush_rb_act = !filter_layers ? g_rigidbody_activity_epoch.load(std::memory_order_relaxed) : 0;
+    const uint64_t flush_cc_cgen = !filter_layers ? class_generation(ClassID::CharacterController) : 0;
+    const uint64_t flush_cc_act = !filter_layers ? g_controller_activity_epoch.load(std::memory_order_relaxed) : 0;
 
     // Drain pending component lists before walking (so any pre-existing pending_body_shapes are included).
     drain_matching_pending(world.pending_meshes, query_layers, cur_flush,
@@ -3278,7 +3740,8 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                                         }
                                     } else {
                                         const uint64_t layers = body_dirty_layers(*rb);
-                                        if (layers & query_layers) {
+                                        const bool eager_dyn = !rb->dynamics.kinematic && world.bodies.has_child_colliders(*rb);
+                                        if (eager_dyn || (layers & query_layers)) {
                                             int32_t body_affine_idx = -1;
                                             if (has_node_affine) {
                                                 body_affine_idx = int32_t(world.dirty_body_affines.size());
@@ -3316,7 +3779,8 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                                         if (cur_dirty_below && mc->convex && !cur_rb->persistent_asset) {
                                             const uint64_t layers = body_dirty_layers(*cur_rb) |
                                                                     (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            const bool eager_dyn = !cur_rb->dynamics.kinematic && world.bodies.has_child_colliders(*cur_rb);
+                                            if (!filter_layers || eager_dyn || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
                                             else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
                                         }
                                     } else {
@@ -3332,7 +3796,8 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                                         if (cur_dirty_below && !cur_rb->persistent_asset) {
                                             const uint64_t layers = body_dirty_layers(*cur_rb) |
                                                                     (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            const bool eager_dyn = !cur_rb->dynamics.kinematic && world.bodies.has_child_colliders(*cur_rb);
+                                            if (!filter_layers || eager_dyn || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
                                             else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
                                         }
                                     } else {
@@ -3352,7 +3817,8 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                                         if (cur_dirty_below && !cur_rb->persistent_asset) {
                                             const uint64_t layers = body_dirty_layers(*cur_rb) |
                                                                     (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            const bool eager_dyn = !cur_rb->dynamics.kinematic && world.bodies.has_child_colliders(*cur_rb);
+                                            if (!filter_layers || eager_dyn || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
                                             else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
                                         }
                                     } else {
@@ -3372,7 +3838,8 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                                         if (cur_dirty_below && !cur_rb->persistent_asset) {
                                             const uint64_t layers = body_dirty_layers(*cur_rb) |
                                                                     (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            const bool eager_dyn = !cur_rb->dynamics.kinematic && world.bodies.has_child_colliders(*cur_rb);
+                                            if (!filter_layers || eager_dyn || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
                                             else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
                                         }
                                     } else {
@@ -3399,6 +3866,18 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                     }
                 }
                 if (!has_children) break;
+                // A Rigidbody with a valid SubtreeCache and no nested Rigidbodies or
+                // CharacterControllers has no non-body descendants that need walking when
+                // only its own Transform moved (any locally moved child was already routed
+                // via direct_dirty_body_shapes or dirty_candidates).
+                if (!filter_layers && has_rb && cur_rb && !cur_dirty_below &&
+                    world.bodies.can_fast_dirty_child_shape(*cur_rb, flush_global_struct, flush_reparent,
+                                                            cur_flush, flush_contact, flush_col_reset,
+                                                            flush_box_cgen, flush_sphere_cgen, flush_capsule_cgen,
+                                                            flush_mesh_cgen, flush_rb_cgen, flush_rb_act,
+                                                            flush_cc_cgen, flush_cc_act)) {
+                    break;
+                }
                 const bool ch_shear = item.shear_risk || !child_uniform_scale;
                 const bool ch_uniform = child_uniform_scale && !ch_shear;
                 Transform* next_inline = nullptr;
@@ -3410,7 +3889,10 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                         uint64_t ch_layers = 0;
                         if (world.subtree_layers.find(ch->creation, ch_layers)) {
                             if (ch_layers == 0) continue;
-                            if ((ch_layers & query_layers) == 0 &&
+                            const bool eager_dyn_child =
+                                cur_rb && cur_dirty_below && !cur_rb->dynamics.kinematic &&
+                                world.bodies.has_child_colliders(*cur_rb);
+                            if (!eager_dyn_child && (ch_layers & query_layers) == 0 &&
                                 (cur_rb == nullptr || cur_dirty_below || own_rigidbody(cgo) != nullptr)) {
                                 add_pending_root(ch, cur_flush, ch_layers, ch_shear, cur_dirty_below);
                                 continue;
@@ -3435,6 +3917,12 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
     // Walk newly drained top-level dirty candidates first so any deeper deferred pending_roots
     // from earlier narrow-layer queries are already marked in walk_visited_nodes and skipped
     // without recomputing ancestor poses.
+    if (consume_candidates && !world.direct_dirty_body_shapes.empty()) {
+        world.dirty_body_shapes.insert(world.dirty_body_shapes.end(),
+                                       world.direct_dirty_body_shapes.begin(),
+                                       world.direct_dirty_body_shapes.end());
+        world.direct_dirty_body_shapes.clear();
+    }
     if (consume_candidates && !world.dirty_candidates.empty()) {
         for (const auto& cand : world.dirty_candidates)
             push_walk_root(cand.t, cand.shear_risk, cand.below_rb);
@@ -3636,7 +4124,8 @@ static bool sync_dirty_transforms(uint64_t query_layers) {
         if (drain_dirty_transforms(query_layers)) return true;
         did_work = true;
     }
-    const bool has_direct = direct_all && !world.dirty_candidates.empty();
+    const bool has_direct =
+        direct_all && (!world.dirty_candidates.empty() || !world.direct_dirty_body_shapes.empty());
     if (!has_direct && (world.pending_dirty_layers & query_layers) == 0) return did_work;
     flush_pending_dirty(query_layers, has_direct);
     return true;
@@ -4051,7 +4540,8 @@ int32_t collider_instance_id(const Hit& hit) {
 Pose Rigidbody::pose() const { return world.bodies.pose(*this); }
 Pose Rigidbody::query_pose() const {
     if (settings().auto_sync_transforms && world.scene && !destroying && !persistent_asset &&
-        !move_position && !move_rotation) {
+        !move_position && !move_rotation &&
+        !(!dynamics.kinematic && world.bodies.has_child_colliders(*this) && pending_auto_sync())) {
         if (!game_object || !player::active_in_hierarchy_for_scripts(game_object) || game_object->destroying)
             return world.bodies.pose(*this, false);
         if (!world.bodies.id(this) || !world.bodies.is_pose_current(*this)) {

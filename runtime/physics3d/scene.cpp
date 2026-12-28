@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -777,6 +778,15 @@ static PxCombineMode::Enum combine(Combine mode) {
     }
 }
 
+struct ShapeMassTerm {
+    PxMat33 mI{PxZero};
+    PxVec3 mG{0.f, 0.f, 0.f};
+    PxReal mMass = 0.f;
+    PxVec3 local_diag_I{0.f, 0.f, 0.f};  // cached shape-local diagonal inertia (zero local CoM)
+    bool sim = false;
+    bool has_local_diag = false;
+};
+
 struct Scene::Impl {
     std::shared_ptr<Sdk> sdk = acquire_sdk();
     float contact_offset = kDefaultContactOffset;
@@ -841,6 +851,14 @@ struct Scene::Impl {
     uint64_t parallel_step_count = 0;
     mutable uint64_t controller_static_trigger_tests = 0;
     mutable uint64_t dynamic_trigger_full_evals = 0;
+    uint64_t mass_solve_count = 0;
+    uint64_t shape_pose_update_count = 0;
+    bool batch_compound_mass = []() {
+        if (const char* env = std::getenv("RADICAL_BATCH_COMPOUND_MASS")) {
+            return env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+        }
+        return false;
+    }();
     std::vector<BodyId> step_active_ids;
 
     // Per-layer active query shape counts and bitmasks, split by static vs dynamic pruner.
@@ -920,6 +938,8 @@ struct Scene::Impl {
         PxTransform last_sim_pose{PxIdentity};
         bool sim_pose_dirty = false;
         mutable bool mass_properties_stale = false;
+        std::vector<ShapeMassTerm> cached_mass_terms;
+        bool mass_terms_valid = false;
     };
     struct DynamicTriggerShape : CachedDynShape {
         PxTransform local_pose;
@@ -1608,6 +1628,9 @@ uint64_t Scene::inline_step_count_for_test() const { return impl_->inline_step_c
 uint64_t Scene::parallel_step_count_for_test() const { return impl_->parallel_step_count; }
 uint64_t Scene::controller_static_trigger_tests_for_test() const { return impl_->controller_static_trigger_tests; }
 uint64_t Scene::dynamic_trigger_full_evals_for_test() const { return impl_->dynamic_trigger_full_evals; }
+uint64_t Scene::mass_solves_for_test() const { return impl_->mass_solve_count; }
+uint64_t Scene::shape_pose_updates_for_test() const { return impl_->shape_pose_update_count; }
+void Scene::set_batch_compound_mass_for_test(bool enabled) { impl_->batch_compound_mass = enabled; }
 
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
@@ -1902,6 +1925,9 @@ bool Scene::set_motion(BodyId id, const Dynamics& d) {
     configure_motion(*rb, d);
     if (was_kinematic != d.kinematic) {
         impl_->dynamics_dirty = true;
+        uint32_t didx = 0;
+        if (impl_->dyn_index_map.find(id, didx) && didx < impl_->dynamic_actors.size())
+            impl_->dynamic_actors[didx].mass_terms_valid = false;
         if (d.kinematic) {
             if (impl_->non_kinematic_dynamic_count > 0) --impl_->non_kinematic_dynamic_count;
         } else {
@@ -2159,13 +2185,341 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
     return true;
 }
 
+static bool same_px_geometry(const PxGeometryHolder& a, const PxGeometryHolder& b) {
+    if (a.getType() != b.getType()) return false;
+    switch (a.getType()) {
+        case PxGeometryType::eBOX: {
+            const PxVec3 ea = a.box().halfExtents, eb = b.box().halfExtents;
+            return std::abs(ea.x - eb.x) < 1e-5f && std::abs(ea.y - eb.y) < 1e-5f && std::abs(ea.z - eb.z) < 1e-5f;
+        }
+        case PxGeometryType::eSPHERE:
+            return std::abs(a.sphere().radius - b.sphere().radius) < 1e-5f;
+        case PxGeometryType::eCAPSULE:
+            return std::abs(a.capsule().radius - b.capsule().radius) < 1e-5f &&
+                   std::abs(a.capsule().halfHeight - b.capsule().halfHeight) < 1e-5f;
+        case PxGeometryType::eCONVEXMESH: {
+            const auto& ca = a.convexMesh();
+            const auto& cb = b.convexMesh();
+            if (ca.convexMesh != cb.convexMesh) return false;
+            const PxVec3 sa = ca.scale.scale, sb = cb.scale.scale;
+            return std::abs(sa.x - sb.x) < 1e-5f && std::abs(sa.y - sb.y) < 1e-5f && std::abs(sa.z - sb.z) < 1e-5f;
+        }
+        default:
+            return false;
+    }
+}
+
+namespace {
+
+// Bit-exact mirror of PhysX 4.1 Ext::InertiaTensorComputer + ExtRigidBodyExt::setMassAndUpdateInertia
+// so compound set_shape_local_poses updates mass properties in O(N) instead of O(N^2),
+// skips recomputing inertia on trigger-only edits, and batches actor setGlobalPose/setCMassLocalPose
+// to a single PhysX SQ-pruner update per compound flush.
+void mass_term_translate(PxMat33& mI, PxVec3& mG, PxReal mMass, const PxVec3& t) {
+    if (t.isZero()) return;
+    PxMat33 t1;
+    t1.column0 = PxVec3(0.f, mG.z, -mG.y);
+    t1.column1 = PxVec3(-mG.z, 0.f, mG.x);
+    t1.column2 = PxVec3(mG.y, -mG.x, 0.f);
+    const PxVec3 sum = mG + t;
+    if (sum.isZero()) {
+        mI += (t1 * t1) * mMass;
+    } else {
+        PxMat33 t2;
+        t2.column0 = PxVec3(0.f, sum.z, -sum.y);
+        t2.column1 = PxVec3(-sum.z, 0.f, sum.x);
+        t2.column2 = PxVec3(sum.y, -sum.x, 0.f);
+        mI += (t1 * t1 - t2 * t2) * mMass;
+    }
+    mG += t;
+}
+
+void mass_term_transform(PxMat33& mI, PxVec3& mG, PxReal mMass, const PxTransform& tf) {
+    const PxMat33 rot(tf.q);
+    mI = rot * mI * rot.getTranspose();
+    mG = rot * mG;
+    mass_term_translate(mI, mG, mMass, tf.p);
+}
+
+// Exact equivalent of mass_term_transform for zero-CoM diagonal inertia shapes (Box/Sphere/Capsule):
+// computes rot * diag(local_diag_I) * rot^T + parallel-axis shift for tf.p without zero-entry products.
+void mass_term_transform_diag(const PxVec3& diag, PxReal mMass, const PxTransform& tf,
+                              PxMat33& out_I, PxVec3& out_G) {
+    const PxMat33 rot(tf.q);
+    const PxVec3 c0 = rot.column0 * diag.x;
+    const PxVec3 c1 = rot.column1 * diag.y;
+    const PxVec3 c2 = rot.column2 * diag.z;
+    out_I.column0 = c0 * rot.column0.x + c1 * rot.column1.x + c2 * rot.column2.x;
+    out_I.column1 = c0 * rot.column0.y + c1 * rot.column1.y + c2 * rot.column2.y;
+    out_I.column2 = c0 * rot.column0.z + c1 * rot.column1.z + c2 * rot.column2.z;
+    out_G = tf.p;
+    if (!tf.p.isZero()) {
+        const PxReal px = tf.p.x, py = tf.p.y, pz = tf.p.z;
+        const PxReal xx = px * px, yy = py * py, zz = pz * pz;
+        const PxReal xy = px * py, xz = px * pz, yz = py * pz;
+        out_I.column0.x += (yy + zz) * mMass;
+        out_I.column0.y += (-xy) * mMass;
+        out_I.column0.z += (-xz) * mMass;
+        out_I.column1.x += (-xy) * mMass;
+        out_I.column1.y += (xx + zz) * mMass;
+        out_I.column1.z += (-yz) * mMass;
+        out_I.column2.x += (-xz) * mMass;
+        out_I.column2.y += (-yz) * mMass;
+        out_I.column2.z += (xx + yy) * mMass;
+    }
+}
+
+bool compute_shape_mass_term(const PxShape* shape, const PxTransform& local_pose, ShapeMassTerm& out) {
+    out = {};
+    if (!shape || !shape->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) return true;
+    out.sim = true;
+    switch (shape->getGeometryType()) {
+        case PxGeometryType::eBOX: {
+            PxBoxGeometry g;
+            if (!shape->getBoxGeometry(g)) return false;
+            PxReal v = 1.0f;
+            if (g.halfExtents.x != 0.0f) v *= g.halfExtents.x;
+            if (g.halfExtents.y != 0.0f) v *= g.halfExtents.y;
+            if (g.halfExtents.z != 0.0f) v *= g.halfExtents.z;
+            const PxReal mass = 8.0f * v;
+            const PxReal s = (1.0f / 3.0f) * mass;
+            const PxReal x = g.halfExtents.x * g.halfExtents.x;
+            const PxReal y = g.halfExtents.y * g.halfExtents.y;
+            const PxReal z = g.halfExtents.z * g.halfExtents.z;
+            out.mMass = mass;
+            out.local_diag_I = PxVec3(y + z, z + x, x + y) * s;
+            out.has_local_diag = true;
+            mass_term_transform_diag(out.local_diag_I, out.mMass, local_pose, out.mI, out.mG);
+            return true;
+        }
+        case PxGeometryType::eSPHERE: {
+            PxSphereGeometry g;
+            if (!shape->getSphereGeometry(g)) return false;
+            const PxReal r = g.radius;
+            const PxReal m = (4.0f / 3.0f) * PxPi * r * r * r;
+            const PxReal s = m * r * r * (2.0f / 5.0f);
+            out.mMass = m;
+            out.local_diag_I = PxVec3(s, s, s);
+            out.has_local_diag = true;
+            mass_term_transform_diag(out.local_diag_I, out.mMass, local_pose, out.mI, out.mG);
+            return true;
+        }
+        case PxGeometryType::eCAPSULE: {
+            PxCapsuleGeometry g;
+            if (!shape->getCapsuleGeometry(g)) return false;
+            const PxReal r = g.radius;
+            const PxReal l = g.halfHeight;
+            const PxReal m = (4.0f / 3.0f) * PxPi * r * r * r + PxPi * r * r * (2.0f * l);
+            const PxReal t = PxPi * r * r;
+            const PxReal i1 = t * ((r * r * r * 8.0f / 15.0f) + (l * r * r));
+            const PxReal i2 =
+                t * ((r * r * r * 8.0f / 15.0f) + (l * r * r * 3.0f / 2.0f) + (l * l * r * 4.0f / 3.0f) +
+                     (l * l * l * 2.0f / 3.0f));
+            out.mMass = m;
+            out.local_diag_I = PxVec3(i1, i2, i2);
+            out.has_local_diag = true;
+            mass_term_transform_diag(out.local_diag_I, out.mMass, local_pose, out.mI, out.mG);
+            return true;
+        }
+        case PxGeometryType::eCONVEXMESH: {
+            PxConvexMeshGeometry g;
+            if (!shape->getConvexMeshGeometry(g) || !g.convexMesh) return false;
+            PxReal convMass = 0.f;
+            PxMat33 convInertia;
+            PxVec3 convCoM;
+            g.convexMesh->getMassInformation(convMass, convInertia, convCoM);
+            if (!g.scale.isIdentity()) {
+                convMass *= (g.scale.scale.x * g.scale.scale.y * g.scale.scale.z);
+                convCoM = g.scale.rotation.rotateInv(g.scale.scale.multiply(g.scale.rotation.rotate(convCoM)));
+                convInertia = PxMassProperties::scaleInertia(convInertia, g.scale.rotation, g.scale.scale);
+            }
+            out.mMass = convMass;
+            out.mI = convInertia;
+            out.mG = convCoM;
+            mass_term_transform(out.mI, out.mG, out.mMass, local_pose);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+inline bool px_mat33_finite(const PxMat33& m) {
+    return m.column0.isFinite() && m.column1.isFinite() && m.column2.isFinite();
+}
+
+// Inline exact match to physx::PxDiagonalize (PsMathUtils.cpp): skips iter-0 identity matrix
+// multiply, computes only the 7 entries of d = (axes^T * m) * axes read by the Jacobi loop,
+// and specializes the single-axis quaternion product q * r.
+PxVec3 px_diagonalize_exact(const PxMat33& m, PxQuat& massFrame) {
+    if (!px_mat33_finite(m)) {
+        massFrame = PxQuat(PxIdentity);
+        return PxVec3(0.0f);
+    }
+    PxQuat q(PxIdentity);
+    PxReal d00 = m.column0.x, d11 = m.column1.y, d22 = m.column2.z;
+    PxReal d12 = m.column1.z, d02 = m.column0.z, d20 = m.column2.x, d01 = m.column0.y;
+    for (PxU32 i = 0; i < 24u; ++i) {
+        if (i > 0u) {
+            const PxMat33 axes(q);
+            const PxVec3& a0 = axes.column0;
+            const PxVec3& a1v = axes.column1;
+            const PxVec3& a2v = axes.column2;
+            const PxVec3 t0(a0.dot(m.column0), a1v.dot(m.column0), a2v.dot(m.column0));
+            const PxVec3 t1(a0.dot(m.column1), a1v.dot(m.column1), a2v.dot(m.column1));
+            const PxVec3 t2(a0.dot(m.column2), a1v.dot(m.column2), a2v.dot(m.column2));
+            d00 = t0.x * a0.x + t1.x * a0.y + t2.x * a0.z;
+            d01 = t0.y * a0.x + t1.y * a0.y + t2.y * a0.z;
+            d02 = t0.z * a0.x + t1.z * a0.y + t2.z * a0.z;
+            d11 = t0.y * a1v.x + t1.y * a1v.y + t2.y * a1v.z;
+            d12 = t0.z * a1v.x + t1.z * a1v.y + t2.z * a1v.z;
+            d20 = t0.x * a2v.x + t1.x * a2v.y + t2.x * a2v.z;
+            d22 = t0.z * a2v.x + t1.z * a2v.y + t2.z * a2v.z;
+        }
+        const PxReal ad0 = PxAbs(d12), ad1 = PxAbs(d02), ad2 = PxAbs(d01);
+        const PxU32 a = PxU32(ad0 > ad1 && ad0 > ad2 ? 0u : ad1 > ad2 ? 1u : 2u);
+        PxReal da1a1, da2a2, da1a2;
+        if (a == 0u) {
+            da1a1 = d11; da2a2 = d22; da1a2 = d12;
+        } else if (a == 1u) {
+            da1a1 = d22; da2a2 = d00; da1a2 = d20;
+        } else {
+            da1a1 = d00; da2a2 = d11; da1a2 = d01;
+        }
+        if (da1a2 == 0.0f || PxAbs(da1a1 - da2a2) > 2e6f * PxAbs(2.0f * da1a2)) break;
+
+        const PxReal w = (da1a1 - da2a2) / (2.0f * da1a2);
+        if (!PxIsFinite(w)) {
+            massFrame = PxQuat(PxIdentity);
+            return PxVec3(0.0f);
+        }
+        const PxReal absw = PxAbs(w);
+        PxReal s, c;
+        if (absw > 1000.0f) {
+            s = 1.0f / (4.0f * w);
+            c = 1.0f;
+        } else {
+            const PxReal t = 1.0f / (absw + PxSqrt(w * w + 1.0f));
+            const PxReal h = 1.0f / PxSqrt(t * t + 1.0f);
+            s = PxSqrt((1.0f - h) / 2.0f) * PxSign(w);
+            c = PxSqrt((1.0f + h) / 2.0f);
+        }
+        PxQuat next;
+        if (a == 0u) {
+            next = PxQuat(q.w * s + q.x * c, q.y * c + q.z * s, q.z * c - q.y * s, q.w * c - q.x * s);
+        } else if (a == 1u) {
+            next = PxQuat(q.x * c - q.z * s, q.w * s + q.y * c, q.z * c + q.x * s, q.w * c - q.y * s);
+        } else {
+            next = PxQuat(q.x * c + q.y * s, q.y * c - q.x * s, q.w * s + q.z * c, q.w * c - q.z * s);
+        }
+        const PxQuat norm = next.getNormalized();
+        if (!norm.isFinite()) {
+            massFrame = PxQuat(PxIdentity);
+            return PxVec3(0.0f);
+        }
+        q = norm;
+    }
+    const PxVec3 diag(d00, d11, d22);
+    if (!q.isFinite() || !diag.isFinite()) {
+        massFrame = PxQuat(PxIdentity);
+        return PxVec3(0.0f);
+    }
+    massFrame = q;
+    return diag;
+}
+
+struct CompoundMassPrefix {
+    PxReal mMass = 0.f;
+    PxVec3 mG{0.f, 0.f, 0.f};
+    PxMat33 mI{PxZero};
+    PxU32 valid = 0;
+    bool ok = true;
+
+    bool add(const ShapeMassTerm& term) {
+        if (!term.sim) return ok;
+        if (!ok || !(term.mMass > 0.f) || !PxIsFinite(term.mMass) || !term.mG.isFinite() || !px_mat33_finite(term.mI)) {
+            ok = false;
+            return false;
+        }
+        const PxReal total = mMass + term.mMass;
+        if (!(total > 0.f) || !PxIsFinite(total)) {
+            ok = false;
+            return false;
+        }
+        const PxVec3 next_g = (mG * mMass + term.mG * term.mMass) / total;
+        const PxMat33 next_i = mI + term.mI;
+        if (!next_g.isFinite() || !px_mat33_finite(next_i)) {
+            ok = false;
+            return false;
+        }
+        mG = next_g;
+        mMass = total;
+        mI = next_i;
+        ++valid;
+        return true;
+    }
+};
+
+bool solve_compound_mass_from_prefix(const CompoundMassPrefix& pref, const ShapeMassTerm* tail, PxU32 tail_count,
+                                     PxReal target_mass, PxVec3& out_com, PxQuat& out_orient, PxVec3& out_diag) {
+    if (!pref.ok || !(target_mass > 0.f) || !PxIsFinite(target_mass)) return false;
+    PxReal mMass = pref.mMass;
+    PxVec3 mG = pref.mG;
+    PxMat33 mI = pref.mI;
+    PxU32 valid = pref.valid;
+    for (PxU32 i = 0; i < tail_count; ++i) {
+        if (!tail[i].sim) continue;
+        if (!(tail[i].mMass > 0.f) || !PxIsFinite(tail[i].mMass) || !tail[i].mG.isFinite() ||
+            !px_mat33_finite(tail[i].mI))
+            return false;
+        const PxReal total = mMass + tail[i].mMass;
+        if (!(total > 0.f) || !PxIsFinite(total)) return false;
+        mG = (mG * mMass + tail[i].mG * tail[i].mMass) / total;
+        mMass = total;
+        mI += tail[i].mI;
+        if (!mG.isFinite() || !px_mat33_finite(mI)) return false;
+        ++valid;
+    }
+    if (valid == 0 || mMass == 0.f) {
+        out_com = PxVec3(0.f);
+        out_orient = PxQuat(PxIdentity);
+        out_diag = PxVec3(1.f, 1.f, 1.f);
+        return true;
+    }
+    const PxReal scale = target_mass / mMass;
+    if (!(scale > 0.f) || !PxIsFinite(scale)) return false;
+    mI *= scale;
+    mMass *= scale;
+    if (!PxIsFinite(mMass) || !px_mat33_finite(mI)) return false;
+    const PxVec3 com = mG;
+    const PxVec3 neg_com = -mG;
+    mass_term_translate(mI, mG, mMass, neg_com);
+    if (!px_mat33_finite(mI)) return false;
+    PxQuat orient(PxIdentity);
+    const PxVec3 diag = px_diagonalize_exact(mI, orient);
+    if (!(diag.x > 0.0f) || !(diag.y > 0.0f) || !(diag.z > 0.0f) || !diag.isFinite() ||
+        !orient.isFinite() || !com.isFinite()) {
+        return false;
+    }
+    out_com = com;
+    out_orient = orient;
+    out_diag = diag;
+    return true;
+}
+
+}  // namespace
+
 bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shapes, const Dynamics& d,
                                   bool* solid_changed_out, const Pose* prev_actor_pose,
-                                  const Pose* next_actor_pose) {
+                                  const Pose* next_actor_pose, bool update_geometry,
+                                  DynamicHandle handle, uint64_t dirty_shape_mask) {
     if (solid_changed_out) *solid_changed_out = false;
-    auto it = impl_->actors.find(id);
-    if (it == impl_->actors.end()) return false;
-    auto* rb = it->second->is<PxRigidDynamic>();
+    PxRigidDynamic* rb = static_cast<PxRigidDynamic*>(handle.ptr);
+    if (!rb) {
+        auto it = impl_->actors.find(id);
+        if (it == impl_->actors.end()) return false;
+        rb = it->second->is<PxRigidDynamic>();
+    }
     const PxU32 count = rb ? rb->getNbShapes() : 0;
     if (!rb || shapes.size() != count) return false;
     if (prev_actor_pose && !px(*prev_actor_pose).isValid()) return false;
@@ -2179,9 +2533,28 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
     }
     if (count > 0 && rb->getShapes(px_shapes, count) != count) return false;
     // Validate the entire compound before mutating any shape pose.
+    const bool use_dirty_mask = (count <= 64 && dirty_shape_mask != ~uint64_t(0));
+    bool has_solid = false;
+    Geometry stack_geom[16];
+    std::vector<Geometry> heap_geom;
+    Geometry* next_geoms = nullptr;
+    if (update_geometry) {
+        if (count > 16) {
+            heap_geom.resize(count);
+            next_geoms = heap_geom.data();
+        } else {
+            next_geoms = stack_geom;
+        }
+    }
     for (PxU32 i = 0; i < count; ++i) {
-        if (!px(shapes[i].local).isValid() || !px_shapes[i] || collider_id(*px_shapes[i]) != shapes[i].collider)
-            return false;
+        has_solid |= !shapes[i].trigger;
+        if (!px_shapes[i] || collider_id(*px_shapes[i]) != shapes[i].collider) return false;
+        if (use_dirty_mask && !((dirty_shape_mask >> i) & 1ull)) continue;
+        if (!px(shapes[i].local).isValid()) return false;
+        if (update_geometry) {
+            if (!next_geoms[i].init(shapes[i].shape)) return false;
+            if (next_geoms[i].value.getType() != px_shapes[i]->getGeometryType()) return false;
+        }
     }
     uint32_t self_didx = 0;
     Impl::DynamicActorCache* self_da =
@@ -2189,7 +2562,16 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
             ? &impl_->dynamic_actors[self_didx]
             : nullptr;
     const bool is_kinematic = rb->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
-    const bool may_have_sleeping_others = impl_->non_kinematic_dynamic_count > (is_kinematic ? 0u : 1u);
+    bool has_sleeping_other = false;
+    if (impl_->non_kinematic_dynamic_count > (is_kinematic ? 0u : 1u)) {
+        for (auto* other : impl_->simulated_dynamics()) {
+            if (other != rb && other->isSleeping()) {
+                has_sleeping_other = true;
+                break;
+            }
+        }
+    }
+    const bool may_have_sleeping_others = has_sleeping_other;
     const PxTransform current_pose = rb->getGlobalPose();
     const PxTransform old_actor_pose =
         prev_actor_pose ? px(*prev_actor_pose).getNormalized() : (self_da ? self_da->last_sim_pose : current_pose);
@@ -2222,46 +2604,325 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
             heap_wake.push_back(entry);
         }
     };
+    constexpr int freeze_position = 2 | 4 | 8;
+    const bool freeze_pos = (d.constraints & freeze_position) != 0;
+    const bool has_constraints = (d.constraints & (freeze_position | Dynamics::freeze_rotation)) != 0;
+    // Unconstrained dynamic compounds (and freeze_rotation-only compounds when batch_compound_mass
+    // is enabled) keep actor pose invariant under shape edits and solve mass once in a batch
+    // (and zero times on trigger-only edits). Otherwise constrained compounds follow Unity 2020's
+    // per-shape mass-frame edit order using cached ShapeMassTerms.
+    const bool use_batch_for_body = !has_constraints || (impl_->batch_compound_mass && !freeze_pos);
+    const bool batch_mass = !is_kinematic && has_solid && use_batch_for_body && count > 0;
+    const bool use_inc_mass = !is_kinematic && has_solid && !use_batch_for_body && count > 0;
+    ShapeMassTerm stack_terms[16];
+    std::vector<ShapeMassTerm> heap_terms;
+    ShapeMassTerm* mass_terms = nullptr;
+    PxTransform stack_locals[16];
+    std::vector<PxTransform> heap_locals;
+    PxTransform* locals_buf = nullptr;
+    if (count > 16) {
+        heap_locals.resize(count);
+        locals_buf = heap_locals.data();
+    } else {
+        locals_buf = stack_locals;
+    }
+    bool all_old_locals_loaded = false;
+    bool inc_pose_init = false;
+    bool inc_mass_ready = false;
+    bool inc_mass_fallback = false;
+    bool inc_mass_dirty = false;
+    bool inc_pose_dirty = false;
+    CompoundMassPrefix mass_prefix;
+    PxU32 mass_prefix_len = 0;
+    PxTransform cur_b2a(PxIdentity);
+    PxTransform raw_b2a(PxIdentity);
+    PxTransform cur_actor_pose = current_pose;
+    PxTransform raw_new_pose = current_pose;
+    PxVec3 last_diag(1.f, 1.f, 1.f);
+    auto ensure_inc_pose = [&]() {
+        if (inc_pose_init) return;
+        inc_pose_init = true;
+        cur_b2a = rb->getCMassLocalPose();
+        raw_b2a = cur_b2a;
+        cur_actor_pose = current_pose;
+    };
+    auto init_inc_mass = [&](PxU32 loaded_inclusive) -> bool {
+        if (inc_mass_ready) return !inc_mass_fallback;
+        inc_mass_ready = true;
+        ensure_inc_pose();
+        if (self_da && self_da->mass_terms_valid && self_da->cached_mass_terms.size() == count) {
+            mass_terms = self_da->cached_mass_terms.data();
+        } else {
+            if (self_da) {
+                self_da->cached_mass_terms.resize(count);
+                mass_terms = self_da->cached_mass_terms.data();
+            } else if (count > 16) {
+                heap_terms.resize(count);
+                mass_terms = heap_terms.data();
+            } else {
+                mass_terms = stack_terms;
+            }
+            for (PxU32 j = 0; j < count; ++j) {
+                if (j != loaded_inclusive) locals_buf[j] = px_shapes[j]->getLocalPose();
+            }
+            all_old_locals_loaded = true;
+            for (PxU32 j = 0; j < count; ++j) {
+                if (!compute_shape_mass_term(px_shapes[j], locals_buf[j], mass_terms[j])) {
+                    if (self_da) self_da->mass_terms_valid = false;
+                    inc_mass_fallback = true;
+                    return false;
+                }
+            }
+            if (self_da) self_da->mass_terms_valid = true;
+        }
+        mass_prefix = {};
+        for (PxU32 j = 0; j < loaded_inclusive; ++j) {
+            if (!mass_prefix.add(mass_terms[j])) {
+                if (self_da) self_da->mass_terms_valid = false;
+                inc_mass_fallback = true;
+                return false;
+            }
+        }
+        mass_prefix_len = loaded_inclusive;
+        return true;
+    };
+    auto flush_inc_mass = [&]() {
+        if (inc_mass_dirty) {
+            rb->setMass(d.mass);
+            rb->setMassSpaceInertiaTensor(last_diag);
+            rb->setCMassLocalPose(raw_b2a);
+            inc_mass_dirty = false;
+        }
+        if (inc_pose_dirty) {
+            if (!Impl::same_px_transform(current_pose, raw_new_pose.getNormalized()))
+                rb->setGlobalPose(raw_new_pose, false);
+            inc_pose_dirty = false;
+        }
+    };
+
     bool any_changed = false;
     bool solid_changed = false;
     bool trigger_changed = false;
     bool any_unchanged_solid = false;
+    bool any_geom_changed = false;
+    uint64_t changed_solid_mask = 0;
+    uint64_t changed_geom_mask = 0;
+    std::vector<uint8_t> changed_solid_flags;
+    if (batch_mass && count > 64) changed_solid_flags.assign(count, 0);
     for (PxU32 i = 0; i < count; ++i) {
         const auto& part = shapes[i];
+        if (use_dirty_mask && !((dirty_shape_mask >> i) & 1ull)) {
+            if (!part.trigger) any_unchanged_solid = true;
+            if (use_inc_mass && inc_mass_ready && !inc_mass_fallback && mass_prefix_len == i) {
+                mass_prefix.add(mass_terms[i]);
+                ++mass_prefix_len;
+            }
+            continue;
+        }
         PxTransform next = px(part.local);
         if (std::holds_alternative<Capsule>(part.shape)) {
             next.q = next.q * PxQuat(PxHalfPi, PxVec3(0, 0, 1));
         }
-        const PxTransform old_local = px_shapes[i]->getLocalPose();
+        const PxTransform old_local =
+            (use_inc_mass && all_old_locals_loaded) ? locals_buf[i] : px_shapes[i]->getLocalPose();
+        if (use_inc_mass && !all_old_locals_loaded) locals_buf[i] = old_local;
         const PxTransform next_norm = next.getNormalized();
+        const bool pose_changed = !Impl::same_px_transform(old_local, next_norm);
+        bool geom_changed = false;
+        PxGeometryHolder old_gh;
+        if (update_geometry) {
+            old_gh = px_shapes[i]->getGeometry();
+            geom_changed = !same_px_geometry(old_gh, next_geoms[i].value);
+        }
         // NpShape::setLocalPose() stores next.getNormalized(), so compare against the
         // normalized transform to avoid 1-ULP false positives on unchanged capsule/rotated shapes.
-        if (Impl::same_px_transform(old_local, next_norm)) {
+        if (!pose_changed && !geom_changed) {
             if (!part.trigger) any_unchanged_solid = true;
+            if (use_inc_mass && inc_mass_ready && !inc_mass_fallback && mass_prefix_len == i) {
+                mass_prefix.add(mass_terms[i]);
+                ++mass_prefix_len;
+            }
             continue;
+        }
+        if (use_inc_mass) {
+            if (!part.trigger) {
+                if (!inc_mass_ready) init_inc_mass(i);
+            } else {
+                ensure_inc_pose();
+            }
         }
         if (!part.trigger && may_have_sleeping_others &&
             px_shapes[i]->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) {
             const PxFilterData mfd = px_shapes[i]->getSimulationFilterData();
             if (mfd.word0 && mfd.word1) {
-                const PxGeometryHolder gh = px_shapes[i]->getGeometry();
-                push_wake_shape(fast_world_bounds(gh, old_actor_pose * old_local),
-                                fast_world_bounds(gh, new_actor_pose * next_norm), mfd, part.collider, i);
+                const PxGeometryHolder& gh_old = update_geometry ? old_gh : px_shapes[i]->getGeometry();
+                const PxGeometryHolder& gh_new = geom_changed ? next_geoms[i].value : gh_old;
+                push_wake_shape(fast_world_bounds(gh_old, old_actor_pose * old_local),
+                                fast_world_bounds(gh_new, new_actor_pose * next_norm), mfd, part.collider, i);
             }
         }
-        px_shapes[i]->setLocalPose(next);
+        if (geom_changed) {
+            px_shapes[i]->setGeometry(next_geoms[i].value.any());
+            any_geom_changed = true;
+        }
+        if (pose_changed) px_shapes[i]->setLocalPose(next);
+        ++impl_->shape_pose_update_count;
         any_changed = true;
-        if (part.trigger) trigger_changed = true;
-        else solid_changed = true;
+        if (part.trigger) {
+            trigger_changed = true;
+        } else {
+            solid_changed = true;
+            if (batch_mass) {
+                locals_buf[i] = next_norm;
+                if (count <= 64) {
+                    changed_solid_mask |= (uint64_t(1) << i);
+                    if (geom_changed) changed_geom_mask |= (uint64_t(1) << i);
+                } else {
+                    changed_solid_flags[i] = geom_changed ? 2u : 1u;
+                }
+            }
+        }
+        if (use_inc_mass) {
+            bool solved = !inc_mass_fallback;
+            if (solved && !part.trigger && mass_terms[i].sim) {
+                PxVec3 com;
+                PxQuat orient;
+                PxVec3 diag;
+                if (!geom_changed && mass_terms[i].has_local_diag) {
+                    mass_term_transform_diag(mass_terms[i].local_diag_I, mass_terms[i].mMass, next_norm,
+                                             mass_terms[i].mI, mass_terms[i].mG);
+                    solved = true;
+                } else {
+                    solved = compute_shape_mass_term(px_shapes[i], next_norm, mass_terms[i]);
+                }
+                if (solved) {
+                    ++impl_->mass_solve_count;
+                    solved = solve_compound_mass_from_prefix(mass_prefix, mass_terms + i, count - i,
+                                                             d.mass, com, orient, diag);
+                }
+                if (solved) {
+                    raw_b2a = PxTransform(com, orient);
+                    const PxTransform p = raw_b2a.getNormalized();
+                    const PxTransform b2w = cur_actor_pose * p;
+                    cur_b2a = p;
+                    cur_actor_pose = b2w * cur_b2a.getInverse();
+                    last_diag = diag;
+                    inc_mass_dirty = true;
+                }
+            } else if (solved) {
+                // Trigger shape: mass frame (com, orient) is unchanged, so cur_b2a is already
+                // PxTransform(com, orient).getNormalized(). Apply the identical setCMassLocalPose
+                // body2World round-trip without re-normalizing cur_b2a or solving inertia.
+                const PxTransform b2w = cur_actor_pose * cur_b2a;
+                cur_actor_pose = b2w * cur_b2a.getInverse();
+            }
+            if (solved) {
+                if (inc_mass_ready && mass_prefix_len == i) {
+                    mass_prefix.add(mass_terms[i]);
+                    ++mass_prefix_len;
+                }
+                PxTransform world = cur_actor_pose * cur_b2a;
+                if (d.constraints & freeze_position) {
+                    const PxVec3 center = new_actor_pose.transform(cur_b2a.p);
+                    if (d.constraints & 2) world.p.x = center.x;
+                    if (d.constraints & 4) world.p.y = center.y;
+                    if (d.constraints & 8) world.p.z = center.z;
+                }
+                raw_new_pose = world * cur_b2a.getInverse();
+                const PxTransform norm_new_pose = raw_new_pose.getNormalized();
+                const PxTransform b2w = norm_new_pose * cur_b2a;
+                cur_actor_pose = b2w * cur_b2a.getInverse();
+                inc_pose_dirty = true;
+            } else {
+                if (self_da) self_da->mass_terms_valid = false;
+                inc_mass_fallback = true;
+                flush_inc_mass();
+                ++impl_->mass_solve_count;
+                if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d.mass)) return false;
+                const PxTransform mass = rb->getCMassLocalPose();
+                PxTransform world = rb->getGlobalPose() * mass;
+                if (d.constraints & freeze_position) {
+                    const PxVec3 center = new_actor_pose.transform(mass.p);
+                    if (d.constraints & 2) world.p.x = center.x;
+                    if (d.constraints & 4) world.p.y = center.y;
+                    if (d.constraints & 8) world.p.z = center.z;
+                }
+                rb->setGlobalPose(world * mass.getInverse(), false);
+            }
+        }
     }
     if (!any_changed) return true;
+    (void)any_geom_changed;
+    if (batch_mass) {
+        if (solid_changed) {
+            bool terms_ok = true;
+            if (self_da && self_da->mass_terms_valid && self_da->cached_mass_terms.size() == count) {
+                mass_terms = self_da->cached_mass_terms.data();
+                for (PxU32 j = 0; j < count; ++j) {
+                    const bool j_changed = (count <= 64) ? (((changed_solid_mask >> j) & 1ull) != 0)
+                                                         : (changed_solid_flags[j] != 0);
+                    if (!j_changed) continue;
+                    const bool j_geom = (count <= 64) ? (((changed_geom_mask >> j) & 1ull) != 0)
+                                                      : (changed_solid_flags[j] == 2u);
+                    if (!j_geom && mass_terms[j].sim && mass_terms[j].has_local_diag) {
+                        mass_term_transform_diag(mass_terms[j].local_diag_I, mass_terms[j].mMass, locals_buf[j],
+                                                 mass_terms[j].mI, mass_terms[j].mG);
+                    } else if (!compute_shape_mass_term(px_shapes[j], locals_buf[j], mass_terms[j])) {
+                        terms_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                if (self_da) {
+                    self_da->cached_mass_terms.resize(count);
+                    mass_terms = self_da->cached_mass_terms.data();
+                } else if (count > 16) {
+                    heap_terms.resize(count);
+                    mass_terms = heap_terms.data();
+                } else {
+                    mass_terms = stack_terms;
+                }
+                for (PxU32 j = 0; j < count; ++j) {
+                    const bool j_changed = (count <= 64) ? (((changed_solid_mask >> j) & 1ull) != 0)
+                                                         : (changed_solid_flags[j] != 0);
+                    const PxTransform lp = j_changed ? locals_buf[j] : px_shapes[j]->getLocalPose();
+                    if (!compute_shape_mass_term(px_shapes[j], lp, mass_terms[j])) {
+                        terms_ok = false;
+                        break;
+                    }
+                }
+                if (self_da) self_da->mass_terms_valid = terms_ok;
+            }
+            PxVec3 com;
+            PxQuat orient;
+            PxVec3 diag;
+            ++impl_->mass_solve_count;
+            if (terms_ok &&
+                solve_compound_mass_from_prefix(CompoundMassPrefix{}, mass_terms, count, d.mass, com, orient, diag)) {
+                rb->setMass(d.mass);
+                rb->setMassSpaceInertiaTensor(diag);
+                rb->setCMassLocalPose(PxTransform(com, orient));
+            } else {
+                if (self_da) self_da->mass_terms_valid = false;
+                if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d.mass)) return false;
+            }
+            // Restore the normalized pre-edit actor pose once after updating the mass frame so
+            // repeated local collider edits without a simulation step cannot accumulate
+            // quaternion magnitude drift inside PhysX's body2World * cMassLocalPose^-1 round-trip.
+            rb->setGlobalPose(current_pose.getNormalized(), false);
+        }
+    } else if (use_inc_mass) {
+        flush_inc_mass();
+        if (inc_mass_fallback && self_da) self_da->mass_terms_valid = false;
+    } else if (is_kinematic && self_da) {
+        self_da->mass_terms_valid = false;
+    }
     impl_->invalidate_dynamic_actor(rb, trigger_changed);
+    if (solid_changed && !is_kinematic && has_solid && (d.constraints & Dynamics::freeze_rotation))
+        rb->setMassSpaceInertiaTensor(px(d.unlocked_rotation(vec(rb->getMassSpaceInertiaTensor()))));
     if (solid_changed) {
         if (solid_changed_out) *solid_changed_out = true;
         if (!is_kinematic) {
-            if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d.mass)) return false;
-            if (d.constraints & Dynamics::freeze_rotation)
-                rb->setMassSpaceInertiaTensor(px(d.unlocked_rotation(vec(rb->getMassSpaceInertiaTensor()))));
             if (self_da) self_da->mass_properties_stale = false;
             rb->wakeUp();
         } else if (self_da) {
@@ -2271,8 +2932,8 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
     // If any local solid moved, OR the parent actor pose shifted while unchanged solid shapes exist
     // (e.g. mixed compound where the parent moves and only a trigger changes locally), wake eligible
     // sleeping contact partners against pre-sync and post-sync world bounds.
-    if (solid_changed || (actor_pose_moved && any_unchanged_solid)) {
-        if (actor_pose_moved && any_unchanged_solid && may_have_sleeping_others) {
+    if (may_have_sleeping_others && (solid_changed || (actor_pose_moved && any_unchanged_solid))) {
+        if (actor_pose_moved && any_unchanged_solid) {
             const size_t initial_wake_len = heap_wake.empty() ? size_t(wake_count) : heap_wake.size();
             for (PxU32 i = 0; i < count; ++i) {
                 const auto& part = shapes[i];
@@ -2351,6 +3012,8 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
                 if (should_wake) other->wakeUp();
             }
         }
+    }
+    if (solid_changed || (actor_pose_moved && any_unchanged_solid)) {
         if (self_da) self_da->last_sim_pose = new_actor_pose;
     }
     return true;
@@ -2376,6 +3039,9 @@ void Scene::set_detect_collisions(BodyId id, bool enabled) {
     }
     impl_->track_actor_query_layers(*rb, +1);
     impl_->invalidate_dynamic_actor(rb);
+    uint32_t didx = 0;
+    if (impl_->dyn_index_map.find(id, didx) && didx < impl_->dynamic_actors.size())
+        impl_->dynamic_actors[didx].mass_terms_valid = false;
 }
 
 bool Scene::set_pose(BodyId id, Pose pose) {

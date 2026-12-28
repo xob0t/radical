@@ -223,6 +223,9 @@ public:
     uint64_t parallel_step_count_for_test() const;
     uint64_t controller_static_trigger_tests_for_test() const;
     uint64_t dynamic_trigger_full_evals_for_test() const;
+    uint64_t mass_solves_for_test() const;
+    uint64_t shape_pose_updates_for_test() const;
+    void set_batch_compound_mass_for_test(bool enabled);
 
     bool empty() const;
     // True when PhysX simulate()+fetchResults() can have any observable effect (at least one
@@ -262,7 +265,10 @@ public:
     bool set_shape_local_poses(BodyId id, const std::vector<Attachment>& shapes, const Dynamics& dynamics,
                                bool* solid_changed = nullptr,
                                const Pose* prev_actor_pose = nullptr,
-                               const Pose* next_actor_pose = nullptr);
+                               const Pose* next_actor_pose = nullptr,
+                               bool update_geometry = false,
+                               DynamicHandle handle = {},
+                               uint64_t dirty_shape_mask = ~uint64_t(0));
     // Update contact listener hint bits on all shapes of an existing actor (static or dynamic).
     void set_contact_listen(BodyId id, uint8_t contact_listen);
     // Update trigger listener hint bit on all shapes of an actor, one shape of an actor, or a controller.

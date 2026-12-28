@@ -209,9 +209,15 @@ bool same_shape(const Shape& a, const Shape& b) {
     return std::abs(x.radius - y.radius) < 1e-5f && std::abs(x.half_segment - y.half_segment) < 1e-5f;
 }
 
-bool same_shape_identity(const Attachment& a, const Attachment& b) {
+bool same_shape_kind(const Shape& a, const Shape& b) {
+    if (a.index() != b.index()) return false;
+    if (auto* c = std::get_if<Convex>(&a)) return c->hull == std::get<Convex>(b).hull;
+    return true;
+}
+
+bool same_shape_slot(const Attachment& a, const Attachment& b) {
     return a.collider == b.collider && a.trigger == b.trigger &&
-           a.surface == b.surface && same_shape(a.shape, b.shape);
+           a.surface == b.surface && same_shape_kind(a.shape, b.shape);
 }
 
 bool same_relative_pose(Pose a_rel, Pose b_rel) {
@@ -482,28 +488,132 @@ Vector3 Rigidbodies::root_scale(const Rigidbody& rb, uint64_t transform_ver) con
     return ep ? ep->sample_scale(*t, transform_ver) : t->lossy_scale();
 }
 
-void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part, const Vector3* known_root_scale) {
+void Rigidbodies::prepare_root_attach_cache(Rigidbody* rb, RootAttachCache& cache) {
+    cache.entry = rb ? &get_or_create_entry(*rb) : nullptr;
+}
+
+Rigidbodies::SubtreeCache* Rigidbodies::subtree_cache(const RootAttachCache& cache) {
+    return cache.entry ? &static_cast<Entry*>(cache.entry)->subtree_cache : nullptr;
+}
+
+void Rigidbodies::invalidate_subtree_cache(Rigidbody* rb) {
+    if (!rb) return;
+    if (auto* ep = find_entry(*rb)) ep->subtree_cache.valid = false;
+}
+
+bool Rigidbodies::can_fast_dirty_child_shape(const Rigidbody& rb, uint64_t global_struct, uint64_t reparent,
+                                             uint64_t retire, uint64_t contact_listen, uint64_t col_reset,
+                                             uint64_t box_cgen, uint64_t sphere_cgen, uint64_t capsule_cgen,
+                                             uint64_t mesh_cgen, uint64_t rb_cgen, uint64_t rb_act_epoch,
+                                             uint64_t cc_cgen, uint64_t cc_act_epoch) const {
+    const auto* ep = find_entry(rb);
+    if (!ep || !ep->id) return false;
+    const auto& sc = ep->subtree_cache;
+    const Transform* root = rb.transform();
+    return sc.valid && !sc.has_nested_rb_or_cc && root && sc.root == root &&
+           sc.root_subtree_ver == root->subtree_structure_version &&
+           sc.global_structure_epoch == global_struct &&
+           sc.reparent_epoch == reparent &&
+           sc.retire_epoch == retire &&
+           sc.contact_listen_epoch == contact_listen &&
+           sc.colliders_reset_epoch == col_reset &&
+           sc.box_cgen == box_cgen &&
+           sc.sphere_cgen == sphere_cgen &&
+           sc.capsule_cgen == capsule_cgen &&
+           sc.mesh_cgen == mesh_cgen &&
+           sc.rb_cgen == rb_cgen &&
+           sc.rb_act_epoch == rb_act_epoch &&
+           sc.cc_cgen == cc_cgen &&
+           sc.cc_act_epoch == cc_act_epoch;
+}
+
+void Rigidbodies::clear_pending(const RootAttachCache& cache) {
+    if (!cache.entry) return;
+    auto& entry = *static_cast<Entry*>(cache.entry);
+    entry.pending.clear();
+    entry.pending_relative.clear();
+    entry.pending_has_child_colliders = false;
+    entry.pending_shear_sensitive = false;
+}
+
+void Rigidbodies::attach_cached(const RootAttachCache& cache, Transform* t, const Attachment& part, const Pose& rel) {
+    const auto* root = cache.root;
+    if (!root || !cache.entry) return;
+    auto& entry = *static_cast<Entry*>(cache.entry);
+    entry.pending.push_back(part);
+    entry.pending_relative.push_back(rel);
+    if (t != root) {
+        entry.pending_has_child_colliders = true;
+        entry.pending_shear_sensitive = true;
+    } else if (std::holds_alternative<Convex>(part.shape)) {
+        entry.pending_shear_sensitive = true;
+    }
+}
+
+void Rigidbodies::attach_precomputed(const RootAttachCache& cache, Transform* t, Attachment part,
+                                     Vector3 child_world_center, Quaternion child_world_rot,
+                                     Attachment* out_part, Pose* out_rel) {
+    const auto* root = cache.root;
+    if (!root || !cache.entry) return;
+    Pose rel = part.local;
+    for (auto* child = t; child != root; child = child->parent) {
+        auto p = rotate(child->local_rotation, scale(child->local_scale, rel.position));
+        auto offset = (child->class_id == ClassID::Transform) ? child->local_position
+                                                              : child->effective_local_position();
+        rel.position = {p.x + offset.x, p.y + offset.y, p.z + offset.z};
+        rel.rotation = child->local_rotation * rel.rotation;
+    }
+    if (rel.position.x != 0.f || rel.position.y != 0.f || rel.position.z != 0.f) {
+        rel.position = scale(rel.position, cache.root_scale);
+    }
+    if (t == root) {
+        part.local = rel;
+    } else {
+        part.local.position = rotate(cache.inv_root_rot, {child_world_center.x - cache.root_pos.x,
+                                                          child_world_center.y - cache.root_pos.y,
+                                                          child_world_center.z - cache.root_pos.z});
+        part.local.rotation = cache.inv_root_rot * (child_world_rot * part.local.rotation);
+    }
+    if (out_part) *out_part = part;
+    if (out_rel) *out_rel = rel;
+    auto& entry = *static_cast<Entry*>(cache.entry);
+    entry.pending.push_back(part);
+    entry.pending_relative.push_back(rel);
+    if (t != root) {
+        entry.pending_has_child_colliders = true;
+        entry.pending_shear_sensitive = true;
+    } else if (std::holds_alternative<Convex>(part.shape)) {
+        entry.pending_shear_sensitive = true;
+    }
+}
+
+void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part, const Vector3* known_root_scale,
+                         const RootAttachCache* root_cache) {
     const auto* root = rb->transform();
     if (!root) return;
+    const bool use_rc = root_cache && root_cache->root == root;
     // Track the exact body-local pose for change detection so translating or rotating
     // the body never triggers spurious actor rebuilds, while passing Unity's world-derived
     // relative pose (inv(rb_world) * child_world) when creating shapes on the actor.
     Pose rel = part.local;
     for (auto* child = t; child != root; child = child->parent) {
         auto p = rotate(child->local_rotation, scale(child->local_scale, rel.position));
-        auto offset = child->effective_local_position();
+        auto offset = (child->class_id == ClassID::Transform) ? child->local_position
+                                                              : child->effective_local_position();
         rel.position = {p.x + offset.x, p.y + offset.y, p.z + offset.z};
         rel.rotation = child->local_rotation * rel.rotation;
     }
     if (rel.position.x != 0.f || rel.position.y != 0.f || rel.position.z != 0.f) {
-        rel.position = scale(rel.position, known_root_scale ? *known_root_scale : root->lossy_scale());
+        const Vector3 rscale = known_root_scale ? *known_root_scale
+                                                : (use_rc ? root_cache->root_scale : root->lossy_scale());
+        rel.position = scale(rel.position, rscale);
     }
     if (t == root) {
         part.local = rel;
     } else {
-        const auto inv_rot = unity_math::inverse(root->rotation());
+        const auto inv_rot = use_rc ? root_cache->inv_root_rot : unity_math::inverse(root->rotation());
         const auto world_pos = t->transform_point(part.local.position);
-        const auto root_pos = root->position();
+        const auto root_pos = use_rc ? root_cache->root_pos : root->position();
         part.local.position = rotate(inv_rot, {world_pos.x - root_pos.x, world_pos.y - root_pos.y,
                                                world_pos.z - root_pos.z});
         part.local.rotation = inv_rot * (t->rotation() * part.local.rotation);
@@ -626,6 +736,9 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     auto* t = rb->transform();
     if (!t) return false;
     auto& entry = *ep;
+    // Layout edits (sizeDelta/pivot/anchors) on a RectTransform root can shift anchored child
+    // RectTransform colliders without changing the root's own position, rotation, or scale.
+    if (t->class_id == ClassID::RectTransform && entry.has_child_colliders) return false;
     // A body with no queryable shapes cannot affect scene queries; defer its pose update
     // until the next simulation step or Rigidbody::pose() read.
     if (defer_unqueryable && (entry.shapes.empty() || !entry.detect_collisions)) {
@@ -639,7 +752,8 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     bool shear_risk = force_shear_risk;
     if (known_uniform_anc_pose && known_anc_scale && !force_shear_risk) {
         if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == known_tver) return true;
-        if (!near(t->local_scale, entry.own_local_scale) || !near(*known_anc_scale, entry.anc_scale_prod))
+        if (entry.anc_non_uniform || !near(t->local_scale, entry.own_local_scale) ||
+            !near(*known_anc_scale, entry.anc_scale_prod))
             return false;
         visible = *known_uniform_anc_pose;
         tver = known_tver;
@@ -673,7 +787,8 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     } else if (!t->parent && t->class_id == ClassID::Transform && !force_shear_risk) {
         tver = t->transform_version;
         if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
-        if (!near(t->local_scale, entry.own_local_scale) || !near({1.f, 1.f, 1.f}, entry.anc_scale_prod))
+        if (entry.anc_non_uniform || !near(t->local_scale, entry.own_local_scale) ||
+            !near({1.f, 1.f, 1.f}, entry.anc_scale_prod))
             return false;
         visible = {t->local_position, t->local_rotation};
     } else {
@@ -725,7 +840,8 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             } else if (!near({bx.x, by.y, bz.z}, entry.lossy_scale)) {
                 return false;
             }
-        } else if (!near(t->local_scale, entry.own_local_scale) || !near(prod, entry.anc_scale_prod)) {
+        } else if (entry.anc_non_uniform || !near(t->local_scale, entry.own_local_scale) ||
+                   !near(prod, entry.anc_scale_prod)) {
             return false;
         }
     }
@@ -785,6 +901,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     const bool t_unchanged = entry.id && tver == entry.transform_ver;
     Pose visible;
     Vector3 prod{1, 1, 1};
+    bool any_anc_non_uniform = false;
     if (t_unchanged) {
         visible = entry.transform;
     } else {
@@ -792,6 +909,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         Quaternion rot = t->local_rotation;
         for (const Transform* p = t->parent; p; p = p->parent) {
             const Vector3& s = p->local_scale;
+            if ((s.x != s.y || s.y != s.z) && !is_uniform_scale(s)) any_anc_non_uniform = true;
             pos = rotate(p->local_rotation, {pos.x * s.x, pos.y * s.y, pos.z * s.z});
             const Vector3 lp = (p->class_id == ClassID::Transform) ? p->local_position : p->effective_local_position();
             pos.x += lp.x;
@@ -813,19 +931,25 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     entry.pose_dirty = false;
     entry.teleport_dirty = false;
     const auto current = entry.simulation_pose(visible);
-    bool shape_identity_changed = entry.shapes.size() != entry.pending.size();
+    bool shape_slot_changed = entry.shapes.size() != entry.pending.size();
+    bool shape_geom_changed = false;
     bool local_pose_changed = false;
     bool filter_changed = false;
     bool basis_unchanged = true;
-    if (entry.id && !t_unchanged && entry.shear_sensitive && !is_uniform_scale(prod)) {
-        Vector3 bx, by, bz;
+    bool have_basis = false;
+    Vector3 bx{}, by{}, bz{};
+    if (entry.id && !t_unchanged && entry.shear_sensitive &&
+        (any_anc_non_uniform || entry.anc_non_uniform ||
+         !is_uniform_scale(prod) || !is_uniform_scale(entry.anc_scale_prod))) {
         world_basis(t, visible.rotation, bx, by, bz);
+        have_basis = true;
         basis_unchanged = near(bx, entry.basis_x) && near(by, entry.basis_y) && near(bz, entry.basis_z);
     }
-    for (size_t i = 0; !shape_identity_changed && i < entry.shapes.size(); ++i) {
+    for (size_t i = 0; !shape_slot_changed && i < entry.shapes.size(); ++i) {
         const auto& a = entry.shapes[i];
         const auto& b = entry.pending[i];
-        shape_identity_changed = !same_shape_identity(a, b);
+        shape_slot_changed = !same_shape_slot(a, b);
+        shape_geom_changed |= !same_shape(a.shape, b.shape);
         local_pose_changed |= !basis_unchanged || !same_relative_pose(entry.relative_poses[i], entry.pending_relative[i]);
         filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask ||
                           a.trigger_listen != b.trigger_listen;
@@ -837,7 +961,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     switched.velocity_iterations = d.velocity_iterations;
     switched.sleep_threshold = d.sleep_threshold;
     const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
-    const bool can_keep_actor = entry.id && !shape_identity_changed &&
+    const bool can_keep_actor = entry.id && !shape_slot_changed &&
                                 (!body_changed || (properties(switched) == properties(d) && scene.has_joint(entry.id)));
     bool solid_pose_updated_in_place = false;
     if (can_keep_actor && filter_changed &&
@@ -853,38 +977,61 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     const bool will_skip_kinematic_pose =
         !body_changed && edited && !was_teleport && !entry.displayed && d.kinematic &&
         kinematic_pose_near(current, entry.fixed);
-    if (can_keep_actor && local_pose_changed && !filter_changed) {
+    if (can_keep_actor && (local_pose_changed || shape_geom_changed) && !filter_changed) {
         // Preserve the previous local pose for attachments whose canonical relative pose is
         // unchanged so world-space float32 round-trip noise never marks unchanged solid shapes dirty.
+        uint64_t dirty_shape_mask = (entry.shapes.size() <= 64) ? 0ull : ~uint64_t(0);
         for (size_t i = 0; i < entry.shapes.size(); ++i) {
             if (basis_unchanged && same_relative_pose(entry.relative_poses[i], entry.pending_relative[i])) {
                 entry.pending[i].local = entry.shapes[i].local;
                 entry.pending_relative[i] = entry.relative_poses[i];
             }
-        }
-        Pose next_actor_pose = (edited && !will_skip_kinematic_pose) ? current : entry.fixed;
-        if (!d.kinematic && (rb->move_position || rb->move_rotation)) {
-            const Pose target{rb->move_position.value_or(current.position),
-                              rb->move_rotation.value_or(current.rotation)};
-            if (std::isfinite(target.position.x) && std::isfinite(target.position.y) &&
-                std::isfinite(target.position.z) && std::isfinite(target.rotation.x) &&
-                std::isfinite(target.rotation.y) && std::isfinite(target.rotation.z) &&
-                std::isfinite(target.rotation.w) &&
-                (target.rotation.x * target.rotation.x + target.rotation.y * target.rotation.y +
-                 target.rotation.z * target.rotation.z + target.rotation.w * target.rotation.w) > 0.f) {
-                next_actor_pose = target;
+            if (entry.shapes.size() <= 64) {
+                const bool pose_diff = !same(entry.shapes[i].local, entry.pending[i].local);
+                const bool geom_diff =
+                    shape_geom_changed && !same_shape(entry.shapes[i].shape, entry.pending[i].shape);
+                if (pose_diff || geom_diff) dirty_shape_mask |= (uint64_t(1) << i);
             }
         }
-        if (scene.set_shape_local_poses(entry.id, entry.pending, d, &solid_pose_updated_in_place,
-                                        nullptr, &next_actor_pose)) {
-            for (size_t i = 0; i < entry.shapes.size(); ++i) {
-                entry.shapes[i].local = entry.pending[i].local;
-            }
+        if (entry.shapes.size() <= 64 && dirty_shape_mask == 0) {
             entry.relative_poses.swap(entry.pending_relative);
             local_pose_changed = false;
+            shape_geom_changed = false;
+        } else {
+            Pose next_actor_pose = (edited && !will_skip_kinematic_pose) ? current : entry.fixed;
+            if (!d.kinematic && (rb->move_position || rb->move_rotation)) {
+                const Pose target{rb->move_position.value_or(current.position),
+                                  rb->move_rotation.value_or(current.rotation)};
+                if (std::isfinite(target.position.x) && std::isfinite(target.position.y) &&
+                    std::isfinite(target.position.z) && std::isfinite(target.rotation.x) &&
+                    std::isfinite(target.rotation.y) && std::isfinite(target.rotation.z) &&
+                    std::isfinite(target.rotation.w) &&
+                    (target.rotation.x * target.rotation.x + target.rotation.y * target.rotation.y +
+                     target.rotation.z * target.rotation.z + target.rotation.w * target.rotation.w) > 0.f) {
+                    next_actor_pose = target;
+                }
+            }
+            if (scene.set_shape_local_poses(entry.id, entry.pending, d, &solid_pose_updated_in_place,
+                                            nullptr, &next_actor_pose, shape_geom_changed, entry.handle,
+                                            dirty_shape_mask)) {
+                for (size_t i = 0; i < entry.shapes.size(); ++i) {
+                    // Only overwrite published local pose / geometry when that field actually
+                    // crossed its update threshold and was sent to PhysX; preserving unapplied
+                    // < 1e-5 geometry deltas prevents cumulative resize drift for any shape count.
+                    if (!same(entry.shapes[i].local, entry.pending[i].local)) {
+                        entry.shapes[i].local = entry.pending[i].local;
+                    }
+                    if (shape_geom_changed && !same_shape(entry.shapes[i].shape, entry.pending[i].shape)) {
+                        entry.shapes[i].shape = entry.pending[i].shape;
+                    }
+                }
+                entry.relative_poses.swap(entry.pending_relative);
+                local_pose_changed = false;
+                shape_geom_changed = false;
+            }
         }
     }
-    const bool shapes_changed = shape_identity_changed || local_pose_changed || filter_changed;
+    const bool shapes_changed = shape_slot_changed || shape_geom_changed || local_pose_changed || filter_changed;
     const bool rebuild = body_changed || shapes_changed;
     bool skipped_kinematic_pose = false;
     if (rebuild) {
@@ -958,7 +1105,16 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         entry.lossy_scale = entry.sample_scale(*t, tver);
         entry.own_local_scale = t->local_scale;
         entry.anc_scale_prod = prod;
-        if (entry.shear_sensitive) world_basis(t, visible.rotation, entry.basis_x, entry.basis_y, entry.basis_z);
+        entry.anc_non_uniform = any_anc_non_uniform;
+        if (entry.shear_sensitive) {
+            if (have_basis) {
+                entry.basis_x = bx;
+                entry.basis_y = by;
+                entry.basis_z = bz;
+            } else {
+                world_basis(t, visible.rotation, entry.basis_x, entry.basis_y, entry.basis_z);
+            }
+        }
         entry.transform_ver = tver;
     } else if (became_shear_sensitive) {
         world_basis(t, visible.rotation, entry.basis_x, entry.basis_y, entry.basis_z);

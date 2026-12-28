@@ -2197,6 +2197,60 @@ void in_place_kinematic_wakeup_mass_and_layer_cache() {
     }
 }
 
+// Repeated local collider edits on a constrained compound preserve Unity 2020's per-shape
+// mass-frame edit order when batched compound mass is disabled.
+void compound_mass_frame_edit_order() {
+    auto batch = Scene::create({});
+    auto split = Scene::create({});
+    batch->set_batch_compound_mass_for_test(false);
+    split->set_batch_compound_mass_for_test(false);
+    Dynamics dyn;
+    dyn.use_gravity = false;
+    dyn.constraints = Dynamics::freeze_rotation;
+    const Pose pose{{-105, -27, -0.1f}, {0, 0.70710683f, -0.70710683f, 0}};
+    std::vector<Attachment> parts{{Capsule{1.8f, 3.2f}, {{0, 5, 0.5f}}}};
+    for (int i = 0; i < 8; ++i)
+        parts.push_back({Box{{0.375f, 0.625f, 0.5f}}, {{i % 2 ? 0.5f : -0.5f, i + 1.f, 0.5f}}});
+    parts.push_back({unit, {}, 0, ~0u, 42, true});
+    bool trigger_pose_changed = false;
+    const auto a = batch->add_moving(pose, dyn, parts);
+    const auto b = split->add_moving(pose, dyn, parts);
+    CHECK(a && b);
+    for (int step = 1; step <= 32; ++step) {
+        for (int i = 0; i < 8; ++i) {
+            parts[i + 1].local.position.z = 0.5f + (((i + 3) * step) % 17 - 8) / 128.f;
+            CHECK(split->set_shape_local_poses(b, parts, dyn));
+        }
+        // Moving the trigger refreshes the mass frame without adding mass
+        // or waking the body. Repeating the same edit does nothing.
+        const auto before = split->pose(b);
+        parts.back().local.position.x = step * 0.125f;
+        bool solid_changed = true;
+        CHECK(split->set_shape_local_poses(b, parts, dyn, &solid_changed));
+        CHECK(!solid_changed);
+        const auto after = split->pose(b);
+        CHECK(before && after);
+        trigger_pose_changed |= before->position.z != after->position.z;
+        CHECK(split->set_shape_local_poses(b, parts, dyn));
+        CHECK(split->pose(b)->position.z == after->position.z);
+        CHECK(batch->set_shape_local_poses(a, parts, dyn));
+        const auto pa = batch->pose(a), pb = split->pose(b);
+        const auto ma = batch->mass_properties(a), mb = split->mass_properties(b);
+        CHECK(pa && pb && ma && mb);
+        CHECK(pa->position.x == pb->position.x && pa->position.y == pb->position.y &&
+              pa->position.z == pb->position.z);
+        const auto& q = pa->rotation;
+        CHECK(q.x == pb->rotation.x && q.y == pb->rotation.y && q.z == pb->rotation.z && q.w == pb->rotation.w);
+        // Unity keeps the actor orientation normalized even across hundreds
+        // of local collider edits without a simulation step.
+        CHECK(near(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w, 1.f, 2e-6f));
+        CHECK(ma->center_of_mass.x == mb->center_of_mass.x && ma->center_of_mass.y == mb->center_of_mass.y &&
+              ma->center_of_mass.z == mb->center_of_mass.z);
+        CHECK(ma->inertia_tensor.x == 0 && ma->inertia_tensor.y == 0 && ma->inertia_tensor.z == 0);
+    }
+    CHECK(trigger_pose_changed);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2247,5 +2301,226 @@ int main(int argc, char** argv) {
     in_place_kinematic_wakeup_mass_and_layer_cache();
     pruner_rebuild_throttle_and_accuracy();
     stationary_controller_trigger_cache();
+    compound_mass_frame_edit_order();
+
+    // Batched compound mass/inertia, cached ShapeMassTerms, trigger-only skip, and dirty_shape_mask:
+    {
+        auto approx_vec = [](Vector3 a, Vector3 b, float tol = 1e-4f) {
+            return std::abs(a.x - b.x) <= tol && std::abs(a.y - b.y) <= tol && std::abs(a.z - b.z) <= tol;
+        };
+        auto approx_quat = [](Quaternion a, Quaternion b, float tol = 1e-4f) {
+            const float d = std::abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+            return std::abs(1.f - d) <= tol;
+        };
+
+        auto run_case = [&](int constraints, bool batch_mode, uint64_t expected_multi_solves,
+                            bool expect_pose_exact_ref) {
+            auto s = Scene::create({0, 0, 0});
+            auto ref = Scene::create({0, 0, 0});
+            CHECK(s && ref);
+            s->set_batch_compound_mass_for_test(batch_mode);
+
+            Dynamics dyn;
+            dyn.use_gravity = false;
+            dyn.mass = 5.f;
+            dyn.constraints = constraints;
+            const Pose start{{2.f, 3.f, -1.f}, {0.f, 0.38268343f, 0.f, 0.92387953f}};
+            std::vector<Attachment> shapes = {
+                {Box{{0.5f, 0.4f, 0.3f}}, {{0.f, 0.f, 0.f}}, 0, ~0u, 801, false},
+                {Box{{0.3f, 0.6f, 0.25f}}, {{1.2f, 0.5f, -0.3f}}, 0, ~0u, 802, false},
+                {Sphere{0.35f}, {{-0.9f, 0.8f, 0.4f}}, 0, ~0u, 803, false},
+                {Box{{0.4f, 0.4f, 0.4f}}, {{0.f, 2.f, 0.f}}, 0, ~0u, 804, true},
+            };
+            const BodyId id = s->add_moving(start, dyn, shapes);
+            CHECK(id);
+
+            // 1. Trigger-only move: 0 mass solves, 1 shape update, mass properties unchanged.
+            const auto mp0 = s->mass_properties(id);
+            const auto ir0 = s->inertia_rotation(id);
+            const auto p0 = s->pose(id);
+            CHECK(mp0 && p0);
+            shapes[3].local.position = {1.5f, 2.5f, -0.5f};
+            const uint64_t ms0 = s->mass_solves_for_test();
+            const uint64_t su0 = s->shape_pose_updates_for_test();
+            bool solid_changed = true;
+            CHECK(s->set_shape_local_poses(id, shapes, dyn, &solid_changed, nullptr, nullptr, false, {}, 1ull << 3));
+            CHECK(!solid_changed);
+            CHECK(s->mass_solves_for_test() == ms0);
+            CHECK(s->shape_pose_updates_for_test() == su0 + 1u);
+            const auto mp1 = s->mass_properties(id);
+            CHECK(mp1 && approx_vec(mp1->center_of_mass, mp0->center_of_mass, 1e-6f));
+            CHECK(approx_vec(mp1->inertia_tensor, mp0->inertia_tensor, 1e-6f));
+            CHECK(approx_quat(s->inertia_rotation(id), ir0, 1e-6f));
+
+            // 2. Multi-shape solid move (shapes 0, 1, 2 move together).
+            shapes[0].local.position = {0.25f, -0.1f, 0.15f};
+            shapes[1].local.position = {1.6f, 0.9f, 0.2f};
+            shapes[2].local.position = {-1.1f, 0.3f, -0.6f};
+            const uint64_t ms1 = s->mass_solves_for_test();
+            const uint64_t su1 = s->shape_pose_updates_for_test();
+            solid_changed = false;
+            CHECK(s->set_shape_local_poses(id, shapes, dyn, &solid_changed, nullptr, nullptr, false, {}, 0x7ull));
+            CHECK(solid_changed);
+            CHECK(s->mass_solves_for_test() == ms1 + expected_multi_solves);
+            CHECK(s->shape_pose_updates_for_test() == su1 + 3u);
+
+            // Compare against a fresh reference actor built with the exact final shapes.
+            const BodyId ref_id = ref->add_moving(start, dyn, shapes);
+            CHECK(ref_id);
+            const auto mp2 = s->mass_properties(id);
+            const auto mpr = ref->mass_properties(ref_id);
+            CHECK(mp2 && mpr);
+            CHECK(approx_vec(mp2->center_of_mass, mpr->center_of_mass, 1e-5f));
+            CHECK(approx_vec(mp2->inertia_tensor, mpr->inertia_tensor, 1e-4f));
+            CHECK(approx_quat(s->inertia_rotation(id), ref->inertia_rotation(ref_id), 1e-4f));
+            if (expect_pose_exact_ref) {
+                const auto p2 = s->pose(id);
+                CHECK(p2 && approx_vec(p2->position, start.position, 1e-6f));
+                CHECK(approx_quat(p2->rotation, start.rotation, 1e-6f));
+            }
+
+            // 3. Partial single-solid move via dirty_shape_mask reuses cached ShapeMassTerms.
+            shapes[1].local.position = {0.8f, 1.4f, -0.9f};
+            const uint64_t ms2 = s->mass_solves_for_test();
+            const uint64_t su2 = s->shape_pose_updates_for_test();
+            solid_changed = false;
+            CHECK(s->set_shape_local_poses(id, shapes, dyn, &solid_changed, nullptr, nullptr, false, {}, 1ull << 1));
+            CHECK(solid_changed);
+            CHECK(s->mass_solves_for_test() == ms2 + 1u);
+            CHECK(s->shape_pose_updates_for_test() == su2 + 1u);
+
+            const BodyId ref2_id = ref->add_moving(start, dyn, shapes);
+            CHECK(ref2_id);
+            const auto mp3 = s->mass_properties(id);
+            const auto mpr2 = ref->mass_properties(ref2_id);
+            CHECK(mp3 && mpr2);
+            CHECK(approx_vec(mp3->center_of_mass, mpr2->center_of_mass, 1e-5f));
+            CHECK(approx_vec(mp3->inertia_tensor, mpr2->inertia_tensor, 1e-4f));
+        };
+
+        // Unconstrained dynamic: always 1 batched solve regardless of batch_mode.
+        run_case(0, false, 1u, true);
+        run_case(0, true, 1u, true);
+        // FreezeRotation-only (full and partial rotation locks): 1 batched solve when
+        // batch_mode=true, 3 per-shape solves when false.
+        run_case(Dynamics::freeze_rotation, true, 1u, true);
+        run_case(Dynamics::freeze_rotation, false, 3u, false);
+        run_case(16, true, 1u, true);
+        run_case(16, false, 3u, false);
+        run_case(32 | 64, true, 1u, true);
+        run_case(32 | 64, false, 3u, false);
+        // FreezePosition and combined position + rotation locks: always preserve per-shape
+        // CoM pinning (3 solves) and 0 on trigger-only.
+        run_case(2, true, 3u, false);
+        run_case(2, false, 3u, false);
+        run_case(2 | Dynamics::freeze_rotation, true, 3u, false);
+        run_case(2 | Dynamics::freeze_rotation, false, 3u, false);
+        run_case(2 | 4 | 16, true, 3u, false);
+        run_case(2 | 4 | 16, false, 3u, false);
+
+        // Verify partial rotation locks zero only locked inertia axes while preserving unlocked axes.
+        {
+            auto s = Scene::create({0, 0, 0});
+            CHECK(s);
+            s->set_batch_compound_mass_for_test(true);
+            Dynamics dyn;
+            dyn.use_gravity = false;
+            dyn.mass = 4.f;
+            dyn.constraints = 16;  // FreezeRotationX only
+            std::vector<Attachment> shapes = {
+                {Box{{0.5f, 0.4f, 0.3f}}, {{0.f, 0.f, 0.f}}, 0, ~0u, 821, false},
+                {Box{{0.3f, 0.6f, 0.25f}}, {{1.2f, 0.5f, -0.3f}}, 0, ~0u, 822, false},
+            };
+            const BodyId id = s->add_moving({{1.f, 2.f, 3.f}}, dyn, shapes);
+            CHECK(id);
+            shapes[1].local.position = {1.8f, -0.4f, 0.7f};
+            CHECK(s->set_shape_local_poses(id, shapes, dyn, nullptr, nullptr, nullptr, false, {}, 1ull << 1));
+            const auto mp = s->mass_properties(id);
+            CHECK(mp && mp->inertia_tensor.x == 0.f && mp->inertia_tensor.y > 0.f && mp->inertia_tensor.z > 0.f);
+        }
+
+        // 256-iteration repeated batched mass-frame normalization regression:
+        // actor quaternion squared magnitude must stay within 2e-6 of 1.0 without simulation steps.
+        for (int constraints : {0, Dynamics::freeze_rotation, 16}) {
+            auto s = Scene::create({0, 0, 0});
+            auto ref = Scene::create({0, 0, 0});
+            CHECK(s && ref);
+            s->set_batch_compound_mass_for_test(true);
+            Dynamics dyn;
+            dyn.use_gravity = false;
+            dyn.mass = 3.5f;
+            dyn.constraints = constraints;
+            const Pose start{{-105.f, -27.f, -0.1f}, {0.20019138f, -0.3503349f, 0.41039234f, 0.81778175f}};
+            std::vector<Attachment> parts{{Capsule{1.8f, 3.2f}, {{0.f, 5.f, 0.5f}}, 0, ~0u, 850, false}};
+            for (int i = 0; i < 8; ++i) {
+                parts.push_back(
+                    {Box{{0.375f, 0.625f, 0.5f}}, {{i % 2 ? 0.5f : -0.5f, i + 1.f, 0.5f}}, 0, ~0u, 851u + i, false});
+            }
+            parts.push_back({unit, {}, 0, ~0u, 899, true});
+            const BodyId id = s->add_moving(start, dyn, parts);
+            CHECK(id);
+            for (int iter = 1; iter <= 256; ++iter) {
+                for (int i = 0; i < 8; ++i) {
+                    parts[i + 1].local.position.z = 0.5f + (((i + 3) * iter) % 19 - 9) / 64.f;
+                }
+                parts.back().local.position.x = iter * 0.125f;
+                CHECK(s->set_shape_local_poses(id, parts, dyn));
+                const auto p = s->pose(id);
+                CHECK(p);
+                const auto& q = p->rotation;
+                const float qlen2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+                CHECK(near(qlen2, 1.f, 2e-6f));
+                CHECK(approx_vec(p->position, start.position, 2e-3f));
+                CHECK(approx_quat(q, start.rotation, 1e-4f));
+            }
+            const BodyId ref_id = ref->add_moving(start, dyn, parts);
+            CHECK(ref_id);
+            const auto mp = s->mass_properties(id);
+            const auto mpr = ref->mass_properties(ref_id);
+            CHECK(mp && mpr);
+            CHECK(approx_vec(mp->center_of_mass, mpr->center_of_mass, 1e-5f));
+            CHECK(approx_vec(mp->inertia_tensor, mpr->inertia_tensor, 1e-4f));
+        }
+
+        // Explicit 32-, 64-, and 65-shape compound boundary tests (mask bits 31, 63, and > 64 fallback).
+        for (uint32_t shape_count : {32u, 64u, 65u}) {
+            for (bool batch_mode : {false, true}) {
+                auto s = Scene::create({0, 0, 0});
+                auto ref = Scene::create({0, 0, 0});
+                CHECK(s && ref);
+                s->set_batch_compound_mass_for_test(batch_mode);
+                Dynamics dyn;
+                dyn.use_gravity = false;
+                dyn.mass = 10.f;
+                dyn.constraints = Dynamics::freeze_rotation;
+                std::vector<Attachment> shapes;
+                shapes.reserve(shape_count);
+                for (uint32_t i = 0; i < shape_count; ++i) {
+                    shapes.push_back({Box{{0.25f, 0.25f, 0.25f}}, {{float(i) * 2.f, 0.f, 0.f}}, 0, ~0u, 900u + i, false});
+                }
+                const BodyId id = s->add_moving({{0.f, 10.f, 0.f}}, dyn, shapes);
+                CHECK(id);
+                const uint32_t last = shape_count - 1u;
+                shapes[last].local.position = {float(last) * 2.f, 0.f, 5.f};
+                const uint64_t mask = (shape_count <= 64u) ? (uint64_t(1) << last) : ~uint64_t(0);
+                const uint64_t ms_before = s->mass_solves_for_test();
+                const uint64_t su_before = s->shape_pose_updates_for_test();
+                bool solid_changed = false;
+                CHECK(s->set_shape_local_poses(id, shapes, dyn, &solid_changed, nullptr, nullptr, false, {}, mask));
+                CHECK(solid_changed);
+                CHECK(s->mass_solves_for_test() == ms_before + 1u);
+                CHECK(s->shape_pose_updates_for_test() == su_before + 1u);
+                const auto hit_new = s->raycast({float(last) * 2.f, 12.f, 5.f}, {0.f, -1.f, 0.f}, 4.f);
+                const auto hit_old = s->raycast({float(last) * 2.f, 12.f, 0.f}, {0.f, -1.f, 0.f}, 4.f);
+                CHECK(hit_new.has_value() && hit_new->collider == 900u + last);
+                CHECK(!hit_old.has_value());
+                const BodyId ref_id = ref->add_moving({{0.f, 10.f, 0.f}}, dyn, shapes);
+                CHECK(ref_id);
+                const auto mp = s->mass_properties(id);
+                const auto mpr = ref->mass_properties(ref_id);
+                CHECK(mp && mpr && approx_vec(mp->center_of_mass, mpr->center_of_mass, 1e-4f));
+            }
+        }
+    }
     std::puts("Physics3D scene tests passed");
 }
