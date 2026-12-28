@@ -18,6 +18,7 @@ struct BundleRegistry {
     std::vector<Bundle*> open_bundles;
     int boost_depth = 0;
     size_t boost_budget = 0;
+    bool frame_boost = false;
 };
 
 std::atomic<BundleRegistry*> g_bundle_registry_ptr{nullptr};
@@ -105,6 +106,7 @@ public:
         return b_->read_stream(offset_ + offset, dst, len);
     }
     bool concurrent_reads() const override { return true; }
+    bool self_cached() const override { return true; }
 
 private:
     std::shared_ptr<Bundle> b_;
@@ -242,6 +244,8 @@ void Bundle::restore_steady_budget() {
         cache_map_.erase(victim.index);
         cache_lru_.pop_back();
     }
+    // Release any large coalesced compressed read scratch buffer once scene-load boost ends.
+    if (packed_.capacity() > (256u << 10)) std::vector<uint8_t>().swap(packed_);
 }
 
 Bundle::ScopedBoost::ScopedBoost(size_t budget_bytes) : active_(true) {
@@ -282,6 +286,31 @@ Bundle::ScopedBoost::~ScopedBoost() {
 Bundle::ScopedBoost Bundle::ScopedBoost::for_scene_load() {
     const size_t env_bytes = env_bundle_cache_bytes();
     return ScopedBoost(env_bytes > kSceneLoadCacheBytes ? env_bytes : kSceneLoadCacheBytes);
+}
+
+void Bundle::boost_for_frame() {
+    const size_t env_bytes = env_bundle_cache_bytes();
+    const size_t budget = env_bytes > kSceneLoadCacheBytes ? env_bytes : kSceneLoadCacheBytes;
+    BundleRegistry& reg = bundle_registry();
+    std::lock_guard<platform::Mutex> lk(reg.mu);
+    if (reg.frame_boost) return;
+    reg.frame_boost = true;
+    ++reg.boost_depth;
+    if (budget > reg.boost_budget) reg.boost_budget = budget;
+    for (Bundle* b : reg.open_bundles) b->apply_boost_budget(reg.boost_budget);
+}
+
+void Bundle::end_frame_boost() {
+    BundleRegistry* reg = g_bundle_registry_ptr.load(std::memory_order_acquire);
+    if (!reg) return;
+    std::lock_guard<platform::Mutex> lk(reg->mu);
+    if (!reg->frame_boost) return;
+    reg->frame_boost = false;
+    if (--reg->boost_depth <= 0) {
+        reg->boost_depth = 0;
+        reg->boost_budget = 0;
+        for (Bundle* b : reg->open_bundles) b->restore_steady_budget();
+    }
 }
 
 size_t Bundle::try_release_all_for_oom() noexcept {
@@ -407,31 +436,9 @@ const Bundle::Entry* Bundle::find_entry(const std::string& name) const {
     return nullptr;
 }
 
-const std::vector<uint8_t>* Bundle::load_block_locked(size_t index) {
-    auto it = cache_map_.find(index);
-    if (it != cache_map_.end()) {
-        if (it->second != cache_lru_.begin()) cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
-        return &it->second->data;
-    }
-    const Block& blk = blocks_[index];
-    {
-        struct EvictGuard {
-            bool prev_evict, prev_packed;
-            EvictGuard(bool packed) : prev_evict(t_locked_bundle_evictable), prev_packed(t_locked_bundle_resizing_packed) {
-                t_locked_bundle_evictable = true;
-                t_locked_bundle_resizing_packed = packed;
-            }
-            ~EvictGuard() {
-                t_locked_bundle_evictable = prev_evict;
-                t_locked_bundle_resizing_packed = prev_packed;
-            }
-        } eg(true);
-        packed_.resize(blk.compressed_size);
-    }
-    if (blk.compressed_size > 0 && !file_->read(blk.file_offset, packed_.data(), packed_.size())) return nullptr;
-
-    const size_t need = blk.uncompressed_size;
-    std::vector<uint8_t> buf;
+bool Bundle::decompress_into_slot_locked(size_t index, const uint8_t* src, size_t src_len, uint32_t method,
+                                         size_t need, std::vector<uint8_t>& buf) {
+    (void)index;
     while (!cache_lru_.empty() && (need > cache_budget_ || cache_bytes_ > cache_budget_ - need)) {
         CacheSlot& victim = cache_lru_.back();
         cache_bytes_ -= victim.data.size();
@@ -456,9 +463,22 @@ const std::vector<uint8_t>* Bundle::load_block_locked(size_t index) {
         } eg;
         buf.resize(need);
     }
-    if (!decompress(blk.flags & kCompressionMask, packed_.data(), packed_.size(), buf.data(), buf.size(), nullptr))
-        return nullptr;
+    return decompress(method, src, src_len, buf.data(), buf.size(), nullptr);
+}
 
+const std::vector<uint8_t>* Bundle::insert_slot_locked(size_t index, std::vector<uint8_t>&& buf) {
+    auto existing = cache_map_.find(index);
+    if (existing != cache_map_.end()) {
+        if (existing->second != cache_lru_.begin()) cache_lru_.splice(cache_lru_.begin(), cache_lru_, existing->second);
+        return &existing->second->data;
+    }
+    const size_t need = buf.size();
+    while (!cache_lru_.empty() && (need > cache_budget_ || cache_bytes_ > cache_budget_ - need)) {
+        CacheSlot& victim = cache_lru_.back();
+        cache_bytes_ -= victim.data.size();
+        cache_map_.erase(victim.index);
+        cache_lru_.pop_back();
+    }
     cache_lru_.push_front(CacheSlot{index, std::move(buf)});
     auto inserted = cache_lru_.begin();
     try {
@@ -469,6 +489,139 @@ const std::vector<uint8_t>* Bundle::load_block_locked(size_t index) {
     }
     cache_bytes_ += inserted->data.size();
     return &inserted->data;
+}
+
+const std::vector<uint8_t>* Bundle::load_block_locked(size_t index, size_t hint_end_block) {
+    auto it = cache_map_.find(index);
+    if (it != cache_map_.end()) {
+        if (it->second != cache_lru_.begin()) cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+        return &it->second->data;
+    }
+
+    const size_t nblocks = blocks_.size();
+    // Detect sequential access across up to kReadAheadStreams independent file regions inside the bundle
+    // (e.g. level23 + sharedassets23 + resources.assets). Random seeks read only the single requested block.
+    size_t match = kReadAheadStreams;
+    for (size_t i = 0; i < kReadAheadStreams; ++i) {
+        if (ra_streams_[i].run > 0 && ra_streams_[i].next_block == index) {
+            match = i;
+            break;
+        }
+    }
+    size_t planned_blocks = 1;
+    if (match < kReadAheadStreams) {
+        planned_blocks = std::min<size_t>(size_t(ra_streams_[match].run) * 2, kMaxCoalesceBlocks);
+        for (size_t i = match; i > 0; --i) ra_streams_[i] = ra_streams_[i - 1];
+    } else {
+        for (size_t i = kReadAheadStreams - 1; i > 0; --i) ra_streams_[i] = ra_streams_[i - 1];
+    }
+    const size_t req_blocks =
+        (hint_end_block > index) ? std::min<size_t>(hint_end_block - index, kMaxCoalesceBlocks) : 1;
+    // Allow speculative read-ahead past the caller's exact demand only when the cache budget is
+    // large enough (e.g. 16 MiB scene-load boost) so small 2-4 MiB steady-state caches during
+    // gameplay, texture prewarm, and shader decompression never suffer speculative over-reads.
+    const bool allow_speculative = (cache_budget_ >= (8u << 20));
+    const size_t target_blocks = allow_speculative ? std::max(planned_blocks, req_blocks) : req_blocks;
+
+    // Coalesce contiguous compressed blocks into a single file_->read() syscall, bounded by compressed
+    // scratch budget (1 MiB) and the decompressed LRU cache cap (cache_budget_/2 for exact demand
+    // blocks, cache_budget_/8 for speculative read-ahead blocks so speculation never thrashes the LRU).
+    const Block& first = blocks_[index];
+    size_t count = 1;
+    size_t total_compressed = first.compressed_size;
+    size_t total_uncompressed = first.uncompressed_size;
+    uint64_t next_file_off = first.file_offset + first.compressed_size;
+    const size_t demand_uncomp_cap = cache_budget_ / 2;
+    const size_t spec_uncomp_cap = cache_budget_ / 8;
+    if (target_blocks > 1 && total_compressed <= kMaxCoalesceCompressedBytes &&
+        total_uncompressed <= demand_uncomp_cap) {
+        for (size_t k = 1; k < target_blocks && index + k < nblocks; ++k) {
+            const Block& b = blocks_[index + k];
+            if (b.uncompressed_size == 0) break;
+            if (b.file_offset != next_file_off) break;
+            if (cache_map_.find(index + k) != cache_map_.end()) break;
+            if (b.compressed_size > kMaxCoalesceCompressedBytes - total_compressed) break;
+            const size_t uncomp_cap = (k < req_blocks) ? demand_uncomp_cap : spec_uncomp_cap;
+            if (total_uncompressed > uncomp_cap || b.uncompressed_size > uncomp_cap - total_uncompressed) break;
+            total_compressed += b.compressed_size;
+            total_uncompressed += b.uncompressed_size;
+            next_file_off += b.compressed_size;
+            count++;
+        }
+    }
+
+    size_t after = index + count;
+    while (after < nblocks && cache_map_.find(after) != cache_map_.end()) ++after;
+    ra_streams_[0].next_block = after;
+    ra_streams_[0].run = static_cast<uint32_t>(std::min<size_t>(std::max(count, planned_blocks), kMaxCoalesceBlocks));
+
+    {
+        struct EvictGuard {
+            bool prev_evict, prev_packed;
+            EvictGuard() : prev_evict(t_locked_bundle_evictable), prev_packed(t_locked_bundle_resizing_packed) {
+                t_locked_bundle_evictable = true;
+                t_locked_bundle_resizing_packed = true;
+            }
+            ~EvictGuard() {
+                t_locked_bundle_evictable = prev_evict;
+                t_locked_bundle_resizing_packed = prev_packed;
+            }
+        } eg;
+        packed_.resize(total_compressed);
+    }
+    bool read_ok = (total_compressed == 0) || file_->read(first.file_offset, packed_.data(), total_compressed);
+    if (!read_ok && count > 1) {
+        // Fall back to reading only the requested block so a short tail never breaks a valid single-block read.
+        count = 1;
+        total_compressed = first.compressed_size;
+        {
+            struct EvictGuard {
+                bool prev_evict, prev_packed;
+                EvictGuard() : prev_evict(t_locked_bundle_evictable), prev_packed(t_locked_bundle_resizing_packed) {
+                    t_locked_bundle_evictable = true;
+                    t_locked_bundle_resizing_packed = true;
+                }
+                ~EvictGuard() {
+                    t_locked_bundle_evictable = prev_evict;
+                    t_locked_bundle_resizing_packed = prev_packed;
+                }
+            } eg;
+            packed_.resize(total_compressed);
+        }
+        read_ok = (total_compressed == 0) || file_->read(first.file_offset, packed_.data(), total_compressed);
+    }
+    if (!read_ok) return nullptr;
+
+    // Decode the requested block first so a bad speculative tail cannot affect correctness.
+    std::vector<uint8_t> first_buf;
+    if (!decompress_into_slot_locked(index, packed_.data(), first.compressed_size, first.flags & kCompressionMask,
+                                     first.uncompressed_size, first_buf)) {
+        return nullptr;
+    }
+
+    if (count > 1) {
+        // Compute compressed byte offsets for each read-ahead block and insert in reverse order
+        // (index+count-1 down to index+1) before inserting `index` at MRU front last.
+        size_t comp_offsets[kMaxCoalesceBlocks];
+        size_t pos = first.compressed_size;
+        for (size_t k = 1; k < count; ++k) {
+            comp_offsets[k] = pos;
+            pos += blocks_[index + k].compressed_size;
+        }
+        for (size_t k = count - 1; k >= 1; --k) {
+            const size_t bi = index + k;
+            if (cache_map_.find(bi) != cache_map_.end()) continue;
+            const Block& b = blocks_[bi];
+            std::vector<uint8_t> ra_buf;
+            if (!decompress_into_slot_locked(bi, packed_.data() + comp_offsets[k], b.compressed_size,
+                                             b.flags & kCompressionMask, b.uncompressed_size, ra_buf)) {
+                continue;
+            }
+            insert_slot_locked(bi, std::move(ra_buf));
+        }
+    }
+
+    return insert_slot_locked(index, std::move(first_buf));
 }
 
 bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
@@ -482,6 +635,9 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
         if (blocks_[mid].stream_offset + blocks_[mid].uncompressed_size <= offset) lo = mid + 1;
         else hi = mid;
     }
+    const uint64_t end_off = offset + len;
+    size_t end_block = lo + 1;
+    while (end_block < blocks_.size() && blocks_[end_block].stream_offset < end_off) ++end_block;
     std::lock_guard<platform::Mutex> lock(mutex_);
     struct LockOwnerGuard {
         Bundle* prev;
@@ -492,7 +648,10 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
         if (i >= blocks_.size()) return false;
         const Block& blk = blocks_[i];
         if (blk.uncompressed_size == 0) continue;
-        const std::vector<uint8_t>* data = load_block_locked(i);
+        // Rolling demand hint so multi-block reads spanning > kMaxCoalesceBlocks keep coalescing
+        // every window even under small steady-state budgets where speculative read-ahead is off.
+        const size_t hint_end = std::min(end_block, i + kMaxCoalesceBlocks);
+        const std::vector<uint8_t>* data = load_block_locked(i, hint_end);
         if (!data) return false;
         uint64_t in = offset - blk.stream_offset;
         size_t n = static_cast<size_t>(blk.uncompressed_size - in);

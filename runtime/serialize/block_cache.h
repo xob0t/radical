@@ -131,14 +131,16 @@ public:
     // boosts across threads do not shrink the cache until the last boost exits.
     class ScopedBoost {
     public:
+        ScopedBoost() = default;
         explicit ScopedBoost(BlockCache& cache, size_t min_blocks);
+        ScopedBoost(ScopedBoost&& o) noexcept;
+        ScopedBoost& operator=(ScopedBoost&& o) noexcept;
         ~ScopedBoost();
         ScopedBoost(const ScopedBoost&) = delete;
         ScopedBoost& operator=(const ScopedBoost&) = delete;
         static ScopedBoost for_scene_load();
 
     private:
-        ScopedBoost() = default;
         BlockCache* cache_ = nullptr;
     };
     Stats stats() const;

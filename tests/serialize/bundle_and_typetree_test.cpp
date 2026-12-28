@@ -5,13 +5,16 @@
 // - synthetic LZ4 UnityFS bundles (inline blocks-info and kBlocksInfoAtEnd + kPaddingAtStart) with multi-block spanning
 //   SerializedFile member opened end-to-end through Bundle::open_entry;
 // - malformed-length and bounds checks across SerializedFile, Bundle, TypeTree, lz4_decompress, Program, and walk.
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1192,12 +1195,358 @@ void test_skip_node_aligned_scalar_vectors() {
     }
 }
 
+// Counting IFile wrapper for testing Bundle coalesced read-ahead and random-seek behavior.
+struct CountingBundleFile : IFile {
+    std::vector<uint8_t> data;
+    mutable std::mutex mu;
+    mutable size_t read_calls = 0;
+    mutable uint64_t bytes_read = 0;
+    mutable size_t last_read_len = 0;
+
+    explicit CountingBundleFile(std::vector<uint8_t> d) : data(std::move(d)) {}
+    uint64_t size() const override { return data.size(); }
+    bool concurrent_reads() const override { return true; }
+    bool read(uint64_t offset, void* dst, size_t len) override {
+        if (offset > data.size() || len > data.size() - offset) return false;
+        if (len > 0) std::memcpy(dst, data.data() + offset, len);
+        std::lock_guard<std::mutex> lk(mu);
+        read_calls++;
+        bytes_read += len;
+        last_read_len = len;
+        return true;
+    }
+    void reset_counts() {
+        std::lock_guard<std::mutex> lk(mu);
+        read_calls = 0;
+        bytes_read = 0;
+        last_read_len = 0;
+    }
+};
+
+void test_bundle_coalesced_read_ahead_and_self_cached() {
+    // 32 x 32 KiB LZ4 blocks (1 MiB uncompressed, compressible structured data).
+    constexpr size_t kBlockSize = 32 * 1024;
+    constexpr size_t kNumBlocks = 32;
+    constexpr size_t kTotalBytes = kBlockSize * kNumBlocks;
+    std::vector<uint8_t> payload(kTotalBytes);
+    for (size_t i = 0; i < kTotalBytes; ++i) {
+        // Compressible yet unique per 64-byte stripe and per block.
+        const uint32_t blk = uint32_t(i / kBlockSize);
+        const uint32_t word = uint32_t((i % kBlockSize) / 16);
+        payload[i] = static_cast<uint8_t>((blk * 37u + word * 13u + (i & 3u)) & 0xFFu);
+    }
+
+    // Also embed a small valid v22 SerializedFile member to verify self_cached() bypasses BlockCache.
+    TypeTree t0 = make_sample_tree();
+    TypeTree t1 = make_monobehaviour_tree();
+    std::vector<uint8_t> sf_bytes = build_v22_serialized_file(
+        t0, t1,
+        {{100, 0, encode_sample_object("BundledObj", true, 42, 99, 1.0f, 2.0f, {{1, "a"}}, {7, 8}, 12345)}});
+
+    std::vector<uint8_t> bbytes = build_unityfs_lz4_bundle(
+        {{"big.bin", 0, payload}, {"CAB-selfcached", 4, sf_bytes}}, kBlockSize, true, true);
+
+    // 1. Sequential block-by-block reads under scene-load cache budget (16 MiB) coalesce into far
+    //    fewer underlying read() calls.
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "coalesce: Bundle::open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(16u << 20);  // scene-load cache budget
+        backing->reset_counts();
+
+        const Bundle::Entry* big = bundle->find_entry("big.bin");
+        expect(big != nullptr && big->size == kTotalBytes, "coalesce: found big.bin entry");
+        auto entry_file = bundle->open_entry(*big);
+        expect(entry_file != nullptr && entry_file->self_cached(), "coalesce: EntryFile reports self_cached() == true");
+
+        std::vector<uint8_t> got(kTotalBytes);
+        bool all_ok = true;
+        // Read sequentially in 4 KiB chunks (256 calls spanning 32 blocks + EOF boundary).
+        constexpr size_t kStep = 4096;
+        for (size_t off = 0; off < kTotalBytes; off += kStep) {
+            if (!entry_file->read(off, got.data() + off, kStep)) {
+                all_ok = false;
+                break;
+            }
+        }
+        expect(all_ok && got == payload, "coalesce: sequential 4 KiB reads match payload byte-for-byte through EOF");
+        // Without coalescing: 32 read() calls. With exponential coalescing (1 + 2 + 4 + 8 + 16 + 1): <= 8 calls!
+        expect(backing->read_calls <= 8 && backing->read_calls >= 1,
+               "coalesce: sequential 32-block scan reduced underlying read() calls to <= 8");
+    }
+
+    // 2. Single large multi-block read_stream() coalesces immediately using hint_end_block.
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "coalesce multi-block: open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(4u << 20);
+        backing->reset_counts();
+
+        const size_t span = 12 * kBlockSize;
+        std::vector<uint8_t> got(span);
+        expect(bundle->read_stream(2 * kBlockSize + 123, got.data(), span),
+               "coalesce multi-block: read_stream across 13 blocks succeeded");
+        expect(std::memcmp(got.data(), payload.data() + 2 * kBlockSize + 123, span) == 0,
+               "coalesce multi-block: data matches byte-for-byte");
+        expect(backing->read_calls <= 2,
+               "coalesce multi-block: 13-block single read_stream issued <= 2 underlying read() calls");
+    }
+
+    // 3. Random seeks do NOT over-read (count == 1 block per non-sequential seek).
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "random seek: open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(4u << 20);
+        backing->reset_counts();
+
+        const size_t jumps[] = {25, 3, 19, 7, 30, 12};
+        uint64_t expected_comp = 0;
+        bool ok = true;
+        for (size_t bidx : jumps) {
+            expected_comp += bundle->blocks()[bidx].compressed_size;
+            uint8_t buf[64];
+            if (!bundle->read_stream(bidx * kBlockSize + 17, buf, sizeof buf) ||
+                std::memcmp(buf, payload.data() + bidx * kBlockSize + 17, sizeof buf) != 0) {
+                ok = false;
+                break;
+            }
+        }
+        expect(ok, "random seek: all random block reads returned exact bytes");
+        expect(backing->read_calls == 6 && backing->bytes_read == expected_comp,
+               "random seek: zero read-ahead over-read (exact single-block compressed bytes per seek)");
+    }
+
+    // 4. Tiny cache budget (1 block) stays safe with no self-eviction and exact parity at EOF.
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "tiny budget: open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(kBlockSize);
+        std::vector<uint8_t> got(kTotalBytes);
+        expect(bundle->read_stream(0, got.data(), kTotalBytes) && got == payload,
+               "tiny budget: full stream read matches payload byte-for-byte without self-eviction");
+        // EOF boundary past end must fail cleanly.
+        uint8_t b = 0;
+        expect(!bundle->read_stream(bundle->blocks().back().stream_offset + bundle->blocks().back().uncompressed_size,
+                                    &b, 1),
+               "tiny budget: read at exact EOF fails cleanly");
+    }
+
+    // 5. Thread safety: 4 concurrent threads reading sequential + random slices verify byte parity.
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "mt bundle: open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(512u << 10);  // force concurrent evictions + coalescing
+        const Bundle::Entry* big = bundle->find_entry("big.bin");
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                auto f = bundle->open_entry(*big);
+                std::vector<uint8_t> tmp(8192);
+                for (int round = 0; round < 3; ++round) {
+                    if ((t & 1) == 0) {
+                        for (size_t off = 0; off < kTotalBytes; off += tmp.size()) {
+                            if (!f->read(off, tmp.data(), tmp.size()) ||
+                                std::memcmp(tmp.data(), payload.data() + off, tmp.size()) != 0) {
+                                failed.store(true);
+                                return;
+                            }
+                        }
+                    } else {
+                        for (size_t i = 0; i < 64; ++i) {
+                            const size_t off = ((i * 73u + size_t(t) * 19u + size_t(round) * 7u) % (kTotalBytes / 1024 - 8)) * 1024;
+                            if (!f->read(off, tmp.data(), tmp.size()) ||
+                                std::memcmp(tmp.data(), payload.data() + off, tmp.size()) != 0) {
+                                failed.store(true);
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        expect(!failed.load(), "mt bundle: 4 concurrent sequential+random readers matched payload byte-for-byte");
+    }
+
+    // 6. SerializedFile opened from a Bundle reports is_self_cached() and bypasses BlockCache (no double-caching).
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "self_cached sf: bundle open succeeded");
+        if (!bundle) return;
+        const Bundle::Entry* e = bundle->find_entry("CAB-selfcached");
+        expect(e != nullptr, "self_cached sf: found CAB-selfcached entry");
+        auto sf = SerializedFile::open(bundle->open_entry(*e), "CAB-selfcached", nullptr, &err);
+        expect(sf != nullptr && sf->is_self_cached(), "self_cached sf: SerializedFile reports is_self_cached() == true");
+        if (sf) {
+            const ObjectInfo* oi = sf->find(100);
+            expect(oi != nullptr, "self_cached sf: found object 100");
+            std::vector<uint8_t> raw;
+            expect(oi && sf->read_object(*oi, raw) && !raw.empty(),
+                   "self_cached sf: read_object succeeded directly from Bundle");
+            const SerializedFile::MemoryStats ms = sf->memory_stats();
+            expect(!ms.has_read_cache && ms.read_cache.requested == 0,
+                   "self_cached sf: zero blocks stored in shared BlockCache (no double-caching)");
+        }
+        // 7. boost_for_frame() / end_frame_boost() idempotency and nesting with ScopedBoost.
+        const size_t steady_before = bundle->cache_budget();
+        Bundle::boost_for_frame();
+        Bundle::boost_for_frame();  // idempotent
+        expect(bundle->cache_budget() >= Bundle::kSceneLoadCacheBytes,
+               "frame boost: raises bundle cache budget to scene-load size");
+        {
+            Bundle::ScopedBoost inner = Bundle::ScopedBoost::for_scene_load();
+            Bundle::end_frame_boost();
+            expect(bundle->cache_budget() >= Bundle::kSceneLoadCacheBytes,
+                   "frame boost: inner ScopedBoost keeps budget elevated until scope exit");
+        }
+        expect(bundle->cache_budget() == steady_before,
+               "frame boost: restores steady budget after both frame boost and ScopedBoost end");
+    }
+
+    // 8. Steady-state (4 MiB) sequential single-block reads suppress speculative read-ahead (zero over-read).
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "steady suppress: open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(4u << 20);  // < 8 MiB -> speculative read-ahead off
+        backing->reset_counts();
+
+        uint64_t expected_comp = 0;
+        bool ok = true;
+        for (size_t bi = 0; bi < 12; ++bi) {
+            expected_comp += bundle->blocks()[bi].compressed_size;
+            uint8_t buf[64];
+            if (!bundle->read_stream(bi * kBlockSize + 7, buf, sizeof buf) ||
+                std::memcmp(buf, payload.data() + bi * kBlockSize + 7, sizeof buf) != 0) {
+                ok = false;
+                break;
+            }
+        }
+        expect(ok, "steady suppress: sequential single-block reads match payload");
+        expect(backing->read_calls == 12 && backing->bytes_read == expected_comp,
+               "steady suppress: steady-state 4 MiB cache performs zero speculative over-reads");
+    }
+
+    // 9. Rolling demand coalescing across > 16 blocks under steady-state (4 MiB) budget.
+    {
+        auto backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "rolling demand: open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(4u << 20);  // speculative off, demand coalescing active
+        backing->reset_counts();
+
+        std::vector<uint8_t> got(kTotalBytes);
+        expect(bundle->read_stream(0, got.data(), kTotalBytes) && got == payload,
+               "rolling demand: 32-block single read_stream matches payload byte-for-byte");
+        // 32 blocks with kMaxCoalesceBlocks=16 -> 2 coalesced windows (<= 3 reads, NOT 1 + 16 = 17).
+        expect(backing->read_calls <= 3 && backing->read_calls >= 2,
+               "rolling demand: 32-block steady-state read coalesced all windows (<= 3 underlying reads)");
+    }
+
+    // 10. Injected short/failed coalesced read falls back cleanly to single-block read.
+    {
+        struct FailMultiBlockFile : public IFile {
+            std::vector<uint8_t> data;
+            size_t fail_above = SIZE_MAX;
+            size_t failed_calls = 0;
+            size_t ok_calls = 0;
+            explicit FailMultiBlockFile(std::vector<uint8_t> d) : data(std::move(d)) {}
+            uint64_t size() const override { return data.size(); }
+            bool read(uint64_t offset, void* dst, size_t len) override {
+                if (offset > data.size() || len > data.size() - offset) return false;
+                if (len > fail_above) {
+                    failed_calls++;
+                    return false;
+                }
+                ok_calls++;
+                if (len) std::memcpy(dst, data.data() + offset, len);
+                return true;
+            }
+        };
+        auto backing = std::make_shared<FailMultiBlockFile>(bbytes);
+        std::string err;
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "short-read fallback: open succeeded");
+        if (!bundle) return;
+        bundle->set_cache_budget(16u << 20);
+        // Set threshold just above the largest single compressed block so every multi-block read fails.
+        size_t max_single = 0;
+        for (const auto& blk : bundle->blocks())
+            if (blk.compressed_size > max_single) max_single = blk.compressed_size;
+        backing->fail_above = max_single;
+        backing->failed_calls = 0;
+        backing->ok_calls = 0;
+
+        std::vector<uint8_t> got(4 * kBlockSize);
+        expect(bundle->read_stream(0, got.data(), got.size()) &&
+                   std::memcmp(got.data(), payload.data(), got.size()) == 0,
+               "short-read fallback: multi-block read still returns exact bytes via single-block fallback");
+        expect(backing->failed_calls >= 1 && backing->ok_calls >= 4,
+               "short-read fallback: triggered multi-block failure and recovered with single-block reads");
+    }
+
+    // 11. Speculative tail corruption does not break reading a valid requested block.
+    {
+        // First open intact bundle to locate block 2's compressed bytes in the file.
+        auto probe_backing = std::make_shared<CountingBundleFile>(bbytes);
+        std::string err;
+        auto probe = Bundle::open(probe_backing, &err);
+        expect(probe != nullptr && probe->blocks().size() >= 4, "corrupt tail: probe open succeeded");
+        if (!probe || probe->blocks().size() < 4) return;
+        std::vector<uint8_t> corrupted = bbytes;
+        const Bundle::Block& b2 = probe->blocks()[2];
+        // Corrupt block 2's LZ4 stream so decompressing block 2 fails (keep blocks 0 and 1 intact).
+        if (b2.compressed_size > 0 && b2.file_offset + b2.compressed_size <= corrupted.size()) {
+            std::memset(corrupted.data() + b2.file_offset, 0xFF, b2.compressed_size);
+        }
+        auto backing = std::make_shared<CountingBundleFile>(corrupted);
+        auto bundle = Bundle::open(backing, &err);
+        expect(bundle != nullptr, "corrupt tail: corrupted-tail bundle opened");
+        if (!bundle) return;
+        bundle->set_cache_budget(16u << 20);
+
+        std::vector<uint8_t> b0(kBlockSize), b1(kBlockSize), b2_out(kBlockSize);
+        // Sequential read of block 0 then block 1 triggers speculative read-ahead into corrupted block 2.
+        expect(bundle->read_stream(0, b0.data(), kBlockSize) &&
+                   std::memcmp(b0.data(), payload.data(), kBlockSize) == 0,
+               "corrupt tail: block 0 reads cleanly");
+        expect(bundle->read_stream(kBlockSize, b1.data(), kBlockSize) &&
+                   std::memcmp(b1.data(), payload.data() + kBlockSize, kBlockSize) == 0,
+               "corrupt tail: block 1 succeeds despite corrupt speculative block 2");
+        expect(!bundle->read_stream(2 * kBlockSize, b2_out.data(), kBlockSize),
+               "corrupt tail: directly reading corrupted block 2 fails cleanly");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_v22_serialized_file_and_program();
     test_lz4_unityfs_bundle();
     test_bundle_cache_boost_oom_and_asset_db_mount();
+    test_bundle_coalesced_read_ahead_and_self_cached();
     test_malformed_bounds();
     test_skip_node_aligned_scalar_vectors();
     return summary("bundle_and_typetree");

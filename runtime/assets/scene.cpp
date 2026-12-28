@@ -25,6 +25,7 @@
 #include "render/camera.h"
 #include "render/shader.h"
 #include "render/ui.h"
+#include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
@@ -70,23 +71,111 @@ struct PendingGameObjectComps {
 };
 struct PendingSceneCallback {
     uint32_t order_idx = 0;
+    uint64_t owner_token = 0;  // load_mono_behaviour token that queued this callback (for selective container rollback)
     Il2CppObject* obj = nullptr;
     Il2CppGCHandle gc_handle = nullptr;  // roots obj across Pass 1 managed allocations & earlier callbacks
     const MethodInfo* method = nullptr;
     std::string what;
     report::MessageSlot* report_slot = nullptr;
 };
+struct PendingObjectRef {
+    Il2CppObject* holder = nullptr;  // strongly GC-rooted via SceneDeferState::holder_roots until Pass 1c completes
+    size_t slot_offset = 0;
+    Il2CppClass* expected_klass = nullptr;
+    ser::SerializedFile* file = nullptr;
+    u::PPtr pptr;
+    const char* owner_class = nullptr;
+    const char* owner_file = nullptr;
+    int64_t owner_path_id = 0;
+    const char* field_name = nullptr;
+    size_t prev_for_slot = SIZE_MAX;
+    bool active = true;
+    bool is_cancel = false;
+};
+struct DeferredSlotKey {
+    Il2CppObject* holder = nullptr;
+    size_t slot_offset = 0;
+    bool operator==(const DeferredSlotKey& o) const { return holder == o.holder && slot_offset == o.slot_offset; }
+};
+struct DeferredSlotKeyHash {
+    size_t operator()(const DeferredSlotKey& k) const noexcept {
+        const size_t a = std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(k.holder));
+        const size_t b = std::hash<size_t>{}(k.slot_offset);
+        return a ^ (b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2));
+    }
+};
+struct HolderRoot {
+    Il2CppGCHandle handle = nullptr;
+    uint32_t ref_count = 0;
+};
 struct SceneDeferState {
     uint32_t current_order_idx = 0;
+    uint64_t next_owner_token = 0;
+    uint64_t current_owner_token = 0;
+    bool defer_object_refs = true;
+    bool callbacks_only = false;  // true during Pass 1c: defer external ScriptableObject callbacks until fixups finish
     std::vector<PendingTransformLink> transforms;
     std::vector<PendingGameObjectComps> game_objects;
+    std::vector<PendingObjectRef> object_refs;
+    std::unordered_map<DeferredSlotKey, size_t, DeferredSlotKeyHash> slot_to_pending;
+    std::unordered_map<Il2CppObject*, HolderRoot> holder_roots;
     std::vector<PendingSceneCallback> callbacks;
 
+    bool acquire_holder_root(Il2CppObject* holder) {
+        auto it = holder_roots.find(holder);
+        if (it != holder_roots.end()) {
+            it->second.ref_count++;
+            return true;
+        }
+        Il2CppGCHandle handle = nullptr;
+        if (il2cpp::il2cpp_gchandle_new) {
+            handle = il2cpp::il2cpp_gchandle_new(holder, false);
+            if (!handle) return false;
+        }
+        holder_roots.emplace(holder, HolderRoot{handle, 1});
+        return true;
+    }
+    void release_holder_root_one(Il2CppObject* holder) {
+        auto it = holder_roots.find(holder);
+        if (it == holder_roots.end()) return;
+        if (it->second.ref_count > 1) {
+            it->second.ref_count--;
+            return;
+        }
+        if (it->second.handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(it->second.handle);
+        holder_roots.erase(it);
+    }
+    void clear_object_refs() {
+        if (il2cpp::il2cpp_gchandle_free) {
+            for (auto& kv : holder_roots) {
+                if (kv.second.handle) il2cpp::il2cpp_gchandle_free(kv.second.handle);
+            }
+        }
+        holder_roots.clear();
+        slot_to_pending.clear();
+        std::vector<PendingObjectRef>().swap(object_refs);
+    }
     void push_callback(uint32_t order_idx, Il2CppObject* obj, const MethodInfo* method, std::string what,
                        report::MessageSlot* report_slot) {
         Il2CppGCHandle handle = nullptr;
         if (obj && il2cpp::il2cpp_gchandle_new) handle = il2cpp::il2cpp_gchandle_new(obj, false);
-        callbacks.push_back({order_idx, obj, handle, method, std::move(what), report_slot});
+        callbacks.push_back({order_idx, current_owner_token, obj, handle, method, std::move(what), report_slot});
+    }
+    // Discards only callbacks belonging to `owner_token` (the failed container's own transient objects),
+    // preserving callbacks queued for independently cached persistent ScriptableObjects (different token).
+    void rollback_callbacks_for_owner(size_t mark, uint64_t owner_token) {
+        if (mark >= callbacks.size()) return;
+        size_t write = mark;
+        for (size_t i = mark; i < callbacks.size(); ++i) {
+            if (callbacks[i].owner_token == owner_token) {
+                if (callbacks[i].gc_handle && il2cpp::il2cpp_gchandle_free)
+                    il2cpp::il2cpp_gchandle_free(callbacks[i].gc_handle);
+            } else {
+                if (write != i) callbacks[write] = std::move(callbacks[i]);
+                ++write;
+            }
+        }
+        callbacks.resize(write);
     }
     void release_callback_handles() {
         if (il2cpp::il2cpp_gchandle_free) {
@@ -98,7 +187,10 @@ struct SceneDeferState {
             }
         }
     }
-    ~SceneDeferState() { release_callback_handles(); }
+    ~SceneDeferState() {
+        clear_object_refs();
+        release_callback_handles();
+    }
 };
 SceneDeferState* g_scene_defer = nullptr;
 
@@ -519,18 +611,26 @@ void discover_postprocess_shaders(ser::SerializedFile* file, const std::string& 
 }
 
 Object* load_mono_behaviour(ser::ObjectHandle h) {
-    // Stamp this MonoBehaviour's own f->objects() index for any nested OnAfterDeserialize callbacks
-    // queued inside read_managed_fields(), even when loaded via a 1-hop same-file PPtr during Pass 1.
+    // Stamp this MonoBehaviour's own f->objects() index and unique owner_token for any nested
+    // OnAfterDeserialize / ScriptableObject.OnEnable callbacks queued during Pass 1 or Pass 1c.
     const bool set_order = g_scene_defer && h.file == g_loading_scene_file;
     const uint32_t prev_order_idx = set_order ? g_scene_defer->current_order_idx : 0u;
+    const bool track_owner = (g_scene_defer != nullptr);
+    const uint64_t prev_owner_token = track_owner ? g_scene_defer->current_owner_token : 0u;
     if (set_order) g_scene_defer->current_order_idx = scene_object_order_idx(h);
+    if (track_owner) g_scene_defer->current_owner_token = ++g_scene_defer->next_owner_token;
     struct OrderIdxGuard {
-        bool active;
-        uint32_t prev;
+        bool active_order;
+        uint32_t prev_order;
+        bool active_owner;
+        uint64_t prev_owner;
         ~OrderIdxGuard() {
-            if (active && g_scene_defer) g_scene_defer->current_order_idx = prev;
+            if (g_scene_defer) {
+                if (active_order) g_scene_defer->current_order_idx = prev_order;
+                if (active_owner) g_scene_defer->current_owner_token = prev_owner;
+            }
         }
-    } order_guard{set_order, prev_order_idx};
+    } order_guard{set_order, prev_order_idx, track_owner, prev_owner_token};
 
     u::MonoBehaviour d;
     if (!db().load(h, d)) return nullptr;
@@ -591,9 +691,12 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     }
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!meta.is_mono_behaviour && meta.on_enable) {
-        if (g_scene_defer && h.file == g_loading_scene_file) {
-            g_scene_defer->push_callback(scene_object_order_idx(h), obj, meta.on_enable, meta.on_enable_what,
-                                         meta.on_enable_slot);
+        if (g_scene_defer) {
+            // Defer both same-file and eagerly loaded external ScriptableObject.OnEnable callbacks
+            // across Pass 1 (e.g. PlayableDirector playable assets) and Pass 1c until Pass 1d runs
+            // after all scene fixups complete and any opt-in GC pause has been released.
+            const uint32_t ord = (h.file == g_loading_scene_file) ? scene_object_order_idx(h) : UINT32_MAX;
+            g_scene_defer->push_callback(ord, obj, meta.on_enable, meta.on_enable_what, meta.on_enable_slot);
         } else {
             // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
             icalls::PhaseScope phase_guard(meta.on_enable_what);
@@ -626,9 +729,99 @@ void attach_game_object(ser::ObjectHandle h, const u::PPtr& game_object) {
 
 bool defer_after_deserialize(const ser::SerializedFile* file, Il2CppObject* obj, const MethodInfo* method,
                              std::string what) {
-    if (!g_scene_defer || file != g_loading_scene_file || !obj || !method) return false;
-    g_scene_defer->push_callback(g_scene_defer->current_order_idx, obj, method, std::move(what), nullptr);
+    if (!g_scene_defer || !obj || !method) return false;
+    // Defer callbacks for both scene-file objects (ordered by f->objects() index) and any external
+    // assets loaded eagerly in Pass 1 (e.g. PlayableDirector assets) or resolved in Pass 1c (ordered
+    // after scene-local callbacks in discovery order via UINT32_MAX + stable_sort).
+    const bool same_scene = (!g_scene_defer->callbacks_only && file == g_loading_scene_file);
+    const uint32_t ord = same_scene ? g_scene_defer->current_order_idx : UINT32_MAX;
+    g_scene_defer->push_callback(ord, obj, method, std::move(what), nullptr);
     return true;
+}
+
+bool defer_object_ref(const ser::SerializedFile* file, Il2CppObject* holder, uint8_t* slot,
+                      Il2CppClass* expected_klass, const u::PPtr& pptr, const char* owner_class,
+                      const char* owner_file, int64_t owner_path_id, const char* field_name) {
+    if (!g_scene_defer || g_scene_defer->callbacks_only || !g_scene_defer->defer_object_refs ||
+        file != g_loading_scene_file || !holder || !slot || !expected_klass || pptr.null()) {
+        return false;
+    }
+    const auto holder_addr = reinterpret_cast<uintptr_t>(holder);
+    const auto slot_addr = reinterpret_cast<uintptr_t>(slot);
+    if (slot_addr < holder_addr) return false;
+    if (!g_scene_defer->acquire_holder_root(holder)) return false;
+
+    const size_t slot_off = size_t(slot_addr - holder_addr);
+    const DeferredSlotKey key{holder, slot_off};
+    size_t prev_idx = SIZE_MAX;
+    if (auto it = g_scene_defer->slot_to_pending.find(key); it != g_scene_defer->slot_to_pending.end()) {
+        prev_idx = it->second;
+        g_scene_defer->object_refs[prev_idx].active = false;
+    }
+    PendingObjectRef entry;
+    entry.holder = holder;
+    entry.slot_offset = slot_off;
+    entry.expected_klass = expected_klass;
+    entry.file = g_loading_scene_file;
+    entry.pptr = pptr;
+    entry.owner_class = owner_class;
+    entry.owner_file = owner_file;
+    entry.owner_path_id = owner_path_id;
+    entry.field_name = field_name;
+    entry.prev_for_slot = prev_idx;
+    entry.active = true;
+    entry.is_cancel = false;
+    const size_t new_idx = g_scene_defer->object_refs.size();
+    g_scene_defer->object_refs.push_back(entry);
+    g_scene_defer->slot_to_pending[key] = new_idx;
+    return true;
+}
+
+void cancel_deferred_object_ref(const ser::SerializedFile* file, Il2CppObject* holder, uint8_t* slot) {
+    if (!g_scene_defer || g_scene_defer->callbacks_only || file != g_loading_scene_file || !holder || !slot) return;
+    if (g_scene_defer->slot_to_pending.empty()) return;
+    const auto holder_addr = reinterpret_cast<uintptr_t>(holder);
+    const auto slot_addr = reinterpret_cast<uintptr_t>(slot);
+    if (slot_addr < holder_addr) return;
+    const DeferredSlotKey key{holder, size_t(slot_addr - holder_addr)};
+    auto it = g_scene_defer->slot_to_pending.find(key);
+    if (it == g_scene_defer->slot_to_pending.end()) return;
+    const size_t prev_idx = it->second;
+    g_scene_defer->object_refs[prev_idx].active = false;
+    g_scene_defer->slot_to_pending.erase(it);
+    PendingObjectRef tombstone;
+    tombstone.holder = holder;
+    tombstone.slot_offset = key.slot_offset;
+    tombstone.prev_for_slot = prev_idx;
+    tombstone.active = false;
+    tombstone.is_cancel = true;
+    g_scene_defer->object_refs.push_back(tombstone);
+}
+
+SceneDeferMark deferred_scene_mark(const ser::SerializedFile* file) {
+    if (!g_scene_defer) return {};
+    const size_t refs =
+        (!g_scene_defer->callbacks_only && file == g_loading_scene_file) ? g_scene_defer->object_refs.size() : 0u;
+    return {refs, g_scene_defer->callbacks.size(), g_scene_defer->current_owner_token};
+}
+
+void rollback_deferred_scene(const ser::SerializedFile* file, SceneDeferMark mark) {
+    if (!g_scene_defer) return;
+    if (!g_scene_defer->callbacks_only && file == g_loading_scene_file) {
+        while (g_scene_defer->object_refs.size() > mark.object_refs) {
+            const PendingObjectRef e = g_scene_defer->object_refs.back();
+            g_scene_defer->object_refs.pop_back();
+            if (!e.is_cancel) g_scene_defer->release_holder_root_one(e.holder);
+            const DeferredSlotKey key{e.holder, e.slot_offset};
+            if (e.prev_for_slot != SIZE_MAX) {
+                g_scene_defer->object_refs[e.prev_for_slot].active = true;
+                g_scene_defer->slot_to_pending[key] = e.prev_for_slot;
+            } else {
+                g_scene_defer->slot_to_pending.erase(key);
+            }
+        }
+    }
+    g_scene_defer->rollback_callbacks_for_owner(mark.callbacks, mark.owner_token);
 }
 
 void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
@@ -674,14 +867,20 @@ bool load_scene(int index, LoadedScene& out) {
         // Every object of the file, in file order: Unity creates the whole scene before any message.
         // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
         // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
-        // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads (and any
-        // Awake/OnEnable Resources.Load calls later in the same frame) stay fast without holding the larger arena
-        // in steady state.
-        ser::BlockCache::boost_shared_for_frame();
-        ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
+        // Temporarily boost the shared block cache for loose files (skip when the scene file is already
+        // self-cached in a UnityFS Bundle so we don't allocate an 8 MiB duplicate cache arena alongside
+        // Bundle's decompressed-block LRU), boost Bundle's cache, and pause GC with OOM headroom guards.
+        ser::BlockCache::ScopedBoost io_cache_boost;
+        if (!f->is_self_cached()) {
+            ser::BlockCache::boost_shared_for_frame();
+            io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
+        }
         ser::Bundle::ScopedBoost bundle_cache_boost = ser::Bundle::ScopedBoost::for_scene_load();
+        gc::SceneLoadPauseScope gc_pause;
         SceneLoadScope load_scope(f);
         SceneDeferState defer;
+        if (const char* e = std::getenv("RADICAL_DEFER_OBJECT_REFS"); e && std::strcmp(e, "0") == 0)
+            defer.defer_object_refs = false;
         ser::SerializedFile* prev_file = g_loading_scene_file;
         SceneDeferState* prev_defer = g_scene_defer;
         g_loading_scene_file = f;
@@ -696,8 +895,8 @@ bool load_scene(int index, LoadedScene& out) {
         } file_guard{prev_file, prev_defer};
 
         // Read scene objects in ascending file byte_start order (f->objects() is in path_id order),
-        // with same-file hierarchy & attach links deferred, so large compressed scenes stream
-        // sequentially through BlockCache/Bundle instead of thrashing on recursive DFS jumps.
+        // with same-file hierarchy, attach links, and MonoBehaviour ObjectRefs deferred, so large
+        // compressed scenes stream sequentially through Bundle/BlockCache instead of thrashing on DFS jumps.
         const auto& objs = f->objects();
         std::vector<uint32_t> order(objs.size());
         for (uint32_t i = 0; i < uint32_t(objs.size()); i++) order[i] = i;
@@ -706,7 +905,10 @@ bool load_scene(int index, LoadedScene& out) {
             const uint64_t ob = f->object_offset(objs[b]);
             return oa != ob ? oa < ob : a < b;
         });
-        for (uint32_t idx : order) {
+        constexpr size_t kGcPressureCheckMask = 2047u;
+        for (size_t step = 0; step < order.size(); ++step) {
+            if ((step & kGcPressureCheckMask) == kGcPressureCheckMask) gc_pause.check_pressure();
+            const uint32_t idx = order[step];
             defer.current_order_idx = idx;
             const ser::ObjectInfo& o = objs[idx];
 #ifdef RADICAL_NAVMESH
@@ -762,8 +964,88 @@ bool load_scene(int index, LoadedScene& out) {
         }
         // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
         refresh_loaded_scene_active(out.game_objects);
-        // Run deferred OnAfterDeserialize / ScriptableObject.OnEnable callbacks in f->objects() order now that
-        // the scene hierarchy and components are wired.
+        // Pass 1c: load deferred MonoBehaviour ObjectRef targets grouped by target file and sorted by
+        // ascending byte_start, then commit resolved managed references in original serialized order
+        // (preserving last-write-wins for aliased slots and deterministic diagnostic order). Keep
+        // callback-only deferral active across Pass 1c so external ScriptableObject callbacks run only
+        // after ALL scene ObjectRefs have been stored.
+        if (!defer.object_refs.empty()) {
+            defer.callbacks_only = true;
+            g_scene_defer = &defer;
+            struct FixupPhaseGuard {
+                SceneDeferState* d;
+                ~FixupPhaseGuard() {
+                    g_scene_defer = nullptr;
+                    d->callbacks_only = false;
+                }
+            } fixup_guard{&defer};
+
+            struct RefSortKey {
+                uint32_t file_rank = 0;
+                uint64_t byte_start = 0;
+                uint32_t orig_idx = 0;
+            };
+            std::vector<const ser::SerializedFile*> file_order;
+            file_order.push_back(f);
+            auto rank_of = [&](const ser::SerializedFile* target) -> uint32_t {
+                if (!target) return UINT32_MAX;
+                for (uint32_t i = 0; i < uint32_t(file_order.size()); ++i) {
+                    if (file_order[i] == target) return i;
+                }
+                file_order.push_back(target);
+                return uint32_t(file_order.size() - 1);
+            };
+            std::vector<RefSortKey> ref_order;
+            ref_order.reserve(defer.object_refs.size());
+            for (uint32_t i = 0; i < uint32_t(defer.object_refs.size()); ++i) {
+                const PendingObjectRef& ref = defer.object_refs[i];
+                if (ref.is_cancel || !ref.active) continue;
+                const ser::ObjectHandle th = db().resolve(ref.file, ref.pptr);
+                const uint32_t frank = rank_of(th.file);
+                const uint64_t off = (th && th.file && th.info) ? th.file->object_offset(*th.info) : 0u;
+                ref_order.push_back({frank, off, i});
+            }
+            std::sort(ref_order.begin(), ref_order.end(), [](const RefSortKey& a, const RefSortKey& b) {
+                if (a.file_rank != b.file_rank) return a.file_rank < b.file_rank;
+                if (a.byte_start != b.byte_start) return a.byte_start < b.byte_start;
+                return a.orig_idx < b.orig_idx;
+            });
+            std::vector<Object*> resolved(defer.object_refs.size(), nullptr);
+            for (size_t step = 0; step < ref_order.size(); ++step) {
+                if ((step & kGcPressureCheckMask) == kGcPressureCheckMask) gc_pause.check_pressure();
+                const uint32_t idx = ref_order[step].orig_idx;
+                const PendingObjectRef& ref = defer.object_refs[idx];
+                resolved[idx] = load(ref.file, ref.pptr);
+            }
+            for (size_t i = 0; i < defer.object_refs.size(); ++i) {
+                const PendingObjectRef& ref = defer.object_refs[i];
+                if (ref.is_cancel || !ref.active) continue;
+                Il2CppObject* value = managed(resolved[i]);
+                if (value) {
+                    Il2CppClass* vk = il2cpp::il2cpp_object_get_class(value);
+                    if (vk != ref.expected_klass && !managed::is_subclass(vk, ref.expected_klass)) {
+                        FieldReadLabel lbl;
+                        lbl.class_name = ref.owner_class;
+                        lbl.file_name = ref.owner_file;
+                        lbl.path_id = ref.owner_path_id;
+                        std::string what = lbl.format();
+                        RWARN("fields", "%s.%s: PPtr (%d, %lld) is a %s, not a %s: left null", what.c_str(),
+                              ref.field_name ? ref.field_name : "", ref.pptr.file_id, (long long)ref.pptr.path_id,
+                              managed::class_full_name(vk).c_str(),
+                              managed::class_full_name(ref.expected_klass).c_str());
+                        value = nullptr;
+                    }
+                }
+                managed::store_ref(ref.holder, reinterpret_cast<uint8_t*>(ref.holder) + ref.slot_offset, value);
+            }
+            defer.clear_object_refs();
+        }
+        // Release any opt-in scene-load GC pause BEFORE running managed callbacks (OnAfterDeserialize /
+        // ScriptableObject.OnEnable / Awake) so arbitrary user allocations in callbacks run with GC active.
+        gc_pause.release();
+        // Run deferred OnAfterDeserialize / ScriptableObject.OnEnable callbacks in f->objects() order
+        // (followed by any external ScriptableObject callbacks queued during Pass 1c in discovery order)
+        // now that the scene hierarchy, components, and all deferred ObjectRefs are wired.
         std::stable_sort(defer.callbacks.begin(), defer.callbacks.end(),
                          [](const PendingSceneCallback& a, const PendingSceneCallback& b) {
                              return a.order_idx < b.order_idx;
@@ -778,6 +1060,7 @@ bool load_scene(int index, LoadedScene& out) {
                 managed::invoke(cb.method, cb.obj, nullptr, cb.what.c_str());
             }
         }
+        defer.release_callback_handles();
         // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
         // (a Placeholder) only gets its game_object when that GameObject loads.
         std::unordered_set<Object*> seen_standalone;

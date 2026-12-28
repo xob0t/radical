@@ -822,6 +822,14 @@ private:
         return out;
     }
 
+    const char* current_field_name() const {
+        const size_t n = path_depth_ < kInlinePathCap ? path_depth_ : kInlinePathCap;
+        for (size_t i = n; i > 0; --i) {
+            if (path_stack_[i - 1].field) return path_stack_[i - 1].field;
+        }
+        return "";
+    }
+
     bool fail(const std::string& why, const char* suffix = nullptr) {
         if (error.empty()) {
             char at[64];
@@ -866,7 +874,17 @@ private:
                 if (!r_.ok()) return fail("ran past the end of the data");
                 Il2CppObject* value = nullptr;
                 if (!p.null()) {
-                    Object* o = load(file_, p);
+                    Object* o = find_loaded(file_, p.file_id, p.path_id);
+                    if (o) {
+                        touch_loaded(o);
+                    } else if (!text &&
+                               defer_object_ref(file_, holder, slot, ti.klass, p, label_.class_name, label_.file_name,
+                                                label_.path_id, current_field_name())) {
+                        managed::store_ref(holder, slot, nullptr);
+                        return true;
+                    } else {
+                        o = load(file_, p);
+                    }
                     value = managed(o);
                     if (value) {
                         Il2CppClass* vk = il2cpp::il2cpp_object_get_class(value);
@@ -881,6 +899,9 @@ private:
                         }
                     }
                 }
+                // Cancel any earlier pending deferred write to this (holder, slot) so aliased fields
+                // written with null or an already-loaded reference preserve last-write-wins semantics.
+                cancel_deferred_object_ref(file_, holder, slot);
                 managed::store_ref(holder, slot, value);
                 if (text) {
                     char buf[96];
@@ -1069,7 +1090,11 @@ private:
                     // Always allocate a fresh T[0] for array fields so reference identity and covariant GetType()
                     // (e.g. a Base[] field initialized to new Derived[0] in .ctor) match Unity.
                     Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
-                    if (count > 0 && !read_elements(ti, arr, count, depth)) return false;
+                    const SceneDeferMark defer_mark = deferred_scene_mark(file_);
+                    if (count > 0 && !read_elements(ti, arr, count, depth)) {
+                        rollback_deferred_scene(file_, defer_mark);
+                        return false;
+                    }
                     r_.align(4);
                     managed::store_ref(holder, slot, reinterpret_cast<Il2CppObject*>(arr));
                 } else {
@@ -1100,11 +1125,18 @@ private:
                         managed::store_ref(holder, slot, list);
                     } else {
                         Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
-                        if (!read_elements(ti, arr, count, depth)) return false;
+                        const SceneDeferMark defer_mark = deferred_scene_mark(file_);
+                        if (!read_elements(ti, arr, count, depth)) {
+                            rollback_deferred_scene(file_, defer_mark);
+                            return false;
+                        }
                         r_.align(4);
                         Il2CppObject* list = *reinterpret_cast<Il2CppObject**>(slot);
                         if (!list) list = il2cpp::il2cpp_object_new(ti.klass);
-                        if (!list) return fail("cannot create " + managed::class_full_name(ti.klass));
+                        if (!list) {
+                            rollback_deferred_scene(file_, defer_mark);
+                            return fail("cannot create " + managed::class_full_name(ti.klass));
+                        }
                         uint8_t* lb = reinterpret_cast<uint8_t*>(list);
                         managed::store_ref(list, lb + ti.field_off0, reinterpret_cast<Il2CppObject*>(arr));
                         std::memcpy(lb + ti.field_off1, &count, sizeof count);

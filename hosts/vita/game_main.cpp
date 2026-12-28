@@ -352,6 +352,16 @@ int remove_contents(const std::string& dir, unsigned& files, unsigned& dirs) {
 
 size_t vita_soft_heap_headroom() { return radical_vita_heap_soft_headroom(); }
 
+// Boehm GC expands by allocating Vita kernel user memblocks rather than from the native TLSF C-heap
+// pool, so SceneLoadPauseScope probes actual kernel user free bytes (not native soft_headroom()).
+size_t vita_gc_free_kernel_bytes() {
+    SceKernelFreeMemorySizeInfo fm;
+    std::memset(&fm, 0, sizeof fm);
+    fm.size = sizeof fm;
+    if (sceKernelGetFreeMemorySize(&fm) < 0) return 0;
+    return gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user));
+}
+
 void* vita_soft_alloc(size_t bytes) { return radical_vita_alloc_soft(bytes); }
 
 // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
@@ -1650,6 +1660,7 @@ int run_game() {
     serialize::BlockCache::set_initial_blocks(serialize::BlockCache::kVitaStartupBlocks);
     serialize::BlockCache::set_free_heap_probe(vita_soft_heap_headroom);
     serialize::BlockCache::set_soft_alloc(vita_soft_alloc);
+    gc::set_free_heap_probe(vita_gc_free_kernel_bytes);
     gfx::gxm::set_cache_dir(g_out + "/shader-cache");
     {
         std::string pre_dir = g_config.shader_cache;

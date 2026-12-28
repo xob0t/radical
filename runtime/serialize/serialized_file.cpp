@@ -364,9 +364,10 @@ bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
 #endif
     if (prefetched_.serve(offset, dst, len)) return true;
     constexpr size_t kMaxBuffered = 32 * 1024;
-    if (len > kMaxBuffered) {
+    if (len > kMaxBuffered || file_->self_cached()) {
         // A prefetch on another thread reads file_ too; a file that can't take two reads at once is read under
-        // io_mutex_.
+        // io_mutex_. Self-cached files (UnityFS Bundle entries) already maintain their own decompressed-block
+        // LRU and bypass BlockCache to avoid duplicate copies and cache RAM overhead.
         if (file_->concurrent_reads()) return file_->read(offset, dst, len);
         std::lock_guard<platform::Mutex> io(io_mutex_);
         return file_->read(offset, dst, len);

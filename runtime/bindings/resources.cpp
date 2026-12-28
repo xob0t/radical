@@ -27,6 +27,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/block_cache.h"
+#include "serialize/bundle.h"
 #include "core/mutex.h"
 
 using namespace radical;
@@ -414,6 +415,11 @@ std::string normalize_resource_path(std::string p) {
     return p;
 }
 
+void boost_io_cache_for_handle(const serialize::ObjectHandle& h) {
+    if (h.file && h.file->is_self_cached()) serialize::Bundle::boost_for_frame();
+    else serialize::BlockCache::boost_shared_for_frame();
+}
+
 // Resources.Load: the first object at `path` whose class matches. A Component type asked of a
 // prefab finds the component on its root GameObject, as in Unity.
 Object* load_resource(const std::string& raw_path, Il2CppClass* type) {
@@ -423,14 +429,14 @@ Object* load_resource(const std::string& raw_path, Il2CppClass* type) {
     for (serialize::ObjectHandle h : found) {
         Il2CppClass* k = assets::managed_class_of(h);
         if (!type || managed::is_subclass(k, type)) {
-            if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
+            if (!assets::is_loaded(h)) boost_io_cache_for_handle(h);
             return assets::load(h);
         }
     }
     if (type && managed::is_subclass(type, managed::classes.component)) {
         for (serialize::ObjectHandle h : found) {
             if (h.class_id() != int32_t(ClassID::GameObject)) continue;
-            if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
+            if (!assets::is_loaded(h)) boost_io_cache_for_handle(h);
             if (Component* c = player::get_component(fast_object_cast<GameObject>(assets::load(h)), type)) return c;
         }
     }
@@ -542,11 +548,11 @@ static Il2CppArray* load_all_resources(const std::string& path, Il2CppReflection
         for (serialize::ObjectHandle h : found) {
             Il2CppClass* k = assets::managed_class_of(h);
             if (!want || managed::is_subclass(k, want)) {
-                if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
+                if (!assets::is_loaded(h)) boost_io_cache_for_handle(h);
                 if (Object* o = assets::load(h); o && seen.insert(o).second) out.push_back(o);
             } else if (managed::is_subclass(want, managed::classes.component) &&
                        h.class_id() == int32_t(ClassID::GameObject)) {
-                if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
+                if (!assets::is_loaded(h)) boost_io_cache_for_handle(h);
                 if (Component* c = player::get_component(fast_object_cast<GameObject>(assets::load(h)), want);
                     c && seen.insert(c).second)
                     out.push_back(c);

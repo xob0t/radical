@@ -34,6 +34,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/bundle.h"
 #include "core/mutex.h"
 
 namespace radical::player {
@@ -699,6 +700,10 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     }
     if (idx >= 0 && assets::is_open() && size_t(idx) < assets::settings().scenes.size())
         first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[size_t(idx)]));
+    // Keep Bundle's decompressed block cache boosted through the entire scene-load frame (load_scene,
+    // Awake/OnEnable, Resources.LoadAll, shader warmup, and texture prewarm), then restore steady-state
+    // budget at frame end in stats.cpp.
+    serialize::Bundle::boost_for_frame();
     assets::LoadedScene loaded;
     if (!fill(loaded)) {
         RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());

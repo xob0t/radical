@@ -183,4 +183,145 @@ U counter_advance(U& base, U sample) {
     return d;
 }
 
+// Memory-pressure guard for opt-in pausing of automatic GC during bulk scene deserialization
+// (RADICAL_GC_PAUSE_SCENE_LOAD=1). Allows load_scene() to skip mid-load GC pauses while
+// re-enabling GC early if heap growth or kernel free memory crosses a safe threshold.
+struct SceneLoadPauseConfig {
+    // Release the pause early if GC heap size grows by at least this many bytes during the load (0 disables cap).
+    // When > 0, entering the pause requires a usable heap-size query (>= 0).
+    int64_t max_heap_growth_bytes = 0;
+    // Release the pause early (or skip entering) if the platform GC free-memory probe reports fewer than this many
+    // bytes (SIZE_MAX from an unprobed platform always passes).
+    size_t min_free_headroom_bytes = 0;
+};
+
+inline SceneLoadPauseConfig default_scene_load_pause_config(bool vita) {
+    SceneLoadPauseConfig cfg;
+    if (vita) {
+        cfg.max_heap_growth_bytes = 32LL * 1024 * 1024;   // 32 MiB growth cap during one scene load
+        cfg.min_free_headroom_bytes = 28u * 1024 * 1024;  // 28 MiB kernel user free memory (8 MiB above 20 MiB reserve)
+    } else {
+        cfg.max_heap_growth_bytes = 128LL * 1024 * 1024;  // 128 MiB on desktop
+        cfg.min_free_headroom_bytes = 28u * 1024 * 1024;
+    }
+    return cfg;
+}
+
+inline bool should_enter_scene_load_pause(int64_t start_heap_bytes, size_t free_headroom_bytes,
+                                          const SceneLoadPauseConfig& cfg) {
+    if (cfg.max_heap_growth_bytes > 0 && start_heap_bytes < 0) return false;
+    if (free_headroom_bytes != std::numeric_limits<size_t>::max() &&
+        free_headroom_bytes < cfg.min_free_headroom_bytes) {
+        return false;
+    }
+    return true;
+}
+
+inline bool should_release_scene_load_pause(int64_t current_heap_bytes, int64_t start_heap_bytes,
+                                            size_t free_headroom_bytes, const SceneLoadPauseConfig& cfg) {
+    if (free_headroom_bytes != std::numeric_limits<size_t>::max() &&
+        free_headroom_bytes < cfg.min_free_headroom_bytes) {
+        return true;
+    }
+    if (cfg.max_heap_growth_bytes > 0) {
+        if (current_heap_bytes < 0) return true;
+        if (current_heap_bytes > start_heap_bytes &&
+            (current_heap_bytes - start_heap_bytes) >= cfg.max_heap_growth_bytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Shared state across nested scene-load pause scopes so both outer and nested scopes enforce
+// check_pressure() against the active pause and balance disable/enable exactly 1:1.
+struct SceneLoadPauseState {
+    int depth = 0;
+    bool active = false;
+    int64_t start_heap_bytes = -1;
+};
+
+// Header-only RAII controller for scene-load GC pausing, parameterized on runtime callbacks so unit tests
+// can verify balanced enter/exit across nesting, early return, and memory-pressure release without Boehm.
+template <class DisableFn, class EnableFn, class HeapSizeFn, class FreeHeadroomFn>
+class SceneLoadPauseController {
+public:
+    SceneLoadPauseController(SceneLoadPauseState& state, bool enabled, const SceneLoadPauseConfig& cfg,
+                             DisableFn disable_fn, EnableFn enable_fn, HeapSizeFn heap_size_fn,
+                             FreeHeadroomFn free_headroom_fn)
+        : state_(state),
+          cfg_(cfg),
+          disable_fn_(disable_fn),
+          enable_fn_(enable_fn),
+          heap_size_fn_(heap_size_fn),
+          free_headroom_fn_(free_headroom_fn) {
+        if (!enabled) return;
+        if (state_.depth == 0) {
+            const int64_t start_heap = heap_size_fn_();
+            const size_t headroom = free_headroom_fn_();
+            if (!should_enter_scene_load_pause(start_heap, headroom, cfg_)) return;
+            state_.start_heap_bytes = start_heap;
+            state_.active = true;
+            state_.depth = 1;
+            participating_ = true;
+            disable_fn_();
+        } else {
+            state_.depth++;
+            participating_ = true;
+        }
+    }
+
+    ~SceneLoadPauseController() {
+        if (!participating_) return;
+        participating_ = false;
+        if (state_.depth > 0) state_.depth--;
+        if (state_.depth == 0) {
+            state_.start_heap_bytes = -1;
+            if (state_.active) {
+                state_.active = false;
+                enable_fn_();
+            }
+        }
+    }
+
+    SceneLoadPauseController(const SceneLoadPauseController&) = delete;
+    SceneLoadPauseController& operator=(const SceneLoadPauseController&) = delete;
+
+    bool paused() const { return participating_ && state_.active; }
+
+    // Checks heap growth / free-RAM headroom and releases the GC pause early if memory gets tight,
+    // whether called on the outer scope or any nested scope. Returns true if this call released it.
+    bool check_pressure() {
+        if (!participating_ || !state_.active) return false;
+        const int64_t now_heap = heap_size_fn_();
+        const size_t headroom = free_headroom_fn_();
+        if (!should_release_scene_load_pause(now_heap, state_.start_heap_bytes, headroom, cfg_)) return false;
+        state_.active = false;
+        enable_fn_();
+        return true;
+    }
+
+    // Explicitly ends the shared pause immediately (even when nested inside an outer scope) so
+    // managed callbacks about to execute never run with GC disabled. Idempotent; destructor stays balanced.
+    void release() {
+        if (!participating_) return;
+        participating_ = false;
+        if (state_.depth > 0) state_.depth--;
+        if (state_.active) {
+            state_.active = false;
+            enable_fn_();
+        }
+        if (state_.depth == 0) state_.start_heap_bytes = -1;
+    }
+
+private:
+    SceneLoadPauseState& state_;
+    SceneLoadPauseConfig cfg_;
+    DisableFn disable_fn_;
+    EnableFn enable_fn_;
+    HeapSizeFn heap_size_fn_;
+    FreeHeadroomFn free_headroom_fn_;
+    bool participating_ = false;
+};
+
 }  // namespace radical::gc

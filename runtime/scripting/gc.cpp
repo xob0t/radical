@@ -1,7 +1,9 @@
 #include "scripting/gc.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "core/log.h"
 #include "core/platform.h"
@@ -24,6 +26,37 @@ bool g_has_transition = false;
 uint64_t g_last_transition_frame = 0;
 int64_t g_last_transition_used = 0;
 SliceFigures g_figures;
+std::atomic<FreeHeapProbe> g_free_heap_probe{nullptr};
+SceneLoadPauseState g_scene_load_pause_state;
+
+// Opt-in only (RADICAL_GC_PAUSE_SCENE_LOAD=1): Boehm GC_dont_gc suppresses collections completely
+// while held, so leaving GC enabled by default avoids OOM risk on unexpectedly large single
+// allocations while USE_PTHREAD_LOCKS eliminates the Vita spin-lock livelock unconditionally.
+bool scene_load_pause_enabled() {
+    const char* e = std::getenv("RADICAL_GC_PAUSE_SCENE_LOAD");
+    return e && std::strcmp(e, "1") == 0;
+}
+
+int64_t query_gc_heap_size() {
+    if (!il2cpp::il2cpp_gc_get_heap_size) return -1;
+    const int64_t sz = il2cpp::il2cpp_gc_get_heap_size();
+    return sz >= 0 ? sz : -1;
+}
+
+size_t query_free_headroom() {
+    if (FreeHeapProbe fn = g_free_heap_probe.load(std::memory_order_acquire)) return fn();
+    return std::numeric_limits<size_t>::max();
+}
+
+const SceneLoadPauseConfig& scene_load_pause_config() {
+#if defined(__vita__)
+    constexpr bool kIsVita = true;
+#else
+    constexpr bool kIsVita = false;
+#endif
+    static const SceneLoadPauseConfig kCfg = default_scene_load_pause_config(kIsVita);
+    return kCfg;
+}
 
 // RADICAL_GC_BARRIER_BENCH=<stores>: once, at the first frame, times that many reference stores into an uncollectable
 // block through il2cpp_gc_wbarrier_set_field (the store and its write barrier), and as many plain stores through a
@@ -169,6 +202,69 @@ void collect_at_transition(const char* where) {
     RLOG("gc", "transition (%s): %.2f ms (%d steps%s), used %.1f -> %.1f MiB (heap %.1f MiB)",
          where ? where : "scene", r.seconds * 1000.0, r.steps, r.finished ? "" : ", partial",
          double(used_before) / 1048576.0, double(used_after) / 1048576.0, double(heap_after) / 1048576.0);
+}
+
+void set_free_heap_probe(FreeHeapProbe fn) {
+    g_free_heap_probe.store(fn, std::memory_order_release);
+}
+
+SceneLoadPauseScope::SceneLoadPauseScope() {
+    if (!scene_load_pause_enabled()) return;
+    if (!il2cpp::il2cpp_gc_disable || !il2cpp::il2cpp_gc_enable) return;
+    if (g_scene_load_pause_state.depth == 0) {
+        const int64_t start_heap = query_gc_heap_size();
+        const size_t headroom = query_free_headroom();
+        if (!should_enter_scene_load_pause(start_heap, headroom, scene_load_pause_config())) return;
+        g_scene_load_pause_state.start_heap_bytes = start_heap;
+        g_scene_load_pause_state.active = true;
+        g_scene_load_pause_state.depth = 1;
+        participating_ = true;
+        il2cpp::il2cpp_gc_disable();
+    } else {
+        g_scene_load_pause_state.depth++;
+        participating_ = true;
+    }
+}
+
+SceneLoadPauseScope::~SceneLoadPauseScope() {
+    if (!participating_) return;
+    participating_ = false;
+    if (g_scene_load_pause_state.depth > 0) g_scene_load_pause_state.depth--;
+    if (g_scene_load_pause_state.depth == 0) {
+        g_scene_load_pause_state.start_heap_bytes = -1;
+        if (g_scene_load_pause_state.active) {
+            g_scene_load_pause_state.active = false;
+            if (il2cpp::il2cpp_gc_enable) il2cpp::il2cpp_gc_enable();
+        }
+    }
+}
+
+bool SceneLoadPauseScope::paused() const { return participating_ && g_scene_load_pause_state.active; }
+
+void SceneLoadPauseScope::release() {
+    if (!participating_) return;
+    participating_ = false;
+    if (g_scene_load_pause_state.depth > 0) g_scene_load_pause_state.depth--;
+    if (g_scene_load_pause_state.active) {
+        g_scene_load_pause_state.active = false;
+        if (il2cpp::il2cpp_gc_enable) il2cpp::il2cpp_gc_enable();
+    }
+    if (g_scene_load_pause_state.depth == 0) g_scene_load_pause_state.start_heap_bytes = -1;
+}
+
+void SceneLoadPauseScope::check_pressure() {
+    if (!participating_ || !g_scene_load_pause_state.active) return;
+    const int64_t now_heap = query_gc_heap_size();
+    const size_t headroom = query_free_headroom();
+    if (!should_release_scene_load_pause(now_heap, g_scene_load_pause_state.start_heap_bytes, headroom,
+                                         scene_load_pause_config())) {
+        return;
+    }
+    const int64_t start_heap = g_scene_load_pause_state.start_heap_bytes;
+    g_scene_load_pause_state.active = false;
+    if (il2cpp::il2cpp_gc_enable) il2cpp::il2cpp_gc_enable();
+    RLOG("gc", "scene-load GC pause released early under memory pressure (heap %.1f -> %.1f MiB)",
+         double(start_heap) / 1048576.0, double(now_heap) / 1048576.0);
 }
 
 SliceFigures take_slices() {

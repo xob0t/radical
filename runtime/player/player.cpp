@@ -63,6 +63,7 @@
 #include "player/test_calls.h"
 #include "render/camera.h"
 #include "render/lighting.h"
+#include "serialize/bundle.h"
 #include "text/font.h"
 #include "player/timing.h"
 #include "render/lightmap.h"
@@ -5166,6 +5167,11 @@ int run(const Options& options) {
         return 1;
     }
     if (!options.probe.empty()) assets::set_keep_field_results(true);
+    // Guarantee the frame-scoped Bundle boost is always released even if startup fails, throws,
+    // or exits before stats::record_frame() runs at the end of frame 0.
+    struct BundleFrameBoostGuard {
+        ~BundleFrameBoostGuard() { serialize::Bundle::end_frame_boost(); }
+    } bundle_frame_boost_guard;
     {
         assets::LoadedScene scene;
         bool loaded;
@@ -5173,6 +5179,7 @@ int run(const Options& options) {
             profile::Scope timed(profile::counter("player: first scene load"));
             if (!assets::settings().scenes.empty())
                 first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[0]));
+            serialize::Bundle::boost_for_frame();
             loaded = assets::load_scene(0, scene);
             first_use::scene_objects_loaded();
         }

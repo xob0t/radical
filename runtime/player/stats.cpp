@@ -43,6 +43,7 @@
 #include "render/renderer.h"
 #include "render/scene_prewarm.h"
 #include "render/sprite.h"
+#include "serialize/bundle.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
 #include "render/tilemap.h"
@@ -1288,6 +1289,7 @@ void frame_end(int frame, double work_seconds) {
             if (frame == 0) serialize::BlockCache::shrink_after_startup();
         }
     serialize::BlockCache::end_shared_frame();
+    serialize::Bundle::end_frame_boost();
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
     if (frame >= kSkipFrames) g_all.push_back(ms);

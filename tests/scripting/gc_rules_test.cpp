@@ -219,6 +219,147 @@ int main() {
                "adaptive (pc): >= 22 ms frame defers");
     }
 
+    // 7. SceneLoadPauseController RAII balancing, shared nested pressure state, and headroom/heap guards.
+    {
+        const SceneLoadPauseConfig vita = default_scene_load_pause_config(true);
+        expect(vita.max_heap_growth_bytes == 32LL * 1024 * 1024 && vita.min_free_headroom_bytes == 28u * 1024 * 1024,
+               "scene load pause (vita): default 32 MiB growth cap and 28 MiB kernel-free floor");
+
+        SceneLoadPauseState state;
+        int disables = 0, enables = 0;
+        int64_t heap_bytes = 48LL * 1024 * 1024;
+        size_t headroom_bytes = 64u * 1024 * 1024;
+        auto make_scope = [&](bool enabled = true) {
+            return SceneLoadPauseController(
+                state, enabled, vita, [&] { disables++; }, [&] { enables++; }, [&] { return heap_bytes; },
+                [&] { return headroom_bytes; });
+        };
+
+        // Basic balanced enter/exit and nested scopes.
+        {
+            auto outer = make_scope(true);
+            expect(outer.paused() && state.depth == 1 && state.active && disables == 1 && enables == 0,
+                   "scene load pause: outer scope disables GC once");
+            {
+                auto inner = make_scope(true);
+                expect(inner.paused() && state.depth == 2 && state.active && disables == 1 && enables == 0,
+                       "scene load pause: nested scope does not double-disable");
+            }
+            expect(outer.paused() && state.depth == 1 && state.active && disables == 1 && enables == 0,
+                   "scene load pause: inner exit does not re-enable GC early");
+        }
+        expect(state.depth == 0 && !state.active && disables == 1 && enables == 1,
+               "scene load pause: outer exit balances enable");
+
+        // Early return from a function still balances via RAII.
+        auto early_return = [&]() -> bool {
+            auto sc = make_scope(true);
+            if (!sc.paused()) return false;
+            return true;
+        };
+        expect(early_return() && state.depth == 0 && !state.active && disables == 2 && enables == 2,
+               "scene load pause: early return still balances disable/enable");
+
+        // Disabled mode does nothing.
+        {
+            auto sc = make_scope(false);
+            expect(!sc.paused() && state.depth == 0 && disables == 2 && enables == 2,
+                   "scene load pause: enabled=false performs no GC calls");
+        }
+
+        // Low kernel headroom skips entering altogether.
+        headroom_bytes = 16u * 1024 * 1024;
+        {
+            auto sc = make_scope(true);
+            expect(!sc.paused() && state.depth == 0 && disables == 2 && enables == 2,
+                   "scene load pause: skips entering when kernel headroom < min_free_headroom_bytes");
+        }
+
+        // Unavailable heap-size query (< 0) refuses growth-guarded pause.
+        headroom_bytes = 64u * 1024 * 1024;
+        heap_bytes = -1;
+        {
+            auto sc = make_scope(true);
+            expect(!sc.paused() && state.depth == 0 && disables == 2 && enables == 2,
+                   "scene load pause: skips entering when heap-size query is unavailable (< 0)");
+        }
+
+        // Growth cap trips check_pressure() early and destructor does not double-enable.
+        heap_bytes = 48LL * 1024 * 1024;
+        {
+            auto sc = make_scope(true);
+            expect(sc.paused() && disables == 3 && enables == 2, "scene load pause: entered before growth test");
+            heap_bytes += 16LL * 1024 * 1024;
+            expect(!sc.check_pressure() && sc.paused() && enables == 2,
+                   "scene load pause: 16 MiB growth stays paused");
+            heap_bytes += 16LL * 1024 * 1024;  // total +32 MiB -> hits cap
+            expect(sc.check_pressure() && !sc.paused() && !state.active && enables == 3,
+                   "scene load pause: 32 MiB growth releases pause early");
+            expect(!sc.check_pressure() && enables == 3,
+                   "scene load pause: subsequent check_pressure is a no-op");
+        }
+        expect(state.depth == 0 && !state.active && disables == 3 && enables == 3,
+               "scene load pause: destructor after early release does not double-enable");
+
+        // Nested scope check_pressure() releases shared pause immediately and neither inner nor outer double-enables.
+        heap_bytes = 48LL * 1024 * 1024;
+        headroom_bytes = 64u * 1024 * 1024;
+        {
+            auto outer = make_scope(true);
+            expect(outer.paused() && disables == 4 && enables == 3, "scene load pause: outer entered for nested pressure test");
+            {
+                auto inner = make_scope(true);
+                expect(inner.paused() && state.depth == 2, "scene load pause: inner joined shared pause");
+                headroom_bytes = 12u * 1024 * 1024;
+                expect(inner.check_pressure() && !inner.paused() && !outer.paused() && !state.active && enables == 4,
+                       "scene load pause: nested check_pressure releases shared pause immediately");
+                {
+                    auto deeper = make_scope(true);
+                    expect(!deeper.paused() && disables == 4 && enables == 4,
+                           "scene load pause: scope entering after pressure release stays released");
+                }
+            }
+            expect(state.depth == 1 && !state.active && enables == 4,
+                   "scene load pause: inner exit after nested pressure release does not double-enable");
+        }
+        expect(state.depth == 0 && !state.active && disables == 4 && enables == 4,
+               "scene load pause: outer exit after nested pressure release stays balanced");
+
+        // Explicit release() re-enables GC before scope destruction (e.g. before managed callbacks).
+        headroom_bytes = 64u * 1024 * 1024;
+        {
+            auto sc = make_scope(true);
+            expect(sc.paused() && disables == 5 && enables == 4, "scene load pause: entered before explicit release");
+            sc.release();
+            expect(!sc.paused() && state.depth == 0 && enables == 5,
+                   "scene load pause: explicit release() re-enables GC immediately");
+        }
+        expect(state.depth == 0 && disables == 5 && enables == 5,
+               "scene load pause: destructor after explicit release() does not double-enable");
+
+        // Nested explicit release() ends the shared pause immediately so inner callbacks never run with GC paused.
+        {
+            auto outer = make_scope(true);
+            expect(outer.paused() && disables == 6 && enables == 5,
+                   "scene load pause: outer entered before nested explicit release");
+            {
+                auto inner = make_scope(true);
+                expect(inner.paused() && state.depth == 2 && disables == 6 && enables == 5,
+                       "scene load pause: inner joined shared pause");
+                inner.release();
+                expect(!inner.paused() && !outer.paused() && !state.active && state.depth == 1 && enables == 6,
+                       "scene load pause: nested explicit release() ends shared pause immediately");
+                inner.release();  // idempotent
+                expect(state.depth == 1 && enables == 6,
+                       "scene load pause: duplicate nested release() is a no-op");
+            }
+            expect(state.depth == 1 && !state.active && enables == 6,
+                   "scene load pause: inner destructor after release() does not double-enable");
+        }
+        expect(state.depth == 0 && !state.active && disables == 6 && enables == 6,
+               "scene load pause: outer destructor after nested release() stays balanced");
+    }
+
     std::printf("gc_rules: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

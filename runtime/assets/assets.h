@@ -38,6 +38,9 @@ bool is_loaded(serialize::ObjectHandle h);
 // Non-loading lookup: returns the already-loaded native object for (from, file_id, path_id), or nullptr without
 // opening files or invoking factories.
 Object* find_loaded(serialize::SerializedFile* from, int32_t file_id, int64_t path_id);
+// Records first-use bookkeeping (preload_pinned -> first_use::note_used) when a caller uses
+// find_loaded() as a cache-hit shortcut instead of going through load().
+void touch_loaded(Object* o);
 // Native object for a class, built from its serialized data. Registered by static initializers
 // in other areas (the renderer registers Texture2D, Shader, Material, Mesh, RenderTexture).
 using Factory = Object* (*)(serialize::ObjectHandle h);
@@ -65,9 +68,30 @@ void adopt(serialize::ObjectHandle h, Object* o);
 // in byte_start order instead of chasing recursive hierarchy jumps across large level files.
 void attach_game_object(serialize::ObjectHandle h, const serialize::unity::PPtr& game_object);
 // If a scene load is deferring link wiring for `file`, queues an OnAfterDeserialize callback to run right
-// after transforms and components are wired and returns true; otherwise returns false.
+// after transforms, components, and deferred ObjectRefs are wired and returns true; otherwise returns false.
 bool defer_after_deserialize(const serialize::SerializedFile* file, Il2CppObject* obj, const MethodInfo* method,
                              std::string what);
+// If a scene load is deferring managed ObjectRef resolution for `file`, queues a fixup targeting
+// `slot` inside `holder` (keeping `holder` strongly GC-rooted until resolution or rollback) to be
+// loaded sorted by (target_file, byte_start) and written in original serialized order before
+// OnAfterDeserialize and Awake/OnEnable run. Returns true if deferred, false otherwise.
+bool defer_object_ref(const serialize::SerializedFile* file, Il2CppObject* holder, uint8_t* slot,
+                      Il2CppClass* expected_klass, const serialize::unity::PPtr& pptr, const char* owner_class,
+                      const char* owner_file, int64_t owner_path_id, const char* field_name);
+// Cancels any earlier pending deferred ObjectRef for `(holder, slot)` when a subsequent write to
+// the same aliased slot resolves immediately (e.g. null or already-loaded object), preserving
+// last-write-wins semantics.
+void cancel_deferred_object_ref(const serialize::SerializedFile* file, Il2CppObject* holder, uint8_t* slot);
+// Snapshot / rollback of deferred ObjectRefs and transient nested OnAfterDeserialize callbacks queued
+// during container deserialization (used if array/List deserialization fails mid-container). Callbacks
+// queued for independently cached persistent ScriptableObjects (distinct owner_token) are preserved.
+struct SceneDeferMark {
+    size_t object_refs = 0;
+    size_t callbacks = 0;
+    uint64_t owner_token = 0;
+};
+SceneDeferMark deferred_scene_mark(const serialize::SerializedFile* file);
+void rollback_deferred_scene(const serialize::SerializedFile* file, SceneDeferMark mark);
 
 // Where a native object came from; an empty handle for objects made at run time. Main-thread only.
 serialize::ObjectHandle handle_of(const Object* o);

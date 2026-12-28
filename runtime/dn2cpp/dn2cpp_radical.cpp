@@ -2182,12 +2182,27 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_value_box(Il2CppClass* klass, void* d
 
 RADICAL_DN2CPP_EXPORT Il2CppThread* il2cpp_thread_current() { return &g_tls_thread; }
 
-RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_heap_size() { return dn2cpp_gc_heap_size_bytes(); }
+RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_heap_size() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    GC_word heap_size = 0;
+    GC_get_heap_usage_safe(&heap_size, nullptr, nullptr, nullptr, nullptr);
+    return static_cast<int64_t>(heap_size);
+#else
+    return dn2cpp_gc_heap_size_bytes();
+#endif
+}
 
 RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_used_size() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    GC_word heap_size = 0;
+    GC_word free_bytes = 0;
+    GC_get_heap_usage_safe(&heap_size, &free_bytes, nullptr, nullptr, nullptr);
+    return (heap_size > free_bytes) ? static_cast<int64_t>(heap_size - free_bytes) : 0;
+#else
     int64_t h = dn2cpp_gc_heap_size_bytes();
     int64_t f = dn2cpp_gc_free_bytes();
     return (h > f) ? (h - f) : 0;
+#endif
 }
 
 RADICAL_DN2CPP_EXPORT void* il2cpp_gc_alloc_fixed(size_t size) {
@@ -2257,7 +2272,26 @@ RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
 }
 
 RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_max_time_slice_ns() { return g_max_time_slice_ns; }
-RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_disabled() { return false; }
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_disabled() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    return GC_is_disabled() != 0;
+#else
+    return false;
+#endif
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_gc_disable() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    GC_disable();
+#endif
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_gc_enable() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    GC_enable();
+#endif
+}
 
 RADICAL_DN2CPP_EXPORT int32_t radical_gc_set_rate(int32_t rate) {
 #ifdef DN2CPP_USE_BOEHM_GC

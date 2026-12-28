@@ -18,6 +18,12 @@
 #define HAVE_GET_STACK_BASE 1
 #define PLATFORM_HAVE_GC_REG_STORAGE_SIZE 1
 #define PLATFORM_GC_REG_STORAGE_SIZE 84
+/* Use pthread mutexes for bdwgc's allocation lock instead of USE_SPIN_LOCK: VitaSDK's
+ * pthread-embedded implements sched_yield() as sceKernelDelayThread(1000) (a 1 ms sleep per yield),
+ * which stalls contended allocations and triggers multi-second delays when the stall watchdog or a
+ * background thread contends with main-thread bulk allocations during scene load. USE_PTHREAD_LOCKS
+ * wakes waiters immediately via kernel semaphore and matches vita_platform.inc's radical_gc_try_hold(). */
+#define USE_PTHREAD_LOCKS 1
 #define _setjmp setjmp
 #define GC_STATIC_ASSERT_RADICAL_SLOTS_FIT(n) \
     typedef char radical_slots_fit[(n) <= PLATFORM_GC_REG_STORAGE_SIZE ? 1 : -1]

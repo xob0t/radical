@@ -36,11 +36,16 @@ class Bundle : public std::enable_shared_from_this<Bundle> {
 public:
 #ifdef __vita__
     static constexpr size_t kDefaultCacheBytes = 2u << 20;    // 2 MiB steady-state
-    static constexpr size_t kSceneLoadCacheBytes = 12u << 20; // 12 MiB during scene loads (96 x 128 KiB blocks)
+    // Bundle entries bypass BlockCache (no 8 MiB duplicate arena during scene load), so give Bundle
+    // a 16 MiB scene-load LRU (128 x 128 KiB blocks) -- still 4 MiB lower peak RAM than 12 + 8 MiB.
+    static constexpr size_t kSceneLoadCacheBytes = 16u << 20;
 #else
     static constexpr size_t kDefaultCacheBytes = 4u << 20;    // 4 MiB steady-state
     static constexpr size_t kSceneLoadCacheBytes = 16u << 20; // 16 MiB during scene loads
 #endif
+    static constexpr size_t kMaxCoalesceBlocks = 16;
+    static constexpr size_t kMaxCoalesceCompressedBytes = 1u << 20;  // 1 MiB max coalesced raw read
+    static constexpr size_t kReadAheadStreams = 16;
 
     // RAII boost for open Bundles during scene loads; restores each bundle's steady budget on exit.
     struct ScopedBoost {
@@ -55,6 +60,12 @@ public:
     private:
         bool active_ = false;
     };
+
+    // Extends the scene-load cache boost through the rest of the current frame (so post-load Awake,
+    // Resources.LoadAll, shader warmup, and texture prewarm hit the warm bundle cache), released at
+    // frame end by end_frame_boost() right alongside BlockCache::end_shared_frame().
+    static void boost_for_frame();
+    static void end_frame_boost();
 
     // Non-blocking emergency OOM eviction across all open bundles (try_lock only, never allocates).
     static size_t try_release_all_for_oom() noexcept;
@@ -106,8 +117,15 @@ private:
         size_t index = 0;
         std::vector<uint8_t> data;
     };
+    struct ReadAheadStream {
+        size_t next_block = SIZE_MAX;
+        uint32_t run = 0;
+    };
 
-    const std::vector<uint8_t>* load_block_locked(size_t index);
+    const std::vector<uint8_t>* load_block_locked(size_t index, size_t hint_end_block);
+    bool decompress_into_slot_locked(size_t index, const uint8_t* src, size_t src_len, uint32_t method, size_t need,
+                                     std::vector<uint8_t>& out_buf);
+    const std::vector<uint8_t>* insert_slot_locked(size_t index, std::vector<uint8_t>&& buf);
     void apply_boost_budget(size_t boost_bytes);
     void restore_steady_budget();
 
@@ -124,6 +142,7 @@ private:
     std::vector<uint8_t> packed_;
     std::list<CacheSlot> cache_lru_;
     std::unordered_map<size_t, std::list<CacheSlot>::iterator> cache_map_;
+    ReadAheadStream ra_streams_[kReadAheadStreams];
     size_t cache_bytes_ = 0;
     size_t cache_budget_ = kDefaultCacheBytes;
     size_t steady_budget_ = kDefaultCacheBytes;

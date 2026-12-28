@@ -22,6 +22,9 @@ public:
     // Whether read() may run on two threads at once (positional reads). A file that can't (a stdio stream: a seek,
     // then a read) is read by one thread at a time, under its owner's lock.
     virtual bool concurrent_reads() const { return false; }
+    // Whether this file already maintains its own block cache (e.g. a UnityFS Bundle entry), so
+    // SerializedFile::read_range() should read directly instead of double-caching in BlockCache.
+    virtual bool self_cached() const { return false; }
 };
 
 class IFileSystem {

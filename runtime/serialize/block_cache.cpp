@@ -361,6 +361,17 @@ BlockCache::ScopedBoost::ScopedBoost(BlockCache& cache, size_t min_blocks) : cac
     cache_->begin_boost(min_blocks);
 }
 
+BlockCache::ScopedBoost::ScopedBoost(ScopedBoost&& o) noexcept : cache_(o.cache_) { o.cache_ = nullptr; }
+
+BlockCache::ScopedBoost& BlockCache::ScopedBoost::operator=(ScopedBoost&& o) noexcept {
+    if (this != &o) {
+        if (cache_) cache_->end_boost();
+        cache_ = o.cache_;
+        o.cache_ = nullptr;
+    }
+    return *this;
+}
+
 BlockCache::ScopedBoost::~ScopedBoost() {
     if (cache_) cache_->end_boost();
 }

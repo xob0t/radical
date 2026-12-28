@@ -173,6 +173,8 @@ enum Il2CppTypeEnum : int {
     X(int32_t, il2cpp_gc_collect_a_little, (), false)                                                \
     X(int64_t, il2cpp_gc_get_max_time_slice_ns, (), false)                                           \
     X(bool, il2cpp_gc_is_disabled, (), false)                                                        \
+    X(void, il2cpp_gc_disable, (), false)                                                            \
+    X(void, il2cpp_gc_enable, (), false)                                                             \
     /* runtime/assets: managed field deserialization, Resources */                                   \
     X(bool, il2cpp_field_has_attribute, (FieldInfo* field, Il2CppClass* attr_class), true)            \
     X(int, il2cpp_class_array_element_size, (const Il2CppClass* klass), true)                        \

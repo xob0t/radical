@@ -651,6 +651,10 @@ Object* find_loaded(ser::SerializedFile* from, int32_t file_id, int64_t path_id)
     return (existing && *existing != kLoadingSentinel()) ? *existing : nullptr;
 }
 
+void touch_loaded(Object* o) {
+    if (o && o->preload_pinned) first_use::note_used(o);
+}
+
 Object* load(ser::ObjectHandle h) {
     if (!h) return nullptr;
     if (!managed::classes.object && il2cpp::il2cpp_domain_get) {

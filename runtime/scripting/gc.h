@@ -20,7 +20,38 @@
 // and nothing inside Boehm can cut one short.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 namespace radical::gc {
+
+// Optional probe returning free kernel/OS memory available to Boehm GC heap expansion (e.g. Vita's
+// kernel user free bytes, NOT the native TLSF C-heap pool). Used by SceneLoadPauseScope to skip or
+// release GC pausing under memory pressure.
+using FreeHeapProbe = size_t (*)();
+void set_free_heap_probe(FreeHeapProbe fn);
+
+// Opt-in RAII scope (enabled only when RADICAL_GC_PAUSE_SCENE_LOAD=1) that temporarily disables
+// automatic/incremental GC during bulk scene deserialization (assets::load_scene), while preserving
+// memory headroom via periodic check_pressure() checks across both outer and nested scopes. Call
+// release() before running managed callbacks (OnAfterDeserialize/OnEnable/Awake); destruction also
+// guarantees a balanced re-enable on early return.
+class SceneLoadPauseScope {
+public:
+    SceneLoadPauseScope();
+    ~SceneLoadPauseScope();
+    SceneLoadPauseScope(const SceneLoadPauseScope&) = delete;
+    SceneLoadPauseScope& operator=(const SceneLoadPauseScope&) = delete;
+
+    // Periodically called during bulk load; re-enables GC early if heap growth or free RAM gets tight.
+    void check_pressure();
+    // Explicitly ends this scope's participation early (e.g. before managed callbacks run).
+    void release();
+    bool paused() const;
+
+private:
+    bool participating_ = false;
+};
 
 // Called once a frame, after the frame's scripts and rendering and before its work time is taken, on the thread that
 // runs managed code. When frame_work_seconds >= 0 and no explicit slice override is active, caps/defers the slice on

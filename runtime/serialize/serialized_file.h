@@ -155,6 +155,8 @@ public:
         bool has_read_cache = false;
     };
     MemoryStats memory_stats() const;
+    // True when the underlying IFile has its own block cache (e.g. a UnityFS Bundle entry) and bypasses BlockCache.
+    bool is_self_cached() const { return file_ && file_->self_cached(); }
     // Total memory of the process-wide bounded read-ahead cache shared by all SerializedFiles.
     static void shared_read_cache_memory(HeapBytes& bytes, size_t& active_slots);
 

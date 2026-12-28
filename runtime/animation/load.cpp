@@ -1352,8 +1352,42 @@ Object* load_animator_controller(ser::ObjectHandle h) {
     auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
     ctrl->name = r.name;
     assets::adopt(h, ctrl);
-    ctrl->clips.reserve(r.clips.size());
-    for (const u::PPtr& p : r.clips) ctrl->clips.push_back(fast_object_cast<AnimationClip>(assets::load(h.file, p)));
+    ctrl->clips.assign(r.clips.size(), nullptr);
+    if (r.clips.size() > 1) {
+        // Load referenced clips grouped by target file and sorted by ascending byte_start so large
+        // AnimatorControllers stream their AnimationClips sequentially through Bundle's block cache
+        // while keeping each clip at its exact serialized index in ctrl->clips.
+        struct ClipKey {
+            uint32_t file_rank = 0;
+            uint64_t byte_start = 0;
+            uint32_t orig_idx = 0;
+        };
+        std::vector<const ser::SerializedFile*> files;
+        auto rank_of = [&](const ser::SerializedFile* f) -> uint32_t {
+            if (!f) return UINT32_MAX;
+            for (uint32_t i = 0; i < uint32_t(files.size()); ++i)
+                if (files[i] == f) return i;
+            files.push_back(f);
+            return uint32_t(files.size() - 1);
+        };
+        std::vector<ClipKey> order;
+        order.reserve(r.clips.size());
+        for (uint32_t i = 0; i < uint32_t(r.clips.size()); ++i) {
+            const ser::ObjectHandle ch = assets::db().resolve(h.file, r.clips[i]);
+            const uint32_t frank = rank_of(ch.file);
+            const uint64_t off = (ch && ch.file && ch.info) ? ch.file->object_offset(*ch.info) : 0u;
+            order.push_back({frank, off, i});
+        }
+        std::sort(order.begin(), order.end(), [](const ClipKey& a, const ClipKey& b) {
+            if (a.file_rank != b.file_rank) return a.file_rank < b.file_rank;
+            if (a.byte_start != b.byte_start) return a.byte_start < b.byte_start;
+            return a.orig_idx < b.orig_idx;
+        });
+        for (const ClipKey& k : order)
+            ctrl->clips[k.orig_idx] = fast_object_cast<AnimationClip>(assets::load(h.file, r.clips[k.orig_idx]));
+    } else if (!r.clips.empty()) {
+        ctrl->clips[0] = fast_object_cast<AnimationClip>(assets::load(h.file, r.clips[0]));
+    }
 
     auto d = std::make_shared<ControllerData>();
     for (const u::PPtr& p : r.behaviours) {
