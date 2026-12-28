@@ -238,6 +238,9 @@ bool parallel_anim_enabled();
 void set_parallel_anim_for_test(int mode);  // -1 restores the environment setting.
 size_t parallel_anim_jobs_for_test();
 size_t parallel_anim_commits_for_test();
+uint64_t parallel_anim_dirty_slot_commits_for_test();
+uint64_t parallel_anim_dirty_slot_bails_for_test();
+uint64_t parallel_anim_arena_reallocs_for_test();
 
 // Test/diagnostic hooks for RADICAL_ANIM_SKIP_UNCHANGED (-1: read env, 0: force off, 1: force on).
 struct SkipWriteStats {

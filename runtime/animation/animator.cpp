@@ -259,7 +259,9 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->stamp = 0;
             rt->skippable_domain_mask = 0;
             rt->has_script_non_skippable = false;
+            rt->has_callback_capable_slot = false;
             rt->written_valid = false;
+            rt->slots_out_synced = true;
             rt->non_skippable_slots.clear();
             rt->multi_pose.machines.clear();
             rt->multi_pose.layer_weights.clear();
@@ -1420,6 +1422,7 @@ void resume_binding(AnimatorRuntime& rt) {
     }
     rt.slot_blends.assign(rt.slots.size(), SlotBlend{});
     rt.written_valid = false;
+    rt.slots_out_synced = true;
     rt.prebound_defs.clear();
     invalidate_single_cache(rt);
 }
@@ -1691,7 +1694,8 @@ struct OutputSlotWrite {
     float out[4]{};
     uint32_t stamp = 0;
     int32_t out_obj = 0;
-    const ClipData* pptr_clip = nullptr;  // out_obj is the unresolved PPtr index when set
+    const ClipData* pptr_clip = nullptr;  // worker: unresolved PPtr index in out_obj
+    Object* resolved_obj = nullptr;       // commit_job: pre-resolved target at job.flush
 };
 
 struct WorkerScratch {
@@ -1713,8 +1717,17 @@ struct FrameJob {
     const RuntimeAnimatorController* controller;
     const HumanRig* rig;
     int32_t avatar;
+    uint64_t avatar_sig = 0;
     uint64_t flush, retire, assets, mutation, params, overrides, names, ids;
-    uint32_t binding, hierarchy, cached_stamp;
+    uint32_t binding, hierarchy, cached_stamp, write_stamp = 0;
+    uint32_t slot_write_first = 0;
+    size_t slot_count = 0;
+    uint32_t dirty_slot_count = 0;
+    uint32_t worker_skipped_slots = 0;
+    uint16_t worker_clean_domains = 0;
+    float worker_write_eps = -1.0f;
+    bool has_dirty_slots = false;
+    bool has_pptr_writes = false;
     size_t first_layer, end_layer, first_clip;
     bool sync_fallback, single;
     float base_wd, single_t;
@@ -1723,7 +1736,6 @@ struct FrameJob {
     Vector3 root_delta, human_delta;
     Quaternion root_rot;
     std::vector<PendingEvent> events;
-    std::vector<OutputSlotWrite> slot_writes;
     std::unique_ptr<HumanOutput> human;
 
     // A speculative step must be invisible to earlier scripts, including state queries,
@@ -1750,8 +1762,11 @@ struct FrameArena {
     std::vector<size_t> eligible;
     std::vector<PreparedClip> all_contribs;
     std::vector<PreparedLayer> all_layers;
+    std::vector<OutputSlotWrite> all_slot_writes;
+    std::vector<uint32_t> all_dirty_slots;
     WorkerScratch ws[FrameWorkers::max_workers + 1];
-    size_t used = 0, max_slots = 0, max_curves = 0, max_streamed = 0, max_refs = 0;
+    uint32_t write_stamp = 0;
+    size_t used = 0, total_slot_writes = 0, max_slots = 0, max_curves = 0, max_streamed = 0, max_refs = 0;
 
     void clear() {
         for (size_t i = 0; i < used; ++i) {
@@ -1760,13 +1775,20 @@ struct FrameArena {
             job.controller = nullptr;
             job.rig = nullptr;
             job.events.clear();
-            job.slot_writes.clear();
+            job.slot_write_first = 0;
+            job.slot_count = 0;
+            job.dirty_slot_count = 0;
+            job.worker_skipped_slots = 0;
+            job.worker_clean_domains = 0;
+            job.worker_write_eps = -1.0f;
+            job.has_dirty_slots = false;
+            job.has_pptr_writes = false;
         }
         for (auto& w : ws) {
             w.references.clear();
             w.reference_cursor.reset();
         }
-        used = max_slots = max_curves = max_streamed = max_refs = 0;
+        used = total_slot_writes = max_slots = max_curves = max_streamed = max_refs = 0;
         eligible.clear();
         all_contribs.clear();
         all_layers.clear();
@@ -1778,6 +1800,44 @@ constexpr size_t kMinParallelJobs = 4;
 int parallel_anim_override = -1;
 size_t last_parallel_jobs = 0;
 size_t last_parallel_commits = 0;
+uint64_t g_dirty_slot_commits = 0;
+uint64_t g_dirty_slot_bails = 0;
+// Counts capacity reallocations on tracked FrameArena / FrameJob persistent buffers
+// (frame.jobs, all_slot_writes, all_dirty_slots, job.machines, job.machines[].dropped, job.bools).
+uint64_t g_frame_arena_reallocs = 0;
+
+void copy_machines_reuse(std::vector<MachineRuntime>& dst, const std::vector<MachineRuntime>& src) {
+    const size_t n = src.size();
+    const size_t prev_cap = dst.capacity();
+    if (dst.size() != n) dst.resize(n);
+    if (dst.capacity() != prev_cap) ++g_frame_arena_reallocs;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t prev_dcap = dst[i].dropped.capacity();
+        dst[i].copy_from(src[i]);
+        if (dst[i].dropped.capacity() != prev_dcap) ++g_frame_arena_reallocs;
+    }
+}
+
+uint16_t compute_clean_domains(const AnimatorRuntime& rt, uint64_t cur_retire_ep) noexcept {
+    if (!rt.written_valid || rt.written_retire_epoch != cur_retire_ep || rt.skippable_domain_mask == 0) return 0;
+    uint16_t clean_domains = 0;
+    uint16_t mask = rt.skippable_domain_mask;
+    while (mask) {
+        const unsigned bit = unsigned(__builtin_ctz(mask));
+        mask &= uint16_t(mask - 1u);
+        if (anim_write_epoch(AnimWriteDomain(bit)) == rt.written_epochs[bit])
+            clean_domains |= uint16_t(1u << bit);
+    }
+    return clean_domains;
+}
+
+bool can_reuse_cached_slots(const AnimatorRuntime& rt, bool cull_visual) noexcept {
+    if (rt.slots_out_synced) return true;
+    if (cull_visual || !skip_unchanged_enabled() || rt.has_script_non_skippable) return false;
+    const uint64_t cur_retire_ep = anim_retire_epoch();
+    return rt.skippable_domain_mask != 0 &&
+           compute_clean_domains(rt, cur_retire_ep) == rt.skippable_domain_mask;
+}
 
 // Resolve cache entries on the main thread. The maps are node-based, so later
 // insertions cannot move entries already referenced by the frame.
@@ -1832,7 +1892,10 @@ void prepare_buffers(FrameArena& frame, FrameJob& job, AnimatorRuntime& rt) {
     }
     frame.max_refs = std::max(frame.max_refs, refs);
     frame.max_slots = std::max(frame.max_slots, rt.slots.size());
-    job.slot_writes.resize(rt.slots.size());
+    job.write_stamp = frame.write_stamp;
+    job.slot_write_first = uint32_t(frame.total_slot_writes);
+    job.slot_count = rt.slots.size();
+    frame.total_slot_writes += job.slot_count;
     if (job.rig && !job.human) job.human = std::make_unique<HumanOutput>();
 }
 
@@ -1845,12 +1908,13 @@ struct PoseSampler {
     EvalScratch& scratch;
     uint64_t flush_epoch;
     FrameJob* job;
+    OutputSlotWrite* job_writes;
     WorkerScratch* ws;
     uint32_t out_stamp;
     bool track_hold;
 
     uint32_t& stamp(Slot& s) {
-        if constexpr (Worker) return job->slot_writes[&s - rt->slots.data()].stamp;
+        if constexpr (Worker) return job_writes[&s - rt->slots.data()].stamp;
         else return s.out_stamp;
     }
 
@@ -1881,6 +1945,7 @@ struct PoseSampler {
         if constexpr (std::is_same_v<Output, OutputSlotWrite>) {
             sb.pptr_clip = &d;
             sb.out_obj = index;
+            job->has_pptr_writes = true;
         } else {
             sb.out_obj_ptr = reference(d, index, &sb.out_obj);
             sb.out_obj_flush_epoch = sb.out_obj_ptr ? flush_epoch : 0;
@@ -1946,7 +2011,7 @@ struct PoseSampler {
         const int32_t* map_data = compiled_map ? compiled_map->data() : direct_slots->data();
         Slot* slot_data = rt->slots.data();
         auto* blend_data = [&] {
-            if constexpr (Worker) return job->slot_writes.data();
+            if constexpr (Worker) return job_writes;
             else return rt->slot_blends.data();
         }();
         auto eval_single_binding = [&](size_t bi) {
@@ -1969,8 +2034,11 @@ struct PoseSampler {
                 write_reference(sb, d, round_pptr_index(src[0]));
             } else {
                 sb.out_obj = 0;
-                if constexpr (!Worker) sb.out_obj_ptr = nullptr;
-                if constexpr (!Worker) sb.out_obj_flush_epoch = 0;
+                if constexpr (Worker) sb.pptr_clip = nullptr;
+                else {
+                    sb.out_obj_ptr = nullptr;
+                    sb.out_obj_flush_epoch = 0;
+                }
                 if (s.human_rotation()) {
                     if (!d.read_human_rotation(bi, vals, phase, sb.out)) return;
                 } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
@@ -2013,6 +2081,7 @@ struct PoseSampler {
                     case AnimatorRuntime::FastBind::kRotEuler: {
                         d.read_euler(e.bind_idx, e.euler_order(), src, sb.out, nlayers > 1);
                         sb.out_obj = 0;
+                        if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
                         break;
                     }
@@ -2023,6 +2092,7 @@ struct PoseSampler {
                         if (nlayers > 1) normalize_quat_inline(sb.out);
 #endif
                         sb.out_obj = 0;
+                        if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
                         break;
                     case AnimatorRuntime::FastBind::kRotQuatUnitConst:
@@ -2031,16 +2101,19 @@ struct PoseSampler {
                         if (nlayers > 1) normalize_quat_inline(sb.out);
 #endif
                         sb.out_obj = 0;
+                        if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
                         break;
                     case AnimatorRuntime::FastBind::kPosOrScale:
                         sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = 0.0f;
                         sb.out_obj = 0;
+                        if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
                         break;
                     case AnimatorRuntime::FastBind::kFloat1:
                         sb.out[0] = src[0], sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
                         sb.out_obj = 0;
+                        if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
                         break;
                     default:
@@ -3136,7 +3209,11 @@ void cache_multi(AnimatorRuntime* rt, const RuntimeAnimatorController* ctrl_ptr,
 bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float dt, float time_scale, bool unscaled,
                  uint64_t flush_epoch, bool cull_visual, HumanRig* human, Vector3 root_delta, Vector3 human_delta,
                  uint32_t out_stamp, float base_wd, bool same_pose, const std::vector<PendingEvent>& events,
-                 const HumanOutput* sampled = nullptr) {
+                 const HumanOutput* sampled = nullptr, const OutputSlotWrite* sampled_writes = nullptr,
+                 uint32_t sampled_ws_stamp = 0, bool sampled_has_pptr = false,
+                 const uint32_t* dirty_slots = nullptr, uint32_t dirty_slot_count = 0,
+                 uint32_t worker_skipped_slots = 0, uint16_t dirty_clean_domains = 0,
+                 float dirty_write_eps = -1.0f) {
     const bool track_hold = rt->data->needs_hold_tracking;
     const size_t nlayers = rt->data->layers.size();
     bool ran_scripts = false;
@@ -3187,17 +3264,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
         const bool skip_on = skip_unchanged_enabled();
         const float write_eps = skip_on ? anim_write_eps() : 0.0f;
         const uint64_t cur_retire_ep = anim_retire_epoch();
-        uint16_t clean_domains = 0;
-        if (skip_on && rt->written_valid && rt->written_retire_epoch == cur_retire_ep &&
-            rt->skippable_domain_mask != 0) {
-            uint16_t mask = rt->skippable_domain_mask;
-            while (mask) {
-                const unsigned bit = unsigned(__builtin_ctz(mask));
-                mask &= uint16_t(mask - 1u);
-                if (anim_write_epoch(AnimWriteDomain(bit)) == rt->written_epochs[bit])
-                    clean_domains |= uint16_t(1u << bit);
-            }
-        }
+        uint16_t clean_domains = skip_on ? compute_clean_domains(*rt, cur_retire_ep) : 0;
         const bool all_skippable_clean =
             skip_on && rt->written_valid && rt->skippable_domain_mask != 0 &&
             rt->written_retire_epoch == cur_retire_ep && clean_domains == rt->skippable_domain_mask;
@@ -3268,6 +3335,20 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
             }
             g_skip_stats.slot_written += local_written;
         } else {
+            // Bulk-copying the worker HumanPose before the slot loop is only observable-identical to serial
+            // when no bound slot can invoke a mid-loop callback (e.g. Active/BehaviourEnabled/RendererEnabled
+            // or non-pure Registered calling Animator.WriteDefaultValues()).
+            const bool bulk_human_pose =
+                sampled != nullptr && human != nullptr && !cull_visual &&
+                (!track_hold || base_wd >= 1.0f) &&
+                !rt->has_callback_capable_slot && !rt->has_script_non_skippable;
+            const bool skip_human_slots = (!track_hold || base_wd >= 1.0f) && (!human || bulk_human_pose);
+            if (bulk_human_pose) {
+                *static_cast<HumanPose*>(human) = sampled->pose;
+            } else if (sampled && human) {
+                human->begin_pose();
+            }
+            const uint64_t sampled_flush_epoch = flush_epoch;
             bool write_ran_scripts = false;
             bool saw_shared_transform = false;
             bool saw_material_ref_change = false;
@@ -3281,15 +3362,67 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                     pending_dirty_tr = nullptr;
                 }
             };
-            for (size_t si = 0; si < nslots; si++) {
+            bool using_dirty =
+                sampled_writes != nullptr && dirty_slots != nullptr && skip_on && !cull_visual && !track_hold &&
+                base_wd >= 1.0f && dirty_write_eps == write_eps && dirty_clean_domains != 0 &&
+                (clean_domains & dirty_clean_domains) == dirty_clean_domains;
+            const bool started_dirty = using_dirty;
+            uint32_t dirty_pos = 0;
+            size_t linear_pos = 0;
+            auto bail_dirty_to_linear = [&](size_t last_si) {
+                if (!using_dirty) return;
+                ++g_dirty_slot_bails;
+                // Count exact worker-skipped slots strictly before last_si so skip stats stay exact,
+                // then scan remaining slots [last_si + 1, nslots) linearly under the updated clean_domains.
+                // Kind::Human slots are included in dirty_slots (to sync out_stamp/sb.out), so only
+                // Kind::Root is excluded from both total_active_before and visited_before.
+                size_t total_active_before = 0;
+                for (size_t k = 0; k < last_si; ++k) {
+                    if (slot_data[k].kind != Kind::Root) ++total_active_before;
+                }
+                const size_t visited_before = dirty_pos > 0 ? size_t(dirty_pos - 1u) : 0u;
+                if (total_active_before > visited_before) local_skipped += total_active_before - visited_before;
+                using_dirty = false;
+                linear_pos = last_si + 1;
+            };
+            for (;;) {
+                size_t si;
+                if (using_dirty) {
+                    if (dirty_pos >= dirty_slot_count) break;
+                    si = dirty_slots[dirty_pos++];
+                } else {
+                    if (linear_pos >= nslots) break;
+                    si = linear_pos++;
+                }
                 Slot& s = slot_data[si];
                 if (s.kind == Kind::Root) continue;
+                bool animated;
+                if (sampled_writes) {
+                    const OutputSlotWrite& ow = sampled_writes[si];
+                    animated = (ow.stamp == sampled_ws_stamp);
+                    if (animated) {
+                        s.out_stamp = out_stamp;
+                        SlotBlend& sb = blend_data[si];
+                        std::memcpy(sb.out, ow.out, sizeof sb.out);
+                        if (__builtin_expect(s.discrete, 0)) {
+                            sb.out_obj = ow.out_obj;
+                            Object* pre = sampled_has_pptr ? ow.resolved_obj : nullptr;
+                            sb.out_obj_ptr = pre;
+                            sb.out_obj_flush_epoch = pre ? sampled_flush_epoch : 0;
+                        } else {
+                            sb.out_obj = 0;
+                        }
+                        if (track_hold) set_hold(s, sb, sb.out, sb.out_obj);
+                    }
+                } else {
+                    animated = (s.out_stamp == out_stamp);
+                }
+                if (s.kind == Kind::Human && skip_human_slots) continue;
                 if (cull_visual && s.culled_offscreen) {
                     s.wrote_valid = false;
                     s.last_write_was_def = false;
                     continue;
                 }
-                const bool animated = s.out_stamp == out_stamp;
                 if (!animated && base_wd <= 0.0f) {
                     if (s.wrote_valid && s.write_domain < kAnimWriteDomainCount &&
                         !(clean_domains & uint16_t(1u << s.write_domain))) {
@@ -3491,6 +3624,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                     clean_domains = 0;
                     rt->written_valid = false;
                     if (!still_ours()) return true;
+                    bail_dirty_to_linear(si);
                     flush_epoch = graveyard_flush_epoch();
                     last_wrap_obj = nullptr;
                     last_wrap = nullptr;
@@ -3503,6 +3637,8 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                         saw_material_ref_change = true;
                         clean_domains &= ~uint16_t(1u << uint8_t(AnimWriteDomain::Material));
                         rt->written_valid = false;
+                        if (using_dirty && (clean_domains & dirty_clean_domains) != dirty_clean_domains)
+                            bail_dirty_to_linear(si);
                     }
                     // Active, BehaviourEnabled, RendererEnabled (OnBecameInvisible), and non-pure Registered writes
                     // may invoke scripts that mutate scene properties or retire animation assets mid-pass.
@@ -3512,6 +3648,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                         clean_domains = 0;
                         rt->written_valid = false;
                         if (!still_ours()) return true;
+                        bail_dirty_to_linear(si);
                         flush_epoch = graveyard_flush_epoch();
                         last_wrap_obj = nullptr;
                         last_wrap = nullptr;
@@ -3519,6 +3656,13 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                 }
             }
             flush_pending_tr();
+            if (using_dirty) {
+                local_skipped += worker_skipped_slots;
+                ++g_dirty_slot_commits;
+                rt->slots_out_synced = (worker_skipped_slots == 0);
+            } else {
+                rt->slots_out_synced = !started_dirty;
+            }
             g_skip_stats.slot_skipped += local_skipped;
             g_skip_stats.slot_written += local_written;
             if (skip_on && !cull_visual && !write_ran_scripts && !saw_shared_transform && !saw_material_ref_change) {
@@ -3719,6 +3863,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         job->controller = a->controller;
         job->rig = human;
         job->avatar = a->avatar_id;
+        job->avatar_sig = human ? human_avatar_solve_sig(*human) : 0;
         job->flush = flush_epoch;
         job->retire = anim_retire_epoch();
         job->assets = asset_epoch;
@@ -3732,8 +3877,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         job->hierarchy = a->game_object->transform()->subtree_structure_version;
         job->first_layer = frame->all_layers.size();
         job->first_clip = frame->all_contribs.size();
-        job->machines = rt->machines;
-        job->bools = rt->bval;
+        copy_machines_reuse(job->machines, rt->machines);
+        {
+            const size_t prev_bcap = job->bools.capacity();
+            job->bools.assign(rt->bval.begin(), rt->bval.end());
+            if (job->bools.capacity() != prev_bcap) ++g_frame_arena_reallocs;
+        }
         job->stepped_params = rt->param_version;
         job->pptr_kind = AnimatorRuntime::kSinglePptrNone;
         job->root_delta = job->human_delta = {};
@@ -3895,7 +4044,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const float t = clip->loop_time ? frac(nt + total_offset) * clip->length
                                                     : std::clamp(nt + total_offset, 0.0f, 1.0f) * clip->length;
                     bool cache_hit = false;
-                    if (rt->last_single_clip == clip && rt->last_single_data == &d &&
+                    if (can_reuse_cached_slots(*rt, cull_visual) &&
+                        rt->last_single_clip == clip && rt->last_single_data == &d &&
                         rt->last_single_data_version == clip->data_version &&
                         (rt->last_single_t == t || rt->last_single_time_invariant) &&
                         rt->last_single_wd == base_wd && rt->last_single_out_stamp == rt->stamp) {
@@ -3920,7 +4070,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         out_stamp = ++rt->stamp;
                         const Contribution c{clip, &d, 1, prev_nt, nt, mr->cur.fresh, clip->loop_time,
                                              clip->length, total_offset, 0, false, clip_index};
-                        PoseSampler<false> sampler{a, rt, *scope.scratch, flush_epoch, nullptr, nullptr,
+                        PoseSampler<false> sampler{a, rt, *scope.scratch, flush_epoch, nullptr, nullptr, nullptr,
                                                    out_stamp, track_hold};
                         uint8_t pptr_kind = AnimatorRuntime::kSinglePptrNone;
                         bool time_invariant;
@@ -3955,7 +4105,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
     if (!used_single_fast_path) {
         auto& mp = rt->multi_pose;
-        const bool allow_multi_snap_hit = !(track_hold && has_active_upper_layer && mp.base_wd < 1.0f);
+        const bool allow_multi_snap_hit =
+            can_reuse_cached_slots(*rt, cull_visual) && !(track_hold && has_active_upper_layer && mp.base_wd < 1.0f);
         if (allow_multi_snap_hit && mp.valid && mp.end_stamp == rt->stamp && mp.out_stamp != 0 &&
             mp.param_version == rt->param_version && mp.asset_epoch == asset_epoch &&
             mp.controller == ctrl_ptr && mp.base_controller == (ctrl_ptr ? ctrl_ptr->base_controller : nullptr) &&
@@ -4025,7 +4176,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             if (first != frame->all_contribs.size())
                 frame->all_layers.push_back({motions, l, first, frame->all_contribs.size(), lw});
         } else {
-            PoseSampler<false> sampler{a, rt, *scope.scratch, flush_epoch, nullptr, nullptr, out_stamp, track_hold};
+            PoseSampler<false> sampler{a, rt, *scope.scratch, flush_epoch, nullptr, nullptr, nullptr, out_stamp, track_hold};
             sampler.layer(motions, l, lw, base_wd, has_mask, human, root_delta, human_delta,
                           rt->delta_rotation, multi_pptr_kind);
         }
@@ -4412,7 +4563,9 @@ void sample_job(void* data, size_t index, uint32_t worker_id) {
     auto& ws = frame.ws[worker_id];
     auto* rt = job.runtime.get();
     ws.references.clear();
-    PoseSampler<true> sampler{nullptr, rt, ws.eval, job.flush, &job, &ws, 1, rt->data->needs_hold_tracking};
+    const uint32_t ws_stamp = job.write_stamp;
+    OutputSlotWrite* const jw = frame.all_slot_writes.data() + job.slot_write_first;
+    PoseSampler<true> sampler{nullptr, rt, ws.eval, job.flush, &job, jw, &ws, ws_stamp, rt->data->needs_hold_tracking};
     if (job.single) {
         sampler.single(frame.all_contribs[job.first_clip], job.single_t, job.pptr_kind, job.time_invariant);
     } else {
@@ -4423,17 +4576,19 @@ void sample_job(void* data, size_t index, uint32_t worker_id) {
             sampler.layer(motions, layer.index, layer.weight, job.base_wd, false, job.rig,
                           job.root_delta, job.human_delta, job.root_rot, job.pptr_kind);
         }
-        for (size_t i = 0; i < job.slot_writes.size(); ++i) {
-            auto& out = job.slot_writes[i];
-            if (!out.stamp) continue;
+        for (size_t i = 0; i < job.slot_count; ++i) {
+            auto& out = jw[i];
+            if (out.stamp != ws_stamp) continue;
             const auto& sb = ws.blends[i];
             std::memcpy(out.out, sb.out, sizeof out.out);
             if (rt->slots[i].discrete && sb.out_obj) {
                 const auto& ref = ws.references[size_t(sb.out_obj - 1)];
                 out.pptr_clip = ref.clip;
                 out.out_obj = ref.index;
-            } else if (rt->slots[i].discrete) {
-                out.out_obj = rt->slots[i].def_obj;
+                job.has_pptr_writes = true;
+            } else {
+                out.pptr_clip = nullptr;
+                out.out_obj = rt->slots[i].discrete ? rt->slots[i].def_obj : 0;
             }
         }
     }
@@ -4442,20 +4597,76 @@ void sample_job(void* data, size_t index, uint32_t worker_id) {
         auto& pose = job.human->pose;
         pose = *job.rig;
         pose.begin_pose();
-        for (size_t i = 0; i < rt->slots.size(); ++i) {
+        for (size_t i = 0; i < job.slot_count; ++i) {
             const auto& s = rt->slots[i];
             if (s.kind != Kind::Human) continue;
-            const auto& out = job.slot_writes[i];
-            if (out.stamp || job.base_wd >= 1)
-                pose.write(s.index, s.width, out.stamp ? out.out : s.def, out.stamp != 0);
+            const auto& out = jw[i];
+            const bool written = (out.stamp == ws_stamp);
+            if (written || job.base_wd >= 1)
+                pose.write(s.index, s.width, written ? out.out : s.def, written);
         }
-        if (pose.has_pose) sample_joints(*job.rig, pose, job.human->joints);
+        if (pose.has_pose) {
+            const float human_eps = job.worker_write_eps >= 0.0f ? job.worker_write_eps : 0.0f;
+            sample_joints(*job.rig, pose, job.human->joints, /*compute_body_solve=*/true, human_eps);
+        }
+    }
+
+    // Pre-filter unchanged slots on the worker when WriteDefaults is active and at least one
+    // skippable domain was clean at gather time. Core 0 re-validates clean_domains at commit time
+    // and seamlessly falls back to a full scan on any domain invalidation or mid-loop script write.
+    if (job.worker_write_eps >= 0.0f && !rt->data->needs_hold_tracking && job.base_wd >= 1.0f &&
+        job.worker_clean_domains != 0 && job.slot_count > 0) {
+        const Slot* slot_data = rt->slots.data();
+        const SlotBlend* blend_data = rt->slot_blends.data();
+        uint32_t* dirty_out = frame.all_dirty_slots.data() + job.slot_write_first;
+        uint32_t dirty_n = 0;
+        uint32_t skipped_n = 0;
+        const uint16_t clean_mask = job.worker_clean_domains;
+        const float eps = job.worker_write_eps;
+        for (size_t si = 0; si < job.slot_count; ++si) {
+            const Slot& s = slot_data[si];
+            if (s.kind == Kind::Root) continue;
+            const OutputSlotWrite& ow = jw[si];
+            const bool animated = (ow.stamp == ws_stamp);
+            const uint8_t dom = s.write_domain;
+            const bool dom_clean = dom < kAnimWriteDomainCount && ((clean_mask & uint16_t(1u << dom)) != 0);
+            if (!animated) {
+                if (dom_clean && s.wrote_valid && s.last_write_was_def) {
+                    ++skipped_n;
+                    continue;
+                }
+            } else if (!s.discrete && dom_clean && s.wrote_valid) {
+                const SlotBlend& sb = blend_data[si];
+                const bool same = s.last_write_was_def
+                                      ? slot_value_matches(s, s.def, s.def_obj, ow.out, 0, eps)
+                                      : slot_value_matches(s, sb.last_v, sb.last_obj, ow.out, 0, eps);
+                if (same) {
+                    ++skipped_n;
+                    continue;
+                }
+            }
+            dirty_out[dirty_n++] = uint32_t(si);
+        }
+        job.dirty_slot_count = dirty_n;
+        job.worker_skipped_slots = skipped_n;
+        job.has_dirty_slots = true;
     }
 }
 
 void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32_t start_creation,
                   int which, float dt, float unscaled_dt, float time_scale, CullingCache& culling) {
-    if (frame.jobs.size() < anims.size()) frame.jobs.resize(anims.size());
+    if (++frame.write_stamp == 0) {
+        for (auto& sw : frame.all_slot_writes) sw.stamp = 0;
+        frame.write_stamp = 1;
+    }
+    if (frame.jobs.size() < anims.size()) {
+        const size_t prev_cap = frame.jobs.capacity();
+        frame.jobs.resize(anims.size());
+        if (frame.jobs.capacity() != prev_cap) ++g_frame_arena_reallocs;
+    }
+    const bool skip_on = skip_unchanged_enabled();
+    const float write_eps = skip_on ? anim_write_eps() : -1.0f;
+    const uint64_t cur_retire_ep = skip_on ? anim_retire_epoch() : 0;
     for (auto* a : anims) {
         if (!a || a->creation >= start_creation) break;
         if (a->destroyed || a->destroying || (a->update_mode == 1) != (which == 1) ||
@@ -4465,14 +4676,35 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
         auto& job = frame.jobs[i];
         job.creation = a->creation;
         job.sync_fallback = true;
+        job.dirty_slot_count = 0;
+        job.worker_skipped_slots = 0;
+        job.worker_clean_domains = 0;
+        job.worker_write_eps = write_eps;
+        job.has_dirty_slots = false;
+        job.has_pptr_writes = false;
         const bool unscaled = a->update_mode == 2;
         evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled, &culling, false, 0, 0, &frame, &job);
-        if (!job.sync_fallback && !job.cached_stamp) frame.eligible.push_back(i);
+        if (!job.sync_fallback && !job.cached_stamp) {
+            if (skip_on && job.runtime) {
+                job.worker_clean_domains = compute_clean_domains(*job.runtime, cur_retire_ep);
+            }
+            frame.eligible.push_back(i);
+        }
     }
     if (frame.eligible.size() < kMinParallelJobs || !FrameWorkers::available()) {
         // A stationary cache hit still owns its speculative step and needs no sampling.
         for (size_t i : frame.eligible) frame.jobs[i].sync_fallback = true;
         return;
+    }
+    if (frame.all_slot_writes.size() < frame.total_slot_writes) {
+        const size_t prev_cap = frame.all_slot_writes.capacity();
+        frame.all_slot_writes.resize(frame.total_slot_writes);
+        if (frame.all_slot_writes.capacity() != prev_cap) ++g_frame_arena_reallocs;
+    }
+    if (frame.all_dirty_slots.size() < frame.total_slot_writes) {
+        const size_t prev_cap = frame.all_dirty_slots.capacity();
+        frame.all_dirty_slots.resize(frame.total_slot_writes);
+        if (frame.all_dirty_slots.capacity() != prev_cap) ++g_frame_arena_reallocs;
     }
     for (auto& ws : frame.ws) {
         if (frame.all_layers.size() >= UINT32_MAX - ws.stamp) {
@@ -4501,6 +4733,8 @@ bool valid_job(const FrameJob& job, Animator* a, AnimatorRuntime* rt, bool any_c
         job.ids != instance_id_change_epoch() || job.avatar != a->avatar_id ||
         job.overrides != a->controller->overrides.version() ||
         job.rig != a->human.get()) return false;
+    if (job.rig && job.avatar_sig != human_avatar_solve_sig(*job.rig)) return false;
+    if (job.cached_stamp && !can_reuse_cached_slots(*rt, false)) return false;
     auto* root = a->game_object->transform();
     if (!root || job.hierarchy != root->subtree_structure_version ||
         (job.rig && job.names != compact_name_any_write_epoch())) return false;
@@ -4512,27 +4746,16 @@ bool commit_job(FrameArena& frame, FrameJob& job, Animator* a, float dt, float t
     EvaluatingScope scope(rt);
     const auto keep_rig = a->human;
     auto* human = keep_rig.get();
-    if (human) human->begin_pose();
     job.swap_state(*rt);
     rt->prebound_only = false;
     rt->delta_rotation = job.root_rot;
-    if (job.cached_stamp)
+    if (job.cached_stamp) {
+        if (human) human->begin_pose();
         return commit_pose(a, rt, *scope.scratch, dt, time_scale, unscaled, job.flush, false, human,
                            {}, {}, job.cached_stamp, job.base_wd, true, job.events);
+    }
     ++last_parallel_commits;
     const uint32_t out_stamp = ++rt->stamp;
-    for (size_t i = 0; i < job.slot_writes.size(); ++i) {
-        const auto& out = job.slot_writes[i];
-        if (!out.stamp) continue;
-        auto& s = rt->slots[i];
-        auto& sb = rt->slot_blends[i];
-        s.out_stamp = out_stamp;
-        std::memcpy(sb.out, out.out, sizeof sb.out);
-        sb.out_obj = out.out_obj;
-        sb.out_obj_ptr = out.pptr_clip ? out.pptr_clip->resolve_pptr_fast(out.out_obj, job.flush, &sb.out_obj) : nullptr;
-        sb.out_obj_flush_epoch = sb.out_obj_ptr ? job.flush : 0;
-        if (rt->data->needs_hold_tracking) set_hold(s, sb, sb.out, sb.out_obj);
-    }
     if (job.single) {
         const auto& pc = frame.all_contribs[job.first_clip];
         cache_single(rt, pc.clip, *pc.data, job.single_t, job.base_wd, out_stamp, job.pptr_kind, job.time_invariant);
@@ -4540,9 +4763,39 @@ bool commit_job(FrameArena& frame, FrameJob& job, Animator* a, float dt, float t
         invalidate_single_cache(*rt);
         cache_multi(rt, job.controller, job.overrides, job.assets, job.base_wd, out_stamp, job.pptr_kind, false);
     }
+    const bool has_writes = job.slot_count == rt->slots.size() &&
+                            size_t(job.slot_write_first) + job.slot_count <= frame.all_slot_writes.size();
+    OutputSlotWrite* const writes_ptr = has_writes ? (frame.all_slot_writes.data() + job.slot_write_first) : nullptr;
+    const uint32_t* dirty_ptr = (has_writes && job.has_dirty_slots)
+                                    ? (frame.all_dirty_slots.data() + job.slot_write_first)
+                                    : nullptr;
+    // Resolve deferred PPtr indices before commit_pose() can run any slot setter callback that
+    // could replace ClipData (freeing the borrowed ClipData*) or advance graveyard_flush_epoch().
+    // Animated discrete slots are never skipped by sample_job()'s dirty_slots builder.
+    if (writes_ptr && job.has_pptr_writes) {
+        auto resolve_ow = [&](size_t si) {
+            OutputSlotWrite& ow = writes_ptr[si];
+            if (ow.stamp != job.write_stamp) return;
+            if (ow.pptr_clip != nullptr) {
+                int32_t resolved_id = 0;
+                ow.resolved_obj = ow.pptr_clip->resolve_pptr_fast(ow.out_obj, job.flush, &resolved_id);
+                ow.out_obj = resolved_id;
+                ow.pptr_clip = nullptr;
+            } else {
+                ow.resolved_obj = nullptr;
+            }
+        };
+        if (dirty_ptr) {
+            for (uint32_t di = 0; di < job.dirty_slot_count; ++di) resolve_ow(dirty_ptr[di]);
+        } else {
+            for (size_t si = 0; si < job.slot_count; ++si) resolve_ow(si);
+        }
+    }
     return commit_pose(a, rt, *scope.scratch, dt, time_scale, unscaled, job.flush, false, human,
                        job.root_delta, job.human_delta, out_stamp, job.base_wd, false, job.events,
-                       human ? job.human.get() : nullptr);
+                       human ? job.human.get() : nullptr, writes_ptr, job.write_stamp, job.has_pptr_writes,
+                       dirty_ptr, job.dirty_slot_count, job.worker_skipped_slots,
+                       job.worker_clean_domains, job.worker_write_eps);
 }
 
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
@@ -5496,6 +5749,9 @@ bool parallel_anim_enabled() {
 void set_parallel_anim_for_test(int mode) { parallel_anim_override = mode; }
 size_t parallel_anim_jobs_for_test() { return last_parallel_jobs; }
 size_t parallel_anim_commits_for_test() { return last_parallel_commits; }
+uint64_t parallel_anim_dirty_slot_commits_for_test() { return g_dirty_slot_commits; }
+uint64_t parallel_anim_dirty_slot_bails_for_test() { return g_dirty_slot_bails; }
+uint64_t parallel_anim_arena_reallocs_for_test() { return g_frame_arena_reallocs; }
 
 void set_skip_unchanged_for_test(int override_mode) { g_skip_unchanged_override = override_mode; }
 

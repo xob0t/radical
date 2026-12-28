@@ -103,6 +103,12 @@ struct HumanPose {
 struct HumanJoints {
     Quaternion rotation[55];
     Vector3 position[21];
+    Quaternion body_rot{0, 0, 0, 1};
+    Vector3 body_center{};
+    uint64_t pre_tver_sig = 0;
+    uint64_t avatar_body_sig = 0;
+    float solve_epsilon = -1.0f;
+    bool has_body_solve = false;
 };
 
 struct HumanRig : HumanPose {
@@ -114,13 +120,37 @@ struct HumanRig : HumanPose {
         int muscle[3] = {-1, -1, -1};
         int node = -1;
     };
+    struct BodyChainStep {
+        Transform* transform = nullptr;
+        int8_t joint_index = -1;
+        int8_t tdof_index = -1;
+    };
+    struct BodyBoneChain {
+        uint16_t start = 0;
+        uint8_t count = 0;
+        int8_t tdof_index = -1;
+        bool reaches_hips = false;
+    };
     std::array<Joint, 55> joints{};
+    std::array<BodyBoneChain, 55> body_chains{};
+    std::vector<BodyChainStep> body_chain_steps;
+    std::vector<Transform*> body_chain_unique;
+    uint64_t body_chains_avatar_sig = 0;
     Avatar* avatar = nullptr;
     uint64_t epoch = 0;
     int32_t root_id = 0;
     uint32_t hierarchy = 0;
     uint64_t names = 0, id_epoch = 0, retire_epoch = 0;
     uint64_t write_epoch = 0;
+    Transform* pose_root = nullptr;
+    Transform* pose_root_animator = nullptr;
+    int32_t pose_root_id = 0;
+    uint32_t pose_root_hierarchy = 0;
+    uint64_t pose_root_names = 0;
+    uint64_t pose_root_retire = 0;
+    uint64_t pose_root_id_epoch = 0;
+    uint64_t pose_root_reparent_gen = 0;
+    uint64_t pose_root_avatar_sig = 0;
     IKGoal goals[4];
     LookAt look;
     bool in_ik = false;
@@ -136,10 +166,14 @@ void human_motion(const Contribution& c, float weight, float scale, Vector3& del
 bool human_active(const Layer& layer, uint32_t attr);
 float human_default(uint32_t attr);
 inline bool human_quaternion(uint32_t attr) { return attr >= 10 && attr < 42 && attr % 7 >= 3; }
-void sample_joints(const HumanRig& rig, const HumanPose& pose, HumanJoints& out);
+void sample_joints(const HumanRig& rig, const HumanPose& pose, HumanJoints& out,
+                   bool compute_body_solve = false, float epsilon = 0.0f);
 void apply_human(Animator* a, HumanRig& rig, float epsilon = 0, const HumanJoints* sampled = nullptr);
 void begin_ik(Animator* a, HumanRig& rig);
 void solve_ik(HumanRig& rig);
+uint64_t human_avatar_solve_sig(const HumanRig& r) noexcept;
+uint64_t human_pose_root_recomputes_for_test();
+uint64_t human_worker_body_solves_for_test();
 
 } // namespace anim
 } // namespace radical

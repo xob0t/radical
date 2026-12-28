@@ -66,6 +66,28 @@ struct MachineRuntime {
     uint64_t no_trans_param_ver = 0;
     // States this step left (a transition completed or was interrupted): their last step's events still fire.
     std::vector<Playing> dropped;
+
+    void copy_from(const MachineRuntime& o) {
+        cur = o.cur;
+        next = o.next;
+        in_transition = o.in_transition;
+        progress = o.progress;
+        elapsed = o.elapsed;
+        duration = o.duration;
+        fixed = o.fixed;
+        interruption = o.interruption;
+        ordered = o.ordered;
+        source_index = o.source_index;
+        any_state = o.any_state;
+        full_path = o.full_path;
+        name = o.name;
+        user_name = o.user_name;
+        started = o.started;
+        entry_pending = o.entry_pending;
+        no_trans_state = o.no_trans_state;
+        no_trans_param_ver = o.no_trans_param_ver;
+        dropped.assign(o.dropped.begin(), o.dropped.end());
+    }
 };
 
 enum class Kind : uint8_t {
@@ -410,6 +432,7 @@ struct AnimatorBindCache {
     bool root_motion = false;
     uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
+    bool has_callback_capable_slot = false;
     bool has_unculled_slots = false;
     bool has_root_slots = false;
 
@@ -626,9 +649,11 @@ struct AnimatorRuntime {
     // Unchanged-write skip state (RADICAL_ANIM_SKIP_UNCHANGED).
     uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
+    bool has_callback_capable_slot = false;
     bool has_unculled_slots = false;
     bool has_root_slots = false;
     bool written_valid = false;
+    bool slots_out_synced = true;
     std::vector<int32_t> non_skippable_slots;
     uint64_t written_epochs[kAnimWriteDomainCount] = {};
     uint64_t written_retire_epoch = 0;

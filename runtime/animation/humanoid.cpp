@@ -2,6 +2,7 @@
 #include "animation/animator_internal.h"
 #include "core/unity_math.h"
 #include <cmath>
+#include <cstring>
 
 namespace radical {
 
@@ -80,6 +81,246 @@ void muscles(HumanRig& r) {
     }
 }
 
+static constexpr int translated_joints[] = {7,8,54,9,10, 1,3,5,19, 2,4,6,20, 11,13,15,17, 12,14,16,18};
+uint64_t g_pose_root_recomputes = 0;
+uint64_t g_worker_body_solves = 0;
+
+// A humanoid Avatar can be nested below an extra model transform. Its skeleton paths are
+// relative to the imported model, so converting body tracks from the Animator itself would
+// undo that transform. Accept only a complete chain up to the Avatar's empty root path.
+Transform* compute_human_pose_root(const HumanRig& r, Transform* animator) {
+    ++g_pose_root_recomputes;
+    const auto& d = r.avatar->data;
+    const auto& hips = r.joints[0];
+    const size_t n = size_t(hips.node);
+    size_t i = n < d.to_avatar.size() ? size_t(d.to_avatar[n]) : n;
+    for (auto* t = hips.transform; t && t != animator; t = t->parent) {
+        if (i >= d.skeleton.nodes.size() || i >= d.skeleton.ids.size()) break;
+        const auto parent = d.skeleton.nodes[i].parent;
+        if (parent < 0) {
+            // The animated hips cannot provide their own reference frame.
+            if (t != hips.transform && d.skeleton.ids[i] == 0) return t;
+            break;
+        }
+        if (i >= d.names.size() || !t->game_object) break;
+        const auto name = t->game_object->name.view();
+        if (crc32(name.data(), name.size()) != d.names[i]) break;
+        i = size_t(parent);
+    }
+    return animator;
+}
+
+// Lightweight signature of the AvatarData skeleton entries touched by compute_human_pose_root()
+// along every Transform ancestor up to animator (zero string/crc32 work, cycle-safe: returns 0
+// to disable cache reuse if a cyclic skeleton ever exhausts d.skeleton.nodes.size()).
+uint64_t avatar_pose_root_sig(const HumanRig& r, Transform* animator) noexcept {
+    if (!r.avatar) return 0;
+    const auto& d = r.avatar->data;
+    const auto& hips = r.joints[0];
+    const size_t n = size_t(hips.node);
+    size_t i = n < d.to_avatar.size() ? size_t(d.to_avatar[n]) : n;
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ uint64_t(n);
+    auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    mix(uint64_t(i));
+    const size_t max_steps = d.skeleton.nodes.size();
+    size_t steps = 0;
+    for (auto* t = hips.transform; t && t != animator; t = t->parent) {
+        if (i >= d.skeleton.nodes.size() || i >= d.skeleton.ids.size()) {
+            mix(0xdeadbeefull);
+            break;
+        }
+        if (++steps > max_steps) return 0;
+        const int32_t parent = d.skeleton.nodes[i].parent;
+        mix(uint64_t(uint32_t(parent)) | (uint64_t(d.skeleton.ids[i]) << 32));
+        if (parent < 0) break;
+        if (i >= d.names.size()) {
+            mix(0xbadf00dull);
+            break;
+        }
+        mix(uint64_t(d.names[i]));
+        i = size_t(parent);
+    }
+    return h ? h : 1ull;
+}
+
+uint32_t float_bits(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+// Signature of the AvatarData metadata that controls build_body_chains() joint/TDOF membership.
+uint64_t avatar_body_chain_meta_sig(const HumanRig& r) noexcept {
+    if (!r.avatar) return 0;
+    const auto& d = r.avatar->data;
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ uint64_t(d.tdof ? 1u : 0u);
+    auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    mix(uint64_t(d.human.nodes.size()));
+    mix(uint64_t(d.human.axes.size()));
+    mix(uint64_t(d.human_pose.size()));
+    uint64_t joint_mask = 0;
+    for (int i = 1; i < 55; ++i) {
+        const auto& j = r.joints[i];
+        if (j.transform && size_t(j.node) < d.human.nodes.size() &&
+            size_t(d.human.nodes[j.node].axes) < d.human.axes.size()) {
+            joint_mask |= uint64_t(1u) << unsigned(i);
+        }
+    }
+    mix(joint_mask);
+    uint32_t tdof_mask = 0;
+    if (d.tdof) {
+        for (int ti = 0; ti < 21; ++ti) {
+            const auto& j = r.joints[translated_joints[ti]];
+            if (j.transform && size_t(j.node) < d.human_pose.size()) tdof_mask |= (1u << unsigned(ti));
+        }
+    }
+    mix(uint64_t(tdof_mask));
+    return h ? h : 1ull;
+}
+
+// Full signature of AvatarData inputs read by sample_joints() and worker body_rotation/body_center.
+uint64_t avatar_body_solve_sig(const HumanRig& r) noexcept {
+    if (!r.avatar) return 0;
+    const auto& d = r.avatar->data;
+    uint64_t h = avatar_body_chain_meta_sig(r);
+    auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    auto mix_v3 = [&](Vector3 v) {
+        mix(uint64_t(float_bits(v.x)) | (uint64_t(float_bits(v.y)) << 32));
+        mix(uint64_t(float_bits(v.z)));
+    };
+    mix(uint64_t(float_bits(d.scale)) | (uint64_t(d.mass.size()) << 32));
+    mix(uint64_t(float_bits(d.upper_leg_twist)) | (uint64_t(float_bits(d.leg_twist)) << 32));
+    mix(uint64_t(float_bits(d.arm_twist)) | (uint64_t(float_bits(d.forearm_twist)) << 32));
+    const size_t mass_n = std::min(d.mass.size(), size_t(25));
+    for (size_t k = 0; k < mass_n; ++k) mix(uint64_t(float_bits(d.mass[k])));
+    mix_v3(d.root.t);
+    if (size_t(r.joints[0].node) < d.human_pose.size()) mix_v3(d.human_pose[r.joints[0].node].t);
+    if (d.tdof) {
+        for (int ti = 0; ti < 21; ++ti) {
+            const auto& j = r.joints[translated_joints[ti]];
+            if (j.transform && size_t(j.node) < d.human_pose.size()) mix_v3(d.human_pose[j.node].t);
+        }
+    }
+    return h ? h : 1ull;
+}
+
+Transform* cached_human_pose_root(HumanRig& r, Transform* animator) {
+    if (!animator) return nullptr;
+    const uint32_t cur_hier = animator->subtree_structure_version;
+    const uint64_t cur_names = compact_name_any_write_epoch();
+    const uint64_t cur_retire = anim_retire_epoch();
+    const uint64_t cur_id_ep = instance_id_change_epoch();
+    const uint64_t cur_reparent = transform_reparent_generation();
+    const uint64_t cur_av_sig = avatar_pose_root_sig(r, animator);
+    if (cur_av_sig != 0 && r.pose_root && r.pose_root_animator == animator &&
+        r.pose_root_hierarchy == cur_hier && r.pose_root_names == cur_names &&
+        r.pose_root_retire == cur_retire && r.pose_root_id_epoch == cur_id_ep &&
+        r.pose_root_reparent_gen == cur_reparent && r.pose_root_avatar_sig == cur_av_sig &&
+        !r.pose_root->destroyed && !r.pose_root->destroying &&
+        r.pose_root->instance_id == r.pose_root_id) {
+        return r.pose_root;
+    }
+    Transform* resolved = compute_human_pose_root(r, animator);
+    r.pose_root = resolved;
+    r.pose_root_animator = animator;
+    r.pose_root_id = resolved ? resolved->instance_id : 0;
+    r.pose_root_hierarchy = cur_hier;
+    r.pose_root_names = cur_names;
+    r.pose_root_retire = cur_retire;
+    r.pose_root_id_epoch = cur_id_ep;
+    r.pose_root_reparent_gen = cur_reparent;
+    r.pose_root_avatar_sig = cur_av_sig;
+    return resolved;
+}
+
+void build_body_chains(HumanRig& r, Transform* root) {
+    r.body_chains = {};
+    r.body_chain_steps.clear();
+    r.body_chain_unique.clear();
+    r.body_chains_avatar_sig = avatar_body_chain_meta_sig(r);
+    Transform* hips = r.joints[0].transform;
+    if (!hips || !r.avatar) return;
+    // Conservatively disable worker body solve if multiple mapped bones alias the same Transform:
+    // serial apply_human() applies epsilon checks sequentially against intermediate writes.
+    const Transform* mapped[55];
+    size_t mapped_n = 0;
+    for (int i = 0; i < 55; ++i) {
+        if (r.joints[i].transform) mapped[mapped_n++] = r.joints[i].transform;
+    }
+    std::sort(mapped, mapped + mapped_n);
+    for (size_t i = 1; i < mapped_n; ++i) {
+        if (mapped[i] == mapped[i - 1]) return;
+    }
+    const auto& d = r.avatar->data;
+    // Map Transform* -> last-writer joint index (1..54) and TDOF index (0..20) matching apply_human().
+    std::unordered_map<const Transform*, int8_t> joint_of;
+    joint_of.reserve(64);
+    for (int i = 1; i < 55; ++i) {
+        const auto& j = r.joints[i];
+        if (!j.transform || size_t(j.node) >= d.human.nodes.size() ||
+            size_t(d.human.nodes[j.node].axes) >= d.human.axes.size()) continue;
+        joint_of[j.transform] = int8_t(i);
+    }
+    std::unordered_map<const Transform*, int8_t> tdof_of;
+    if (d.tdof) {
+        tdof_of.reserve(32);
+        for (int ti = 0; ti < 21; ++ti) {
+            const auto& j = r.joints[translated_joints[ti]];
+            if (!j.transform || size_t(j.node) >= d.human_pose.size()) continue;
+            tdof_of[j.transform] = int8_t(ti);
+        }
+    }
+    auto find_joint = [&](const Transform* t) -> int8_t {
+        auto it = joint_of.find(t);
+        return it == joint_of.end() ? int8_t(-1) : it->second;
+    };
+    auto find_tdof = [&](const Transform* t) -> int8_t {
+        if (!d.tdof) return int8_t(-1);
+        auto it = tdof_of.find(t);
+        return it == tdof_of.end() ? int8_t(-1) : it->second;
+    };
+
+    r.body_chain_unique.push_back(hips);
+    std::vector<HumanRig::BodyChainStep> tmp;
+    for (int i = 1; i < 55; ++i) {
+        if (i >= 24 && i != 54) continue;
+        Transform* t = r.joints[i].transform;
+        if (!t) continue;
+        tmp.clear();
+        Transform* parent = t->parent;
+        while (parent && parent != hips && parent != root) {
+            tmp.push_back({parent, find_joint(parent), find_tdof(parent)});
+            parent = parent->parent;
+        }
+        if (parent != hips) continue;
+        auto& chain = r.body_chains[i];
+        chain.start = uint16_t(r.body_chain_steps.size());
+        chain.count = uint8_t(tmp.size());
+        chain.tdof_index = find_tdof(t);
+        chain.reaches_hips = true;
+        r.body_chain_unique.push_back(t);
+        for (const auto& step : tmp) {
+            r.body_chain_steps.push_back(step);
+            r.body_chain_unique.push_back(step.transform);
+        }
+    }
+    std::sort(r.body_chain_unique.begin(), r.body_chain_unique.end());
+    r.body_chain_unique.erase(std::unique(r.body_chain_unique.begin(), r.body_chain_unique.end()),
+                              r.body_chain_unique.end());
+}
+
+// Non-zero signature of transform_version over hips and every Transform read by body_chains;
+// returns 0 if any of those Transforms is anim_shared (requiring serial writable() checks).
+uint64_t body_chain_tver_sig_and_unshared(const HumanRig& r) noexcept {
+    if (r.body_chain_unique.empty()) return 0;
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (const Transform* t : r.body_chain_unique) {
+        if (!t || t->anim_shared) return 0;
+        h ^= t->transform_version + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    }
+    return h ? h : 1ull;
+}
+
 void map_bones(HumanRig& r, Transform* root, uint32_t owner) {
     std::unordered_map<uint32_t, int32_t> paths, names;
     collect_paths_full(root, 0xffffffffu, false, paths, 0);
@@ -129,6 +370,10 @@ void map_bones(HumanRig& r, Transform* root, uint32_t owner) {
         j.rest = normalized(j.axes.pre * inverse(j.axes.post));
         register_bound_target(owner, j.transform, AnimWriteDomain::Transform);
     }
+    build_body_chains(r, root);
+    r.pose_root = nullptr;
+    r.pose_root_animator = nullptr;
+    cached_human_pose_root(r, root);
 }
 } // namespace
 
@@ -188,6 +433,7 @@ HumanRig* human_rig(Animator* a) {
     }
     if (remap || rig->root_id != root->instance_id || rig->hierarchy != root->subtree_structure_version ||
         rig->names != compact_name_any_write_epoch()) map_bones(*rig, root, a->creation);
+    else if (rig->body_chains_avatar_sig != avatar_body_chain_meta_sig(*rig)) build_body_chains(*rig, root);
     return rig.get();
 }
 
@@ -279,16 +525,23 @@ Quaternion muscle_rotation(const HumanRig::Joint& j, const float* values, float 
     return normalized(q);
 }
 
+bool quat_within_eps(Quaternion a, Quaternion b, float eps) noexcept {
+    return std::fabs(a.x - b.x) <= eps && std::fabs(a.y - b.y) <= eps &&
+           std::fabs(a.z - b.z) <= eps && std::fabs(a.w - b.w) <= eps;
+}
+bool vec3_within_eps(Vector3 a, Vector3 b, float eps) noexcept {
+    return std::fabs(a.x - b.x) <= eps && std::fabs(a.y - b.y) <= eps && std::fabs(a.z - b.z) <= eps;
+}
+
 void local_rotation(TransformWriteBatch& writes, Transform* t, Quaternion q, float eps) {
     auto& old = t->local_rotation;
-    if (std::fabs(old.x-q.x) <= eps && std::fabs(old.y-q.y) <= eps &&
-        std::fabs(old.z-q.z) <= eps && std::fabs(old.w-q.w) <= eps) return;
+    if (quat_within_eps(old, q, eps)) return;
     old = q;
     writes.mark(t);
 }
 void local_position(TransformWriteBatch& writes, Transform* t, Vector3 p, float eps) {
     auto& old = t->local_position;
-    if (std::fabs(old.x-p.x) <= eps && std::fabs(old.y-p.y) <= eps && std::fabs(old.z-p.z) <= eps) return;
+    if (vec3_within_eps(old, p, eps)) return;
     old = p;
     writes.mark(t);
 }
@@ -367,9 +620,10 @@ bool HumanPose::write(uint32_t index, uint8_t width, const float* v, bool animat
     return changed;
 }
 
-static constexpr int translated_joints[] = {7,8,54,9,10, 1,3,5,19, 2,4,6,20, 11,13,15,17, 12,14,16,18};
-
-void sample_joints(const HumanRig& r, const HumanPose& pose, HumanJoints& out) {
+void sample_joints(const HumanRig& r, const HumanPose& pose, HumanJoints& out,
+                   bool compute_body_solve, float epsilon) {
+    out.has_body_solve = false;
+    out.avatar_body_sig = avatar_body_solve_sig(r);
     const auto& d = r.avatar->data;
     const auto& joints = r.joints;
     if (d.tdof) {
@@ -395,6 +649,56 @@ void sample_joints(const HumanRig& r, const HumanPose& pose, HumanJoints& out) {
         if (twist != 1) carry[i+2] = carry[i];
         out.rotation[i] = q;
     }
+    if (!compute_body_solve) return;
+    Transform* hips = joints[0].transform;
+    if (!hips) return;
+    if (avatar_body_chain_meta_sig(r) != r.body_chains_avatar_sig) return;
+    const uint64_t sig = body_chain_tver_sig_and_unshared(r);
+    if (!sig) return;
+
+    auto effective_pos = [&](const Transform* t, int8_t tdof_idx) -> Vector3 {
+        const Vector3 cur = t->local_position;
+        if (tdof_idx >= 0 && pose.translated[tdof_idx]) {
+            const Vector3 next = out.position[tdof_idx];
+            if (!vec3_within_eps(cur, next, epsilon)) return next;
+        }
+        return cur;
+    };
+    auto effective_rot = [&](const Transform* t, int8_t joint_idx) -> Quaternion {
+        const Quaternion cur = t->local_rotation;
+        if (joint_idx >= 1) {
+            const Quaternion next = out.rotation[joint_idx];
+            if (!quat_within_eps(cur, next, epsilon)) return next;
+        }
+        return cur;
+    };
+    auto scaled = [](Vector3 v, Vector3 s) { return Vector3{v.x*s.x, v.y*s.y, v.z*s.z}; };
+    Vector3 p[55]{};
+    const HumanRig::BodyChainStep* steps = r.body_chain_steps.data();
+    const Vector3 hips_scale = hips->local_scale;
+    for (int i = 1; i < 55; ++i) {
+        if (i >= 24 && i != 54) continue;
+        const auto& chain = r.body_chains[i];
+        if (!chain.reaches_hips) continue;
+        const Transform* t = joints[i].transform;
+        Vector3 offset = effective_pos(t, chain.tdof_index);
+        for (uint8_t si = 0; si < chain.count; ++si) {
+            const auto& st = steps[chain.start + si];
+            const Vector3 p_pos = effective_pos(st.transform, st.tdof_index);
+            const Quaternion p_rot = effective_rot(st.transform, st.joint_index);
+            offset = add(p_pos, rotate(p_rot, scaled(offset, st.transform->local_scale)));
+        }
+        p[i] = scaled(offset, hips_scale);
+    }
+    const bool complete = joints[1].transform && joints[2].transform && joints[13].transform && joints[14].transform;
+    out.body_rot = complete ? body_rotation(p) : identity;
+    Vector3 center = body_center(r, p);
+    if (d.mass.empty() && size_t(joints[0].node) < d.human_pose.size())
+        center = sub(d.root.t, d.human_pose[joints[0].node].t);
+    out.body_center = center;
+    out.pre_tver_sig = sig;
+    out.solve_epsilon = epsilon;
+    out.has_body_solve = true;
 }
 
 void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sampled) {
@@ -403,6 +707,14 @@ void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sam
     Transform* root = a->game_object->transform();
     Transform* hips = joints[0].transform;
     if (!root || !hips) return;
+
+    // Validate worker joints and body solve BEFORE modifying any joint Transform so
+    // avatar_body_sig and pre_tver_sig match the exact snapshot sampled on the worker thread.
+    const uint64_t cur_avatar_sig = avatar_body_solve_sig(r);
+    if (sampled && sampled->avatar_body_sig != cur_avatar_sig) sampled = nullptr;
+    const bool use_worker_body =
+        sampled && sampled->has_body_solve && sampled->solve_epsilon == epsilon &&
+        body_chain_tver_sig_and_unshared(r) == sampled->pre_tver_sig;
 
     TransformWriteBatch writes(joints.size() * 2);  // at most one translation and rotation per joint
     const uint16_t depth = transform_depth(root);
@@ -432,27 +744,39 @@ void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sam
         if (writable(j.transform, Kind::Rotation)) local_rotation(writes, j.transform, sampled->rotation[i], epsilon);
     }
 
-    // Measure in hips space so this frame never feeds the previous hips transform back into the pose.
-    Vector3 p[55]{};
-    // Accumulate local offsets before adding any world translation. Subtracting two world
-    // positions loses the small limb offsets on characters far from the scene origin.
-    auto scaled = [](Vector3 v, Vector3 s) { return Vector3{v.x*s.x, v.y*s.y, v.z*s.z}; };
-    for (int i = 1; i < 55; ++i) {
-        if (i >= 24 && i != 54) continue;
-        auto* t = joints[i].transform;
-        if (!t) continue;
-        Vector3 offset = t->local_position;
-        Transform* parent = t->parent;
-        while (parent && parent != hips && parent != root) {
-            offset = add(parent->local_position, rotate(parent->local_rotation, scaled(offset, parent->local_scale)));
-            parent = parent->parent;
+    Quaternion body = identity;
+    Vector3 center{};
+    if (use_worker_body) {
+        ++g_worker_body_solves;
+        body = sampled->body_rot;
+        center = sampled->body_center;
+    } else {
+        // Measure in hips space so this frame never feeds the previous hips transform back into the pose.
+        Vector3 p[55]{};
+        // Accumulate local offsets before adding any world translation. Subtracting two world
+        // positions loses the small limb offsets on characters far from the scene origin.
+        auto scaled = [](Vector3 v, Vector3 s) { return Vector3{v.x*s.x, v.y*s.y, v.z*s.z}; };
+        for (int i = 1; i < 55; ++i) {
+            if (i >= 24 && i != 54) continue;
+            auto* t = joints[i].transform;
+            if (!t) continue;
+            Vector3 offset = t->local_position;
+            Transform* parent = t->parent;
+            while (parent && parent != hips && parent != root) {
+                offset = add(parent->local_position, rotate(parent->local_rotation, scaled(offset, parent->local_scale)));
+                parent = parent->parent;
+            }
+            if (parent == hips) p[i] = scaled(offset, hips->local_scale);
         }
-        if (parent == hips) p[i] = scaled(offset, hips->local_scale);
+        const bool complete = joints[1].transform && joints[2].transform && joints[13].transform && joints[14].transform;
+        body = complete ? body_rotation(p) : identity;
+        center = body_center(r, p);
+        if (d.mass.empty() && size_t(joints[0].node) < d.human_pose.size())
+            center = sub(d.root.t, d.human_pose[joints[0].node].t);
     }
-    const bool complete = joints[1].transform && joints[2].transform && joints[13].transform && joints[14].transform;
-    const auto body = complete ? body_rotation(p) : identity;
     const Quaternion target = track_rotation(r.values+7);
-    const auto world_q = normalized(root->rotation() * target * d.root.q * inverse(body));
+    auto* pose_root = cached_human_pose_root(r, root);
+    const auto world_q = normalized(pose_root->rotation() * target * d.root.q * inverse(body));
     if (writable(hips, Kind::Rotation))
         local_rotation(writes, hips, normalized(hips->local_rotation_from_world(world_q)), epsilon);
     if (!writable(hips, Kind::Position)) {
@@ -460,14 +784,11 @@ void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sam
         return;
     }
     Vector3 target_p = mul(track_position(r.values+7), d.scale);
-    Vector3 center = body_center(r, p);
-    if (d.mass.empty() && size_t(joints[0].node) < d.human_pose.size())
-        center = sub(d.root.t, d.human_pose[joints[0].node].t);
-    if (hips->parent == root) {
+    if (hips->parent == pose_root) {
         local_position(writes, hips, sub(target_p, rotate(hips->local_rotation, center)), epsilon);
     } else {
-        auto local_target = hips->parent ? hips->parent->inverse_transform_point(root->transform_point(target_p))
-                                         : root->transform_point(target_p);
+        auto local_target = hips->parent ? hips->parent->inverse_transform_point(pose_root->transform_point(target_p))
+                                         : pose_root->transform_point(target_p);
         local_position(writes, hips, sub(local_target, rotate(hips->local_rotation, center)), epsilon);
     }
     r.write_epoch = anim_write_epoch(AnimWriteDomain::Transform);
@@ -475,7 +796,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sam
 }
 
 void begin_ik(Animator* a, HumanRig& r) {
-    auto* root = a->game_object->transform();
+    auto* root = cached_human_pose_root(r, a->game_object->transform());
     r.look = {};
     for (int k = 0; k < 4; ++k) {
         auto& g = r.goals[k];
@@ -556,6 +877,10 @@ void solve_ik(HumanRig& r) {
         }
     }
 }
+
+uint64_t human_avatar_solve_sig(const HumanRig& r) noexcept { return avatar_body_solve_sig(r); }
+uint64_t human_pose_root_recomputes_for_test() { return g_pose_root_recomputes; }
+uint64_t human_worker_body_solves_for_test() { return g_worker_body_solves; }
 
 } // namespace anim
 } // namespace radical

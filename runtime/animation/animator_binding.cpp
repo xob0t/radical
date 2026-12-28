@@ -1118,6 +1118,8 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     rt.slot_keys.emplace(key, index);
     if (s.kind != Kind::Root && !s.culled_offscreen) rt.has_unculled_slots = true;
     if (s.kind == Kind::Root || (s.kind == Kind::Human && s.index < 14)) rt.has_root_slots = true;
+    if (slot_may_run_scripts(s.kind, s.prop) || s.kind == Kind::RendererEnabled)
+        rt.has_callback_capable_slot = true;
     if (s.write_domain < kAnimWriteDomainCount) {
         // Check for intra-Animator aliasing between distinct SlotKeys writing the same native field. Both
         // aliasing slots must stay non-skippable so they always execute in Unity slot order.
@@ -1161,6 +1163,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     }
     if (s.kind <= Kind::Scale || s.kind == Kind::Root) mark_shared_if_descendant_has_animator(t, root);
     rt.written_valid = false;
+    rt.slots_out_synced = true;
     return index;
 }
 
@@ -1715,9 +1718,11 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.last_visible_renderer = 0;
     rt.skippable_domain_mask = 0;
     rt.has_script_non_skippable = false;
+    rt.has_callback_capable_slot = false;
     rt.has_unculled_slots = false;
     rt.has_root_slots = false;
     rt.written_valid = false;
+    rt.slots_out_synced = true;
     rt.non_skippable_slots.clear();
     if (++rt.stamp == 0) rt.stamp = 1;
     invalidate_single_cache(rt);
@@ -1770,10 +1775,12 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                 rt.compiled_unique_slots = bc.compiled_unique_slots;
                 rt.skippable_domain_mask = bc.skippable_domain_mask;
                 rt.has_script_non_skippable = bc.has_script_non_skippable;
+                rt.has_callback_capable_slot = bc.has_callback_capable_slot;
                 rt.has_unculled_slots = bc.has_unculled_slots;
                 rt.has_root_slots = bc.has_root_slots;
                 rt.non_skippable_slots = bc.non_skippable_slots;
                 rt.written_valid = false;
+                rt.slots_out_synced = true;
                 const size_t nslots = bc.slots.size();
                 rt.slots.resize(nslots);
                 rt.slot_blends.assign(nslots, SlotBlend{});
@@ -1875,6 +1882,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
             bc->root_motion = rt.root_motion;
             bc->skippable_domain_mask = rt.skippable_domain_mask;
             bc->has_script_non_skippable = rt.has_script_non_skippable;
+            bc->has_callback_capable_slot = rt.has_callback_capable_slot;
             bc->has_unculled_slots = rt.has_unculled_slots;
             bc->has_root_slots = rt.has_root_slots;
             bc->non_skippable_slots = rt.non_skippable_slots;
