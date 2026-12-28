@@ -1,0 +1,5 @@
+BEGIN texture-volume default
+created base=1 volume=1 repeat=1
+applied base=1 volume=1 repeat=1
+discarded base=0 volume=0 repeat=0
+END

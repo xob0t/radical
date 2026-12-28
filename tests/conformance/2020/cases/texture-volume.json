@@ -1,0 +1,6 @@
+{
+  "probe": "texture-volume",
+  "fps": 60,
+  "graphics": true,
+  "build": "mono"
+}
