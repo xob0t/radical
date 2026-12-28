@@ -3233,7 +3233,8 @@ bool settled_pose(const Animator& a, const AnimatorRuntime& rt, const HumanRig* 
         if (klass && (cached_on_animator_move(klass) || cached_on_animator_ik(klass))) return false;
     }
     if (human) {
-        if (human->dirty) return false;
+        if (human->dirty || (human->has_pose && human->applied_avatar_sig != human_avatar_solve_sig(*human)))
+            return false;
         for (const auto& layer : rt.data->layers)
             if (layer.ik_pass) return false;
     }
@@ -3744,7 +3745,8 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
 
     if (!cull_visual && human && human_rig(a) == human && human->has_pose) {
         const bool skip = skip_unchanged_enabled();
-        if (!skip || human->dirty || human->write_epoch != anim_write_epoch(AnimWriteDomain::Transform))
+        if (!skip || human->dirty || human->write_epoch != anim_write_epoch(AnimWriteDomain::Transform) ||
+            human->applied_avatar_sig != human_avatar_solve_sig(*human))
             apply_human(a, *human, skip ? anim_write_eps() : 0.f, sampled && !ran_scripts ? &sampled->joints : nullptr);
     }
 
@@ -3865,8 +3867,10 @@ bool paused_pose_clean(Animator* a, AnimatorRuntime& rt, CullingCache* culling,
                                                          rt.data.get(), asset_epoch, p.mutation)) return false;
     if (a->avatar_id && !rig_ready(a, flush_epoch)) return false;
     if (a->human) {
+        const uint64_t sig = human_avatar_solve_sig(*a->human);
         if (a->human->dirty || a->human->write_epoch != anim_write_epoch(AnimWriteDomain::Transform) ||
-            p.avatar_sig != human_avatar_solve_sig(*a->human)) return false;
+            p.avatar_sig != sig || (a->human->has_pose && a->human->applied_avatar_sig != sig))
+            return false;
     } else if (p.avatar_sig != 0) {
         return false;
     }

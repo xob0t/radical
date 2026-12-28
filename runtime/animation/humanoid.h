@@ -142,6 +142,7 @@ struct HumanRig : HumanPose {
     uint32_t hierarchy = 0;
     uint64_t names = 0, id_epoch = 0, retire_epoch = 0;
     uint64_t write_epoch = 0;
+    uint64_t applied_avatar_sig = 0;
     Transform* pose_root = nullptr;
     Transform* pose_root_animator = nullptr;
     int32_t pose_root_id = 0;

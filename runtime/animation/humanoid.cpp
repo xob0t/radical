@@ -335,6 +335,7 @@ void map_bones(HumanRig& r, Transform* root, uint32_t owner) {
     r.hierarchy = root->subtree_structure_version;
     r.root_id = root->instance_id;
     r.dirty = true;
+    r.applied_avatar_sig = 0;
     r.names = compact_name_any_write_epoch();
     r.id_epoch = instance_id_change_epoch();
     r.epoch = graveyard_flush_epoch();
@@ -781,6 +782,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sam
         local_rotation(writes, hips, normalized(hips->local_rotation_from_world(world_q)), epsilon);
     if (!writable(hips, Kind::Position)) {
         r.dirty = true;
+        r.applied_avatar_sig = 0;
         return;
     }
     Vector3 target_p = mul(track_position(r.values+7), d.scale);
@@ -792,6 +794,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sam
         local_position(writes, hips, sub(local_target, rotate(hips->local_rotation, center)), epsilon);
     }
     r.write_epoch = anim_write_epoch(AnimWriteDomain::Transform);
+    r.applied_avatar_sig = cur_avatar_sig;
     r.dirty = shared;  // Recheck claims next pass even for a stationary pose.
 }
 

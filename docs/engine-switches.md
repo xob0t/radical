@@ -119,10 +119,9 @@ The immutable 12-byte stream uses four U8 indices and four F16 weights. Renormal
 shown to account for half rounding. CPU arithmetic can differ slightly. Keep all four input lanes.
 
 Each pass uses its selected vertex program. Without a `NORMAL` input, the palette accepts any
-finite affine bone transform. With `NORMAL`, each used bone must have uniform scale and no shear.
-Bones linked through shared vertices form a group. Its largest squared scale must be at most
-2.5 times its smallest. Within that limit, different uniform scales can shift blended normals
-relative to CPU inverse-transpose skinning. Disjoint groups can use independent scales.
+finite affine bone transform. With `NORMAL`, each used bone must have uniform scale and no shear,
+and bones linked through shared vertices must share the same uniform scale within tolerance so
+blended normals match CPU inverse-transpose skinning. Disjoint groups can use independent scales.
 
 Passes outside these limits or without the shader contract use CPU deformation, as do invalid
 or unbound vertices, missing required joints and excessive bone counts.

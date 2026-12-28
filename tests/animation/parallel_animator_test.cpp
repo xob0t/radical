@@ -559,6 +559,40 @@ void test_paused_material_override() {
     check(tick() == 0 && !rt.paused.valid, "live override material slot keeps paused skip disarmed");
 }
 
+void test_paused_avatar_scale_mutation() {
+    auto run_scale = [](bool parallel, bool mutate_after_pause) {
+        anim::set_parallel_anim_for_test(parallel);
+        Scene scene(16, false, true);
+        if (!mutate_after_pause) scene.avatar.data.scale = 2.5f;
+        auto tick = [] {
+            anim::reset_skip_write_stats();
+            anim::update(0, dt, 0);
+            return anim::skip_write_stats().paused_animators;
+        };
+        tick();
+        tick();
+        check(tick() == 16, "actors settle before paused AvatarData scale edit");
+        if (mutate_after_pause) {
+            auto* hip = scene.group[2].transforms[1];
+            const auto before_hip = hip->local_position;
+            scene.avatar.data.scale = 2.5f;
+            const uint64_t skipped = tick();
+            check(skipped < 16, "in-place AvatarData scale edit invalidates paused humanoid actors");
+            check(std::memcmp(&before_hip, &hip->local_position, sizeof before_hip) != 0,
+                  "in-place AvatarData scale edit re-applies humanoid transforms while paused");
+            check(tick() == 16, "re-applied humanoid pose re-arms paused skip");
+        }
+        std::vector<unsigned char> out;
+        scene.snapshot(out);
+        return out;
+    };
+    const auto fresh_serial = run_scale(false, false);
+    const auto mutated_serial = run_scale(false, true);
+    const auto mutated_parallel = run_scale(true, true);
+    check(mutated_serial == fresh_serial, "paused AvatarData scale mutation matches fresh serial solve");
+    check(mutated_parallel == fresh_serial, "paused AvatarData scale mutation matches serial in parallel mode");
+}
+
 void test_paused_callback() {
     Scene scene(8, true, true);
     current = &scene;
@@ -631,6 +665,7 @@ int main(int argc, char** argv) {
     }
     for (bool parallel : {false, true}) test_paused(parallel);
     test_paused_material_override();
+    test_paused_avatar_scale_mutation();
     test_paused_callback();
     for (bool event : {false, true}) {
         const auto reference = run(false, event);

@@ -3419,16 +3419,16 @@ bool try_pack_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<
             float scale2 = 0;
             bool have_scale = false;
             if (!is_uniform_orthogonal_3x3(a.m, scale2, have_scale)) return false;
-            // Each representative is the lowest index in its component. A shared
-            // position/normal palette approximates inverse-transpose blending when
-            // uniform scales differ. Limit the squared scale ratio across the whole group.
+            // Each representative is the lowest index in its component. Require a shared
+            // uniform scale across the whole group so M^{-T} = (1 / scale^2) * M cancels
+            // identically on normalization (matches prepare_normal_matrices's 1e-4 tolerance).
             auto& range = scales[groups ? groups[i] : 0];
             if (groups ? groups[i] == i : !have_pose) {
                 range = {scale2, scale2};
             } else {
                 range.min = std::min(range.min, scale2);
                 range.max = std::max(range.max, scale2);
-                if (range.max > 2.5f * range.min) return false;
+                if (range.max - range.min > 1e-4f * range.min) return false;
             }
         }
         have_pose = true;

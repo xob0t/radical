@@ -332,10 +332,7 @@ void test_gpu_skin() {
     poses.poses[1].m[0] += 1e-5f;
     expect(pack_skin_palette(mesh, poses, rows), "small rotation drift stays within the shared-scale tolerance");
     poses.poses[1] = Matrix4::scale(2,2,2);
-    expect(pack_skin_palette(mesh, poses, rows), "moderate scale variation across sparse bones");
-    poses.poses[2] = Matrix4::identity();
-    expect(!pack_skin_palette(mesh, poses, rows), "compare scale extrema, not just each bone against the first");
-    poses.poses[2] = Matrix4::scale(1.5f,1.5f,1.5f);
+    expect(!pack_skin_palette(mesh, poses, rows), "different uniform bone scales fall back");
     poses.poses[1] = Matrix4::scale(1,2,3);
     expect(!pack_skin_palette(mesh, poses, rows), "nonuniform bone falls back");
     weights[0] = 0;
@@ -379,15 +376,43 @@ void test_gpu_skin_affine() {
     bone.at(2, 3) = std::numeric_limits<float>::infinity();
     expect(!pack_skin_palette(mesh, poses, rows, false), "position-only rejects nonfinite transforms");
 
-    bone = Matrix4::trs({.25f,0,0}, quat_axis_angle({0,0,1}, .1f), {1.2f,1.2f,1.2f});
-    expect(pack_skin_palette(mesh, poses, rows), "gentle uniform scale across shared vertices");
-    check_gpu_skin_parity(mesh, poses, stream, rows, 0, .01f);
-    bone = Matrix4::scale(1.58f,1.58f,1.58f);
-    expect(pack_skin_palette(mesh, poses, rows), "squared scale ratio just below 2.5");
-    bone = Matrix4::scale(1.59f,1.59f,1.59f);
-    expect(!pack_skin_palette(mesh, poses, rows), "squared scale ratio just above 2.5");
-    bone = Matrix4::scale(4,4,4);
-    expect(!pack_skin_palette(mesh, poses, rows), "fourfold scale mismatch requires CPU normals");
+    // Small uniform scale drift within 1e-4 squared-scale tolerance preserves normal parity.
+    bone = Matrix4::trs({.25f,0,0}, quat_axis_angle({0,0,1}, .1f), {1.00004f,1.00004f,1.00004f});
+    expect(pack_skin_palette(mesh, poses, rows), "tiny uniform scale drift within shared-scale tolerance");
+    check_gpu_skin_parity(mesh, poses, stream, rows, 1e-5f, .001f);
+    // Regression: 0.5 * I + 0.5 * (RotZ(180 deg) * Scale(1.5)) on normal (1,0,0) flips sign under
+    // direct linear blending (-0.25 -> -1) vs CPU inverse-transpose (+0.167 -> +1).
+    {
+        Mesh flip_mesh;
+        init_basic_mesh(flip_mesh, 1, true, false, std::vector<Matrix4>(2, Matrix4::identity()));
+        const float n_x[3] = {1.f, 0.f, 0.f};
+        flip_mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(n_x), 1);
+        const uint8_t flip_ids[] = {0, 1};
+        const float flip_w[] = {.5f, .5f};
+        flip_mesh.set_channel(13, gfx::AttribFormat::UInt8, 2, flip_ids, 1);
+        flip_mesh.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(flip_w), 1);
+        std::vector<GpuSkinVertex> flip_stream;
+        expect(pack_gpu_skin_stream(flip_mesh, flip_stream), "pack opposite-rotation scale-mismatch vertex");
+        SkinBonePoses flip_poses;
+        flip_poses.valid = {1, 1};
+        flip_poses.poses = {Matrix4::identity(),
+                            Matrix4::trs({0,0,0}, quat_axis_angle({0,0,1}, 3.14159265f), {1.5f,1.5f,1.5f})};
+        std::vector<Vector4> flip_rows;
+        expect(!pack_skin_palette(flip_mesh, flip_poses, flip_rows),
+               "0.5*I + 0.5*(RotZ(180)*Scale(1.5)) rejects GPU normal palette to prevent reversed normal");
+        std::vector<uint8_t> cpu;
+        uint32_t stride = 0;
+        expect(skin_vertices_packed(flip_mesh, flip_poses, cpu, stride), "CPU inverse-transpose reference");
+        SkinnedPosNormal ref{};
+        std::memcpy(&ref, cpu.data(), sizeof ref);
+        expect(near_v3(ref.normal, {1.f, 0.f, 0.f}, .001f),
+               "CPU inverse-transpose normal points +X (direct palette would flip to -X)");
+        expect(pack_skin_palette(flip_mesh, flip_poses, flip_rows, false),
+               "position-only pass still accepts 0.5*I + 0.5*(RotZ(180)*Scale(1.5))");
+        check_gpu_skin_parity(flip_mesh, flip_poses, flip_stream, flip_rows, 0, 0);
+    }
+    bone = Matrix4::scale(1.2f,1.2f,1.2f);
+    expect(!pack_skin_palette(mesh, poses, rows), "mismatched uniform scales across shared vertices fall back");
     expect(pack_skin_palette(mesh, poses, rows, false), "position-only ignores scale ratio");
 }
 
