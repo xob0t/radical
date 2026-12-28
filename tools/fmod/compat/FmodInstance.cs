@@ -1551,14 +1551,13 @@ namespace Radical.Fmod
             }
             bool tapped = TappedBusAudible();
             float effectiveGain = tapped && gain < routedLocalGain ? routedLocalGain : gain;
-            float effectiveCompare = tapped && compareGain < routedLocalGainBase ? routedLocalGainBase : compareGain;
-            compareVol = effectiveCompare * fadeOutAuto * linearDb / FmodRuntime.VoiceHeadroom;
+            compareVol = compareGain * fadeOutAuto * linearDb / FmodRuntime.VoiceHeadroom;
             fadingOut = IsFadingOut;
 
             // Future-scheduled revivals (dsp > now) have not entered their fade-in yet, so evaluate sustain audibility.
             if (dsp > now + 1e-6)
             {
-                preHeadroomAudible = effectiveCompare * fadeOutAuto * linearDb;
+                preHeadroomAudible = compareGain * fadeOutAuto * linearDb;
                 return;
             }
             float env = fadeInAuto * fadeOutAuto;
@@ -2334,7 +2333,9 @@ namespace Radical.Fmod
                 }
             }
             audibleGain = g;
-            compareGain = g * parentFadeOut * ownFadeOut;
+            float baseCompare = g * parentFadeOut * ownFadeOut;
+            float tappedCompare = routedLocalGainBase * ownFadeOut;
+            compareGain = TappedBusAudible() && tappedCompare > baseCompare ? tappedCompare : baseCompare;
             gain = g * parentEnvelope * ownEnv;
             SyncDynamicBuses();
             SyncVoiceRoutes();
@@ -2350,7 +2351,8 @@ namespace Radical.Fmod
             {
                 if (b.InputTapRefCount > 0) return true;
                 if (b.OwnGain <= 0f) return false;
-                if (b.TapRefCount > 0) return true;
+                if (b.TapRefCount > 0 && (b.Parent == null || b.Parent.MixerBusId > 0 || b.Parent.Gain > 0f))
+                    return true;
                 b = b.Parent;
             }
             return false;
@@ -2390,9 +2392,21 @@ namespace Radical.Fmod
                 {
                     if (!eventBusTried && voices.Count == 0)
                     {
+                        int id = FmodRuntime.AcquireDynamicBus(effectiveMixerBusId, pre, post, Event.Data.dynamics);
+                        if (id > 0)
+                        {
+                            try
+                            {
+                                FmodRuntime.ApplyInstanceSends(id, Event.Data.sends);
+                            }
+                            catch
+                            {
+                                try { FmodRuntime.ReleaseDynamicBus(id); } catch { }
+                                throw;
+                            }
+                        }
+                        eventBusId = id;
                         eventBusTried = true;
-                        eventBusId = FmodRuntime.AcquireDynamicBus(effectiveMixerBusId, pre, post, Event.Data.dynamics);
-                        FmodRuntime.ApplyInstanceSends(eventBusId, Event.Data.sends);
                         lastEventBusParent = effectiveMixerBusId;
                         lastEventBusGain = pre;
                         lastEventBusPost = post;
@@ -2455,8 +2469,20 @@ namespace Radical.Fmod
                     : (effectiveMixerBusId > 0
                         ? routedLocalGain
                         : (FmodRuntime.VoiceHeadroom > 0f ? gain / FmodRuntime.VoiceHeadroom : 0f));
-                trackBusIds[tdIdx] = FmodRuntime.AcquireDynamicBus(tParent, 1f, tPost, tds[tdIdx].dynamics);
-                FmodRuntime.ApplyInstanceSends(trackBusIds[tdIdx], tds[tdIdx].sends);
+                int id = FmodRuntime.AcquireDynamicBus(tParent, 1f, tPost, tds[tdIdx].dynamics);
+                if (id > 0)
+                {
+                    try
+                    {
+                        FmodRuntime.ApplyInstanceSends(id, tds[tdIdx].sends);
+                    }
+                    catch
+                    {
+                        try { FmodRuntime.ReleaseDynamicBus(id); } catch { }
+                        throw;
+                    }
+                }
+                trackBusIds[tdIdx] = id;
                 lastTrackBusParent[tdIdx] = tParent;
                 lastTrackBusPost[tdIdx] = tPost;
             }

@@ -504,29 +504,92 @@ namespace Radical.Fmod
             for (int i = 0; i < live.Count; i++) live[i].MarkDirty();
         }
 
+        static bool AllocateDynamicBusFor(FmodBus bus)
+        {
+            if (bus == null || bus.MixerBusId > 0) return false;
+            if (freeDynamicBuses.Count == 0)
+            {
+                if (!dynamicBusPoolExhaustedLogged)
+                {
+                    dynamicBusPoolExhaustedLogged = true;
+                    Debug.LogWarning(Tag + " dynamic bus pool exhausted; cannot tap bus " + bus.Data.path);
+                }
+                return false;
+            }
+            int id = freeDynamicBuses.Pop();
+            try
+            {
+                ClearNativeBusEffects(id, true);
+                bus.MixerBusId = id;
+                bus.DynamicNativeBus = true;
+                return true;
+            }
+            catch
+            {
+                bus.MixerBusId = 0;
+                bus.DynamicNativeBus = false;
+                freeDynamicBuses.Push(id);
+                throw;
+            }
+        }
+
+        static void RollbackDynamicBus(FmodBus bus)
+        {
+            if (bus == null || bus.MixerBusId <= 0) return;
+            int id = bus.MixerBusId;
+            bus.MixerBusId = 0;
+            bus.DynamicNativeBus = false;
+            try { ClearNativeBusEffects(id, true); } catch { }
+            try { ApplyNativeBus(id, 0, 1f, 0f); } catch { }
+            freeDynamicBuses.Push(id);
+        }
+
         internal static bool AcquireBusTap(FmodBus bus, bool input)
         {
             if (bus == null || !busDspAvailable || !busTapAvailable) return false;
             bool allocatedBus = false;
+            bool allocatedParent = false;
             if (bus.MixerBusId <= 0)
             {
-                if (freeDynamicBuses.Count == 0)
-                {
-                    if (!dynamicBusPoolExhaustedLogged)
-                    {
-                        dynamicBusPoolExhaustedLogged = true;
-                        Debug.LogWarning(Tag + " dynamic bus pool exhausted; cannot tap bus " + bus.Data.path);
-                    }
-                    return false;
-                }
-                int id = freeDynamicBuses.Pop();
-                bus.MixerBusId = id;
-                bus.DynamicNativeBus = true;
-                ClearNativeBusEffects(id, true);
-                RecomputeBusHierarchy();
-                BusesDirty = true;
-                UpdateBuses();
+                if (!AllocateDynamicBusFor(bus)) return false;
                 allocatedBus = true;
+            }
+            // An output tap reads post_gain on `bus`. If `bus.Parent` is non-native, ancestor attenuation/mute
+            // collapses into `bus`'s post_gain and would silence the output tap. Give `bus.Parent` a native bus
+            // so `bus` keeps post_gain = 1 into its parent while the parent carries ancestor gain downstream.
+            if (!input && bus.Parent != null && bus.Parent.MixerBusId <= 0 && freeDynamicBuses.Count > 0)
+            {
+                try
+                {
+                    allocatedParent = AllocateDynamicBusFor(bus.Parent);
+                }
+                catch
+                {
+                    if (allocatedBus)
+                    {
+                        RollbackDynamicBus(bus);
+                        RecomputeBusHierarchy();
+                        BusesDirty = true;
+                    }
+                    throw;
+                }
+            }
+            if (allocatedBus || allocatedParent)
+            {
+                try
+                {
+                    RecomputeBusHierarchy();
+                    BusesDirty = true;
+                    UpdateBuses();
+                }
+                catch
+                {
+                    if (allocatedParent) RollbackDynamicBus(bus.Parent);
+                    if (allocatedBus) RollbackDynamicBus(bus);
+                    RecomputeBusHierarchy();
+                    BusesDirty = true;
+                    throw;
+                }
             }
             int current = input ? bus.InputTapRefCount : bus.TapRefCount;
             if (current == 0)
@@ -535,13 +598,13 @@ namespace Radical.Fmod
                 catch (Exception)
                 {
                     busTapAvailable = false;
-                    if (allocatedBus) MarkLiveInstancesDirty();
+                    if (allocatedBus || allocatedParent) MarkLiveInstancesDirty();
                     return false;
                 }
             }
             if (input) bus.InputTapRefCount++;
             else bus.TapRefCount++;
-            if (allocatedBus || current == 0) MarkLiveInstancesDirty();
+            if (allocatedBus || allocatedParent || current == 0) MarkLiveInstancesDirty();
             return true;
         }
 
@@ -718,7 +781,7 @@ namespace Radical.Fmod
                 FmodBus target = t >= 0 && t < Buses.Length ? Buses[t] : null;
                 if (target == null || target.MixerBusId <= 0) continue;
                 if (!target.EffectsLive) ApplyBusEffects(target, false);
-                try { Radical.Audio.SetBusSend(busId, target.MixerBusId, Decibels(sends[k + 1])); }
+                try { ApplyNativeBusSend(busId, target.MixerBusId, Decibels(sends[k + 1])); }
                 catch (Exception) { reverbAvailable = false; return; }
             }
         }
@@ -737,7 +800,7 @@ namespace Radical.Fmod
 
         static void ApplyBusEffects(FmodBus b, bool preserve)
         {
-            Radical.Audio.ClearBusEffects(b.MixerBusId, !preserve);
+            ClearNativeBusEffects(b.MixerBusId, !preserve);
             if (!preserve)
                 for (int k = 0; k < b.SendApplied.Length; k++) b.SendApplied[k] = -1f;
             FmodDynamicsData[] dynamics = b.Data.dynamics;
@@ -826,10 +889,20 @@ namespace Radical.Fmod
                 return 0;
             }
             int id = freeDynamicBuses.Pop();
-            ClearNativeBusEffects(id, true);
-            ApplyNativeBus(id, parentBusId, gain, postGain);
-            ApplyDynamicsToBus(id, dynamics);
-            return id;
+            try
+            {
+                ClearNativeBusEffects(id, true);
+                ApplyNativeBus(id, parentBusId, gain, postGain);
+                if (HasActiveDynamics(dynamics)) ApplyDynamicsToBus(id, dynamics);
+                return id;
+            }
+            catch
+            {
+                try { ClearNativeBusEffects(id, true); } catch { }
+                try { ApplyNativeBus(id, 0, 1f, 0f); } catch { }
+                freeDynamicBuses.Push(id);
+                throw;
+            }
         }
 
         internal static void UpdateDynamicBus(int busId, int parentBusId, float gain, float postGain)
@@ -841,9 +914,15 @@ namespace Radical.Fmod
         internal static void ReleaseDynamicBus(int busId)
         {
             if (!busDspAvailable || busId <= 0) return;
-            ClearNativeBusEffects(busId, true);
-            ApplyNativeBus(busId, 0, 1f, 0f);
-            freeDynamicBuses.Push(busId);
+            try
+            {
+                ClearNativeBusEffects(busId, true);
+                ApplyNativeBus(busId, 0, 1f, 0f);
+            }
+            finally
+            {
+                freeDynamicBuses.Push(busId);
+            }
         }
 
         internal static void FilterVoice(FmodVoice voice, float lowHz, float lowQ, float highHz, float highQ)
