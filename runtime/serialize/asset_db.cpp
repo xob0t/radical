@@ -1,6 +1,7 @@
 #include "serialize/asset_db.h"
 
 #include "core/log.h"
+#include "serialize/deferred_source.h"
 
 namespace radical::serialize {
 
@@ -15,6 +16,38 @@ const Field kNameOnlyFields[] = {{"m_Name", FieldKind::String, 0}};
 const FieldTable kNameOnly = {"name", kNameOnlyFields, 1};
 
 }  // namespace
+
+void DeferredSourceInfo::remember(ObjectHandle h) {
+    file_ = nullptr;
+    // Overflow records depend on their original index into the file's side tables.
+    // A duplicate path ID must resolve to the same row as an ordinary db.find().
+    if (!h || h.info->rel_offset == ObjectInfo::kOverflowOffset ||
+        (h.info->size_and_type & ObjectInfo::kSizeMask) == ObjectInfo::kOverflowSize ||
+        (h.info->size_and_type >> ObjectInfo::kTypeShift) == ObjectInfo::kOverflowType ||
+        h.file->find(h.path_id()) != h.info)
+        return;
+    info_ = *h.info;
+    file_ = h.file;
+}
+
+ScopedSourceRead::ScopedSourceRead(AssetDatabase& db, ObjectRef source, const DeferredSourceInfo& saved)
+    : db_(db) {
+    auto* file = source.file;
+    if (!file) return;
+    if (file->object_table_released()) {
+        if (saved.file_ == file && saved.info_.path_id == source.path_id) {
+            handle = {file, &saved.info_};
+            return;
+        }
+        if (!file->ensure_object_table()) return;
+        release_ = file;
+    }
+    handle = db.find(file, source.path_id);
+}
+
+ScopedSourceRead::~ScopedSourceRead() {
+    if (release_) db_.release_object_table(release_);
+}
 
 AssetDatabase::AssetDatabase(IFileSystem& fs, std::string data_dir, std::string schema_dir)
     : fs_(fs), data_dir_(std::move(data_dir)), schemas_(fs, std::move(schema_dir)) {}

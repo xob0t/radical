@@ -599,7 +599,9 @@ RADICAL_ICALL("UnityEngine.Animator::set_runtimeAnimatorController_Injected(Syst
               animator_set_controller, (intptr_t self, intptr_t ctrl)) {
     Animator* a = animator(self);
     if (!a) return;
-    anim::set_controller(a, object_cast<RuntimeAnimatorController>(ctrl));
+    RuntimeAnimatorController* next = object_cast<RuntimeAnimatorController>(ctrl);
+    anim::set_controller(a, next);
+    if (next) player::note_post_start_prewarm_dirty(a);
 }
 
 // --- state machine behaviours ------------------------------------------------------------------

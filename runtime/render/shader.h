@@ -320,6 +320,23 @@ const ProgramVariant* select_exact_variant(const ShaderData& s, const StageProgr
 bool warm_variant(const ShaderData& s, int pass, gfx::Stage stage, const std::vector<std::string>& keywords);
 void release_variant_warm_cache();
 
+// Releases the bounded frame-scoped decompressed shader segment cache (called at end of frame and after warmup).
+void release_frame_shader_cache();
+
+// TEST-ONLY diagnostics & limit overrides for the frame-scoped shader segment cache.
+struct FrameShaderCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    size_t entries = 0;
+    size_t cached_bytes = 0;
+    uint64_t prefix_fallbacks = 0;
+};
+FrameShaderCacheStats frame_shader_cache_stats_for_test();
+void reset_frame_shader_cache_stats_for_test();
+void set_frame_shader_cache_limits_for_test(size_t max_bytes, size_t max_entries);
+void set_frame_shader_cache_c_heap_probe_for_test(int64_t (*probe)(), size_t min_free_bytes);
+
 // Loads a Shader object. Variant device programs and reflection are deferred until warmup_scene_shaders()
 // at scene load (or first selection for materials created or re-keyworded dynamically).
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h);

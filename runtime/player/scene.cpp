@@ -27,10 +27,14 @@
 #include "player/player.h"
 #include "player/player_internal.h"
 #include "player/timing.h"
+#include "render/camera.h"
 #include "render/lightmap.h"
+#include "render/objects.h"
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
+#include "render/sprite.h"
 #include "render/tilemap.h"
+#include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -572,6 +576,119 @@ bool unload_scene_runtime(int32_t handle) {
     std::vector<GameObject*> roots = scene_root_game_objects(handle);
     std::vector<int32_t> root_ids;
     root_ids.reserve(roots.size());
+    const bool check_trivial_unload = skip_trivial_single_unload_enabled();
+    size_t scene_go_count = 0;
+    std::vector<GameObject*> outgoing_gos;
+    {
+        ObjectSnapshot all_gos = objects_of_class_raw(ClassID::GameObject);
+        for (Object* o : all_gos) {
+            auto* go = static_cast<GameObject*>(o);
+            if (go && !go->persistent_asset && !go->destroying && go->scene_handle == handle) {
+                scene_go_count++;
+                if (check_trivial_unload && outgoing_gos.size() < 128) outgoing_gos.push_back(go);
+            }
+        }
+    }
+    const size_t standalone_count =
+        g_scene_standalone_ids.count(handle) ? g_scene_standalone_ids[handle].size() : 0;
+    // Only when opt-in trivial-unload deferral is enabled: check small outgoing scenes for heavy
+    // persistent assets (RenderTexture, AudioClip, AudioSource, or >= 4 MiB Texture2D data).
+    bool had_heavy_asset = false;
+    if (check_trivial_unload && scene_go_count < 128 && standalone_count < 256) {
+        constexpr size_t kHeavyAssetThresholdBytes = size_t(4) << 20;
+        size_t est_bytes = 0;
+        std::unordered_set<const Object*> seen_assets;
+        auto count_tex = [&](const render::Texture* t) {
+            if (!t || t->is_destroyed() || !seen_assets.insert(t).second) return;
+            if (t->class_id == ClassID::RenderTexture) {
+                had_heavy_asset = true;
+                return;
+            }
+            if (t->class_id == ClassID::Texture2D) {
+                const auto* t2 = static_cast<const render::Texture2D*>(t);
+                int w = 0, h = 0;
+                t2->sampled_size(w, h);
+                if (w > 0 && h > 0) est_bytes += size_t(w) * size_t(h) * 4u;
+            }
+        };
+        auto count_sheet = [&](const render::PropertySheet& sheet) {
+            for (const auto& [id, pv] : sheet.all()) {
+                (void)id;
+                if (const render::Texture* t = pv.texture()) count_tex(t);
+            }
+        };
+        auto count_mat = [&](const render::Material* m) {
+            if (!m || m->is_destroyed() || !seen_assets.insert(m).second) return;
+            count_sheet(m->props);
+        };
+        auto count_sprite = [&](const render::Sprite* sp) {
+            if (!sp || sp->is_destroyed() || !seen_assets.insert(sp).second) return;
+            count_tex(sp->texture);
+            count_tex(sp->alpha_texture);
+            for (const auto& st : sp->secondary_textures) count_tex(st.texture);
+        };
+        for (GameObject* go : outgoing_gos) {
+            for (Component* c : go->components) {
+                if (!c || c->is_destroyed()) continue;
+                if (c->class_id == ClassID::SpriteRenderer) {
+                    count_sprite(static_cast<const render::SpriteRenderer*>(c)->sprite);
+                } else if (c->class_id == ClassID::SpriteMask) {
+                    count_sprite(static_cast<const render::SpriteMask*>(c)->sprite);
+                } else if (c->class_id == ClassID::Camera) {
+                    if (const Object* tt = static_cast<const Camera*>(c)->target_texture; tt && !tt->is_destroyed()) {
+                        if (tt->class_id == ClassID::RenderTexture || tt->class_id == ClassID::Texture2D)
+                            count_tex(static_cast<const render::Texture*>(tt));
+                    }
+                } else if (c->class_id == ClassID::CanvasRenderer) {
+                    if (const auto* d = static_cast<const render::CanvasRenderer*>(c)->data()) {
+                        count_tex(d->texture);
+                        count_tex(d->alpha_texture);
+                        for (const auto& st : d->secondary_textures) count_tex(st.texture);
+                        for (const render::Material* m : d->materials) count_mat(m);
+                        for (const render::Material* m : d->pop_materials) count_mat(m);
+                    }
+                } else if (c->class_id == ClassID::AudioSource) {
+                    had_heavy_asset = true;
+                }
+                if (class_is_renderer_base(c->class_id)) {
+                    const auto* r = static_cast<const render::Renderer*>(c);
+                    for (size_t i = 0; i < r->shared_material_count(); ++i) count_mat(r->shared_material(i));
+                    for (size_t i = 0; i < r->material_count(); ++i) count_mat(r->active_material(i));
+                    r->for_each_property_block(count_sheet);
+                }
+                if (had_heavy_asset || est_bytes >= kHeavyAssetThresholdBytes) break;
+            }
+            if (had_heavy_asset || est_bytes >= kHeavyAssetThresholdBytes) break;
+        }
+        if (!had_heavy_asset && est_bytes < kHeavyAssetThresholdBytes) {
+            if (auto sit = g_scene_standalone_ids.find(handle); sit != g_scene_standalone_ids.end()) {
+                for (int32_t id : sit->second) {
+                    Object* o = find_object(id);
+                    if (!o || o->is_destroyed()) continue;
+                    if (o->class_id == ClassID::RenderTexture || o->class_id == ClassID::AudioClip) {
+                        had_heavy_asset = true;
+                        break;
+                    }
+                    if (o->class_id == ClassID::Texture2D) count_tex(static_cast<const render::Texture2D*>(o));
+                    else if (o->class_id == ClassID::Sprite) count_sprite(static_cast<const render::Sprite*>(o));
+                    else if (o->class_id == ClassID::Material) count_mat(static_cast<const render::Material*>(o));
+                    if (had_heavy_asset || est_bytes >= kHeavyAssetThresholdBytes) break;
+                }
+            }
+        }
+        // Count scene-owned baked lightmaps BEFORE remove_scene_lightmaps(handle) drops them so a
+        // tiny scene releasing the last reference to a large shared lightmap cannot skip cleanup.
+        if (!had_heavy_asset && est_bytes < kHeavyAssetThresholdBytes) {
+            for (const render::LightmapData& lm : render::lightmaps()) {
+                if (lm.scene != handle) continue;
+                count_tex(lm.color());
+                count_tex(lm.direction());
+                count_tex(lm.shadow_mask());
+                if (had_heavy_asset || est_bytes >= kHeavyAssetThresholdBytes) break;
+            }
+        }
+        if (est_bytes >= kHeavyAssetThresholdBytes) had_heavy_asset = true;
+    }
     for (GameObject* root : roots) root_ids.push_back(root->instance_id);
     for (int32_t id : root_ids) {
         if (GameObject* root = live_game_object(id)) destroy_immediate(root);
@@ -585,6 +702,7 @@ bool unload_scene_runtime(int32_t handle) {
     for (int32_t id : rem_ids) {
         if (GameObject* go = live_game_object(id); go && go->scene_handle == handle) destroy_immediate(go);
     }
+    note_scene_objects_unloaded(scene_go_count, standalone_count, had_heavy_asset);
     render::remove_scene_lightmaps(handle);
     reclaim_scene_standalone(handle);
 #ifdef RADICAL_NAVMESH
@@ -645,17 +763,127 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
 
 bool g_post_start_shader_warmup = false;
 std::vector<PendingPostStartPrewarm> g_post_start_prewarms;
+std::unordered_set<int32_t> g_post_start_dirty_ids;
+bool g_post_start_dirty_overflow = false;
 
-void queue_post_start_prewarm(int32_t scene_handle, const std::vector<GameObject*>& gos) {
+void queue_post_start_prewarm(int32_t scene_handle) {
     if (scene_handle <= 0) return;
     PendingPostStartPrewarm p;
     p.scene_handle = scene_handle;
-    p.go_ids.reserve(gos.size());
-    for (GameObject* go : gos) {
-        if (go && !go->is_destroyed()) p.go_ids.push_back(go->instance_id);
-    }
-    g_post_start_prewarms.push_back(std::move(p));
+    p.creation_watermark = next_object_creation();
+    p.go_gen_watermark = class_generation(ClassID::GameObject);
+    g_post_start_prewarms.push_back(p);
 }
+
+void note_post_start_dirty_object(int32_t instance_id) {
+    if (instance_id == 0 || g_post_start_prewarms.empty()) return;
+    if (g_post_start_dirty_ids.count(instance_id) != 0) return;
+    constexpr size_t kMaxTrackedDirtyIds = 4096;
+    if (g_post_start_dirty_ids.size() >= kMaxTrackedDirtyIds) {
+        g_post_start_dirty_overflow = true;
+        return;
+    }
+    g_post_start_dirty_ids.insert(instance_id);
+}
+
+void note_post_start_prewarm_dirty(const Object* obj) {
+    if (!obj || obj->is_destroyed() || g_post_start_prewarms.empty()) return;
+    note_post_start_dirty_object(obj->instance_id);
+}
+
+size_t flush_post_start_prewarms() {
+    if (g_post_start_prewarms.empty()) {
+        g_post_start_dirty_ids.clear();
+        g_post_start_dirty_overflow = false;
+        return 0;
+    }
+    std::vector<PendingPostStartPrewarm> pending;
+    pending.swap(g_post_start_prewarms);
+    std::unordered_set<int32_t> dirty_ids;
+    dirty_ids.swap(g_post_start_dirty_ids);
+    const bool overflowed = g_post_start_dirty_overflow;
+    g_post_start_dirty_overflow = false;
+    const uint64_t cur_go_gen = class_generation(ClassID::GameObject);
+    size_t total_visited = 0;
+    std::unordered_set<Object*> seen;
+    std::vector<Object*> roots;
+    for (const PendingPostStartPrewarm& p : pending) {
+        if (!scene_is_loaded(p.scene_handle)) continue;
+        if (overflowed) {
+            // Preserve coverage of dirty destinations (including active DontDestroyOnLoad
+            // SpriteRenderers/CanvasRenderers mutated after the 4096 cap was reached) alongside
+            // the full scene prewarm fallback.
+            seen.clear();
+            roots.clear();
+            for (int32_t id : dirty_ids) {
+                Object* o = find_object(id);
+                if (o && !o->is_destroyed() && seen.insert(o).second) roots.push_back(o);
+            }
+            {
+                ObjectSnapshot gos = objects_of_class_raw(ClassID::GameObject);
+                for (Object* o : gos) {
+                    auto* go = static_cast<GameObject*>(o);
+                    if (!go || go->is_destroyed() || go->persistent_asset) continue;
+                    if (go->scene_handle == -1 && go->active_in_hierarchy() && seen.insert(go).second)
+                        roots.push_back(go);
+                }
+            }
+            const render::ScenePrewarmStats st = render::prewarm_scene_textures(p.scene_handle, nullptr, &roots);
+            total_visited += st.objects_visited;
+            continue;
+        }
+        seen.clear();
+        roots.clear();
+        auto add_root = [&](Object* o) {
+            if (!o || o->is_destroyed()) return;
+            if (o->class_id == ClassID::GameObject) {
+                auto* go = static_cast<GameObject*>(o);
+                if (!go->persistent_asset && go->scene_handle == -1) {
+                    // DontDestroyOnLoad subtrees (e.g. a persistent preloader activated in Start)
+                    // are outside p.scene_handle; include their hierarchy so prewarm_objects_textures
+                    // walks children while still respecting active_in_hierarchy().
+                    std::vector<GameObject*> tree;
+                    collect_hierarchy(go, tree);
+                    for (GameObject* node : tree) {
+                        if (node && !node->is_destroyed() && seen.insert(node).second) roots.push_back(node);
+                    }
+                    return;
+                }
+            }
+            if (seen.insert(o).second) roots.push_back(o);
+        };
+        for (int32_t id : dirty_ids) {
+            Object* o = find_object(id);
+            if (!o || o->is_destroyed()) continue;
+            if (o->class_id == ClassID::GameObject) {
+                auto* go = static_cast<GameObject*>(o);
+                if (!go->persistent_asset && go->scene_handle != p.scene_handle && go->scene_handle != -1) continue;
+            } else if (o->is_component()) {
+                auto* c = static_cast<Component*>(o);
+                if (c->game_object && !c->game_object->persistent_asset &&
+                    c->game_object->scene_handle != p.scene_handle && c->game_object->scene_handle != -1)
+                    continue;
+            }
+            add_root(o);
+        }
+        if (cur_go_gen != p.go_gen_watermark) {
+            ObjectSnapshot gos = objects_of_class_raw(ClassID::GameObject);
+            for (Object* o : gos) {
+                auto* go = static_cast<GameObject*>(o);
+                if (!go || go->is_destroyed() || go->persistent_asset) continue;
+                if (static_cast<int32_t>(go->creation - p.creation_watermark) < 0) continue;
+                if (go->scene_handle != p.scene_handle && go->scene_handle != -1) continue;
+                add_root(go);
+            }
+        }
+        if (roots.empty()) continue;
+        const render::ScenePrewarmStats st = render::prewarm_objects_textures(roots, p.scene_handle);
+        total_visited += st.objects_visited;
+    }
+    return total_visited;
+}
+
+size_t run_post_start_prewarm_for_test() { return flush_post_start_prewarms(); }
 
 namespace {
 
@@ -683,6 +911,26 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         }
         for (const SceneRecord& s : g_scenes) to_unload.push_back(s.handle);
         for (int32_t h : to_unload) unload_scene_runtime(h);
+        if (skip_trivial_single_unload_enabled()) {
+            constexpr size_t kHeavyAssetThresholdBytes = size_t(4) << 20;
+            size_t lm_bytes = 0;
+            std::unordered_set<const render::Texture2D*> seen_lm;
+            auto count_lm_tex = [&](const render::Texture2D* t) {
+                if (!t || t->is_destroyed() || !seen_lm.insert(t).second) return;
+                int w = 0, h = 0;
+                t->sampled_size(w, h);
+                if (w > 0 && h > 0) lm_bytes += size_t(w) * size_t(h) * 4u;
+            };
+            for (const render::LightmapData& lm : render::lightmaps()) {
+                count_lm_tex(lm.color());
+                count_lm_tex(lm.direction());
+                count_lm_tex(lm.shadow_mask());
+                if (lm_bytes >= kHeavyAssetThresholdBytes) {
+                    note_scene_objects_unloaded(0, 0, /*had_heavy_asset=*/true);
+                    break;
+                }
+            }
+        }
         render::reset_lightmaps();
         unloaded_single_scenes = !to_unload.empty();
         // Free retired old-scene objects before allocating the new scene so same-scene reloads
@@ -694,8 +942,19 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         // When transitioning to a different scene, reclaim unreferenced assets from the old scene(s)
         // before loading the new scene's meshes and textures to avoid a 2x peak memory spike.
         // Same-scene reloads keep the post-load path so identical level assets stay cached.
+        // Trivial unloads (e.g. splash cards or loading screens with few objects) defer the full
+        // sweep until the next substantial transition or cumulative cap is reached.
         if (unloaded_single_scenes && !same_single_scene) {
-            unload_unused_assets("LoadScene(Single)");
+            size_t skip_gos = 0, skip_standalone = 0;
+            uint32_t skip_created = 0, skip_streak = 0;
+            if (should_skip_trivial_single_unload(skip_gos, skip_standalone, skip_created, skip_streak)) {
+                RLOG("assets",
+                     "UnloadUnusedAssets(LoadScene(Single)): skipped trivial unload "
+                     "(gos=%zu, standalone=%zu, created=%u, live=%zu, streak=%u)",
+                     skip_gos, skip_standalone, skip_created, live_object_count(), skip_streak);
+            } else {
+                unload_unused_assets("LoadScene(Single)");
+            }
         }
     }
     if (idx >= 0 && assets::is_open() && size_t(idx) < assets::settings().scenes.size())
@@ -752,7 +1011,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     render::prewarm_scene_tilemaps();
     render::prewarm_scene_textures(rec.handle, &loaded.game_objects, &loaded.standalone_objects);
     g_post_start_shader_warmup = true;
-    queue_post_start_prewarm(rec.handle, loaded.game_objects);
+    queue_post_start_prewarm(rec.handle);
     timing::note_scene_load();
     return rec.handle;
 }

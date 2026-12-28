@@ -7,6 +7,8 @@
 #include <limits>
 #include <utility>
 
+#include "lz4.h"
+
 namespace radical::serialize {
 
 namespace {
@@ -113,9 +115,56 @@ private:
     uint64_t offset_, size_;
 };
 
-}  // namespace
+// liblz4's block decoder intentionally does not reject a 0 match offset (it zero-fills 4 bytes
+// to appease MSan and continues when trailing literals exist). Walk only the compressed sequence
+// headers (skipping literal payloads without reading them and never writing output) so both full
+// and prefix decodes reject offset == 0 before entering liblz4.
+bool lz4_has_zero_offset(const uint8_t* src, size_t src_len, bool partial, size_t target_len) {
+    size_t ip = 0, op = 0;
+    while (ip < src_len) {
+        const uint8_t token = src[ip++];
+        size_t lit = token >> 4;
+        if (lit == 15) {
+            uint8_t b;
+            do {
+                if (ip >= src_len) return false;
+                b = src[ip++];
+                if (lit > src_len - ip) return false;
+                lit += b;
+            } while (b == 255);
+        }
+        if (partial) {
+            if (lit >= target_len - op) return false;
+            op += lit;
+        }
+        if (lit > src_len - ip) return false;
+        ip += lit;
+        if (ip >= src_len) return false;
+        if (src_len - ip < 2) return false;
+        const uint16_t off = static_cast<uint16_t>(src[ip]) | static_cast<uint16_t>(src[ip + 1]) << 8;
+        ip += 2;
+        if (off == 0) return true;
+        size_t match = (token & 15) + 4;
+        if ((token & 15) == 15) {
+            uint8_t b;
+            do {
+                if (ip >= src_len) return false;
+                b = src[ip++];
+                if (partial) {
+                    if (match >= target_len - op) return false;
+                    match += b;
+                }
+            } while (b == 255);
+        }
+        if (partial) {
+            if (match >= target_len - op) return false;
+            op += match;
+        }
+    }
+    return false;
+}
 
-long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
+long lz4_decompress_fallback(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
     size_t ip = 0, op = 0;
     while (ip < src_len) {
         uint8_t token = src[ip++];
@@ -163,7 +212,7 @@ long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst
     return static_cast<long>(op);
 }
 
-long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, size_t target_len) {
+long lz4_decompress_partial_fallback(const uint8_t* src, size_t src_len, uint8_t* dst, size_t target_len) {
     if (target_len == 0) return 0;
     size_t ip = 0, op = 0;
     while (ip < src_len && op < target_len) {
@@ -174,15 +223,21 @@ long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, si
             do {
                 if (ip >= src_len) return -1;
                 b = src[ip++];
-                lit += b;
+                if (b > std::numeric_limits<size_t>::max() - lit) {
+                    lit = std::numeric_limits<size_t>::max();
+                } else {
+                    lit += b;
+                }
             } while (b == 255);
         }
-        if (lit > src_len - ip) return -1;
         const size_t lit_take = lit < (target_len - op) ? lit : (target_len - op);
+        if (lit_take > src_len - ip) return -1;
         std::memcpy(dst + op, src + ip, lit_take);
-        ip += lit;
         op += lit_take;
-        if (op >= target_len || ip >= src_len) break;
+        if (op >= target_len) break;
+        if (lit > src_len - ip) return -1;
+        ip += lit;
+        if (ip >= src_len) break;
         if (src_len - ip < 2) return -1;
         size_t off = static_cast<size_t>(src[ip]) | static_cast<size_t>(src[ip + 1]) << 8;
         ip += 2;
@@ -193,7 +248,11 @@ long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, si
             do {
                 if (ip >= src_len) return -1;
                 b = src[ip++];
-                match += b;
+                if (b > std::numeric_limits<size_t>::max() - match) {
+                    match = std::numeric_limits<size_t>::max();
+                } else {
+                    match += b;
+                }
             } while (b == 255);
         }
         const size_t match_take = match < (target_len - op) ? match : (target_len - op);
@@ -211,6 +270,40 @@ long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, si
         }
     }
     return static_cast<long>(op);
+}
+
+}  // namespace
+
+long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
+    if (src_len == 0) return 0;
+    if (!src || !dst) return -1;
+    constexpr size_t kMaxLz4Int = static_cast<size_t>(std::numeric_limits<int>::max());
+    if (src_len <= kMaxLz4Int && dst_len <= kMaxLz4Int) {
+        if (lz4_has_zero_offset(src, src_len, /*partial=*/false, 0)) return -1;
+        const int got = LZ4_decompress_safe(reinterpret_cast<const char*>(src), reinterpret_cast<char*>(dst),
+                                            static_cast<int>(src_len), static_cast<int>(dst_len));
+        if (got >= 0) return static_cast<long>(got);
+    }
+    return lz4_decompress_fallback(src, src_len, dst, dst_len);
+}
+
+long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, size_t target_len) {
+    if (target_len == 0 || src_len == 0) return 0;
+    if (!src || !dst) return -1;
+    // Fast path via liblz4's LZ4_decompress_safe_partial. It stops as soon as `target_len` output
+    // bytes are written, so unconsumed tail bytes (e.g. the unread portion of a final literal run
+    // past `target_len`) are not validated; truncated prefixes needed to reach `target_len` still
+    // fail with -1. If liblz4 stops short (e.g. a synthetic stream ending on a match without the
+    // 5-byte end-of-block literal safety margin), fall back to the bounds-checked prefix decoder.
+    constexpr size_t kMaxLz4Int = static_cast<size_t>(std::numeric_limits<int>::max());
+    if (src_len <= kMaxLz4Int && target_len <= kMaxLz4Int) {
+        if (lz4_has_zero_offset(src, src_len, /*partial=*/true, target_len)) return -1;
+        const int got = LZ4_decompress_safe_partial(reinterpret_cast<const char*>(src), reinterpret_cast<char*>(dst),
+                                                    static_cast<int>(src_len), static_cast<int>(target_len),
+                                                    static_cast<int>(target_len));
+        if (got == static_cast<int>(target_len)) return static_cast<long>(got);
+    }
+    return lz4_decompress_partial_fallback(src, src_len, dst, target_len);
 }
 
 Bundle::Bundle() {

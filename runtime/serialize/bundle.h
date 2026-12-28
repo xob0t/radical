@@ -153,7 +153,12 @@ long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst
 
 // Prefix LZ4 block decompression: decodes the first `target_len` bytes into `dst` and stops early,
 // avoiding inflating the remainder of a multi-megabyte block when only an early slice is needed.
-// Returns the number of bytes written (up to `target_len`), or -1 on malformed input.
+// Returns the number of bytes written (up to `target_len`), or -1 if the prefix cannot be decoded
+// (truncated token/length/literal bytes needed for the `target_len` prefix or invalid match offset).
+// Because liblz4's LZ4_decompress_safe_partial stops immediately once `target_len` output bytes are
+// written, compressed bytes beyond what is consumed to produce the `target_len` prefix (including
+// the unconsumed tail of a literal run extending past `target_len`) are not validated; callers
+// requiring full-block validation must use `lz4_decompress()`.
 long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, size_t target_len);
 
 }  // namespace radical::serialize

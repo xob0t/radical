@@ -48,6 +48,10 @@ bool prewarm_enabled() {
     return env_switch("RADICAL_SCENE_PREWARM", true);
 }
 
+bool prewarm_active_only() {
+    return env_switch("RADICAL_PREWARM_ACTIVE_ONLY", false);
+}
+
 bool cold_lru_evict_enabled() {
     static bool logged_off = false;
     const bool on = env_switch("RADICAL_CDRAM_LRU_EVICT", true);
@@ -139,7 +143,8 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             if (!c->game_object) return true;
             if (c->game_object->is_destroyed()) return false;
             if (c->game_object->persistent_asset) return true;
-            return c->game_object->scene_handle == scope_scene_handle || root_set.count(c->game_object) != 0;
+            return c->game_object->scene_handle == scope_scene_handle || root_set.count(c) != 0 ||
+                   root_set.count(c->game_object) != 0;
         }
         return true;
     };
@@ -179,10 +184,19 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         }
     };
 
+    const bool active_only = prewarm_active_only();
+
+    // Enqueues an explicitly listed speculative root (e.g. first-use Texture2D preload) with
+    // lower/reclaimable upload priority, independent of RADICAL_PREWARM_ACTIVE_ONLY hierarchy filtering.
+    auto enqueue_speculative_root = [&](Object* o) {
+        if (!o || o->is_destroyed()) return;
+        if (visited.insert(o).second) queue.push_back({o, true, false});
+    };
+
     // Enqueues an Animator/ParticleSystem/Tilemap component directly even when its owning scene
     // GameObject is currently inactive (e.g. a boss/enemy or pooled VFX child waiting for SetActive).
     auto enqueue_inactive_component = [&](Object* o) {
-        if (!o || o->is_destroyed()) return;
+        if (active_only || !o || o->is_destroyed()) return;
         if (visited.insert(o).second) queue.push_back({o, true, false});
     };
 
@@ -195,6 +209,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             enqueue(o);
             return;
         }
+        if (active_only) return;
         if (visited.insert(o).second) queue.push_back({o, true, true});
     };
 
@@ -213,16 +228,19 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
 
     for (Object* r : roots) {
         if (speculative_roots) {
-            enqueue_inactive_component(r);
+            enqueue_speculative_root(r);
         } else if (is_scene_inactive_go(r)) {
-            auto* go = static_cast<GameObject*>(r);
-            for (Component* c : go->components) {
-                if (c && !c->is_destroyed() && is_prewarmable_inactive_component(c->class_id)) {
-                    enqueue_inactive_component(c);
+            if (!active_only) {
+                auto* go = static_cast<GameObject*>(r);
+                for (Component* c : go->components) {
+                    if (c && !c->is_destroyed() && is_prewarmable_inactive_component(c->class_id)) {
+                        enqueue_inactive_component(c);
+                    }
                 }
             }
         } else if (r && !r->is_destroyed() && r->is_component() && is_prewarmable_inactive_component(r->class_id)) {
-            enqueue_inactive_component(r);
+            if (active_only) enqueue(r);
+            else enqueue_inactive_component(r);
         } else {
             enqueue(r);
         }
@@ -322,6 +340,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
                     for (const CanvasRenderer::SecondaryTexture& st : d->secondary_textures)
                         enqueue(st.texture);
                     for (Material* m : d->materials) enqueue(m);
+                    for (Material* m : d->pop_materials) enqueue(m);
                 }
                 break;
             }
@@ -587,6 +606,7 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
                                          const std::vector<GameObject*>* loaded_game_objects,
                                          const std::vector<Object*>* extra_roots) {
     if (!prewarm_enabled() || !device() || scene_handle <= 0) return {};
+    const bool active_only = prewarm_active_only();
     std::vector<Object*> roots;
     {
         ObjectSnapshot gos = objects_of_class_raw(ClassID::GameObject);
@@ -596,8 +616,9 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
             auto* go = static_cast<GameObject*>(o);
             if (!go || go->is_destroyed() || go->persistent_asset) continue;
             if (go->scene_handle == scene_handle) {
-                roots.push_back(go);
+                if (!active_only || go->active_in_hierarchy()) roots.push_back(go);
             } else if (go->scene_handle == -1) {
+                if (active_only && !go->active_in_hierarchy()) continue;
                 // Persistent DontDestroyOnLoad world-space actors (non-UI Transform, not RectTransform)
                 // such as a persistent player character or gameplay VFX often live in DontDestroyOnLoad
                 // across scene loads and may be temporarily inactive during transitions. Prewarm only
@@ -614,7 +635,7 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
     }
     if (loaded_game_objects) {
         for (GameObject* go : *loaded_game_objects) {
-            if (go && !go->is_destroyed()) roots.push_back(go);
+            if (go && !go->is_destroyed() && (!active_only || go->active_in_hierarchy())) roots.push_back(go);
         }
     }
     if (extra_roots) {

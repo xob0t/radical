@@ -563,6 +563,7 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMaterial_Injected(System.IntPtr,Sy
     if (size_t(index) >= mats.size()) mats.resize(size_t(index) + 1, nullptr);
     if (m) m->note_ui_ref();
     mats[size_t(index)] = m;
+    if (m) player::note_post_start_prewarm_dirty(cr);
 }
 
 static Material* cr_material_at(intptr_t self, int32_t index) {
@@ -588,6 +589,7 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetPopMaterial_Injected(System.IntPtr
     if (size_t(index) >= mats.size()) mats.resize(size_t(index) + 1, nullptr);
     if (m) m->note_ui_ref();
     mats[size_t(index)] = m;
+    if (m) player::note_post_start_prewarm_dirty(cr);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetPopMaterial_Injected(System.IntPtr,System.Int32)", intptr_t,
@@ -602,7 +604,10 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetTexture_Injected(System.IntPtr,Sys
               (intptr_t self, intptr_t tex)) {
     if (auto* cr = object_cast<CanvasRenderer>(self)) {
         Texture* t = object_cast<Texture>(tex);
-        if ((cr->data() ? cr->data()->texture : nullptr) != t) cr->ensure_data().texture = t;
+        if ((cr->data() ? cr->data()->texture : nullptr) != t) {
+            cr->ensure_data().texture = t;
+            if (t) player::note_post_start_prewarm_dirty(cr);
+        }
     }
 }
 
@@ -610,7 +615,10 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetAlphaTexture_Injected(System.IntPt
               cr_set_alpha_texture, (intptr_t self, intptr_t tex)) {
     if (auto* cr = object_cast<CanvasRenderer>(self)) {
         Texture* t = object_cast<Texture>(tex);
-        if ((cr->data() ? cr->data()->alpha_texture : nullptr) != t) cr->ensure_data().alpha_texture = t;
+        if ((cr->data() ? cr->data()->alpha_texture : nullptr) != t) {
+            cr->ensure_data().alpha_texture = t;
+            if (t) player::note_post_start_prewarm_dirty(cr);
+        }
     }
 }
 
@@ -660,6 +668,7 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetSecondaryTexture_Injected(System.I
     auto& sec = cr->ensure_data().secondary_textures;
     if (size_t(index) >= sec.size()) sec.resize(size_t(index) + 1);
     sec[size_t(index)] = {std::move(label), t};
+    if (t) player::note_post_start_prewarm_dirty(cr);
 }
 
 // --- CanvasRenderer's UIVertex streams --------------------------------------------------------------------------------

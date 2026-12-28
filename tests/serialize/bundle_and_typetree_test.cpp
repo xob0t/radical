@@ -650,7 +650,7 @@ void test_lz4_unityfs_bundle() {
     {
         // Token 0x10: 1 literal ('A'), offset=1, match=4 -> "AAAAA" (5 bytes).
         const uint8_t rle[] = {0x10, 'A', 0x01, 0x00};
-        uint8_t dst[8] = {};
+        uint8_t dst[16] = {};
         expect_eq(lz4_decompress(rle, sizeof(rle), dst, 5), 5L, "lz4_decompress overlapping RLE match");
         expect(std::memcmp(dst, "AAAAA", 5) == 0, "lz4_decompress RLE output matches");
 
@@ -669,6 +669,53 @@ void test_lz4_unityfs_bundle() {
         const uint8_t trunc_lit[] = {0xF0};
         expect_eq(lz4_decompress(trunc_lit, sizeof(trunc_lit), dst, sizeof(dst)), -1L,
                   "lz4_decompress rejects truncated literal length");
+        expect_eq(lz4_decompress_partial(trunc_lit, sizeof(trunc_lit), dst, 4), -1L,
+                  "lz4_decompress_partial rejects truncated literal length extension");
+
+        // Truncated literal run before target_len (declares 8 literals, only 3 bytes present, target_len=5) -> -1.
+        const uint8_t trunc_lit_run[] = {0x80, 'A', 'B', 'C'};
+        expect_eq(lz4_decompress_partial(trunc_lit_run, sizeof(trunc_lit_run), dst, 5), -1L,
+                  "lz4_decompress_partial rejects literal run truncated before target_len");
+        // Documented prefix-stop contract: when target_len=3 is satisfied before the unconsumed tail of
+        // the literal run, LZ4_decompress_safe_partial returns 3 valid prefix bytes without reading past src_len.
+        std::memset(dst, 0xCC, sizeof(dst));
+        expect_eq(lz4_decompress_partial(trunc_lit_run, sizeof(trunc_lit_run), dst, 3), 3L,
+                  "lz4_decompress_partial stops cleanly once target_len prefix bytes are written");
+        expect(std::memcmp(dst, "ABC", 3) == 0 && dst[3] == 0xCC,
+               "lz4_decompress_partial prefix-stop preserves exact bytes and bounds");
+
+        // Extended literal run truncated beyond requested prefix (declares 15+0 literals, 3 bytes present):
+        // liblz4 rejects the short stream on read_variable_length and falls back to lz4_decompress_partial_fallback,
+        // which must still return "ABC" for target_len=3 and -1 for target_len=5.
+        const uint8_t trunc_ext_lit[] = {0xF0, 0x00, 'A', 'B', 'C'};
+        std::memset(dst, 0xCC, sizeof(dst));
+        expect_eq(lz4_decompress_partial(trunc_ext_lit, sizeof(trunc_ext_lit), dst, 3), 3L,
+                  "lz4_decompress_partial fallback returns prefix from truncated extended literal run");
+        expect(std::memcmp(dst, "ABC", 3) == 0 && dst[3] == 0xCC,
+               "lz4_decompress_partial extended literal prefix preserves exact bytes and bounds");
+        expect_eq(lz4_decompress_partial(trunc_ext_lit, sizeof(trunc_ext_lit), dst, 5), -1L,
+                  "lz4_decompress_partial rejects extended literal run truncated before target_len");
+
+        // Zero match offset followed by sufficient trailing literals (10 41 00 00 80 + 8 literals):
+        // liblz4's fast path would accept offset == 0 unless rejected explicitly; both full and partial
+        // decodes past the initial literal must return -1.
+        const uint8_t zero_off_trail[] = {0x10, 'A', 0x00, 0x00, 0x80, '1', '2', '3', '4', '5', '6', '7', '8'};
+        expect_eq(lz4_decompress(zero_off_trail, sizeof(zero_off_trail), dst, sizeof(dst)), -1L,
+                  "lz4_decompress rejects zero match offset even with trailing literals");
+        expect_eq(lz4_decompress_partial(zero_off_trail, sizeof(zero_off_trail), dst, 5), -1L,
+                  "lz4_decompress_partial rejects zero match offset past initial literal (target=5)");
+        expect_eq(lz4_decompress_partial(zero_off_trail, sizeof(zero_off_trail), dst, 13), -1L,
+                  "lz4_decompress_partial rejects zero match offset with trailing literals (target=13)");
+        std::memset(dst, 0xCC, sizeof(dst));
+        expect_eq(lz4_decompress_partial(zero_off_trail, sizeof(zero_off_trail), dst, 1), 1L,
+                  "lz4_decompress_partial stops at target=1 before reaching trailing zero-offset match");
+        expect(dst[0] == 'A' && dst[1] == 0xCC,
+               "lz4_decompress_partial target=1 writes exact literal byte");
+
+        // Truncated match offset before target_len (2 literals + 1 offset byte, target_len=4) -> -1.
+        const uint8_t trunc_off[] = {0x20, 'A', 'B', 0x01};
+        expect_eq(lz4_decompress_partial(trunc_off, sizeof(trunc_off), dst, 4), -1L,
+                  "lz4_decompress_partial rejects truncated match offset before target_len");
 
         // Overlapping memcpy match paths: off == 1, 2, 3, off == match, off > match (both full and partial).
         // 1) off=2, match=9 ("AB" -> "ABABABABABA", 11 bytes)

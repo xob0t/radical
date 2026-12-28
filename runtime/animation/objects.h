@@ -12,6 +12,7 @@
 
 #include "core/math.h"
 #include "core/object.h"
+#include "serialize/deferred_source.h"
 #include "serialize/object_handle.h"
 
 struct Il2CppClass;
@@ -53,6 +54,7 @@ public:
     Vector3 local_bounds_extents{0, 0, 0};
     // Serialized asset origin for demand-loaded clips (empty for legacy, runtime, or mutated clips).
     serialize::ObjectRef source;
+    serialize::DeferredSourceInfo source_info;
     // Curves, bindings and events (animation/data.h); null until ensure_bindings() or for a clip with none.
     // Shared once loaded; curve arrays inside ClipData are populated on demand by ensure_curves().
     mutable std::shared_ptr<const anim::ClipData> data;
@@ -82,6 +84,7 @@ public:
     const std::shared_ptr<const anim::ClipData>& ensure_data() const { return ensure_curves(); }
     void mark_mutated() {
         source = {};
+        source_info = {};
         bindings_loaded_.store(true, std::memory_order_release);
         curves_loaded_.store(true, std::memory_order_release);
     }

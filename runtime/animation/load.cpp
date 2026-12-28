@@ -453,21 +453,6 @@ const ser::Field kClipFields[] = {
 #undef CLIP
 const ser::FieldTable kClipTable = {"AnimationClip", kClipFields, sizeof kClipFields / sizeof kClipFields[0]};
 
-// Ensures a SerializedFile's object table is loaded for a deferred AnimationClip lookup
-// (e.g. a clip embedded in a level* scene file whose table was released after load_scene()).
-struct ScopedObjectTable {
-    ser::AssetDatabase& db;
-    ser::SerializedFile* file = nullptr;
-    bool release_on_exit = false;
-
-    ScopedObjectTable(ser::AssetDatabase& d, ser::SerializedFile* f) : db(d), file(f) {
-        if (file && file->object_table_released() && file->ensure_object_table()) release_on_exit = true;
-    }
-    ~ScopedObjectTable() {
-        if (release_on_exit) db.release_object_table(file);
-    }
-};
-
 platform::Mutex g_clip_load_mutex;
 
 uint8_t curves_of(const BindingData& b) {
@@ -722,6 +707,7 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         }
         c->param_curve_hashes_loaded = true;
         c->source = ser::ObjectRef::from(h);
+        c->source_info.remember(h);
         // Ports with room for the decoded clips can pay for them while the asset
         // is hot in the loader cache, before the first bind or state transition.
         if (env_switch("RADICAL_ANIM_PRELOAD_CURVES", false)) c->ensure_curves();
@@ -790,13 +776,14 @@ Object* load_animation_clip(ser::ObjectHandle h) {
     return c;
 }
 
-std::shared_ptr<ClipData> decode_clip_bindings_from_source(const ser::ObjectRef& source, const char* name,
-                                                           bool& out_curves_ready) {
+std::shared_ptr<ClipData> decode_clip_bindings_from_source(const ser::ObjectRef& source,
+                                                           const ser::DeferredSourceInfo& source_info,
+                                                           const char* name, bool& out_curves_ready) {
     out_curves_ready = true;
     if (!source || !assets::is_open()) return nullptr;
     ser::AssetDatabase& db = assets::db();
-    ScopedObjectTable table_scope(db, source.file);
-    const ser::ObjectHandle h = db.find(source.file, source.path_id);
+    ser::ScopedSourceRead lookup(db, source, source_info);
+    const ser::ObjectHandle h = lookup.handle;
     if (!h) return nullptr;
     ClipBindingsRaw r;
     if (!db.load_into(h, kClipBindingsTable, &r)) return nullptr;
@@ -823,11 +810,13 @@ std::shared_ptr<ClipData> decode_clip_bindings_from_source(const ser::ObjectRef&
     return d;
 }
 
-std::shared_ptr<ClipData> decode_clip_full_from_source(const ser::ObjectRef& source, const char* name) {
+std::shared_ptr<ClipData> decode_clip_full_from_source(const ser::ObjectRef& source,
+                                                       const ser::DeferredSourceInfo& source_info,
+                                                       const char* name) {
     if (!source || !assets::is_open()) return nullptr;
     ser::AssetDatabase& db = assets::db();
-    ScopedObjectTable table_scope(db, source.file);
-    const ser::ObjectHandle h = db.find(source.file, source.path_id);
+    ser::ScopedSourceRead lookup(db, source, source_info);
+    const ser::ObjectHandle h = lookup.handle;
     if (!h) return nullptr;
     ClipNonLegacyRaw r;
     if (!db.load_into(h, kClipNonLegacyTable, &r)) return nullptr;
@@ -857,7 +846,8 @@ std::shared_ptr<ClipData> decode_clip_full_from_source(const ser::ObjectRef& sou
     return d;
 }
 
-void decode_clip_curves_into(ClipData& d, const ser::ObjectRef& source, const char* name) {
+void decode_clip_curves_into(ClipData& d, const ser::ObjectRef& source,
+                             const ser::DeferredSourceInfo& source_info, const char* name) {
     auto zero_fill_curves = [&]() {
         d.segs.clear();
         d.seg_begin.assign(size_t(d.streamed_count) + 1, 0);
@@ -877,8 +867,8 @@ void decode_clip_curves_into(ClipData& d, const ser::ObjectRef& source, const ch
         return;
     }
     ser::AssetDatabase& db = assets::db();
-    ScopedObjectTable table_scope(db, source.file);
-    const ser::ObjectHandle h = db.find(source.file, source.path_id);
+    ser::ScopedSourceRead lookup(db, source, source_info);
+    const ser::ObjectHandle h = lookup.handle;
     if (!h) {
         zero_fill_curves();
         return;
@@ -2312,7 +2302,7 @@ const std::shared_ptr<const anim::ClipData>& AnimationClip::load_bindings_slow()
     std::lock_guard<platform::Mutex> lock(anim::g_clip_load_mutex);
     if (!source || destroyed || destroying || bindings_loaded_.load(std::memory_order_acquire)) return data;
     bool curves_ready = true;
-    auto d = anim::decode_clip_bindings_from_source(source, name.c_str(), curves_ready);
+    auto d = anim::decode_clip_bindings_from_source(source, source_info, name.c_str(), curves_ready);
     if (d) data = std::move(d);
     if (!param_curve_hashes.empty() && (!data || data->bindings.empty())) {
         param_curve_hashes.clear();
@@ -2327,7 +2317,7 @@ const std::shared_ptr<const anim::ClipData>& AnimationClip::load_curves_slow() c
     std::lock_guard<platform::Mutex> lock(anim::g_clip_load_mutex);
     if (!source || destroyed || destroying || curves_loaded_.load(std::memory_order_acquire)) return data;
     if (!bindings_loaded_.load(std::memory_order_acquire)) {
-        auto d = anim::decode_clip_full_from_source(source, name.c_str());
+        auto d = anim::decode_clip_full_from_source(source, source_info, name.c_str());
         if (d) data = std::move(d);
         if (!param_curve_hashes.empty() && (!data || data->bindings.empty())) {
             param_curve_hashes.clear();
@@ -2338,7 +2328,7 @@ const std::shared_ptr<const anim::ClipData>& AnimationClip::load_curves_slow() c
         return data;
     }
     if (data && !data->bindings.empty() && !data->curves_loaded.load(std::memory_order_acquire)) {
-        anim::decode_clip_curves_into(*const_cast<anim::ClipData*>(data.get()), source, name.c_str());
+        anim::decode_clip_curves_into(*const_cast<anim::ClipData*>(data.get()), source, source_info, name.c_str());
         if (!param_curve_hashes.empty() && data->bindings.empty()) {
             param_curve_hashes.clear();
             data_version = anim::bump_clip_data_mutation_epoch();

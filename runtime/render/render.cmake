@@ -19,17 +19,7 @@ radical_fetch_declare(wuffs
   GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(wuffs)  # a single C file: nothing to build on its own
-# LZ4 (lib/: BSD 2-Clause), the reference library: texture pack pages stored as LZ4 blocks are
-# decoded with its bounds-checked LZ4_decompress_safe (render/texture_pack_preload.h). Its release
-# tag, pinned by commit, not vendored. Only lib/lz4.c is built (the block format; no frames, no HC).
-radical_fetch_declare(lz4
-  GIT_REPOSITORY https://github.com/lz4/lz4.git
-  GIT_TAG ebb370ca83af193212df4dcbadcc5d87bc0de2f0  # v1.10.0
-  SOURCE_SUBDIR lib/no-cmake  # the repository's CMake project (build/cmake) isn't used
-)
-FetchContent_MakeAvailable(lz4)
-add_library(radical_lz4 STATIC ${lz4_SOURCE_DIR}/lib/lz4.c)
-target_include_directories(radical_lz4 SYSTEM PUBLIC ${lz4_SOURCE_DIR}/lib)
+# radical_lz4 is defined in runtime/serialize/serialize.cmake (shared by bundles, shaders, and texture packs).
 target_link_libraries(radical_runtime PUBLIC radical_lz4)
 # xxHash (BSD 2-Clause): XXH3-128 identifies a texture pack's sources by their encoded bytes
 # (manifest format 6, core/xxh3.h). The release tag, pinned by commit, not vendored. Only xxhash.c

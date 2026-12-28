@@ -3,16 +3,23 @@
 // row_major or column_major as the program's reflection data says).
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
 
 #include <lz4.h>
 
+#include "assets/assets.h"
 #include "common/host_common.h"
 #include "render/dxbc_scan.h"
+#include "render/material.h"
+#include "render/objects.h"
 #include "render/shader.h"
+#include "serialize/asset_db.h"
 #include "serialize/bundle.h"
+#include "serialize/pooled_fs.h"
 #include "serialize/typetree.h"
 #include "serialize/value.h"
 
@@ -239,6 +246,9 @@ int main() {
             bool large_seg0 = false;
             bool both_subprog_lists = false;
             bool valid_dxbc_entry = false;
+            bool two_segment_params = false;
+            bool same_segment_params = false;
+            bool incompressible_tail = false;
             std::string shader_name = "Custom/MiniTest";
         };
         auto build_nested_shader_tree = [](const TreeOpts& opts) {
@@ -283,6 +293,9 @@ int main() {
                     n(lvl + 8, "int", "size", 4);
                     n(lvl + 8, "UInt16", "data", 2);
                     n(lvl + 6, "SInt8", "m_GpuProgramType", 1, ser::kAlignFlag);
+                    if (opts.two_segment_params || opts.same_segment_params) {
+                        vec_vec_u32(lvl + 1, "m_ParameterBlobIndices");
+                    }
                     if (opts.both_subprog_lists) {
                         n(lvl + 1, "vector", "m_SubPrograms");
                         n(lvl + 2, "Array", "Array");
@@ -377,15 +390,88 @@ int main() {
                 out.insert(out.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + len);
                 align4();
             };
-            // Minimal decompressed segment 0: 1 entry pointing to offset 16, len 4, segment 0 (4-byte dummy payload).
+            // Minimal decompressed segment 0 (and optional segment 1 for two_segment_params).
             std::vector<uint8_t> seg0(20, 0);
+            std::vector<uint8_t> seg1;
             uint32_t entry_count = 1, entry_off = 16, entry_len = 4, entry_seg = 0;
             std::memcpy(&seg0[0], &entry_count, 4);
             std::memcpy(&seg0[4], &entry_off, 4);
             std::memcpy(&seg0[8], &entry_len, 4);
             std::memcpy(&seg0[12], &entry_seg, 4);
             seg0[16] = 'D'; seg0[17] = 'X'; seg0[18] = 'B'; seg0[19] = 'C';
-            if (opts.inline_params) {
+            if (opts.same_segment_params) {
+                // Entry 0 (DXBC program) and Entry 1 (standalone param blob with _SameSegParamTex) BOTH
+                // in segment 0, separated by 4 KiB padding so a prefix sized only for Entry 0 would truncate Entry 1.
+                for (int i = 0; i < 6; i++) put32(0);
+                put32(0);  // single keyword list (empty)
+                auto code = dxbc_with("Unused", {});
+                put32(uint32_t(code.size()));
+                out.insert(out.end(), code.begin(), code.end());
+                align4();
+                const std::vector<uint8_t> prog_entry = std::move(out);
+                out.clear();
+
+                put32(1);  // version
+                put32(0);  // 0 CBs
+                put32(1);  // 1 texture
+                put_str("_SameSegParamTex");
+                put32(0);
+                put32(6);
+                put32(6);
+                put32(4);
+                const std::vector<uint8_t> param_entry = std::move(out);
+                out.clear();
+
+                const uint32_t off0 = 28;
+                const uint32_t len0 = uint32_t(prog_entry.size());
+                const uint32_t off1 = off0 + len0 + 4096;
+                const uint32_t len1 = uint32_t(param_entry.size());
+                seg0.assign(off1 + len1, 0);
+                uint32_t cnt = 2, s0 = 0;
+                std::memcpy(&seg0[0], &cnt, 4);
+                std::memcpy(&seg0[4], &off0, 4);
+                std::memcpy(&seg0[8], &len0, 4);
+                std::memcpy(&seg0[12], &s0, 4);
+                std::memcpy(&seg0[16], &off1, 4);
+                std::memcpy(&seg0[20], &len1, 4);
+                std::memcpy(&seg0[24], &s0, 4);
+                std::memcpy(&seg0[off0], prog_entry.data(), len0);
+                std::memcpy(&seg0[off1], param_entry.data(), len1);
+            } else if (opts.two_segment_params) {
+                // Entry 0 (DXBC program) in segment 0; Entry 1 (standalone param blob with _ParamTex) in segment 1.
+                for (int i = 0; i < 6; i++) put32(0);
+                put32(0);  // single keyword list (empty)
+                auto code = dxbc_with("Unused", {});
+                put32(uint32_t(code.size()));
+                out.insert(out.end(), code.begin(), code.end());
+                align4();
+                const std::vector<uint8_t> prog_entry = std::move(out);
+                out.clear();
+
+                // Parameter blob entry in segment 1: version=1, 0 CBs, 1 texture ("_ParamTex", slot=5, sampler=5, dim=4).
+                put32(1);
+                put32(0);
+                put32(1);
+                put_str("_ParamTex");
+                put32(0);
+                put32(5);
+                put32(5);
+                put32(4);
+                seg1 = std::move(out);
+                out.clear();
+
+                seg0.resize(4 + 2 * 12, 0);
+                uint32_t cnt = 2, off0 = 28, len0 = uint32_t(prog_entry.size()), s0 = 0;
+                uint32_t off1 = 0, len1 = uint32_t(seg1.size()), s1 = 1;
+                std::memcpy(&seg0[0], &cnt, 4);
+                std::memcpy(&seg0[4], &off0, 4);
+                std::memcpy(&seg0[8], &len0, 4);
+                std::memcpy(&seg0[12], &s0, 4);
+                std::memcpy(&seg0[16], &off1, 4);
+                std::memcpy(&seg0[20], &len1, 4);
+                std::memcpy(&seg0[24], &s1, 4);
+                seg0.insert(seg0.end(), prog_entry.begin(), prog_entry.end());
+            } else if (opts.inline_params) {
                 // Synthetic 2020 entry with two keyword lists, a channel map and a texture binding.
                 for (int i = 0; i < 6; i++) put32(0);
                 put32(1); put_str("GLOBAL");
@@ -418,12 +504,29 @@ int main() {
             }
             if (opts.large_seg0) {
                 // Append 64 KiB of trailing payload to exercise prefix-only entry-table decompression.
-                seg0.resize(seg0.size() + 65536, 0xA5);
+                const size_t base_sz = seg0.size();
+                seg0.resize(base_sz + 65536, 0xA5);
+                if (opts.incompressible_tail) {
+                    uint32_t rng = 0x13579BDFu;
+                    for (size_t i = base_sz; i < seg0.size(); ++i) {
+                        rng = rng * 1664525u + 1013904223u;
+                        seg0[i] = uint8_t(rng >> 24);
+                    }
+                }
+                if (!seg1.empty()) seg1.resize(seg1.size() + 65536, 0x5A);
             }
             std::vector<uint8_t> lz4_buf(size_t(LZ4_compressBound(int(seg0.size()))));
             int clen = LZ4_compress_default(reinterpret_cast<const char*>(seg0.data()),
                                             reinterpret_cast<char*>(lz4_buf.data()), int(seg0.size()), int(lz4_buf.size()));
             lz4_buf.resize(size_t(clen > 0 ? clen : 0));
+            std::vector<uint8_t> lz4_seg1;
+            if (!seg1.empty()) {
+                lz4_seg1.resize(size_t(LZ4_compressBound(int(seg1.size()))));
+                int clen1 = LZ4_compress_default(reinterpret_cast<const char*>(seg1.data()),
+                                                 reinterpret_cast<char*>(lz4_seg1.data()), int(seg1.size()),
+                                                 int(lz4_seg1.size()));
+                lz4_seg1.resize(size_t(clen1 > 0 ? clen1 : 0));
+            }
 
             put_str(opts.shader_name.c_str());  // m_Name
             put_str("Hidden/Fallback");   // m_FallbackName
@@ -448,8 +551,10 @@ int main() {
                 } else {
                     // progVertex: 1 tier, 1 subprogram (blob_index=0, keywords=[0], DX11VertexSM40=15)
                     put32(1); put32(1); put32(0); put32(1); put16(0); align4(); out.push_back(15); align4();
+                    if (opts.two_segment_params || opts.same_segment_params) { put32(1); put32(1); put32(1); }  // m_ParameterBlobIndices = [[1]]
                     // progFragment: 1 tier, 1 subprogram (blob_index=0, keywords=[1], DX11PixelSM40=17)
                     put32(1); put32(1); put32(0); put32(1); put16(1); align4(); out.push_back(17); align4();
+                    if (opts.two_segment_params || opts.same_segment_params) { put32(1); put32(1); put32(1); }  // m_ParameterBlobIndices = [[1]]
                 }
             }
             put32(200);                   // m_LOD
@@ -467,15 +572,22 @@ int main() {
                 }
             }
             put32(1); put32(4);           // platforms = [4 (D3D11)]
-            put32(1); put32(1); put32(0); // offsets = [[0]]
-            put32(1); put32(1); put32(uint32_t(lz4_buf.size()));  // compressedLengths
-            put32(1); put32(1); put32(uint32_t(seg0.size()));     // decompressedLengths
+            if (!seg1.empty()) {
+                put32(1); put32(2); put32(0); put32(uint32_t(lz4_buf.size()));                  // offsets
+                put32(1); put32(2); put32(uint32_t(lz4_buf.size())); put32(uint32_t(lz4_seg1.size()));  // compressedLengths
+                put32(1); put32(2); put32(uint32_t(seg0.size())); put32(uint32_t(seg1.size())); // decompressedLengths
+            } else {
+                put32(1); put32(1); put32(0); // offsets = [[0]]
+                put32(1); put32(1); put32(uint32_t(lz4_buf.size()));  // compressedLengths
+                put32(1); put32(1); put32(uint32_t(seg0.size()));     // decompressedLengths
+            }
             if (opts.blob_u32) {
                 // Non-byte-like compressedBlob (vector<uint32>)
                 put32(1); put32(0x12345678u);
             } else {
-                put32(uint32_t(lz4_buf.size()));
+                put32(uint32_t(lz4_buf.size() + lz4_seg1.size()));
                 out.insert(out.end(), lz4_buf.begin(), lz4_buf.end());
+                out.insert(out.end(), lz4_seg1.begin(), lz4_seg1.end());
                 align4();
             }
             return out;
@@ -699,6 +811,592 @@ int main() {
             }
             expect(had_cg && jobs.size() == 2 && has_vs && has_fs,
                    "collect_shader_cg_jobs (2021+ lazy): expands lazy variants and emits VS + FS Cg jobs");
+        }
+        // 5h. Frame-scoped shader segment cache: repeated unwarmed variants hit the same decompressed segment,
+        //     LRU eviction obeys max_entries/max_bytes, release_frame_shader_cache() drops bytes to 0, and
+        //     destroying a ShaderData mid-frame erases its ShaderBlob slot safely.
+        {
+            release_frame_shader_cache();
+            set_frame_shader_cache_limits_for_test(4 * 1024 * 1024, 2);
+            reset_frame_shader_cache_stats_for_test();
+
+            TreeOpts opts;
+            opts.inline_params = true;
+            opts.omit_keyword_space = true;
+            opts.shader_name = "FrameCacheTestA";
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            auto bytes_a = serialize_shader(opts);
+            opts.shader_name = "FrameCacheTestB";
+            auto bytes_b = serialize_shader(opts);
+            opts.shader_name = "FrameCacheTestC";
+            auto bytes_c = serialize_shader(opts);
+
+            auto sa = load_shader_bytes(tree, bytes_a.data(), bytes_a.size());
+            auto sb = load_shader_bytes(tree, bytes_b.data(), bytes_b.size());
+            auto sc = load_shader_bytes(tree, bytes_c.data(), bytes_c.size());
+            expect(sa && sa->ok && sb && sb->ok && sc && sc->ok,
+                   "frame shader cache: loaded 3 synthetic lazy shaders");
+
+            const std::vector<std::string> no_kw;
+            // First variant (VS) of shader A misses and populates 1 frame-cache entry.
+            const ProgramVariant* a_vs = select_variant(*sa, sa->subshaders[0].passes[0].vs, no_kw);
+            auto st1 = frame_shader_cache_stats_for_test();
+            expect(a_vs && a_vs->materialized && st1.misses == 1 && st1.hits == 0 && st1.entries == 1 &&
+                       st1.cached_bytes > 0,
+                   "frame shader cache: first unwarmed variant populates 1 cached segment");
+
+            // Second variant (PS) of shader A shares the same segment and must hit the frame cache.
+            const ProgramVariant* a_ps = select_variant(*sa, sa->subshaders[0].passes[0].ps, no_kw);
+            auto st2 = frame_shader_cache_stats_for_test();
+            expect(a_ps && a_ps->materialized && st2.hits == 1 && st2.misses == 1 && st2.entries == 1,
+                   "frame shader cache: second variant in same segment hits without re-decompressing");
+
+            // Materialize shader B (entries == 2) and shader C (exceeds max_entries=2 -> LRU evicts A).
+            (void)select_variant(*sb, sb->subshaders[0].passes[0].vs, no_kw);
+            (void)select_variant(*sc, sc->subshaders[0].passes[0].vs, no_kw);
+            auto st3 = frame_shader_cache_stats_for_test();
+            expect(st3.entries == 2 && st3.evictions == 1,
+                   "frame shader cache: LRU eviction enforces max_entries=2");
+
+            // Destroying shader B & C mid-frame removes their ShaderBlob slots cleanly.
+            sb.reset();
+            sc.reset();
+            auto st4 = frame_shader_cache_stats_for_test();
+            expect(st4.entries == 0 && st4.cached_bytes == 0,
+                   "frame shader cache: ~ShaderBlob removes cached slots on destruction");
+
+            // Re-materialize a fresh shader under byte-limit eviction and verify end-of-frame release clears to 0.
+            auto sd1 = load_shader_bytes(tree, bytes_a.data(), bytes_a.size());
+            auto sd2 = load_shader_bytes(tree, bytes_b.data(), bytes_b.size());
+            (void)select_variant(*sd1, sd1->subshaders[0].passes[0].vs, no_kw);
+            const size_t one_seg_bytes = frame_shader_cache_stats_for_test().cached_bytes;
+            set_frame_shader_cache_limits_for_test(one_seg_bytes, 4);
+            reset_frame_shader_cache_stats_for_test();
+            (void)select_variant(*sd1, sd1->subshaders[0].passes[0].ps, no_kw);
+            (void)select_variant(*sd2, sd2->subshaders[0].passes[0].vs, no_kw);
+            auto st5 = frame_shader_cache_stats_for_test();
+            expect(st5.entries == 1 && st5.evictions == 1 && st5.cached_bytes <= one_seg_bytes,
+                   "frame shader cache: byte budget triggers LRU eviction");
+
+            release_frame_shader_cache();
+            auto st6 = frame_shader_cache_stats_for_test();
+            expect(st6.entries == 0 && st6.cached_bytes == 0,
+                   "frame shader cache: release_frame_shader_cache() clears all entries and bytes");
+
+            // Nested eviction pinning: variant's program entry is in seg 0 (pinned in prog_pin), while its
+            // parameter blob is in seg 1. With max_entries=1, loading seg 1 evicts seg 0 from the cache while
+            // prog_pin keeps dxbc valid through parameter reading, matrix packing, and sha256.
+            {
+                TreeOpts nested_opts;
+                nested_opts.two_segment_params = true;
+                nested_opts.shader_name = "NestedPinTest";
+                ser::TypeTree nested_tree = build_nested_shader_tree(nested_opts);
+                auto nested_bytes = serialize_shader(nested_opts);
+                auto sn = load_shader_bytes(nested_tree, nested_bytes.data(), nested_bytes.size());
+                set_frame_shader_cache_limits_for_test(4 * 1024 * 1024, 1);
+                reset_frame_shader_cache_stats_for_test();
+                const ProgramVariant* nv = select_variant(*sn, sn->subshaders[0].passes[0].vs, {"KW_GLOBAL"});
+                auto stn = frame_shader_cache_stats_for_test();
+                expect(nv && nv->materialized && nv->textures.size() == 1 && nv->textures[0].name == "_ParamTex" &&
+                           nv->textures[0].slot == 5 && stn.evictions == 1 && stn.entries == 1,
+                       "frame shader cache: nested eviction while pinned keeps prog_pin/DXBC valid and decodes params");
+            }
+
+            // Vita C-heap reserve admission:
+            //  - when free_heap cannot fit full_len + reserve, falls back to prefix decoding (prefix_fallbacks++),
+            //  - pinned slots (use_count() > 1) are excluded from reclaimable headroom during nested lookups,
+            //  - unpinned slots ARE counted as reclaimable headroom and evicted before allocating the new segment.
+            {
+                static int64_t g_fake_shader_heap = 0;
+                constexpr size_t kReserve = 12 * 1024 * 1024;
+                set_frame_shader_cache_c_heap_probe_for_test([]() -> int64_t { return g_fake_shader_heap; }, kReserve);
+
+                TreeOpts reserve_opts;
+                reserve_opts.two_segment_params = true;
+                reserve_opts.large_seg0 = true;  // both seg0 and seg1 are ~64 KiB
+                reserve_opts.shader_name = "ReserveProbeTestA";
+                ser::TypeTree rtree = build_nested_shader_tree(reserve_opts);
+                auto rbytes_a = serialize_shader(reserve_opts);
+                reserve_opts.shader_name = "ReserveProbeTestB";
+                auto rbytes_b = serialize_shader(reserve_opts);
+
+                // Case 1: Only 4 KiB above 12 MiB reserve -> full 64 KiB segments rejected -> falls back to prefix!
+                auto sr_a = load_shader_bytes(rtree, rbytes_a.data(), rbytes_a.size());
+                set_frame_shader_cache_limits_for_test(4 * 1024 * 1024, 4);
+                reset_frame_shader_cache_stats_for_test();
+                g_fake_shader_heap = int64_t(kReserve + 4096);
+                const ProgramVariant* rv_a = select_variant(*sr_a, sr_a->subshaders[0].passes[0].vs, {"KW_GLOBAL"});
+                auto st_r1 = frame_shader_cache_stats_for_test();
+                expect(rv_a && rv_a->materialized && rv_a->textures.size() == 1 &&
+                           st_r1.prefix_fallbacks >= 2 && st_r1.cached_bytes < 4096,
+                       "frame shader cache: tight Vita C-heap reserve falls back from full-segment promotion to prefix");
+
+                // Case 2: Pinned seg0 (~64 KiB) cannot be counted as reclaimable during nested seg1 lookup.
+                // Give 80 KiB headroom for seg0 (fits full 64 KiB seg0!), then seg0 stays pinned while seg1 loads.
+                // Drop free_heap to kReserve + 4 KiB before the nested seg1 lookup? Simpler: load sr_b's seg0 at
+                // kReserve + 70 KiB (so seg0 fits full ~64 KiB, leaving only ~6 KiB headroom if seg0 is pinned;
+                // once pinned, seg1 at ~64 KiB must NOT count pinned seg0 as evictable and must prefix-fallback!).
+                release_frame_shader_cache();
+                reset_frame_shader_cache_stats_for_test();
+                auto sr_b = load_shader_bytes(rtree, rbytes_b.data(), rbytes_b.size());
+                // Probe returns kReserve + 70 KiB on first call (seg0 admission), then simulates seg0 allocation
+                // having consumed 64 KiB so only kReserve + 6 KiB remains during nested seg1 lookup.
+                static int g_probe_calls = 0;
+                g_probe_calls = 0;
+                set_frame_shader_cache_c_heap_probe_for_test(
+                    []() -> int64_t {
+                        ++g_probe_calls;
+                        // Call 1: prepare(seg0); Call 2: insert(seg0) after seg0 allocated; Call 3+: prepare(seg1) while seg0 pinned
+                        return g_probe_calls == 1 ? int64_t(kReserve + 70 * 1024) : int64_t(kReserve + 6 * 1024);
+                    },
+                    kReserve);
+                const ProgramVariant* rv_b = select_variant(*sr_b, sr_b->subshaders[0].passes[0].vs, {"KW_GLOBAL"});
+                auto st_r2 = frame_shader_cache_stats_for_test();
+                expect(rv_b && rv_b->materialized && rv_b->textures.size() == 1 && st_r2.prefix_fallbacks == 1 &&
+                           st_r2.cached_bytes > 64 * 1024 && st_r2.cached_bytes < 70 * 1024,
+                       "frame shader cache: pinned seg0 is excluded from reclaimable headroom so nested seg1 falls back to prefix");
+
+                // Case 3: Now seg0 (~64 KiB) is UNPINNED in the cache. With free_heap = kReserve + 6 KiB,
+                // evicting unpinned seg0 reclaims ~64 KiB -> total 70 KiB >= 64 KiB -> full segment admitted & evicted upfront!
+                reset_frame_shader_cache_stats_for_test();
+                auto sr_c = load_shader_bytes(rtree, rbytes_a.data(), rbytes_a.size());
+                TreeOpts one_seg_opts;
+                one_seg_opts.inline_params = true;
+                one_seg_opts.omit_keyword_space = true;
+                one_seg_opts.large_seg0 = true;
+                one_seg_opts.shader_name = "ReserveUnpinnedEvict";
+                ser::TypeTree otree = build_nested_shader_tree(one_seg_opts);
+                auto obytes = serialize_shader(one_seg_opts);
+                auto sr_one = load_shader_bytes(otree, obytes.data(), obytes.size());
+                g_fake_shader_heap = int64_t(kReserve + 6 * 1024);
+                set_frame_shader_cache_c_heap_probe_for_test([]() -> int64_t { return g_fake_shader_heap; }, kReserve);
+                const ProgramVariant* rv_one =
+                    select_variant(*sr_one, sr_one->subshaders[0].passes[0].vs, {"GLOBAL", "LOCAL"});
+                auto st_r3 = frame_shader_cache_stats_for_test();
+                expect(rv_one && rv_one->materialized && st_r3.evictions >= 1 && st_r3.prefix_fallbacks == 0 &&
+                           st_r3.cached_bytes > 64 * 1024,
+                       "frame shader cache: unpinned slot is evicted before allocation to admit full segment under Vita reserve");
+                (void)sr_c;
+
+                // Case 4: Same-segment, separate param_blob_index under forced prefix fallback:
+                // program is at offset 28, param blob is 4 KiB later in segment 0, followed by 64 KiB padding.
+                // Headroom is 16 KiB (too small for full ~69 KiB segment, enough for prog + param prefix):
+                // min_prefix covers BOTH entries so parameters are decoded cleanly instead of truncated.
+                release_frame_shader_cache();
+                reset_frame_shader_cache_stats_for_test();
+                TreeOpts same_seg_opts;
+                same_seg_opts.same_segment_params = true;
+                same_seg_opts.large_seg0 = true;
+                same_seg_opts.shader_name = "SameSegParamPrefixTest";
+                ser::TypeTree sseg_tree = build_nested_shader_tree(same_seg_opts);
+                auto sseg_bytes = serialize_shader(same_seg_opts);
+                auto sr_sseg = load_shader_bytes(sseg_tree, sseg_bytes.data(), sseg_bytes.size());
+                g_fake_shader_heap = int64_t(kReserve + 16 * 1024);
+                set_frame_shader_cache_c_heap_probe_for_test([]() -> int64_t { return g_fake_shader_heap; }, kReserve);
+                const ProgramVariant* rv_sseg =
+                    select_variant(*sr_sseg, sr_sseg->subshaders[0].passes[0].vs, {"KW_GLOBAL"});
+                auto st_r4 = frame_shader_cache_stats_for_test();
+                expect(rv_sseg && rv_sseg->materialized && rv_sseg->textures.size() == 1 &&
+                           rv_sseg->textures[0].name == "_SameSegParamTex" && rv_sseg->textures[0].slot == 6 &&
+                           st_r4.prefix_fallbacks >= 1 && st_r4.cached_bytes > 4096 && st_r4.cached_bytes < 16 * 1024,
+                       "frame shader cache: same-segment separate param_blob_index survives forced prefix fallback");
+
+                // Case 5: File-backed shader compressed-scratch admission test:
+                // An on-disk SerializedFile Shader has ~64 KiB incompressible compressed segment 0
+                // (comp_scratch_bytes ~= 64 KiB, full_len ~= 65 KiB). When headroom is 80 KiB (fits
+                // full_len=65 KiB alone, but NOT full_len + comp_scratch ~= 129 KiB), prepare() MUST
+                // include comp_scratch_bytes and fall back to prefix decoding; when headroom is 160 KiB,
+                // full-segment promotion succeeds with 0 prefix fallbacks.
+                {
+                    const std::filesystem::path ftd =
+                        std::filesystem::temp_directory_path() / "radical_shader_file_scratch_test";
+                    std::error_code fec;
+                    std::filesystem::remove_all(ftd, fec);
+                    std::filesystem::create_directories(ftd);
+
+                    auto put_le32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                        for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+                    };
+                    auto put_le64 = [](std::vector<uint8_t>& b, uint64_t v) {
+                        for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i)));
+                    };
+                    auto put_be32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                        for (int i = 3; i >= 0; --i) b.push_back(uint8_t(v >> (8 * i)));
+                    };
+                    auto put_rstr = [&](std::vector<uint8_t>& b, const std::string& s) {
+                        put_le32(b, uint32_t(s.size()));
+                        b.insert(b.end(), s.begin(), s.end());
+                    };
+
+                    TreeOpts fopts;
+                    fopts.inline_params = true;
+                    fopts.omit_keyword_space = true;
+                    fopts.large_seg0 = true;
+                    fopts.incompressible_tail = true;
+                    fopts.shader_name = "FileBackedScratchA";
+                    ser::TypeTree ftree = build_nested_shader_tree(fopts);
+                    auto fbytes_a = serialize_shader(fopts);
+                    fopts.shader_name = "FileBackedScratchB";
+                    auto fbytes_b = serialize_shader(fopts);
+
+                    // Emit RTTS schema containing our exact nested Shader TypeTree + minimal BuildSettings.
+                    std::vector<std::string> fstrs = {""};
+                    auto fsid = [&](const std::string& s) -> uint32_t {
+                        for (uint32_t i = 0; i < fstrs.size(); ++i)
+                            if (fstrs[i] == s) return i;
+                        fstrs.push_back(s);
+                        return uint32_t(fstrs.size() - 1);
+                    };
+                    for (uint32_t i = 0; i < uint32_t(ftree.nodes.size()); ++i) {
+                        fsid(ftree.type(i));
+                        fsid(ftree.name(i));
+                    }
+                    fsid("BuildSettings"); fsid("Base");
+                    std::vector<uint8_t> frtts = {'R', 'T', 'T', 'S'};
+                    put_le32(frtts, 1);
+                    put_rstr(frtts, "2020.3.36f1");
+                    put_rstr(frtts, "file scratch test");
+                    put_le32(frtts, uint32_t(fstrs.size()));
+                    for (const auto& s : fstrs) put_rstr(frtts, s);
+                    put_le32(frtts, 0);
+                    put_le32(frtts, 2);
+                    // Class 48 (Shader)
+                    put_le32(frtts, 48); put_le32(frtts, fsid("Shader")); put_le32(frtts, fsid(""));
+                    put_le32(frtts, 0); put_le64(frtts, 0); put_le32(frtts, uint32_t(ftree.nodes.size()));
+                    for (uint32_t i = 0; i < uint32_t(ftree.nodes.size()); ++i) {
+                        const auto& nd = ftree.nodes[i];
+                        frtts.push_back(nd.level); frtts.push_back(0); frtts.push_back(1); frtts.push_back(0);
+                        put_le32(frtts, fsid(ftree.type(i))); put_le32(frtts, fsid(ftree.name(i)));
+                        put_le32(frtts, uint32_t(nd.byte_size)); put_le32(frtts, nd.meta_flag);
+                    }
+                    // Class 141 (BuildSettings, minimal 1 node)
+                    put_le32(frtts, 141); put_le32(frtts, fsid("BuildSettings")); put_le32(frtts, fsid(""));
+                    put_le32(frtts, 0); put_le64(frtts, 0); put_le32(frtts, 1);
+                    frtts.push_back(0); frtts.push_back(0); frtts.push_back(1); frtts.push_back(0);
+                    put_le32(frtts, fsid("BuildSettings")); put_le32(frtts, fsid("Base"));
+                    put_le32(frtts, 0); put_le32(frtts, 0);
+                    std::ofstream(ftd / "2020.3.36f1.bin", std::ios::binary)
+                        .write(reinterpret_cast<const char*>(frtts.data()), std::streamsize(frtts.size()));
+
+                    auto build_fsf = [&](int32_t cid, const std::vector<std::pair<int64_t, std::vector<uint8_t>>>& objs) {
+                        std::vector<uint8_t> meta;
+                        const std::string ver = "2020.3.36f1";
+                        meta.insert(meta.end(), ver.begin(), ver.end());
+                        meta.push_back(0);
+                        put_le32(meta, 19); meta.push_back(0);
+                        put_le32(meta, 1); put_le32(meta, uint32_t(cid));
+                        meta.push_back(0); meta.push_back(0xFF); meta.push_back(0xFF);
+                        for (int i = 0; i < 16; ++i) meta.push_back(0);
+                        put_le32(meta, uint32_t(objs.size()));
+                        while (meta.size() % 4) meta.push_back(0);
+                        std::vector<uint8_t> data;
+                        for (const auto& [pid, payload] : objs) {
+                            while (data.size() % 8) data.push_back(0);
+                            put_le64(meta, uint64_t(pid));
+                            put_le32(meta, uint32_t(data.size()));
+                            put_le32(meta, uint32_t(payload.size()));
+                            put_le32(meta, 0);
+                            data.insert(data.end(), payload.begin(), payload.end());
+                        }
+                        put_le32(meta, 0); put_le32(meta, 0); meta.push_back(0);
+                        const uint32_t data_off = uint32_t(20 + meta.size());
+                        std::vector<uint8_t> file;
+                        put_be32(file, uint32_t(meta.size()));
+                        put_be32(file, uint32_t(data_off + data.size()));
+                        put_be32(file, 17);
+                        put_be32(file, data_off);
+                        put_le32(file, 0);
+                        file.insert(file.end(), meta.begin(), meta.end());
+                        file.insert(file.end(), data.begin(), data.end());
+                        return file;
+                    };
+                    auto fggm = build_fsf(141, {{1, {}}});
+                    auto fres = build_fsf(48, {{100, fbytes_a}, {101, fbytes_b}});
+                    std::ofstream(ftd / "globalgamemanagers", std::ios::binary)
+                        .write(reinterpret_cast<const char*>(fggm.data()), std::streamsize(fggm.size()));
+                    std::ofstream(ftd / "resources.assets", std::ios::binary)
+                        .write(reinterpret_cast<const char*>(fres.data()), std::streamsize(fres.size()));
+
+                    ser::AssetDatabase fdb(ser::default_file_system(), ftd.string(), ftd.string());
+                    ser::SerializedFile* rsf = fdb.file("resources.assets");
+                    expect(rsf != nullptr, "frame shader cache file-backed scratch: open local synthetic db");
+                    auto fsa = load_shader(fdb, fdb.find(rsf, 100));
+                    auto fsb = load_shader(fdb, fdb.find(rsf, 101));
+                    expect(fsa && fsa->ok && fsb && fsb->ok,
+                           "frame shader cache file-backed scratch: loaded on-disk shaders");
+
+                    // Headroom = 80 KiB: fits full_len (~65 KiB) alone, but NOT full_len + comp_scratch (~129 KiB).
+                    release_frame_shader_cache();
+                    reset_frame_shader_cache_stats_for_test();
+                    g_fake_shader_heap = int64_t(kReserve + 80 * 1024);
+                    set_frame_shader_cache_c_heap_probe_for_test([]() -> int64_t { return g_fake_shader_heap; }, kReserve);
+                    const ProgramVariant* fva =
+                        select_variant(*fsa, fsa->subshaders[0].passes[0].vs, {"GLOBAL", "LOCAL"});
+                    auto st_f1 = frame_shader_cache_stats_for_test();
+                    expect(fva && fva->materialized && fva->textures.size() == 1 && st_f1.prefix_fallbacks == 1 &&
+                               st_f1.cached_bytes < 8 * 1024,
+                           "frame shader cache: file-backed comp_scratch_bytes counted in Vita reserve admission (prefix fallback)");
+
+                    // Headroom = 160 KiB: fits full_len (~65 KiB) + comp_scratch (~64 KiB) -> promotes full segment.
+                    release_frame_shader_cache();
+                    reset_frame_shader_cache_stats_for_test();
+                    g_fake_shader_heap = int64_t(kReserve + 160 * 1024);
+                    const ProgramVariant* fvb =
+                        select_variant(*fsb, fsb->subshaders[0].passes[0].vs, {"GLOBAL", "LOCAL"});
+                    auto st_f2 = frame_shader_cache_stats_for_test();
+                    expect(fvb && fvb->materialized && fvb->textures.size() == 1 && st_f2.prefix_fallbacks == 0 &&
+                               st_f2.cached_bytes > 64 * 1024,
+                           "frame shader cache: file-backed full segment admitted when headroom covers full_len + comp_scratch");
+
+                    fsa.reset();
+                    fsb.reset();
+                    std::filesystem::remove_all(ftd, fec);
+                }
+
+                set_frame_shader_cache_c_heap_probe_for_test(nullptr, 0);
+                release_frame_shader_cache();
+            }
+
+            // Restore default limits.
+            set_frame_shader_cache_limits_for_test(16 * 1024 * 1024, 4);
+            reset_frame_shader_cache_stats_for_test();
+        }
+        // 5i. find_shader() fast db.object_name(h) lookup: avoids skipping unrelated shader bodies on m_Name hits,
+        //     matches tail-after-slash m_Name candidates, and falls back to m_ParsedForm.m_Name when m_Name differs.
+        {
+            const std::filesystem::path td = std::filesystem::temp_directory_path() / "radical_find_shader_fast_test";
+            std::error_code ec;
+            std::filesystem::remove_all(td, ec);
+            std::filesystem::create_directories(td);
+
+            auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+            };
+            auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+                for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i)));
+            };
+            auto push_be32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                for (int i = 3; i >= 0; --i) b.push_back(uint8_t(v >> (8 * i)));
+            };
+            auto push_rtts_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+                push_u32(b, uint32_t(s.size()));
+                b.insert(b.end(), s.begin(), s.end());
+            };
+            auto push_unity_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+                push_u32(b, uint32_t(s.size()));
+                b.insert(b.end(), s.begin(), s.end());
+                while (b.size() % 4) b.push_back(0);
+            };
+
+            struct NSpec {
+                uint8_t lvl;
+                const char* ty;
+                const char* nm;
+                int32_t bsz;
+                uint32_t mf;
+            };
+            constexpr uint32_t kAlign = 0x4000u;
+            const std::vector<NSpec> shader_nodes = {
+                {0, "Shader", "Base", -1, 0},
+                {1, "string", "m_Name", -1, 0},
+                {2, "Array", "Array", -1, kAlign},
+                {3, "int", "size", 4, 0},
+                {3, "char", "data", 1, 0},
+                {1, "SerializedShader", "m_ParsedForm", -1, 0},
+                {2, "vector", "m_SubShaders", -1, 0},
+                {3, "Array", "Array", -1, kAlign},
+                {4, "int", "size", 4, 0},
+                {4, "UInt8", "data", 1, 0},
+                {2, "string", "m_Name", -1, 0},
+                {3, "Array", "Array", -1, kAlign},
+                {4, "int", "size", 4, 0},
+                {4, "char", "data", 1, 0},
+            };
+            const std::vector<NSpec> bs_nodes = {
+                {0, "BuildSettings", "Base", -1, 0},
+                {1, "vector", "scenes", -1, 0},
+                {2, "Array", "Array", -1, 0},
+                {3, "int", "size", 4, 0},
+                {3, "string", "data", -1, 0},
+                {4, "Array", "Array", -1, kAlign},
+                {5, "int", "size", 4, 0},
+                {5, "char", "data", 1, 0},
+            };
+
+            // Build RTTS schema.
+            std::vector<std::string> strs = {""};
+            auto sid = [&](const std::string& s) -> uint32_t {
+                for (uint32_t i = 0; i < strs.size(); ++i)
+                    if (strs[i] == s) return i;
+                strs.push_back(s);
+                return uint32_t(strs.size() - 1);
+            };
+            for (const auto& n : shader_nodes) { sid(n.ty); sid(n.nm); }
+            for (const auto& n : bs_nodes) { sid(n.ty); sid(n.nm); }
+            std::vector<uint8_t> rtts = {'R', 'T', 'T', 'S'};
+            push_u32(rtts, 1);
+            push_rtts_str(rtts, "2020.3.36f1");
+            push_rtts_str(rtts, "find_shader test");
+            push_u32(rtts, uint32_t(strs.size()));
+            for (const auto& s : strs) push_rtts_str(rtts, s);
+            push_u32(rtts, 0);
+            push_u32(rtts, 2);
+            auto emit_cls = [&](int32_t cid, const std::vector<NSpec>& ns) {
+                push_u32(rtts, uint32_t(cid));
+                push_u32(rtts, sid(ns[0].ty));
+                push_u32(rtts, sid(""));
+                push_u32(rtts, 0);
+                push_u64(rtts, 0);
+                push_u32(rtts, uint32_t(ns.size()));
+                for (const auto& n : ns) {
+                    rtts.push_back(n.lvl);
+                    rtts.push_back(0);
+                    rtts.push_back(1);
+                    rtts.push_back(0);
+                    push_u32(rtts, sid(n.ty));
+                    push_u32(rtts, sid(n.nm));
+                    push_u32(rtts, uint32_t(n.bsz));
+                    push_u32(rtts, n.mf);
+                }
+            };
+            emit_cls(48, shader_nodes);
+            emit_cls(141, bs_nodes);
+            std::ofstream(td / "2020.3.36f1.bin", std::ios::binary)
+                .write(reinterpret_cast<const char*>(rtts.data()), std::streamsize(rtts.size()));
+
+            auto make_sf = [&](int32_t cid, const std::vector<std::pair<int64_t, std::vector<uint8_t>>>& objs) {
+                std::vector<uint8_t> meta;
+                const std::string ver = "2020.3.36f1";
+                meta.insert(meta.end(), ver.begin(), ver.end());
+                meta.push_back(0);
+                push_u32(meta, 19);
+                meta.push_back(0);  // no embedded typetree
+                push_u32(meta, 1);  // 1 type
+                push_u32(meta, uint32_t(cid));
+                meta.push_back(0);  // stripped
+                meta.push_back(0xFF);
+                meta.push_back(0xFF);  // script_type_index = -1
+                for (int i = 0; i < 16; ++i) meta.push_back(0);  // old_type_hash
+                push_u32(meta, uint32_t(objs.size()));
+                while (meta.size() % 4) meta.push_back(0);
+                std::vector<uint8_t> data;
+                for (const auto& [pid, payload] : objs) {
+                    while (data.size() % 8) data.push_back(0);
+                    push_u64(meta, uint64_t(pid));
+                    push_u32(meta, uint32_t(data.size()));
+                    push_u32(meta, uint32_t(payload.size()));
+                    push_u32(meta, 0);
+                    data.insert(data.end(), payload.begin(), payload.end());
+                }
+                push_u32(meta, 0);  // scripts
+                push_u32(meta, 0);  // externals
+                meta.push_back(0);  // user_info
+                const uint32_t data_off = uint32_t(20 + meta.size());
+                std::vector<uint8_t> file;
+                push_be32(file, uint32_t(meta.size()));
+                push_be32(file, uint32_t(data_off + data.size()));
+                push_be32(file, 17);
+                push_be32(file, data_off);
+                push_u32(file, 0);  // little-endian + reserved
+                file.insert(file.end(), meta.begin(), meta.end());
+                file.insert(file.end(), data.begin(), data.end());
+                return file;
+            };
+            auto make_shader_payload = [&](const std::string& obj_name, const std::string& parsed_name,
+                                           size_t dummy_subshader_bytes) {
+                std::vector<uint8_t> b;
+                push_unity_str(b, obj_name);
+                push_u32(b, uint32_t(dummy_subshader_bytes));
+                b.insert(b.end(), dummy_subshader_bytes, 0x5Au);
+                while (b.size() % 4) b.push_back(0);
+                push_unity_str(b, parsed_name);
+                return b;
+            };
+
+            std::vector<uint8_t> bs_payload;
+            push_u32(bs_payload, 1);
+            push_unity_str(bs_payload, "Assets/Scene0.unity");
+            auto ggm = make_sf(141, {{1, bs_payload}});
+            std::ofstream(td / "globalgamemanagers", std::ios::binary)
+                .write(reinterpret_cast<const char*>(ggm.data()), std::streamsize(ggm.size()));
+
+            // In-file slash-header duplicate (path_id 10 before 11) is tested FIRST to prove earlier
+            // unverified entries beat later exact headers even when m_Name contains '/', while the
+            // unrelated 80 KiB shader placed AFTER the match (path_id 13) is never streamed.
+            // Cross-file precedence cases: path_id 16 (stem) & 17 (slash-name) in resources.assets
+            // must beat duplicate m_ParsedForm.m_Name entries in sharedassets0.assets (path_id 20 & 21).
+            auto res = make_sf(48, {
+                {10, make_shader_payload("OldGroup/InFileSlash", "Custom/InFileSlashDup", 16)},
+                {11, make_shader_payload("Custom/InFileSlashDup", "Custom/InFileSlashDup", 16)},
+                {12, make_shader_payload("Custom/FastHit", "Custom/FastHit", 16)},
+                {13, make_shader_payload("Unrelated/BigShader", "Unrelated/BigShader", 80 * 1024)},
+                {14, make_shader_payload("TailOnly", "Hidden/Sub/TailOnly", 16)},
+                {15, make_shader_payload("RenamedAssetFile", "Hidden/MismatchedName", 16)},
+                {16, make_shader_payload("RenamedDupAsset", "Custom/DuplicateOrder", 16)},
+                {17, make_shader_payload("OldGroup/RenamedSlash", "Custom/CrossFileSlashDup", 16)},
+            });
+            std::ofstream(td / "resources.assets", std::ios::binary)
+                .write(reinterpret_cast<const char*>(res.data()), std::streamsize(res.size()));
+
+            auto shared0 = make_sf(48, {
+                {20, make_shader_payload("Custom/DuplicateOrder", "Custom/DuplicateOrder", 16)},
+                {21, make_shader_payload("Custom/CrossFileSlashDup", "Custom/CrossFileSlashDup", 16)},
+                {22, make_shader_payload("SharedOnlyStem", "Custom/SharedOnly", 16)},
+                {23, make_shader_payload("EarlierInFileStem", "Custom/InFileDup", 16)},
+                {24, make_shader_payload("Custom/InFileDup", "Custom/InFileDup", 16)},
+            });
+            std::ofstream(td / "sharedassets0.assets", std::ios::binary)
+                .write(reinterpret_cast<const char*>(shared0.data()), std::streamsize(shared0.size()));
+
+            expect(radical::assets::open(td.string(), td.string()), "find_shader fast: open synthetic db");
+            static uint64_t g_res_bytes_read = 0;
+            g_res_bytes_read = 0;
+            ser::set_read_observer([](const std::string& path, uint64_t, size_t len, uint64_t) {
+                if (ser::base_name(path) == "resources.assets") g_res_bytes_read += len;
+            });
+            // FIRST lookup: in-file slash-header duplicate MUST pick path_id 10 over exact header path_id 11,
+            // without reading the 80 KiB unrelated shader located later in resources.assets.
+            Shader* s_infile_slash = find_shader("Custom/InFileSlashDup");
+            Shader* s_fast = find_shader("Custom/FastHit");
+            const uint64_t bytes_for_fast_hits = g_res_bytes_read;
+            ser::set_read_observer(nullptr);
+            ser::SerializedFile* res_sf = radical::assets::db().file("resources.assets");
+            expect(s_infile_slash && s_infile_slash == radical::assets::load(radical::assets::db().find(res_sf, 10)),
+                   "find_shader fast: first lookup picks earlier in-file slash-header duplicate over later exact header");
+            expect(s_fast && s_fast->name == "Custom/FastHit" && bytes_for_fast_hits < 32 * 1024,
+                   "find_shader fast: exact m_Name hit finds shader without reading later 80 KiB unrelated shader body");
+
+            Shader* s_tail = find_shader("Hidden/Sub/TailOnly");
+            expect(s_tail && s_tail->name == "Hidden/Sub/TailOnly",
+                   "find_shader fast: tail-after-slash m_Name candidate finds full m_ParsedForm.m_Name");
+
+            // Cross-file precedence: resources.assets shaders with differing header m_Name MUST beat
+            // later sharedassets0.assets shaders whose header m_Name matches the lookup directly!
+            Shader* s_dup_stem = find_shader("Custom/DuplicateOrder");
+            expect(s_dup_stem && s_dup_stem == radical::assets::load(radical::assets::db().find(res_sf, 16)),
+                   "find_shader fast: earlier resources.assets renamed stem beats later sharedassets0.assets exact header");
+
+            Shader* s_dup_slash = find_shader("Custom/CrossFileSlashDup");
+            expect(s_dup_slash && s_dup_slash == radical::assets::load(radical::assets::db().find(res_sf, 17)),
+                   "find_shader fast: earlier resources.assets differing slash header beats later sharedassets0.assets exact header");
+
+            Shader* s_mismatch = find_shader("Hidden/MismatchedName");
+            expect(s_mismatch && s_mismatch->name == "Hidden/MismatchedName",
+                   "find_shader fast: fallback finds shader whose m_ParsedForm.m_Name differs from m_Name");
+
+            // After shared discovery: in-file earlier renamed stem (path_id 23) beats later exact header (path_id 24).
+            Shader* s_shared_only = find_shader("Custom/SharedOnly");
+            ser::SerializedFile* sh0_sf = radical::assets::db().file("sharedassets0.assets");
+            expect(s_shared_only && s_shared_only == radical::assets::load(radical::assets::db().find(sh0_sf, 22)),
+                   "find_shader fast: discovers sharedassets0.assets on miss");
+
+            Shader* s_infile_dup = find_shader("Custom/InFileDup");
+            expect(s_infile_dup && s_infile_dup == radical::assets::load(radical::assets::db().find(sh0_sf, 23)),
+                   "find_shader fast: earlier in-file renamed stem beats later exact header in discovery order");
+
+            expect(find_shader("NoSuch/Shader") == nullptr, "find_shader fast: missing shader returns nullptr");
+
+            std::filesystem::remove_all(td, ec);
         }
     }
     if (g_failures) std::printf("%d failure(s)\n", g_failures);

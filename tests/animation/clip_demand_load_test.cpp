@@ -31,6 +31,7 @@
 #include "core/object.h"
 #include "player/player.h"
 #include "serialize/asset_db.h"
+#include "serialize/pooled_fs.h"
 #include "test_assert.h"
 #include "test_env.h"
 
@@ -549,6 +550,17 @@ int main() {
         {30, 74, make_clip_payload({"ClipParamPlainB", 0.0f, 2.0f, false, false, 0, 0})},
         {31, 74, make_clip_payload({"ClipUnrelated", 0.0f, 2.0f, false, false, 0, 0})},
         {32, 74, make_clip_payload({"ClipPreloaded", 0.0f, 2.0f, true, true, 10, 11})},
+        {34, 74, make_clip_payload({"ClipFallbackTable", 0.0f, 2.0f, true, true, 10, 11})},
+        // Genuine ObjectInfo::kOverflowSize (> 1,048,575 bytes) AnimationClip to verify overflow-row
+        // byte_size preservation in DeferredSourceInfo with 0 object-table reloads.
+        {35, 74, [&]() {
+             std::vector<uint8_t> p = make_clip_payload({"ClipOverflow", 0.0f, 2.0f, true, true, 10, 11});
+             // Pad trailing bytes beyond ObjectInfo::kOverflowSize (1,048,575 bytes); AnimationClip
+             // reader stops after m_Events so trailing bytes exercise SerializedFile overflow rows cleanly.
+             p.resize(size_t(ObjectInfo::kOverflowSize) + 4096, 0);
+             return p;
+         }()},
+        {36, 74, make_clip_payload({"ClipReplacedSource", 0.0f, 3.0f, false, false, 0, 0})},
     };
     write_bytes(data_dir / "level0", build_serialized_file(level0_objs));
 
@@ -659,21 +671,75 @@ int main() {
         expect(out_s == out_d, "2: sampled values match bit-for-bit");
     }
 
-    // 3. ScopedObjectTable after release_object_table()
+    // 3. DeferredSourceInfo fast path (0 object-table reloads, including genuine kOverflowSize > 1 MiB rows),
+    //    saved-source replacement validation, and ScopedSourceRead fallback after release_object_table().
     {
         AnimationClip* c = load_clip(22);
-        expect(c != nullptr && !c->data, "3: ClipReleased starts at Tier 1");
+        AnimationClip* c_fallback = load_clip(34);
+        AnimationClip* c_overflow = load_clip(35);
+        AnimationClip* c_replaced = load_clip(36);
+        const ObjectInfo* oi_overflow = level0->find(35);
+        expect(c != nullptr && !c->data && c_fallback != nullptr && !c_fallback->data &&
+                   c_overflow != nullptr && !c_overflow->data && c_replaced != nullptr && !c_replaced->data,
+               "3: ClipReleased, ClipFallbackTable, ClipOverflow, and ClipReplacedSource start at Tier 1");
+        expect(oi_overflow != nullptr &&
+                   (oi_overflow->size_and_type & ObjectInfo::kSizeMask) == ObjectInfo::kOverflowSize &&
+                   level0->object_size(*oi_overflow) > ObjectInfo::kOverflowSize,
+               "3: overflow AnimationClip row uses ObjectInfo::kOverflowSize with >1 MiB actual size");
+        // Compute the first object's file offset so any metadata/object-table reload read (offset < first_obj_off)
+        // is detected cleanly by the read observer.
+        static uint64_t g_first_obj_off = UINT64_MAX;
+        static int g_table_reloads = 0;
+        g_first_obj_off = UINT64_MAX;
+        g_table_reloads = 0;
+        for (const ObjectInfo& oi : level0->objects()) {
+            g_first_obj_off = std::min(g_first_obj_off, level0->object_offset(oi));
+        }
         assets::db().release_object_table(level0);
         expect(level0->object_table_released(), "3: level0 object table released");
 
+        serialize::set_read_observer([](const std::string& path, uint64_t off, size_t, uint64_t) {
+            if (serialize::base_name(path) == "level0" && off < g_first_obj_off) g_table_reloads++;
+        });
         const auto& d2a = c->ensure_bindings();
-        expect(d2a != nullptr && d2a->bindings.size() == 4 && level0->object_table_released(),
-               "3: Tier 2a succeeds after table release and re-releases the table");
+        expect(d2a != nullptr && d2a->bindings.size() == 4 && level0->object_table_released() && g_table_reloads == 0,
+               "3: Tier 2a uses DeferredSourceInfo with 0 object-table reloads");
 
         const auto& d2b = c->ensure_curves();
         expect(d2b != nullptr && d2b->curves_loaded.load(std::memory_order_acquire) && d2b->dense.size() == 5 &&
-                   level0->object_table_released(),
-               "3: Tier 2b succeeds after table release and re-releases the table");
+                   level0->object_table_released() && g_table_reloads == 0,
+               "3: Tier 2b uses DeferredSourceInfo with 0 object-table reloads");
+
+        // Genuine overflow-row (> 1 MiB) clip is intentionally rejected by DeferredSourceInfo::remember()
+        // because overflow rows depend on the file's side tables, so it must fall back cleanly to
+        // reloading and re-releasing the object table and decode its full >1 MiB payload intact.
+        const int reloads_before_ov = g_table_reloads;
+        const auto& ov_2a = c_overflow->ensure_bindings();
+        const auto& ov_2b = c_overflow->ensure_curves();
+        expect(ov_2a != nullptr && ov_2b != nullptr && ov_2b->bindings.size() == 4 && ov_2b->dense.size() == 5 &&
+                   ov_2b->events.size() == 1 && level0->object_table_released() &&
+                   g_table_reloads > reloads_before_ov,
+               "3: genuine kOverflowSize (>1 MiB) clip falls back cleanly to reload and re-release object table");
+
+        // Saved-source replacement: changing c_replaced->source to path_id 22 without updating source_info
+        // must reject the stale DeferredSourceInfo and load clip 22's bindings/events via fallback.
+        c_replaced->source = serialize::ObjectRef{level0, 22};
+        const int reloads_before_rep = g_table_reloads;
+        const auto& d_rep = c_replaced->ensure_curves();
+        expect(d_rep != nullptr && d_rep->curves_loaded.load(std::memory_order_acquire) &&
+                   d_rep->events.size() == 1 && d_rep->pptrs.size() == 1 &&
+                   g_table_reloads > reloads_before_rep && level0->object_table_released(),
+               "3: replaced source without updated source_info falls back to reload and decodes new source");
+
+        // Clearing source_info forces the ScopedSourceRead fallback to reload and re-release the object table.
+        c_fallback->source_info = {};
+        const int reloads_before_fb = g_table_reloads;
+        const auto& d_fb = c_fallback->ensure_curves();
+        serialize::set_read_observer(nullptr);
+        expect(d_fb != nullptr && d_fb->curves_loaded.load(std::memory_order_acquire) && d_fb->dense.size() == 5 &&
+                   level0->object_table_released() && g_table_reloads > reloads_before_fb,
+               "3: missing DeferredSourceInfo falls back to reloading and re-releasing the object table");
+
         expect(level0->ensure_object_table(), "3: restore level0 object table for remaining tests");
     }
 

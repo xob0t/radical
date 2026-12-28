@@ -6,6 +6,7 @@
 #include "bindings/marshal.h"
 #include "core/log.h"
 #include "core/native_handle_table.h"
+#include "player/player.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
@@ -128,8 +129,10 @@ RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.IntPtr,System.
 RADICAL_ICALL("UnityEngine.Material::SetTextureImpl_Injected(System.IntPtr,System.Int32,System.IntPtr)", void,
               material_set_texture, (intptr_t self, int32_t name, intptr_t tex)) {
     if (auto* m = object_cast<Material>(self)) {
-        m->props.set_texture(name, object_cast<Texture>(tex));
+        Texture* t = object_cast<Texture>(tex);
+        m->props.set_texture(name, t);
         note_anim_target_write(m, AnimWriteDomain::Material, false);
+        if (t) player::note_post_start_prewarm_dirty(m);
     }
 }
 
@@ -190,6 +193,7 @@ RADICAL_ICALL("UnityEngine.Material::CopyPropertiesFromMaterial_Injected(System.
         m->keywords = o->keywords;
         m->touch_keywords();
         note_anim_target_write(m, AnimWriteDomain::Material, false);
+        player::note_post_start_prewarm_dirty(m);
     }
 }
 

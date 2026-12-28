@@ -486,7 +486,11 @@ RADICAL_ICALL("UnityEngine.Renderer::GetSharedMaterial_Injected(System.IntPtr)",
 
 RADICAL_ICALL("UnityEngine.Renderer::SetMaterial_Injected(System.IntPtr,System.IntPtr)", void, renderer_set_material,
               (intptr_t self, intptr_t mat)) {
-    if (auto* r = object_cast<Renderer>(self)) r->set_shared_material(0, object_cast<Material>(mat));
+    if (auto* r = object_cast<Renderer>(self)) {
+        Material* m = object_cast<Material>(mat);
+        r->set_shared_material(0, m);
+        if (m) player::note_post_start_prewarm_dirty(r);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::GetMaterialCount_Injected(System.IntPtr)", int32_t, renderer_get_material_count,
@@ -555,12 +559,14 @@ RADICAL_ICALL("UnityEngine.Renderer::SetMaterialArray_Injected(System.IntPtr,Uni
         Material* stack_buf[16];
         for (uint32_t i = 0; i < n; i++) stack_buf[i] = object_cast<Material>(managed::cached_ptr(slots[i]));
         r->set_shared_materials(stack_buf, n);
+        player::note_post_start_prewarm_dirty(r);
         return;
     }
     std::vector<Material*> out;
     out.reserve(n);
     for (uint32_t i = 0; i < n; i++) out.push_back(object_cast<Material>(managed::cached_ptr(slots[i])));
     r->set_shared_materials(out.data(), out.size());
+    player::note_post_start_prewarm_dirty(r);
 }
 
 // Unity 2020 passes object wrappers directly. Single materials come back as wrappers instead of
@@ -602,6 +608,7 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.I
     }
     PropertySheet& pb = r->edit_property_block();
     pb = mpb->props;
+    player::note_post_start_prewarm_dirty(r);
     // If the user fetched a SpriteRenderer's block via GetPropertyBlock and passed it back unchanged for _MainTex,
     // keep _MainTex dynamic so subsequent sr.sprite assignments stay in sync.
     if (r->class_id == ClassID::SpriteRenderer) {
@@ -651,6 +658,7 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex_Inje
     }
     PropertySheet& pb = r->edit_property_block_for_material(mat_index);
     pb = mpb->props;
+    player::note_post_start_prewarm_dirty(r);
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlockMaterialIndex_Injected(System.IntPtr,System.IntPtr,System.Int32)",
@@ -970,6 +978,7 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::set_sprite_Injected(System.IntPtr,Sys
         if (sr->sprite != next) {
             sr->sprite = next;
             note_anim_target_write(sr, AnimWriteDomain::Sprite);
+            if (next) player::note_post_start_prewarm_dirty(sr);
         }
     }
 }
@@ -1309,7 +1318,11 @@ RADICAL_ICALL("UnityEngine.SpriteMask::get_sprite_Injected(System.IntPtr)", intp
 
 RADICAL_ICALL("UnityEngine.SpriteMask::set_sprite_Injected(System.IntPtr,System.IntPtr)", void, sprite_mask_set_sprite,
               (intptr_t self, intptr_t sp)) {
-    if (auto* sm = object_cast<SpriteMask>(self)) sm->sprite = object_cast<Sprite>(sp);
+    if (auto* sm = object_cast<SpriteMask>(self)) {
+        Sprite* next = object_cast<Sprite>(sp);
+        sm->sprite = next;
+        if (next) player::note_post_start_prewarm_dirty(sm);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteMask::get_alphaCutoff_Injected(System.IntPtr)", float, sprite_mask_get_alpha_cutoff,

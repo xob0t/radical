@@ -1765,6 +1765,7 @@ void end_animation_forget_batch() {
 void AnimationClip::on_retire() {
     detach_animation_clip(this);
     source = {};
+    source_info = {};
     data.reset();
     param_curve_hashes.clear();
     param_curve_hashes_loaded = false;

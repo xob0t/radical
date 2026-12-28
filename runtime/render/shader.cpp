@@ -201,6 +201,244 @@ bool is_d3d11_type(int type, gfx::Stage stage) {
 
 }  // namespace
 
+struct ShaderBlob;
+
+namespace {
+
+// Bounded frame-scoped cache of decompressed shader segments shared across variants materialized
+// during gameplay rendering (when g_warmup_keep_blob_cache is false) or large segments that exceed
+// the per-blob warmup cap. Cleared at end of frame via release_frame_shader_cache() so steady-state
+// RAM stays zero. Entries store shared_ptr<vector<uint8_t>> so callers can pin a returned buffer
+// safely across nested lookups, evictions, or end-of-frame clears.
+struct FrameSegmentCache {
+    static constexpr size_t kDefaultMaxEntries = 4;
+#ifdef __vita__
+    static constexpr size_t kDefaultBudgetBytes = 8 * 1024 * 1024;
+    static constexpr size_t kDefaultMinFreeCHeapBytes = 12 * 1024 * 1024;
+#else
+    static constexpr size_t kDefaultBudgetBytes = 16 * 1024 * 1024;
+    static constexpr size_t kDefaultMinFreeCHeapBytes = 0;
+#endif
+    struct Slot {
+        const ShaderBlob* blob = nullptr;
+        int seg = -1;
+        std::shared_ptr<std::vector<uint8_t>> data;
+        uint64_t last_use = 0;
+    };
+    struct Plan {
+        bool cache = false;
+        size_t target_len = 0;
+    };
+
+    platform::Mutex mu;
+    std::vector<Slot> slots;
+    size_t total_bytes = 0;
+    size_t budget_bytes = kDefaultBudgetBytes;
+    size_t max_entries = kDefaultMaxEntries;
+    int64_t (*c_heap_probe)() = nullptr;
+    size_t min_free_c_heap = kDefaultMinFreeCHeapBytes;
+    uint64_t clock = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t prefix_fallbacks = 0;
+
+    int64_t probe_free_c_heap_locked() const {
+        if (c_heap_probe) return c_heap_probe();
+#ifdef __vita__
+        return platform::c_heap_free_bytes();
+#else
+        return -1;
+#endif
+    }
+
+    size_t evictable_bytes_locked() const {
+        size_t sum = 0;
+        for (const Slot& s : slots) {
+            if (s.data && s.data.use_count() == 1) sum += s.data->size();
+        }
+        return sum;
+    }
+
+    // Checks whether allocating `alloc_bytes` + `comp_scratch_bytes` (after evicting unpinned
+    // slots) preserves `min_free_c_heap` and fits within `budget_bytes`. Pinned slots
+    // (`use_count() > 1`) stay resident in C-heap even if evicted from `slots`, so only unpinned
+    // (`use_count() == 1`) slots count toward reclaimable headroom.
+    bool can_admit_locked(size_t alloc_bytes, size_t comp_scratch_bytes, int64_t free_heap,
+                          size_t evictable_bytes) const {
+        if (max_entries == 0 || alloc_bytes == 0 || alloc_bytes > budget_bytes) return false;
+        if (free_heap >= 0 && min_free_c_heap > 0) {
+            const uint64_t available = uint64_t(free_heap) + uint64_t(evictable_bytes);
+            const uint64_t required =
+                uint64_t(min_free_c_heap) + uint64_t(alloc_bytes) + uint64_t(comp_scratch_bytes);
+            if (available < required) return false;
+        }
+        return true;
+    }
+
+    // Evicts slots BEFORE allocating the new output buffer, preferring LRU unpinned slots first
+    // so real C-heap bytes are reclaimed ahead of the allocation.
+    size_t evict_one_locked(bool unpinned_only, size_t& freed_c_heap_bytes) {
+        size_t victim = slots.size();
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const bool unpinned = slots[i].data && slots[i].data.use_count() == 1;
+            if (unpinned_only && !unpinned) continue;
+            if (victim == slots.size() || slots[i].last_use < slots[victim].last_use) victim = i;
+        }
+        if (victim == slots.size()) return 0;
+        const size_t sz = slots[victim].data ? slots[victim].data->size() : 0;
+        const bool unpinned = slots[victim].data && slots[victim].data.use_count() == 1;
+        total_bytes -= sz;
+        slots.erase(slots.begin() + ptrdiff_t(victim));
+        evictions++;
+        if (unpinned) freed_c_heap_bytes += sz;
+        return sz;
+    }
+
+    void evict_for_allocation_locked(const ShaderBlob* blob, int seg, size_t alloc_bytes,
+                                     size_t comp_scratch_bytes, int64_t free_heap) {
+        size_t freed_c_heap = 0;
+        // Drop any stale prefix entry for the same (blob, seg) first.
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].blob == blob && slots[i].seg == seg) {
+                const size_t sz = slots[i].data ? slots[i].data->size() : 0;
+                const bool unpinned = slots[i].data && slots[i].data.use_count() == 1;
+                total_bytes -= sz;
+                slots.erase(slots.begin() + ptrdiff_t(i));
+                if (unpinned) freed_c_heap += sz;
+                break;
+            }
+        }
+        auto needs_c_heap = [&]() -> bool {
+            if (free_heap < 0 || min_free_c_heap == 0) return false;
+            const uint64_t avail = uint64_t(free_heap) + uint64_t(freed_c_heap);
+            const uint64_t req =
+                uint64_t(min_free_c_heap) + uint64_t(alloc_bytes) + uint64_t(comp_scratch_bytes);
+            return avail < req;
+        };
+        // First evict LRU unpinned slots until both C-heap reserve and cache budget/entry caps are met.
+        while (!slots.empty() &&
+               (slots.size() >= max_entries || total_bytes + alloc_bytes > budget_bytes || needs_c_heap())) {
+            if (evict_one_locked(/*unpinned_only=*/true, freed_c_heap) == 0) break;
+        }
+        // If only cache slot/budget caps remain (C-heap reserve is already satisfied), evict LRU pinned
+        // entries from the cache table; callers' shared_ptr pins keep those buffers safely alive.
+        while (!slots.empty() && (slots.size() >= max_entries || total_bytes + alloc_bytes > budget_bytes)) {
+            if (evict_one_locked(/*unpinned_only=*/false, freed_c_heap) == 0) break;
+        }
+    }
+
+    std::shared_ptr<std::vector<uint8_t>> lookup(const ShaderBlob* blob, int seg, size_t need_end) {
+        std::lock_guard<platform::Mutex> lk(mu);
+        for (Slot& s : slots) {
+            if (s.blob == blob && s.seg == seg) {
+                if (s.data && s.data->size() >= need_end) {
+                    s.last_use = ++clock;
+                    hits++;
+                    return s.data;
+                }
+                break;
+            }
+        }
+        misses++;
+        return nullptr;
+    }
+
+    // Chooses between cached full-segment promotion, cached prefix decode, or uncached scratch
+    // decode while preserving `min_free_c_heap` across `target + comp_scratch_bytes`, and evicts
+    // unpinned entries BEFORE the caller allocates its output buffer.
+    Plan prepare(const ShaderBlob* blob, int seg, size_t full_len, size_t need_end, bool partial,
+                 size_t comp_scratch_bytes) {
+        std::lock_guard<platform::Mutex> lk(mu);
+        const int64_t free_heap = probe_free_c_heap_locked();
+        const size_t evictable = evictable_bytes_locked();
+        if (can_admit_locked(full_len, comp_scratch_bytes, free_heap, evictable)) {
+            evict_for_allocation_locked(blob, seg, full_len, comp_scratch_bytes, free_heap);
+            return {true, full_len};
+        }
+        if (partial && need_end < full_len) {
+            prefix_fallbacks++;
+            if (can_admit_locked(need_end, comp_scratch_bytes, free_heap, evictable)) {
+                evict_for_allocation_locked(blob, seg, need_end, comp_scratch_bytes, free_heap);
+                return {true, need_end};
+            }
+        }
+        const size_t fallback_target = partial ? need_end : full_len;
+        if (free_heap >= 0 && min_free_c_heap > 0) {
+            // Reclaim unpinned cache entries to maximize C-heap headroom even for uncached scratch decode.
+            size_t freed_c_heap = 0;
+            while (!slots.empty()) {
+                const uint64_t avail = uint64_t(free_heap) + uint64_t(freed_c_heap);
+                const uint64_t req =
+                    uint64_t(min_free_c_heap) + uint64_t(fallback_target) + uint64_t(comp_scratch_bytes);
+                if (avail >= req) break;
+                if (evict_one_locked(/*unpinned_only=*/true, freed_c_heap) == 0) break;
+            }
+        }
+        return {false, fallback_target};
+    }
+
+    void insert(const ShaderBlob* blob, int seg, const std::shared_ptr<std::vector<uint8_t>>& data) {
+        if (!blob || !data || data->empty()) return;
+        const size_t bytes = data->size();
+        std::lock_guard<platform::Mutex> lk(mu);
+        if (max_entries == 0 || bytes > budget_bytes) return;
+        const int64_t free_heap = probe_free_c_heap_locked();
+        // `data` is already allocated, so verify current free C-heap still preserves `min_free_c_heap`
+        // (after evicting any unpinned slots if needed).
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].blob == blob && slots[i].seg == seg) {
+                total_bytes -= slots[i].data ? slots[i].data->size() : 0;
+                slots.erase(slots.begin() + ptrdiff_t(i));
+                break;
+            }
+        }
+        size_t freed_c_heap = 0;
+        if (free_heap >= 0 && min_free_c_heap > 0) {
+            while (!slots.empty() && uint64_t(free_heap) + uint64_t(freed_c_heap) < uint64_t(min_free_c_heap)) {
+                if (evict_one_locked(/*unpinned_only=*/true, freed_c_heap) == 0) break;
+            }
+            if (uint64_t(free_heap) + uint64_t(freed_c_heap) < uint64_t(min_free_c_heap)) return;
+        }
+        while (!slots.empty() && (slots.size() >= max_entries || total_bytes + bytes > budget_bytes)) {
+            if (evict_one_locked(/*unpinned_only=*/true, freed_c_heap) == 0 &&
+                evict_one_locked(/*unpinned_only=*/false, freed_c_heap) == 0) {
+                break;
+            }
+        }
+        if (slots.size() < max_entries && total_bytes + bytes <= budget_bytes) {
+            slots.push_back({blob, seg, data, ++clock});
+            total_bytes += bytes;
+        }
+    }
+
+    void erase_blob(const ShaderBlob* blob) {
+        if (!blob) return;
+        std::lock_guard<platform::Mutex> lk(mu);
+        for (size_t i = 0; i < slots.size();) {
+            if (slots[i].blob == blob) {
+                total_bytes -= slots[i].data ? slots[i].data->size() : 0;
+                slots.erase(slots.begin() + ptrdiff_t(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    void clear() {
+        std::lock_guard<platform::Mutex> lk(mu);
+        slots.clear();
+        total_bytes = 0;
+    }
+};
+
+FrameSegmentCache& frame_segment_cache() {
+    static FrameSegmentCache* c = new FrameSegmentCache();
+    return *c;
+}
+
+}  // namespace
+
 struct ShaderBlob {
     struct CompressedSeg {
         std::vector<uint8_t> data;  // populated in memory, or empty when read on demand from `file`
@@ -213,7 +451,7 @@ struct ShaderBlob {
     };
     // Only the D3D11 platform's LZ4-compressed segments are kept (or referenced on disk via `file`);
     // at most one decompressed segment (or its prefix) is cached during scene-load warm-up and released
-    // before the next shader.
+    // before the next shader. Gameplay rendering uses the bounded FrameSegmentCache cleared at frame end.
     serialize::SerializedFile* file = nullptr;
     std::vector<CompressedSeg> compressed;
     mutable bool entries_loaded = false;
@@ -221,6 +459,8 @@ struct ShaderBlob {
     mutable std::vector<Entry> entries;
     mutable int cached_seg = -1;
     mutable std::vector<uint8_t> cached_data;
+
+    ~ShaderBlob() { frame_segment_cache().erase_blob(this); }
 
     bool read_compressed_seg(size_t seg, std::vector<uint8_t>& tmp, const uint8_t*& ptr, size_t& len) const {
         if (seg >= compressed.size()) return false;
@@ -309,6 +549,13 @@ struct ShaderBlob {
         return (s >= 0 && size_t(s) < compressed.size()) ? int(s) : -1;
     }
 
+    size_t entry_end(size_t i) const {
+        if (!ensure_entries() || i >= entries.size()) return 0;
+        const Entry& e = entries[i];
+        if (e.offset < 0 || e.length < 0) return 0;
+        return size_t(e.offset) + size_t(e.length);
+    }
+
     bool slice_from_segment(size_t i, const std::vector<uint8_t>& seg_buf, const uint8_t*& p, size_t& n) const {
         if (!ensure_entries() || i >= entries.size()) return false;
         const Entry& e = entries[i];
@@ -318,21 +565,21 @@ struct ShaderBlob {
         return true;
     }
 
-    bool entry(size_t i, bool keep_cache, std::vector<uint8_t>& scratch, const uint8_t*& p, size_t& n,
-               int& seg_out, const std::vector<uint8_t>*& buf_out, bool partial = false, size_t min_prefix = 0) const {
+    bool entry(size_t i, bool keep_cache, std::vector<uint8_t>& scratch,
+               std::shared_ptr<const std::vector<uint8_t>>& pin_out, const uint8_t*& p, size_t& n, int& seg_out,
+               const std::vector<uint8_t>*& buf_out, bool partial = false, size_t min_prefix = 0) const {
         seg_out = entry_segment(i);
         buf_out = nullptr;
+        pin_out.reset();
         if (seg_out < 0) return false;
         const size_t s = size_t(seg_out);
         const Entry& e = entries[i];
         if (e.offset < 0 || e.length < 0) return false;
         const size_t need_end = std::max(min_prefix, size_t(e.offset) + size_t(e.length));
-        if (need_end > compressed[s].decompressed_len) return false;
+        const size_t full_len = size_t(compressed[s].decompressed_len);
+        if (need_end > full_len) return false;
         constexpr size_t kFullSegmentThreshold = 512 * 1024;
-        const size_t cache_target =
-            (!partial || compressed[s].decompressed_len <= kFullSegmentThreshold)
-                ? size_t(compressed[s].decompressed_len)
-                : need_end;
+        const size_t cache_target = (!partial || full_len <= kFullSegmentThreshold) ? full_len : need_end;
 #ifdef __vita__
         // Avoid retaining multi-MiB decompressed prefixes/segments across warmup variants on Vita.
         const bool allow_cache = keep_cache && cache_target <= 2 * 1024 * 1024;
@@ -349,9 +596,28 @@ struct ShaderBlob {
             cached_seg = seg_out;
             buf_out = &cached_data;
         } else {
-            const size_t target = partial ? need_end : size_t(compressed[s].decompressed_len);
-            if (!decompress_segment_prefix(s, target, scratch)) return false;
-            buf_out = &scratch;
+            // Bounded frame-scoped cache: avoids re-decompressing the same shader segment across
+            // multiple unwarmed variants in one frame (e.g. first-visit room switches).
+            FrameSegmentCache& fcache = frame_segment_cache();
+            if (auto hit = fcache.lookup(this, seg_out, need_end)) {
+                pin_out = std::move(hit);
+                buf_out = pin_out.get();
+            } else {
+                const size_t comp_scratch_bytes =
+                    compressed[s].data.empty() ? size_t(compressed[s].compressed_len) : 0;
+                const FrameSegmentCache::Plan plan =
+                    fcache.prepare(this, seg_out, full_len, need_end, partial, comp_scratch_bytes);
+                if (plan.cache) {
+                    auto buf = std::make_shared<std::vector<uint8_t>>();
+                    if (!decompress_segment_prefix(s, plan.target_len, *buf)) return false;
+                    fcache.insert(this, seg_out, buf);
+                    pin_out = std::move(buf);
+                    buf_out = pin_out.get();
+                } else {
+                    if (!decompress_segment_prefix(s, plan.target_len, scratch)) return false;
+                    buf_out = &scratch;
+                }
+            }
         }
         return slice_from_segment(i, *buf_out, p, n);
     }
@@ -928,13 +1194,14 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
 #ifdef __vita__
     if (shader_prewarm_postfx_enabled()) {
         std::vector<uint8_t> param_scratch;
+        std::shared_ptr<const std::vector<uint8_t>> param_pin;
         const uint8_t* pp = nullptr;
         size_t pn = 0;
         int param_seg = -1;
         const std::vector<uint8_t>* param_buf = nullptr;
         const int param_index = def->inline_params ? def->blob_index : def->param_blob_index;
         if (param_index >= 0) {
-            if (def->blob->entry(size_t(param_index), keep_cache, param_scratch, pp, pn, param_seg,
+            if (def->blob->entry(size_t(param_index), keep_cache, param_scratch, param_pin, pp, pn, param_seg,
                                  param_buf, /*partial=*/true)) {
                 if (keep_cache && g_warmup_peak_cache)
                     *g_warmup_peak_cache = std::max(*g_warmup_peak_cache, def->blob->cached_data.capacity());
@@ -963,11 +1230,13 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                 return;
             }
         }
-        const bool need_dxbc = force_dxbc || has_any_matrix_param(pv) || texture_pack::active();
+        const bool need_dxbc_hash = force_dxbc || texture_pack::active();
+        const bool need_dxbc = need_dxbc_hash || has_any_matrix_param(pv);
         bool ok = true;
         const uint8_t* dxbc = nullptr;
         uint32_t dxbc_size = 0;
         std::vector<uint8_t> prog_scratch;
+        std::shared_ptr<const std::vector<uint8_t>> prog_pin;
         if (need_dxbc) {
             ok = false;
             const uint8_t* p = nullptr;
@@ -982,8 +1251,8 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                 prog_buf = param_buf;
                 got_prog = true;
             } else {
-                got_prog = def->blob->entry(size_t(def->blob_index), keep_cache, prog_scratch, p, n, prog_seg,
-                                            prog_buf, /*partial=*/true);
+                got_prog = def->blob->entry(size_t(def->blob_index), keep_cache, prog_scratch, prog_pin, p, n,
+                                            prog_seg, prog_buf, /*partial=*/true);
                 if (got_prog && keep_cache && g_warmup_peak_cache)
                     *g_warmup_peak_cache = std::max(*g_warmup_peak_cache, def->blob->cached_data.capacity());
             }
@@ -1010,7 +1279,7 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                         std::memcpy(&dxbc_size, dxbc + 24, 4);
                         if (dxbc + dxbc_size > code + code_size) dxbc_size = uint32_t(code + code_size - dxbc);
                         apply_matrix_packing(dxbc, dxbc_size, pv);
-                        sha256(dxbc, dxbc_size, pv.sha256);
+                        if (need_dxbc_hash) sha256(dxbc, dxbc_size, pv.sha256);
                         layout = layout_of(pv);
                         ok = true;
                     }
@@ -1037,12 +1306,23 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
     (void)only_if_precompiled;
 #endif
     std::vector<uint8_t> prog_scratch;
+    std::shared_ptr<const std::vector<uint8_t>> prog_pin;
     const uint8_t* p = nullptr;
     size_t n = 0;
     int prog_seg = -1;
     const std::vector<uint8_t>* prog_buf = nullptr;
     bool ok = false;
-    if (!def->blob->entry(size_t(def->blob_index), keep_cache, prog_scratch, p, n, prog_seg, prog_buf)) {
+    // When a separate parameter blob shares the same segment as the program entry, request a prefix
+    // large enough to cover both so prefix fallback never truncates before param_blob_index.
+    size_t min_prefix = 0;
+    if (!def->inline_params && def->param_blob_index >= 0) {
+        const int blob_seg = def->blob->entry_segment(size_t(def->blob_index));
+        if (blob_seg >= 0 && blob_seg == def->blob->entry_segment(size_t(def->param_blob_index))) {
+            min_prefix = def->blob->entry_end(size_t(def->param_blob_index));
+        }
+    }
+    if (!def->blob->entry(size_t(def->blob_index), keep_cache, prog_scratch, prog_pin, p, n, prog_seg, prog_buf,
+                          /*partial=*/!keep_cache, min_prefix)) {
         RWARN("shader", "%s pass %d: subprogram blob entry %d out of range or failed to decompress",
               def->shader.c_str(), def->pass, def->blob_index);
     } else {
@@ -1073,20 +1353,19 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                     const uint8_t* pp = nullptr;
                     size_t pn = 0;
                     const int param_seg = def->blob->entry_segment(size_t(def->param_blob_index));
-                    if (param_seg >= 0 && param_seg == prog_seg && prog_buf) {
+                    if (param_seg >= 0 && param_seg == prog_seg && prog_buf &&
+                        def->blob->slice_from_segment(size_t(def->param_blob_index), *prog_buf, pp, pn)) {
                         // Reuse the already-decompressed segment buffer without invalidating dxbc.
-                        if (def->blob->slice_from_segment(size_t(def->param_blob_index), *prog_buf, pp, pn))
-                            read_params(pp, pn, pv);
-                        else
-                            RWARN("shader", "%s pass %d: parameter blob entry %d out of range",
-                                  def->shader.c_str(), def->pass, def->param_blob_index);
+                        read_params(pp, pn, pv);
                     } else {
-                        // Different segment: decompress into a local scratch so dxbc (pointing into prog_buf) stays valid.
+                        // Different segment (or prefix buffer stopped before param_blob_index): decompress
+                        // into a local scratch/pin so dxbc (pointing into prog_buf) stays valid.
                         std::vector<uint8_t> param_scratch;
+                        std::shared_ptr<const std::vector<uint8_t>> param_pin;
                         int dummy_seg = -1;
                         const std::vector<uint8_t>* dummy_buf = nullptr;
-                        if (def->blob->entry(size_t(def->param_blob_index), false, param_scratch, pp, pn, dummy_seg,
-                                             dummy_buf))
+                        if (def->blob->entry(size_t(def->param_blob_index), false, param_scratch, param_pin, pp, pn,
+                                             dummy_seg, dummy_buf, /*partial=*/true))
                             read_params(pp, pn, pv);
                         else
                             RWARN("shader", "%s pass %d: parameter blob entry %d out of range or failed to decompress",
@@ -1341,6 +1620,7 @@ void warmup_scene_shaders() {
     g_warmup_materialized = nullptr;
     g_warmup_peak_cache = nullptr;
     release_touched();
+    release_frame_shader_cache();
 
     if (shader_prewarm_postfx_enabled() && discovered_state().scene_has_postprocess_layer) {
         prewarm_postfx_temporary_rt();
@@ -3371,6 +3651,40 @@ void release_variant_warm_cache() {
     for (const auto& b : g_variant_warm_blobs)
         if (b) b->release_cache();
     g_variant_warm_blobs.clear();
+    release_frame_shader_cache();
+}
+
+void release_frame_shader_cache() { frame_segment_cache().clear(); }
+
+FrameShaderCacheStats frame_shader_cache_stats_for_test() {
+    auto& c = frame_segment_cache();
+    std::lock_guard<platform::Mutex> lk(c.mu);
+    return {c.hits, c.misses, c.evictions, c.slots.size(), c.total_bytes, c.prefix_fallbacks};
+}
+
+void reset_frame_shader_cache_stats_for_test() {
+    auto& c = frame_segment_cache();
+    std::lock_guard<platform::Mutex> lk(c.mu);
+    c.hits = 0;
+    c.misses = 0;
+    c.evictions = 0;
+    c.prefix_fallbacks = 0;
+}
+
+void set_frame_shader_cache_limits_for_test(size_t max_bytes, size_t max_entries) {
+    auto& c = frame_segment_cache();
+    std::lock_guard<platform::Mutex> lk(c.mu);
+    c.slots.clear();
+    c.total_bytes = 0;
+    c.budget_bytes = max_bytes;
+    c.max_entries = max_entries;
+}
+
+void set_frame_shader_cache_c_heap_probe_for_test(int64_t (*probe)(), size_t min_free_bytes) {
+    auto& c = frame_segment_cache();
+    std::lock_guard<platform::Mutex> lk(c.mu);
+    c.c_heap_probe = probe;
+    c.min_free_c_heap = probe ? min_free_bytes : FrameSegmentCache::kDefaultMinFreeCHeapBytes;
 }
 
 }  // namespace radical::render

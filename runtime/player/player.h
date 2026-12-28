@@ -263,6 +263,14 @@ struct UnloadUnusedAssetsStats {
 // frees persistent, orphaned scene-standalone, and unreferenced runtime assets not reachable from live scenes,
 // DontDestroyOnLoad, native engine holders, or the managed heap, so subsequent loads cleanly reload them from disk.
 UnloadUnusedAssetsStats unload_unused_assets(const char* where = nullptr);
+// Records an object (GameObject, Renderer, CanvasRenderer, Material, Animator, etc.) whose
+// texture-bearing references changed while a post-Start texture prewarm is pending.
+void note_post_start_prewarm_dirty(const Object* obj);
+// TEST-ONLY seams for post-Start prewarm dedup and trivial-scene UnloadUnusedAssets skip verification.
+size_t run_post_start_prewarm_for_test();
+uint64_t unload_unused_run_count_for_test();
+uint64_t unload_unused_skip_count_for_test();
+void set_trivial_unload_c_heap_probe_for_test(int64_t (*probe)());
 // TEST-ONLY seams for tests/player/scene_lifetime_test.cpp:
 // - add_empty_scene_for_test registers a loaded scene whose file "made" `standalone` (reclaimed at its unload);
 // - load_empty_scene_for_test runs LoadScene's sequence (Single unload, Awake/OnEnable -> `on_awake`,

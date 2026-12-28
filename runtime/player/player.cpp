@@ -933,7 +933,17 @@ void run_pending_starts(const std::string& where) {
         for (const PendingStart& c : s_batch) {
             MonoBehaviour* mb = resolve_mb_fast(c.mb, c.id, epoch0);
             if (!mb || !listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
+            const bool track_post_start = !g_post_start_prewarms.empty();
+            const uint64_t tex_gen_before = track_post_start ? class_generation(ClassID::Texture2D) : 0;
+            const uint64_t mat_gen_before = track_post_start ? class_generation(ClassID::Material) : 0;
+            const uint64_t spr_gen_before = track_post_start ? class_generation(ClassID::Sprite) : 0;
             start_script(mb, where.c_str());
+            if (track_post_start && !g_post_start_prewarms.empty() &&
+                (class_generation(ClassID::Texture2D) != tex_gen_before ||
+                 class_generation(ClassID::Material) != mat_gen_before ||
+                 class_generation(ClassID::Sprite) != spr_gen_before)) {
+                note_post_start_dirty_object(c.id);
+            }
         }
     }
     s_running = false;
@@ -3282,6 +3292,7 @@ void set_active(GameObject* go, bool active, bool from_animator) {
         reset_inactive_directors_in_subtree(go);
         return;
     }
+    if (active && !g_post_start_prewarms.empty()) note_post_start_dirty_object(go->instance_id);
     // Leaf GameObject fast path: no children to traverse, no ActivityScratchScope pool traffic, and
     // no particles::has_unreconciled() / PlayableDirector scan when none of those components sit on `go`.
     if (!t || t->children.empty()) {
@@ -4424,12 +4435,78 @@ int unload_retire_tier(const Object* o) {
 }
 
 bool g_unloading_unused = false;
+size_t g_unloaded_gos_since_unload_unused = 0;
+size_t g_unloaded_standalone_since_unload_unused = 0;
+bool g_heavy_asset_unloaded_since_unload_unused = false;
+uint32_t g_creation_at_last_unload_unused = 0;
+uint32_t g_skipped_trivial_unloads = 0;
+uint64_t g_unload_unused_run_count = 0;
+uint64_t g_unload_unused_skip_count = 0;
+int64_t (*g_trivial_unload_c_heap_probe)() = nullptr;
 
 }  // namespace
+
+void note_unload_unused_assets_ran() {
+    g_unloaded_gos_since_unload_unused = 0;
+    g_unloaded_standalone_since_unload_unused = 0;
+    g_heavy_asset_unloaded_since_unload_unused = false;
+    g_creation_at_last_unload_unused = next_object_creation();
+    g_skipped_trivial_unloads = 0;
+    g_unload_unused_run_count++;
+}
+
+void note_scene_objects_unloaded(size_t gos, size_t standalone, bool had_heavy_asset) {
+    g_unloaded_gos_since_unload_unused += gos;
+    g_unloaded_standalone_since_unload_unused += standalone;
+    if (had_heavy_asset) g_heavy_asset_unloaded_since_unload_unused = true;
+}
+
+bool skip_trivial_single_unload_enabled() {
+    // Opt-in deferral for splash/loading-screen chains; default false preserves exact Unity
+    // LoadSceneMode.Single cleanup semantics unless explicitly enabled by a port.
+    return env_switch("RADICAL_SKIP_TRIVIAL_SCENE_UNLOAD", false);
+}
+
+bool should_skip_trivial_single_unload(size_t& out_gos, size_t& out_standalone, uint32_t& out_created,
+                                       uint32_t& out_streak) {
+    if (!skip_trivial_single_unload_enabled()) return false;
+    // Small runtimes (e.g. startup before DontDestroyOnLoad or unit tests) finish in <0.1 ms;
+    // always run full cleanup there.
+    constexpr size_t kMinLiveObjectsToDefer = 1024;
+    constexpr size_t kMaxTrivialUnloadedGos = 128;
+    constexpr size_t kMaxTrivialUnloadedStandalone = 256;
+    constexpr uint32_t kMaxTrivialCreatedObjects = 256;
+    constexpr uint32_t kMaxConsecutiveSkips = 6;
+    constexpr size_t kMinFreeCHeapBytes = size_t(24) << 20;
+
+    if (live_object_count() < kMinLiveObjectsToDefer) return false;
+    if (g_heavy_asset_unloaded_since_unload_unused) return false;
+    const uint32_t created = next_object_creation() - g_creation_at_last_unload_unused;
+    if (g_unloaded_gos_since_unload_unused >= kMaxTrivialUnloadedGos) return false;
+    if (g_unloaded_standalone_since_unload_unused >= kMaxTrivialUnloadedStandalone) return false;
+    if (created >= kMaxTrivialCreatedObjects) return false;
+    if (g_skipped_trivial_unloads >= kMaxConsecutiveSkips) return false;
+    const int64_t free_heap =
+        g_trivial_unload_c_heap_probe ? g_trivial_unload_c_heap_probe() : platform::c_heap_free_bytes();
+    if (free_heap >= 0 && size_t(free_heap) < kMinFreeCHeapBytes) return false;
+
+    g_skipped_trivial_unloads++;
+    g_unload_unused_skip_count++;
+    out_gos = g_unloaded_gos_since_unload_unused;
+    out_standalone = g_unloaded_standalone_since_unload_unused;
+    out_created = created;
+    out_streak = g_skipped_trivial_unloads;
+    return true;
+}
+
+uint64_t unload_unused_run_count_for_test() { return g_unload_unused_run_count; }
+uint64_t unload_unused_skip_count_for_test() { return g_unload_unused_skip_count; }
+void set_trivial_unload_c_heap_probe_for_test(int64_t (*probe)()) { g_trivial_unload_c_heap_probe = probe; }
 
 UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     UnloadUnusedAssetsStats stats;
     if (!env_switch("RADICAL_UNLOAD_UNUSED_ASSETS", true)) {
+        note_unload_unused_assets_ran();
         gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
         return stats;
     }
@@ -4438,6 +4515,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     struct Guard {
         ~Guard() { g_unloading_unused = false; }
     } guard;
+    note_unload_unused_assets_ran();
 
     const double t0 = platform::now();
     // Where the time goes, for the log line: classify (snapshot + roots), mark (native + serialized reachability),
@@ -5245,7 +5323,7 @@ int run(const Options& options) {
     if (const SceneRecord* rec = initial_scene_handle > 0 ? find_scene(initial_scene_handle) : nullptr)
         first_use::scene_load_end(initial_scene_handle, rec->name);
     g_post_start_shader_warmup = true;
-    queue_post_start_prewarm(initial_scene_handle, initial_scene_gos);
+    queue_post_start_prewarm(initial_scene_handle);
     probe_progress("after scene Awake/OnEnable");
 
     // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
@@ -5298,22 +5376,7 @@ int run(const Options& options) {
             g_post_start_shader_warmup = false;
             render::warmup_scene_shaders();
             render::prewarm_scene_tilemaps();
-            if (!g_post_start_prewarms.empty()) {
-                std::vector<PendingPostStartPrewarm> pending;
-                pending.swap(g_post_start_prewarms);
-                for (const PendingPostStartPrewarm& p : pending) {
-                    if (!scene_is_loaded(p.scene_handle)) continue;
-                    std::vector<GameObject*> live_gos;
-                    live_gos.reserve(p.go_ids.size());
-                    for (int32_t id : p.go_ids) {
-                        if (Object* o = find_object(id)) {
-                            if (!o->is_destroyed() && o->class_id == ClassID::GameObject)
-                                live_gos.push_back(static_cast<GameObject*>(o));
-                        }
-                    }
-                    render::prewarm_scene_textures(p.scene_handle, &live_gos);
-                }
-            }
+            flush_post_start_prewarms();
         }
         if (frame == 0) probe_progress("after Start");
         {
@@ -5491,6 +5554,7 @@ int run(const Options& options) {
             static profile::Counter* const present = profile::counter("player: present");
             profile::Scope timed(present);
             render::present_frame();
+            render::release_frame_shader_cache();
         }
         {
             profile::Scope timed(audio_frame);
@@ -5558,6 +5622,7 @@ int run(const Options& options) {
     first_use::shutdown();
     stats::run_end();
     state_hash::shutdown();
+    render::release_frame_shader_cache();
     render::shutdown_skin_workers();
     render::draw_log::shutdown();
     particles::release_gpu_resources();

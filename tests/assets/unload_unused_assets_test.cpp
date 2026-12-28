@@ -51,6 +51,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
+#include "test_env.h"
 
 namespace {
 
@@ -950,6 +951,316 @@ int main() {
         const int32_t single = player::load_empty_scene_for_test("SceneSingle", /*Single=*/0, nullptr);
         expect(find_object(tex_id) == nullptr, "LoadSceneMode.Single automatically runs UnloadUnusedAssets");
         player::unload_scene_runtime(single);
+    }
+
+    // 5b. Trivial-scene LoadScene(Single) UnloadUnusedAssets deferral safety:
+    //     - defaults to OFF (opt-in via RADICAL_SKIP_TRIVIAL_SCENE_UNLOAD=1), so default mode
+    //       ALWAYS reclaims large persistent assets dropped by a tiny scene even under healthy C-heap;
+    //     - when opted in (`=1`), skips tiny scenes without heavy assets under healthy C-heap,
+    //       still runs on heavy outgoing assets (>=4 MiB Texture2D / RenderTexture / AudioClip),
+    //       low C-heap, non-trivial scenes (>=128 GOs), after 6 consecutive skips, or when
+    //       cumulative standalone unloads or creations reach 256.
+    {
+        static int64_t g_fake_free_heap = int64_t(64) << 20;
+        player::set_trivial_unload_c_heap_probe_for_test([]() -> int64_t { return g_fake_free_heap; });
+
+        // Populate 1,100 DontDestroyOnLoad GameObjects to cross the 1024 live-object threshold.
+        std::vector<GameObject*> ddol_pad;
+        ddol_pad.reserve(1100);
+        for (int i = 0; i < 1100; ++i) {
+            auto* g = new GameObject();
+            g->scene_handle = -1;
+            ddol_pad.push_back(g);
+        }
+
+        // Default mode (env unset): tiny scene dropping a large (1024x1024) persistent asset MUST reclaim it.
+        radical::test::set_env("RADICAL_SKIP_TRIVIAL_SCENE_UNLOAD", "");
+        auto* large_dropped = new render::Texture2D();
+        large_dropped->persistent_asset = true;
+        large_dropped->width = 1024;
+        large_dropped->height = 1024;
+        const int32_t large_dropped_id = large_dropped->instance_id;
+        (void)player::load_scene_for_test("TinyDefault1", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                auto* cr = new render::CanvasRenderer();
+                cr->ensure_data().texture = large_dropped;
+                g->add_component(cr, false);
+                gos.push_back(g);
+            });
+        player::unload_unused_assets("test-default-mode-baseline");
+        expect(find_object(large_dropped_id) != nullptr,
+               "default mode baseline: large persistent asset kept alive while referenced by tiny scene");
+        const uint64_t def_runs0 = player::unload_unused_run_count_for_test();
+        const uint64_t def_skips0 = player::unload_unused_skip_count_for_test();
+        const int32_t s_def2 = player::load_empty_scene_for_test("TinyDefault2", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == def_runs0 + 1 &&
+                   player::unload_unused_skip_count_for_test() == def_skips0 &&
+                   find_object(large_dropped_id) == nullptr,
+               "default mode (opt-in off): tiny scene unloading large persistent asset runs UnloadUnusedAssets and reclaims it");
+        (void)s_def2;
+
+        // Opt-in mode: enable RADICAL_SKIP_TRIVIAL_SCENE_UNLOAD=1.
+        radical::test::set_env("RADICAL_SKIP_TRIVIAL_SCENE_UNLOAD", "1");
+        (void)player::load_scene_for_test("TinySplash1", 0,
+            [](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                for (int i = 0; i < 10; ++i) {
+                    auto* g = new GameObject();
+                    g->add_component(new Transform(), false);
+                    gos.push_back(g);
+                }
+            });
+        player::unload_unused_assets("test-trivial-baseline");
+
+        const uint64_t runs0 = player::unload_unused_run_count_for_test();
+        const uint64_t skips0 = player::unload_unused_skip_count_for_test();
+        (void)player::load_scene_for_test("TinySplash2", 0,
+            [](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                for (int i = 0; i < 10; ++i) {
+                    auto* g = new GameObject();
+                    g->add_component(new Transform(), false);
+                    gos.push_back(g);
+                }
+            });
+        expect(player::unload_unused_skip_count_for_test() == skips0 + 1 &&
+                   player::unload_unused_run_count_for_test() == runs0,
+               "opt-in trivial LoadScene(Single) skips redundant UnloadUnusedAssets under healthy memory");
+
+        // Heavy-asset safety under opt-in: tiny scene referencing a >=4 MiB Texture2D, Camera.target_texture,
+        // SpriteMask.sprite, CanvasRenderer.pop_materials, or Renderer per-material PropertyBlock forces UnloadUnusedAssets.
+        auto* heavy_tex = new render::Texture2D();
+        heavy_tex->persistent_asset = true;
+        heavy_tex->width = 1024;
+        heavy_tex->height = 1024;  // 4 MiB RGBA
+        const int32_t heavy_tex_id = heavy_tex->instance_id;
+        (void)player::load_scene_for_test("TinyWithHeavyTex", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                auto* cr = new render::CanvasRenderer();
+                cr->ensure_data().texture = heavy_tex;
+                g->add_component(cr, false);
+                gos.push_back(g);
+            });
+        player::unload_unused_assets("test-heavy-baseline");
+        const uint64_t runs_before_heavy = player::unload_unused_run_count_for_test();
+        (void)player::load_empty_scene_for_test("AfterHeavyTiny", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_before_heavy + 1 &&
+                   find_object(heavy_tex_id) == nullptr,
+               "opt-in: tiny scene owning >=4 MiB Texture2D forces UnloadUnusedAssets and reclaims it");
+
+        // Camera.target_texture (RenderTexture)
+        auto* heavy_rt = new render::RenderTexture();
+        heavy_rt->persistent_asset = true;
+        const int32_t heavy_rt_id = heavy_rt->instance_id;
+        (void)player::load_scene_for_test("TinyWithCamRT", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                auto* cam = new Camera();
+                cam->target_texture = heavy_rt;
+                g->add_component(cam, false);
+                gos.push_back(g);
+            });
+        player::unload_unused_assets("test-heavy-cam-baseline");
+        const uint64_t runs_before_cam = player::unload_unused_run_count_for_test();
+        (void)player::load_empty_scene_for_test("AfterHeavyCam", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_before_cam + 1 &&
+                   find_object(heavy_rt_id) == nullptr,
+               "opt-in: tiny scene with Camera.target_texture forces UnloadUnusedAssets and reclaims it");
+
+        // SpriteMask.sprite (>= 4 MiB Texture2D)
+        auto* heavy_mask_tex = new render::Texture2D();
+        heavy_mask_tex->persistent_asset = true;
+        heavy_mask_tex->width = 1024;
+        heavy_mask_tex->height = 1024;
+        auto* heavy_mask_sp = new render::Sprite();
+        heavy_mask_sp->persistent_asset = true;
+        heavy_mask_sp->texture = heavy_mask_tex;
+        const int32_t heavy_mask_tex_id = heavy_mask_tex->instance_id;
+        (void)player::load_scene_for_test("TinyWithMask", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                auto* sm = new render::SpriteMask();
+                sm->sprite = heavy_mask_sp;
+                g->add_component(sm, false);
+                gos.push_back(g);
+            });
+        player::unload_unused_assets("test-heavy-mask-baseline");
+        const uint64_t runs_before_mask = player::unload_unused_run_count_for_test();
+        (void)player::load_empty_scene_for_test("AfterHeavyMask", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_before_mask + 1 &&
+                   find_object(heavy_mask_tex_id) == nullptr,
+               "opt-in: tiny scene with heavy SpriteMask.sprite forces UnloadUnusedAssets and reclaims it");
+
+        // CanvasRenderer.pop_materials (>= 4 MiB Texture2D)
+        auto* heavy_pop_tex = new render::Texture2D();
+        heavy_pop_tex->persistent_asset = true;
+        heavy_pop_tex->width = 1024;
+        heavy_pop_tex->height = 1024;
+        auto* heavy_pop_mat = new render::Material();
+        heavy_pop_mat->persistent_asset = true;
+        heavy_pop_mat->props.set_texture(render::property_id("_MainTex"), heavy_pop_tex);
+        const int32_t heavy_pop_tex_id = heavy_pop_tex->instance_id;
+        (void)player::load_scene_for_test("TinyWithPopMat", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                auto* cr = new render::CanvasRenderer();
+                cr->ensure_data().pop_materials.push_back(heavy_pop_mat);
+                g->add_component(cr, false);
+                gos.push_back(g);
+            });
+        player::unload_unused_assets("test-heavy-pop-baseline");
+        const uint64_t runs_before_pop = player::unload_unused_run_count_for_test();
+        (void)player::load_empty_scene_for_test("AfterHeavyPop", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_before_pop + 1 &&
+                   find_object(heavy_pop_tex_id) == nullptr,
+               "opt-in: tiny scene with heavy CanvasRenderer.pop_materials forces UnloadUnusedAssets and reclaims it");
+
+        // Renderer per-material PropertyBlock texture (>= 4 MiB Texture2D)
+        auto* heavy_mpb_tex = new render::Texture2D();
+        heavy_mpb_tex->persistent_asset = true;
+        heavy_mpb_tex->width = 1024;
+        heavy_mpb_tex->height = 1024;
+        const int32_t heavy_mpb_tex_id = heavy_mpb_tex->instance_id;
+        (void)player::load_scene_for_test("TinyWithMatPB", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                auto* sr = new render::SpriteRenderer();
+                sr->edit_property_block_for_material(0).set_texture(render::property_id("_MainTex"), heavy_mpb_tex);
+                g->add_component(sr, false);
+                gos.push_back(g);
+            });
+        player::unload_unused_assets("test-heavy-mpb-baseline");
+        const uint64_t runs_before_mpb = player::unload_unused_run_count_for_test();
+        (void)player::load_empty_scene_for_test("AfterHeavyMatPB", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_before_mpb + 1 &&
+                   find_object(heavy_mpb_tex_id) == nullptr,
+               "opt-in: tiny scene with heavy Renderer per-material PropertyBlock texture forces UnloadUnusedAssets and reclaims it");
+
+        // Scene-owned baked lightmap backed by a large shared persistent Texture2D (>= 4 MiB)
+        auto* heavy_lm_tex = new render::Texture2D();
+        heavy_lm_tex->persistent_asset = true;
+        heavy_lm_tex->width = 1024;
+        heavy_lm_tex->height = 1024;
+        const int32_t heavy_lm_tex_id = heavy_lm_tex->instance_id;
+        const int32_t lm_scene = player::load_scene_for_test("TinyWithBakedLightmap", 0,
+            [](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                gos.push_back(g);
+            });
+        auto* lm_settings = new render::LightmapSettings();
+        lm_settings->maps.push_back({heavy_lm_tex_id, 0, 0, 0});
+        render::add_scene_lightmaps(lm_scene, *lm_settings, {});
+        retire_object(lm_settings);
+        flush_graveyard();
+        player::unload_unused_assets("test-heavy-lightmap-baseline");
+        expect(find_object(heavy_lm_tex_id) != nullptr,
+               "opt-in baseline: shared baked lightmap texture stays alive while owned by scene");
+        const uint64_t runs_before_lm = player::unload_unused_run_count_for_test();
+        (void)player::load_empty_scene_for_test("AfterHeavyLightmap", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_before_lm + 1 &&
+                   find_object(heavy_lm_tex_id) == nullptr,
+               "opt-in: tiny scene owning large shared baked lightmap forces UnloadUnusedAssets and reclaims it");
+
+        // Low C-heap headroom forces UnloadUnusedAssets to run even on a tiny scene.
+        auto* unref_low_mem = new render::Texture2D();
+        unref_low_mem->persistent_asset = true;
+        const int32_t unref_low_id = unref_low_mem->instance_id;
+        g_fake_free_heap = int64_t(12) << 20;  // below 24 MiB threshold
+        const uint64_t runs_before_low = player::unload_unused_run_count_for_test();
+        (void)player::load_scene_for_test("TinyLowMem", 0,
+            [](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                auto* g = new GameObject();
+                g->add_component(new Transform(), false);
+                gos.push_back(g);
+            });
+        expect(player::unload_unused_run_count_for_test() == runs_before_low + 1 && find_object(unref_low_id) == nullptr,
+               "opt-in: low C-heap headroom forces UnloadUnusedAssets even for trivial scenes");
+        g_fake_free_heap = int64_t(64) << 20;
+
+        // Non-trivial scene (>= 128 GOs) forces UnloadUnusedAssets to run when unloaded.
+        (void)player::load_scene_for_test("BigFloor", 0,
+            [](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                for (int i = 0; i < 140; ++i) {
+                    auto* g = new GameObject();
+                    g->add_component(new Transform(), false);
+                    gos.push_back(g);
+                }
+            });
+        player::unload_unused_assets("test-trivial-big-baseline");
+        auto* unref_big = new render::Texture2D();
+        unref_big->persistent_asset = true;
+        const int32_t unref_big_id = unref_big->instance_id;
+        const uint64_t runs_before_big = player::unload_unused_run_count_for_test();
+        (void)player::load_empty_scene_for_test("AfterBig", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_before_big + 1 &&
+                   find_object(unref_big_id) == nullptr,
+               "opt-in: unloading a non-trivial scene (>=128 GOs) always runs UnloadUnusedAssets");
+
+        // 6-skip boundary: 6 consecutive trivial skips succeed; the 7th forces UnloadUnusedAssets.
+        player::unload_unused_assets("test-6-skip-baseline");
+        const uint64_t runs_6 = player::unload_unused_run_count_for_test();
+        const uint64_t skips_6 = player::unload_unused_skip_count_for_test();
+        for (int i = 0; i < 6; ++i) {
+            (void)player::load_empty_scene_for_test("TinySkip_" + std::to_string(i), 0, nullptr);
+        }
+        expect(player::unload_unused_skip_count_for_test() == skips_6 + 6 &&
+                   player::unload_unused_run_count_for_test() == runs_6,
+               "opt-in: 6 consecutive trivial single-scene loads skip cleanly");
+        (void)player::load_empty_scene_for_test("TinySkip7ForcesRun", 0, nullptr);
+        expect(player::unload_unused_skip_count_for_test() == skips_6 + 6 &&
+                   player::unload_unused_run_count_for_test() == runs_6 + 1,
+               "opt-in: 7th consecutive trivial single-scene load forces UnloadUnusedAssets");
+
+        // Cumulative standalone limit (>= 256): 3 tiny scenes unloading 100 standalone objects each force run on 3rd.
+        auto load_tiny_standalone = [](const char* name) {
+            return player::load_scene_for_test(name, 0,
+                [](std::vector<GameObject*>&, std::vector<Object*>& standalone) {
+                    for (int i = 0; i < 100; ++i) {
+                        auto* t = new render::Texture2D();
+                        t->from_scene_file = true;
+                        standalone.push_back(t);
+                    }
+                });
+        };
+        (void)load_tiny_standalone("StandaloneSeed");
+        player::unload_unused_assets("test-standalone-limit-baseline");
+        const uint64_t runs_sa = player::unload_unused_run_count_for_test();
+        (void)load_tiny_standalone("Standalone1");  // unloads 100 -> skip
+        (void)load_tiny_standalone("Standalone2");  // unloads 200 -> skip
+        expect(player::unload_unused_run_count_for_test() == runs_sa,
+               "opt-in: cumulative standalone < 256 skips UnloadUnusedAssets");
+        (void)player::load_empty_scene_for_test("Standalone3ForcesRun", 0, nullptr);  // unloads 300 >= 256 -> run
+        expect(player::unload_unused_run_count_for_test() == runs_sa + 1,
+               "opt-in: cumulative standalone >= 256 forces UnloadUnusedAssets");
+
+        // Cumulative creation limit (>= 256): creating 260 persistent assets triggers UnloadUnusedAssets.
+        player::unload_unused_assets("test-creation-limit-baseline");
+        const uint64_t runs_cr = player::unload_unused_run_count_for_test();
+        std::vector<int32_t> created_ids;
+        created_ids.reserve(260);
+        for (int i = 0; i < 260; ++i) {
+            auto* t = new render::Texture2D();
+            t->persistent_asset = true;
+            created_ids.push_back(t->instance_id);
+        }
+        const int32_t s_after_create = player::load_empty_scene_for_test("AfterCreations", 0, nullptr);
+        expect(player::unload_unused_run_count_for_test() == runs_cr + 1 &&
+                   find_object(created_ids.front()) == nullptr,
+               "opt-in: cumulative object creation >= 256 forces UnloadUnusedAssets and reclaims unreferenced assets");
+
+        // Restore default env (off).
+        radical::test::set_env("RADICAL_SKIP_TRIVIAL_SCENE_UNLOAD", "");
+        player::unload_scene_runtime(s_after_create);
+        for (GameObject* g : ddol_pad) retire_object(g);
+        flush_graveyard();
+        player::set_trivial_unload_c_heap_probe_for_test(nullptr);
     }
 
     // 6. Managed GC weak-handle probe: frees dead wrapped assets, keeps GC-surviving wrappers and their native

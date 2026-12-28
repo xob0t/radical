@@ -81,13 +81,25 @@ void record_scene_standalone(int32_t handle, const std::vector<Object*>& objects
 std::string scene_name_from_path(const std::string& path);
 void fire_scene_loaded_event(int32_t scene_handle, int32_t load_mode);
 
-// After a scene load: the shader warm-up and the texture prewarm of its objects wait for its Start pass.
+// After a scene load: the shader warm-up and incremental post-Start texture prewarm wait for Start.
 extern bool g_post_start_shader_warmup;
 struct PendingPostStartPrewarm {
     int32_t scene_handle = 0;
-    std::vector<int32_t> go_ids;
+    uint32_t creation_watermark = 0;
+    uint64_t go_gen_watermark = 0;
 };
 extern std::vector<PendingPostStartPrewarm> g_post_start_prewarms;
-void queue_post_start_prewarm(int32_t scene_handle, const std::vector<GameObject*>& gos);
+extern std::unordered_set<int32_t> g_post_start_dirty_ids;
+extern bool g_post_start_dirty_overflow;
+void queue_post_start_prewarm(int32_t scene_handle);
+void note_post_start_dirty_object(int32_t instance_id);
+size_t flush_post_start_prewarms();
+
+// Trivial-scene UnloadUnusedAssets deferral state (shared between scene.cpp and player.cpp).
+bool skip_trivial_single_unload_enabled();
+void note_unload_unused_assets_ran();
+void note_scene_objects_unloaded(size_t gos, size_t standalone, bool had_heavy_asset = false);
+bool should_skip_trivial_single_unload(size_t& out_gos, size_t& out_standalone, uint32_t& out_created,
+                                       uint32_t& out_streak);
 
 }  // namespace radical::player

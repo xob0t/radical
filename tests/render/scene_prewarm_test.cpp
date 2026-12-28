@@ -14,6 +14,7 @@
 #include "gfx/device.h"
 #include "particles/particles.h"
 #include "player/director.h"
+#include "player/player.h"
 #include "render/camera.h"
 #include "render/lightmap.h"
 #include "render/material.h"
@@ -27,6 +28,7 @@
 #include "render/texture_subst_manifest.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#include "scripting/icalls.h"
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
 #include "test_env.h"
@@ -1168,6 +1170,325 @@ int main() {
                "scene 17 lightmap color/direction/shadowmask uploaded");
         expect(lm18_color->tex == nullptr, "other scene's baked lightmap is not uploaded");
         reset_lightmaps();
+    }
+
+    // 18. RADICAL_PREWARM_ACTIVE_ONLY=1:
+    //     - skips inactive scene Animator/ParticleSystem/Tilemap/PlayableDirector subtrees
+    //     - still prewarms active scene objects
+    //     - permits explicitly rooted active non-UI DontDestroyOnLoad Animators (without walking
+    //       sibling SpriteRenderers) while skipping inactive DDOL Animators
+    //     - preserves speculative_roots=true first-use Texture2D preloads independent of active-only filtering.
+    {
+        GameObject* go_act = make_go(19, "S19Active");
+        auto* sr_act = new SpriteRenderer();
+        go_act->add_component(sr_act, false);
+        Texture2D* tex_act = make_tex(16, 16, "s19_act");
+        sr_act->sprite = make_sprite(tex_act);
+
+        auto make_clip_ctrl = [](Texture2D* tex, int64_t pid) {
+            auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+            auto* clip = new AnimationClip();
+            Sprite* sp = make_sprite(tex);
+            auto cd = std::make_shared<anim::ClipData>();
+            cd->pptrs.push_back({0, pid});
+            cd->pptr_ids.push_back(sp->instance_id);
+            cd->pptr_resolved.push_back(1);
+            clip->data = cd;
+            ctrl->clips.push_back(clip);
+            return ctrl;
+        };
+
+        GameObject* go_inact_boss = make_go(19, "S19InactiveBoss");
+        go_inact_boss->set_active_self(false);
+        auto* anim_inact = new Animator();
+        go_inact_boss->add_component(anim_inact, false);
+        Texture2D* tex_inact = make_tex(16, 16, "s19_inact_boss");
+        anim_inact->controller = make_clip_ctrl(tex_inact, 1);
+
+        // Active non-UI DontDestroyOnLoad Animator (with sibling SpriteRenderer that must NOT be walked).
+        GameObject* go_ddol_act = make_go(-1, "S19DdolActive");
+        auto* anim_ddol_act = new Animator();
+        go_ddol_act->add_component(anim_ddol_act, false);
+        Texture2D* tex_ddol_act_clip = make_tex(16, 16, "s19_ddol_act_clip");
+        anim_ddol_act->controller = make_clip_ctrl(tex_ddol_act_clip, 2);
+        auto* sr_ddol_act = new SpriteRenderer();
+        go_ddol_act->add_component(sr_ddol_act, false);
+        Texture2D* tex_ddol_act_sr = make_tex(16, 16, "s19_ddol_act_sr");
+        sr_ddol_act->sprite = make_sprite(tex_ddol_act_sr);
+
+        // Inactive non-UI DontDestroyOnLoad Animator (must be skipped under RADICAL_PREWARM_ACTIVE_ONLY=1).
+        GameObject* go_ddol_inact = make_go(-1, "S19DdolInactive");
+        go_ddol_inact->set_active_self(false);
+        auto* anim_ddol_inact = new Animator();
+        go_ddol_inact->add_component(anim_ddol_inact, false);
+        Texture2D* tex_ddol_inact_clip = make_tex(16, 16, "s19_ddol_inact_clip");
+        anim_ddol_inact->controller = make_clip_ctrl(tex_ddol_inact_clip, 3);
+
+        // Speculative first-use Texture2D root (must still upload under RADICAL_PREWARM_ACTIVE_ONLY=1).
+        Texture2D* tex_spec_first_use = make_tex(16, 16, "s19_spec_first_use");
+
+        radical::test::set_env("RADICAL_PREWARM_ACTIVE_ONLY", "1");
+        const ScenePrewarmStats s19 = prewarm_scene_textures(19);
+        const ScenePrewarmStats s19_spec =
+            prewarm_objects_textures({tex_spec_first_use}, 19, /*speculative_roots=*/true);
+        radical::test::set_env("RADICAL_PREWARM_ACTIVE_ONLY", "0");
+
+        expect(s19.textures_uploaded == 2 && tex_act->tex != nullptr && tex_inact->tex == nullptr,
+               "RADICAL_PREWARM_ACTIVE_ONLY=1 uploads active scene + active DDOL Animator and skips inactive Animator");
+        expect(tex_ddol_act_clip->tex != nullptr && tex_ddol_act_sr->tex == nullptr &&
+                   tex_ddol_inact_clip->tex == nullptr,
+               "RADICAL_PREWARM_ACTIVE_ONLY=1 prewarms active non-UI DDOL Animator without walking sibling renderers or inactive DDOL");
+        expect(s19_spec.textures_uploaded == 1 && tex_spec_first_use->tex != nullptr,
+               "RADICAL_PREWARM_ACTIVE_ONLY=1 preserves speculative_roots=true first-use Texture2D preloads");
+
+        player::destroy_immediate(go_ddol_act);
+        player::destroy_immediate(go_ddol_inact);
+        flush_graveyard();
+    }
+
+    // 19. Post-Start prewarm dedup: skips full scene re-walk when nothing changed after Pass 1,
+    //     and walks only newly activated (including DontDestroyOnLoad subtrees) or newly created objects.
+    {
+        Texture2D* tex_pass1 = make_tex(16, 16, "s20_pass1");
+        Texture2D* tex_act_later = make_tex(16, 16, "s20_act_later");
+        Texture2D* tex_ddol_child = make_tex(16, 16, "s20_ddol_child");
+        GameObject* go_inact = nullptr;
+
+        const int32_t h1 = player::load_scene_for_test("PrewarmDedupIdle", 1,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                GameObject* a = make_go(0, "ActivePass1");
+                auto* sr = new SpriteRenderer();
+                sr->sprite = make_sprite(tex_pass1);
+                a->add_component(sr, false);
+                gos.push_back(a);
+
+                go_inact = make_go(0, "InactiveWait");
+                go_inact->set_active_self(false);
+                auto* sr2 = new SpriteRenderer();
+                sr2->sprite = make_sprite(tex_act_later);
+                go_inact->add_component(sr2, false);
+                gos.push_back(go_inact);
+            });
+        expect(tex_pass1->tex != nullptr && tex_act_later->tex == nullptr,
+               "post-start dedup: Pass 1 uploads active texture only");
+        // No activations/creations after Pass 1 -> Pass 2 visits 0 objects.
+        const size_t idle_visited = player::run_post_start_prewarm_for_test();
+        expect(idle_visited == 0, "post-start dedup: Pass 2 visits 0 objects when nothing changed");
+
+        // Second scene: activate an inactive GO + a DontDestroyOnLoad parent with active child -> Pass 2 uploads both.
+        GameObject* ddol_root = make_go(-1, "DdolPreloader");
+        ddol_root->set_active_self(false);
+        GameObject* ddol_child = make_go(-1, "DdolChild");
+        ddol_child->transform()->set_parent(ddol_root->transform(), false);
+        auto* sr_ddol = new SpriteRenderer();
+        sr_ddol->sprite = make_sprite(tex_ddol_child);
+        ddol_child->add_component(sr_ddol, false);
+
+        GameObject* go_s2_inact = nullptr;
+        Texture2D* tex_s2_inact = make_tex(16, 16, "s21_inact");
+        Texture2D* tex_s2_new = make_tex(16, 16, "s21_new");
+        const int32_t h2 = player::load_scene_for_test("PrewarmDedupDirty", 1,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                go_s2_inact = make_go(0, "S2Inactive");
+                go_s2_inact->set_active_self(false);
+                auto* sr = new SpriteRenderer();
+                sr->sprite = make_sprite(tex_s2_inact);
+                go_s2_inact->add_component(sr, false);
+                gos.push_back(go_s2_inact);
+            });
+        player::set_active(go_s2_inact, true);
+        player::set_active(ddol_root, true);
+        GameObject* go_new = make_go(h2, "CreatedAfterLoad");
+        auto* sr_new = new SpriteRenderer();
+        sr_new->sprite = make_sprite(tex_s2_new);
+        go_new->add_component(sr_new, false);
+
+        const size_t dirty_visited = player::run_post_start_prewarm_for_test();
+        expect(dirty_visited > 0 && tex_s2_inact->tex != nullptr && tex_ddol_child->tex != nullptr &&
+                   tex_s2_new->tex != nullptr,
+               "post-start dedup: Pass 2 uploads newly activated scene GO, DontDestroyOnLoad subtree, and created GO");
+
+        player::unload_scene_runtime(h2);
+        player::unload_scene_runtime(h1);
+        player::destroy_immediate(ddol_root);
+        flush_graveyard();
+    }
+
+    // 20. Post-Start prewarm dirty tracking on existing active renderers/materials/canvas renderers:
+    //     Assigning BOTH an already-loaded sprite/texture AND a newly created sprite to unrelated
+    //     existing active renderers (not stored in any MonoBehaviour field) during PendingPostStartPrewarm
+    //     marks those destinations dirty so Pass 2 prewarms them without walking the whole scene.
+    {
+        auto set_sr_sprite = reinterpret_cast<void (*)(intptr_t, intptr_t)>(
+            icalls::registered_for_test("UnityEngine.SpriteRenderer::set_sprite_Injected(System.IntPtr,System.IntPtr)"));
+        auto set_mat_tex = reinterpret_cast<void (*)(intptr_t, int32_t, intptr_t)>(
+            icalls::registered_for_test(
+                "UnityEngine.Material::SetTextureImpl_Injected(System.IntPtr,System.Int32,System.IntPtr)"));
+        auto set_cr_tex = reinterpret_cast<void (*)(intptr_t, intptr_t)>(
+            icalls::registered_for_test("UnityEngine.CanvasRenderer::SetTexture_Injected(System.IntPtr,System.IntPtr)"));
+        auto set_cr_pop_mat = reinterpret_cast<void (*)(intptr_t, intptr_t, int32_t)>(
+            icalls::registered_for_test(
+                "UnityEngine.CanvasRenderer::SetPopMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)"));
+        auto set_rend_mat = reinterpret_cast<void (*)(intptr_t, intptr_t)>(
+            icalls::registered_for_test("UnityEngine.Renderer::SetMaterial_Injected(System.IntPtr,System.IntPtr)"));
+        expect(set_sr_sprite && set_mat_tex && set_cr_tex && set_cr_pop_mat && set_rend_mat,
+               "post-start destination icalls registered");
+
+        // Pre-existing loaded assets created BEFORE scene load (no class generation bump on assignment).
+        Texture2D* tex_preloaded_sp = make_tex(16, 16, "s22_preloaded_sp");
+        Sprite* sp_preloaded = make_sprite(tex_preloaded_sp);
+        Texture2D* tex_preloaded_mat = make_tex(16, 16, "s22_preloaded_mat");
+        Texture2D* tex_preloaded_cr = make_tex(16, 16, "s22_preloaded_cr");
+        Texture2D* tex_preloaded_cr_pop = make_tex(16, 16, "s22_preloaded_cr_pop");
+        auto* mat_preloaded_cr_pop = new Material();
+        mat_preloaded_cr_pop->props.set_texture(property_id("_MainTex"), tex_preloaded_cr_pop);
+        Texture2D* tex_preloaded_rm = make_tex(16, 16, "s22_preloaded_rm");
+        auto* mat_preloaded_rm = new Material();
+        mat_preloaded_rm->props.set_texture(property_id("_MainTex"), tex_preloaded_rm);
+
+        SpriteRenderer* sr_existing_pre = nullptr;
+        SpriteRenderer* sr_existing_new = nullptr;
+        Material* mat_existing = nullptr;
+        CanvasRenderer* cr_existing = nullptr;
+        MeshRenderer* mr_existing = nullptr;
+
+        const int32_t h_mut = player::load_scene_for_test("PrewarmMutatedDest", 1,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                // Add 40 unrelated existing scene objects to prove Pass 2 stays targeted.
+                for (int i = 0; i < 40; ++i) {
+                    GameObject* pad = make_go(0, "UnrelatedPad");
+                    gos.push_back(pad);
+                }
+                GameObject* g1 = make_go(0, "ExistingSRPre");
+                sr_existing_pre = new SpriteRenderer();
+                g1->add_component(sr_existing_pre, false);
+                gos.push_back(g1);
+
+                GameObject* g2 = make_go(0, "ExistingSRNew");
+                sr_existing_new = new SpriteRenderer();
+                g2->add_component(sr_existing_new, false);
+                gos.push_back(g2);
+
+                GameObject* g3 = make_go(0, "ExistingMatMR");
+                auto* mr3 = new MeshRenderer();
+                mat_existing = new Material();
+                mr3->push_shared_material(mat_existing);
+                g3->add_component(mr3, false);
+                gos.push_back(g3);
+
+                GameObject* g4 = make_go(0, "ExistingCR");
+                cr_existing = new CanvasRenderer();
+                g4->add_component(cr_existing, false);
+                gos.push_back(g4);
+
+                GameObject* g5 = make_go(0, "ExistingMRSetMat");
+                mr_existing = new MeshRenderer();
+                g5->add_component(mr_existing, false);
+                gos.push_back(g5);
+            });
+
+        // Newly created sprite during Start() assigned to unrelated existing active SpriteRenderer.
+        Texture2D* tex_created_sp = make_tex(16, 16, "s22_created_sp");
+        Sprite* sp_created = make_sprite(tex_created_sp);
+
+        expect(tex_preloaded_sp->tex == nullptr && tex_created_sp->tex == nullptr &&
+                   tex_preloaded_mat->tex == nullptr && tex_preloaded_cr->tex == nullptr &&
+                   tex_preloaded_cr_pop->tex == nullptr && tex_preloaded_rm->tex == nullptr,
+               "post-start destination test: none of the mutated textures uploaded during Pass 1");
+
+        if (set_sr_sprite && set_mat_tex && set_cr_tex && set_cr_pop_mat && set_rend_mat) {
+            set_sr_sprite(intptr_t(sr_existing_pre), intptr_t(sp_preloaded));
+            set_sr_sprite(intptr_t(sr_existing_new), intptr_t(sp_created));
+            set_mat_tex(intptr_t(mat_existing), property_id("_MainTex"), intptr_t(tex_preloaded_mat));
+            set_cr_tex(intptr_t(cr_existing), intptr_t(tex_preloaded_cr));
+            set_cr_pop_mat(intptr_t(cr_existing), intptr_t(mat_preloaded_cr_pop), 0);
+            set_rend_mat(intptr_t(mr_existing), intptr_t(mat_preloaded_rm));
+        }
+
+        const size_t mut_visited = player::run_post_start_prewarm_for_test();
+        expect(mut_visited > 0 && mut_visited < 30,
+               "post-start destination test: Pass 2 walks only mutated destinations (not 40 unrelated pads)");
+        expect(tex_preloaded_sp->tex != nullptr,
+               "post-start destination test: already-loaded sprite assigned to existing SpriteRenderer is prewarmed");
+        expect(tex_created_sp->tex != nullptr,
+               "post-start destination test: newly created sprite assigned to existing SpriteRenderer is prewarmed");
+        expect(tex_preloaded_mat->tex != nullptr,
+               "post-start destination test: Material.SetTexture on existing Material is prewarmed");
+        expect(tex_preloaded_cr->tex != nullptr,
+               "post-start destination test: CanvasRenderer.SetTexture on existing CanvasRenderer is prewarmed");
+        expect(tex_preloaded_cr_pop->tex != nullptr,
+               "post-start destination test: CanvasRenderer.SetPopMaterial unique texture is prewarmed");
+        expect(tex_preloaded_rm->tex != nullptr,
+               "post-start destination test: Renderer.SetMaterial on existing Renderer is prewarmed");
+
+        player::unload_scene_runtime(h_mut);
+        flush_graveyard();
+    }
+
+    // 21. Post-Start dirty ID deduplication before the 4096 cap & overflow fallback preserving
+    //     active DontDestroyOnLoad SpriteRenderer/CanvasRenderer destination coverage.
+    {
+        auto set_sr_sprite = reinterpret_cast<void (*)(intptr_t, intptr_t)>(
+            icalls::registered_for_test("UnityEngine.SpriteRenderer::set_sprite_Injected(System.IntPtr,System.IntPtr)"));
+        auto set_cr_tex = reinterpret_cast<void (*)(intptr_t, intptr_t)>(
+            icalls::registered_for_test("UnityEngine.CanvasRenderer::SetTexture_Injected(System.IntPtr,System.IntPtr)"));
+
+        // 21a. 5000 duplicate notifications on the same SpriteRenderer must NOT blow the 4096 cap.
+        Texture2D* tex_dup_a = make_tex(16, 16, "s23_dup_a");
+        Sprite* sp_dup_a = make_sprite(tex_dup_a);
+        Texture2D* tex_dup_b = make_tex(16, 16, "s23_dup_b");
+        Sprite* sp_dup_b = make_sprite(tex_dup_b);
+        SpriteRenderer* sr_dup = nullptr;
+        const int32_t h_dedup = player::load_scene_for_test("PrewarmDedupCap", 1,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                for (int i = 0; i < 40; ++i) gos.push_back(make_go(0, "DedupPad"));
+                GameObject* g = make_go(0, "DedupSR");
+                sr_dup = new SpriteRenderer();
+                g->add_component(sr_dup, false);
+                gos.push_back(g);
+            });
+        for (int i = 0; i < 5000; ++i) {
+            set_sr_sprite(intptr_t(sr_dup), intptr_t((i & 1) ? sp_dup_a : sp_dup_b));
+        }
+        const size_t dedup_visited = player::run_post_start_prewarm_for_test();
+        expect(dedup_visited > 0 && dedup_visited < 20 && tex_dup_a->tex != nullptr,
+               "post-start dedup cap: 5000 duplicate notifications do not trigger full-scene overflow");
+        player::unload_scene_runtime(h_dedup);
+
+        // 21b. 4097+ distinct notifications trigger overflow fallback while STILL prewarming active
+        //      DontDestroyOnLoad SpriteRenderer and CanvasRenderer destinations mutated past the cap.
+        GameObject* go_ddol_sr = make_go(-1, "DdolOverflowSR");
+        auto* sr_ddol_ov = new SpriteRenderer();
+        go_ddol_sr->add_component(sr_ddol_ov, false);
+        GameObject* go_ddol_cr = make_go(-1, "DdolOverflowCR");
+        auto* cr_ddol_ov = new CanvasRenderer();
+        go_ddol_cr->add_component(cr_ddol_ov, false);
+        Texture2D* tex_ddol_ov_sr = make_tex(16, 16, "s23_ddol_ov_sr");
+        Sprite* sp_ddol_ov = make_sprite(tex_ddol_ov_sr);
+        Texture2D* tex_ddol_ov_cr = make_tex(16, 16, "s23_ddol_ov_cr");
+
+        std::vector<Material*> filler_mats;
+        filler_mats.reserve(4096);
+        for (int i = 0; i < 4096; ++i) filler_mats.push_back(new Material());
+
+        const int32_t h_ov = player::load_scene_for_test("PrewarmOverflowDDOL", 1,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                for (int i = 0; i < 10; ++i) gos.push_back(make_go(0, "OvPad"));
+            });
+        // Fill all 4096 tracked slots with distinct materials first, then notify DDOL destinations as #4097/#4098.
+        for (Material* fm : filler_mats) player::note_post_start_prewarm_dirty(fm);
+        set_sr_sprite(intptr_t(sr_ddol_ov), intptr_t(sp_ddol_ov));
+        set_cr_tex(intptr_t(cr_ddol_ov), intptr_t(tex_ddol_ov_cr));
+
+        const size_t ov_visited = player::run_post_start_prewarm_for_test();
+        expect(ov_visited >= 10 && tex_ddol_ov_sr->tex != nullptr && tex_ddol_ov_cr->tex != nullptr,
+               "post-start overflow: 4097+ distinct notifications preserve active DDOL SpriteRenderer & CanvasRenderer coverage");
+
+        player::unload_scene_runtime(h_ov);
+        player::destroy_immediate(go_ddol_sr);
+        player::destroy_immediate(go_ddol_cr);
+        for (Material* fm : filler_mats) retire_object(fm);
+        flush_graveyard();
     }
 
     set_device_for_test(nullptr);

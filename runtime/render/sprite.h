@@ -229,6 +229,13 @@ public:
             if (!slot.props.empty()) return true;
         return false;
     }
+    template <typename F>
+    void for_each_property_block(F&& f) const {
+        if (!has_property_block || !rare_) return;
+        if (rare_->has_global_property_block && !rare_->property_block.empty()) f(rare_->property_block);
+        for (const auto& slot : rare_->material_property_blocks)
+            if (!slot.props.empty()) f(slot.props);
+    }
     PropertySheet& edit_property_block(bool from_animator = false);
     PropertySheet& edit_property_block_for_material(int32_t mat_index);
     void clear_property_block();
