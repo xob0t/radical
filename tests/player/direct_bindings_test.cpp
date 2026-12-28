@@ -5,6 +5,8 @@
 #include <cstring>
 
 #include "animation/data.h"
+#include "animation/animation.h"
+#include "animation/animator_internal.h"
 #include "animation/legacy.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
@@ -667,6 +669,23 @@ void animator() {
     auto* source = new MonoBehaviour();
     wrap(source);
     d->behaviour_ids.push_back(source->instance_id);
+    const auto path = anim::crc32("Base.Choice");
+    d->behaviour_bindings = {{path, 1, source->instance_id}, {path, 0, source->instance_id}};
+    d->state_machines.resize(1);
+    auto& sm = d->state_machines.front();
+    sm.states.resize(3);
+    sm.states[0].full_path_hash = anim::crc32("Base.Start");
+    sm.states[1].full_path_hash = anim::crc32("Base.Choice.Default");
+    sm.states[2].full_path_hash = anim::crc32("Base.Choice.Alternate");
+    anim::Transition enter;
+    enter.destination = anim::kSelectorBase;
+    enter.can_transition_to_self = false;
+    enter.conditions.push_back({anim::kIf, go});
+    sm.any_state.push_back(enter);
+    sm.selectors.resize(1);
+    sm.selectors[0].is_entry = true;
+    sm.selectors[0].full_path_hash = path;
+    sm.selectors[0].transitions = {{2, {{anim::kEquals, mode, 2}}}, {1, {}}};
     d->finalize();
     c->data = d;
     auto* ov = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
@@ -697,6 +716,71 @@ void animator() {
            "direct and injected behaviour lookup use their respective ABIs");
     assign(self, wrap(c));
     expect(behaviour(self, type) == marker, "switching to the base controller preserves the behaviour");
+    // A submachine callback sets the parameter that selects its initial state. The
+    // Any State self-transition check previews the destination without invoking it.
+    static int calls, enter_method;
+    static Animator* owner;
+    static Il2CppObject* receiver;
+    owner = a;
+    receiver = marker;
+    calls = 0;
+    auto old_method = il2cpp::il2cpp_class_get_method_from_name;
+    auto old_instance = il2cpp::il2cpp_method_is_instance;
+    auto old_count = il2cpp::il2cpp_method_get_param_count;
+    auto old_param = il2cpp::il2cpp_method_get_param;
+    auto old_byref = il2cpp::il2cpp_type_is_byref;
+    auto old_class = il2cpp::il2cpp_class_from_type;
+    auto old_type = il2cpp::il2cpp_type_get_type;
+    auto old_invoke = il2cpp::il2cpp_runtime_invoke;
+    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass*, const char* key, int argc) -> const MethodInfo* {
+        return !std::strcmp(key, "OnStateMachineEnter") && argc == 2
+                   ? reinterpret_cast<const MethodInfo*>(&enter_method) : nullptr;
+    };
+    il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) { return true; };
+    il2cpp::il2cpp_method_get_param_count = [](const MethodInfo*) { return 2u; };
+    il2cpp::il2cpp_method_get_param = [](const MethodInfo*, uint32_t i) {
+        return reinterpret_cast<const Il2CppType*>(i ? &enter_method : &object_type);
+    };
+    il2cpp::il2cpp_type_is_byref = [](const Il2CppType*) { return false; };
+    il2cpp::il2cpp_class_from_type = [](const Il2CppType*) { return klass(object_type); };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType*) { return int(IL2CPP_TYPE_I4); };
+    il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void** args, Il2CppException** exc) -> Il2CppObject* {
+        *exc = nullptr;
+        if (m != reinterpret_cast<const MethodInfo*>(&enter_method)) return nullptr;
+        ++calls;
+        expect(obj == receiver && args[0] == managed::wrapper_of(owner) &&
+                   *static_cast<uint32_t*>(args[1]) == anim::crc32("Base.Choice"), "machine callback instance and arguments");
+        if (calls == 1) {
+            anim::set_int(owner, int32_t(anim::crc32("Mode")), 2);
+            anim::set_layer_weight(owner, 1, 1);
+        } else {
+            anim::set_controller(owner, nullptr);
+        }
+        return nullptr;
+    };
+    anim::set_layer_weight(a, 1, 0);
+    anim::update_one(a, 0.01f);
+    expect(calls == 0, "no callback before entry");
+    trigger(self, str("Go"));
+    anim::update_one(a, 0.01f);
+    anim::StateInfo state{};
+    expect(calls == 1 && anim::state_info(a, 0, false, &state) &&
+               state.full_path_hash == int32_t(sm.states[2].full_path_hash), "one callback before entry conditions");
+    const auto& pose = a->runtime->multi_pose;
+    expect(pose.valid && pose.layer_weights.size() == 2 && pose.layer_weights[1] == 1,
+           "an upper layer enabled on entry contributes in the same evaluation");
+    anim::play(a, int32_t(sm.states[0].full_path_hash), 0, 0, false);
+    trigger(self, str("Go"));
+    anim::update_one(a, 0.01f);
+    expect(calls == 2 && !a->controller, "controller removal during machine entry cancels the transition");
+    il2cpp::il2cpp_class_get_method_from_name = old_method;
+    il2cpp::il2cpp_method_is_instance = old_instance;
+    il2cpp::il2cpp_method_get_param_count = old_count;
+    il2cpp::il2cpp_method_get_param = old_param;
+    il2cpp::il2cpp_type_is_byref = old_byref;
+    il2cpp::il2cpp_class_from_type = old_class;
+    il2cpp::il2cpp_type_get_type = old_type;
+    il2cpp::il2cpp_runtime_invoke = old_invoke;
     assign(self, nullptr);
     expect(!behaviour(self, type) && !managed::cached_ptr(marker) && !source->destroyed, "only owned instances retire");
 }

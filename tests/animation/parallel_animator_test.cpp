@@ -15,6 +15,7 @@
 #include "animation/objects.h"
 #include "core/frame_workers.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/objects.h"
 #include "render/sprite.h"
 
@@ -62,7 +63,7 @@ struct Scene {
     Scenario scenario{};
     float observed = 0;
 
-    AnimationClip* make_clip(bool human, int variant, bool event) {
+    AnimationClip* make_clip(bool human, int variant, bool event, bool motion = false) {
         auto d = std::make_shared<anim::ClipData>();
         d->loop_time = true;
         d->stop = 1;
@@ -85,8 +86,15 @@ struct Scene {
                 curve(anim::human_default(attr) + .015f * (attr % 23), sign * .5f);
             }
         } else {
-            binding({0, anim::kTransformPosition, 4, 0, false, false, 3});
-            for (int k = 0; k < 3; ++k) curve(.1f, sign * (k + 1));
+            if (motion) {
+                for (uint32_t attr : {0u, 4u, 6u}) {
+                    binding({0, attr, animator, anim::kCustomAnimatorMuscle});
+                    curve(anim::human_default(attr), attr == 6 ? 0.f : sign * .5f);
+                }
+            } else {
+                binding({0, anim::kTransformPosition, 4, 0, false, false, 3});
+                for (int k = 0; k < 3; ++k) curve(.1f, sign * (k + 1));
+            }
             for (int i = 0; i < bones; ++i) {
                 const uint32_t path = hash(bone(i));
                 if (i % 3) {
@@ -128,9 +136,9 @@ struct Scene {
         return c.get();
     }
 
-    RuntimeAnimatorController* controller(bool human, bool multi, bool event = false) {
+    RuntimeAnimatorController* controller(bool human, bool multi, bool event = false, bool motion = false) {
         auto& c = controllers.emplace_back(std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorController));
-        c->clips = {make_clip(human, 0, event), make_clip(human, 1, false)};
+        c->clips = {make_clip(human, 0, event, motion), make_clip(human, 1, false, motion)};
         auto d = std::make_shared<anim::ControllerData>();
         d->parameters = {{hash("Mix"), anim::kParamFloat, .32f}, {hash("Output"), anim::kParamFloat},
                          {hash("Go"), anim::kParamTrigger}};
@@ -196,6 +204,7 @@ struct Scene {
         auto* single = controller(false, false, event);
         auto* layered = controller(false, true);
         auto* humanoid = controller(true, true);
+        auto* travel = controller(false, false, false, true);
         if (paused) {
             auto data = std::make_shared<anim::ControllerData>(*humanoid->data);
             data->layers[0].ik_pass = false;
@@ -213,7 +222,7 @@ struct Scene {
             go->add_component(actor.renderer);
             auto* a = actor.a = new Animator();
             go->add_component(a);
-            a->controller = human ? humanoid : i % 3 ? layered : single;
+            a->controller = (!paused && i == 7) ? travel : human ? humanoid : i % 3 ? layered : single;
             if (human) a->set_avatar(&avatar);
             a->apply_root_motion = !paused && i % 3 != 0;
             a->fire_events = event && !i;
@@ -322,11 +331,17 @@ std::vector<unsigned char> run(bool parallel, bool event) {
             check(scene.group[2].a->human && scene.group[2].a->human->joints[54].transform, "human rig bound");
             check(scene.group[2].a->runtime->delta_position.x != 0, "human motion sampled");
             check(scene.group[1].a->runtime->delta_position.x != 0, "generic motion sampled");
+            check(scene.group[7].a->runtime->delta_position.x != 0 &&
+                  scene.group[7].a->runtime->delta_rotation.y != 0, "generic MotionT and MotionQ sampled");
             if (event) {
                 check(scene.mutated && !scene.group[5].a->enabled, "destruction and disable callback");
                 check(anim::get_float(scene.group[4].a, hash("Mix")) == .85f, "updated blend parameter");
             }
         }
+        if (parallel && event && i == 1)
+            check(anim::parallel_anim_jobs_for_test() == 0, "stop speculation after the previous callback");
+        if (parallel && event && i == 2)
+            check(anim::parallel_anim_jobs_for_test() > 0, "resume speculation after a callback-free pass");
         if (i == 6) {
             const auto& cursors = scene.group[10].a->runtime->clip_cursors;
             check(!cursors.empty() && !cursors[0].chunks.empty() && cursors[0].chunks[0].valid_lo >= .35f,
@@ -652,16 +667,22 @@ int main(int argc, char** argv) {
     if (!FrameWorkers::available()) return 77;
     anim::set_parallel_anim_for_test(1);
     {
-        Scene small(3, false);
+        Scene small(1, false);
         anim::update(dt, dt, 1);
-        check(anim::parallel_anim_jobs_for_test() == 0, "three actors stay serial");
+        check(anim::parallel_anim_jobs_for_test() == 0, "single actor stays serial");
     }
     {
-        Scene mixed(6, false);
+        Scene pair(2, false);
+        anim::update(0, 0, 1);
+        anim::update(dt, dt, 1);
+        check(anim::parallel_anim_jobs_for_test() == 2, "two eligible actors dispatch in parallel");
+    }
+    {
+        Scene mixed(4, false);
         anim::update(0, 0, 1);
         for (int i = 0; i < 3; ++i) mixed.group[i].a->culling_mode = 2;
         anim::update(dt, dt, 1);
-        check(anim::parallel_anim_jobs_for_test() == 0, "three eligible out of six stay serial");
+        check(anim::parallel_anim_jobs_for_test() == 0, "one eligible out of four stays serial");
     }
     for (bool parallel : {false, true}) test_paused(parallel);
     test_paused_material_override();
@@ -2472,6 +2493,862 @@ int main(int argc, char** argv) {
         for (bool use_active : {false, true}) {
             check(run_human_wd_order(false, use_active) == run_human_wd_order(true, use_active),
                   "humanoid WriteDefaultValues callback ordering matches serial bit-for-bit");
+        }
+    }
+    // Behaviour bindings without submachine entry still execute in parallel with bit-exact parity.
+    {
+        auto run_beh = [](bool parallel) {
+            anim::set_parallel_anim_for_test(parallel);
+            Scene scene(4, false);
+            for (auto& actor : scene.group) {
+                auto d = std::make_shared<anim::ControllerData>(*actor.a->controller->data);
+                d->behaviour_bindings.push_back({uint32_t(hash("Sub.Entry")), 0, 12345});
+                actor.a->controller->data = std::move(d);
+            }
+            anim::update(0, 0, 1);
+            std::vector<unsigned char> snap;
+            for (int i = 0; i < 4; ++i) {
+                anim::update(dt, dt, 1);
+                if (i == 0) {
+                    check(anim::parallel_anim_jobs_for_test() == (parallel ? 4 : 0), "behaviour_bindings parallel jobs");
+                    check(anim::parallel_anim_commits_for_test() == (parallel ? 4 : 0), "behaviour_bindings parallel commits");
+                }
+                scene.snapshot(snap);
+            }
+            return snap;
+        };
+        check(run_beh(false) == run_beh(true), "behaviour_bindings parallel bit parity");
+    }
+    // A non-invalidating callback on an earlier Animator commits later parallel jobs and keeps speculation active.
+    {
+        auto run_benign_cb = [](bool parallel) {
+            anim::set_parallel_anim_for_test(parallel);
+            Scene scene(4, true);
+            anim::update(0, 0, 1);
+            static int cb_hits = 0;
+            cb_hits = 0;
+            anim::set_event_observer_for_test([](GameObject*, const anim::Event&) { ++cb_hits; });
+            std::vector<unsigned char> snap;
+            for (int i = 0; i < 3; ++i) {
+                anim::update(dt, dt, 1);
+                if (i == 0) {
+                    check(cb_hits > 0, "benign callback fired");
+                    check(anim::parallel_anim_jobs_for_test() == (parallel ? 4 : 0), "benign cb frame 0 jobs");
+                    check(anim::parallel_anim_commits_for_test() == (parallel ? 4 : 0), "benign cb frame 0 commits");
+                } else if (i == 1) {
+                    check(anim::parallel_anim_jobs_for_test() == (parallel ? 4 : 0), "benign cb keeps frame 1 parallel");
+                    check(anim::parallel_anim_commits_for_test() == (parallel ? 4 : 0), "benign cb frame 1 commits");
+                }
+                scene.snapshot(snap);
+            }
+            anim::set_event_observer_for_test(nullptr);
+            return snap;
+        };
+        check(run_benign_cb(false) == run_benign_cb(true), "benign callback parallel bit parity");
+    }
+    // Unrelated graveyard flushes leave HumanRig ready for parallel worker sampling.
+    {
+        anim::set_parallel_anim_for_test(true);
+        Scene scene(4, false);
+        anim::update(0, 0, 1);
+        auto* tmp = new GameObject();
+        retire_object(tmp);
+        flush_graveyard();
+        anim::update(dt, dt, 1);
+        check(anim::parallel_anim_jobs_for_test() == 4, "unrelated flush keeps HumanRig parallel");
+        check(anim::parallel_anim_commits_for_test() == 4, "unrelated flush commits HumanRig parallel");
+    }
+    // Unrelated graveyard flushes must not advance cull_retire_epoch(); retiring a cull_bound
+    // object must advance it immediately, and fused parallel commits + LPT order stay bit-exact.
+    {
+        auto run_fused_parity = [](bool parallel) {
+            anim::set_parallel_anim_for_test(parallel);
+            Scene scene(6, false);
+            anim::update(0, 0, 1);
+            std::vector<unsigned char> snap;
+            for (int step = 0; step < 4; ++step) {
+                const uint64_t ce0 = cull_retire_epoch();
+                auto* unrelated = new GameObject();
+                retire_object(unrelated);
+                flush_graveyard();
+                check(cull_retire_epoch() == ce0, "unrelated flush keeps cull_retire_epoch stable");
+                anim::update(dt, dt, 1);
+                if (parallel) {
+                    check(anim::parallel_anim_jobs_for_test() == 6, "LPT parallel job count");
+                    check(anim::parallel_anim_commits_for_test() == 6, "fused parallel commit count");
+                }
+                scene.snapshot(snap);
+            }
+            auto* bound_obj = new GameObject();
+            bound_obj->mark_cull_bound();
+            const uint64_t ce_before = cull_retire_epoch();
+            retire_object(bound_obj);
+            check(cull_retire_epoch() != ce_before, "retiring cull_bound object bumps cull_retire_epoch");
+            flush_graveyard();
+            return snap;
+        };
+        check(run_fused_parity(false) == run_fused_parity(true), "fused parallel commit + LPT bit parity");
+    }
+    // Loop-delta FastClipMap (single-clip + multi-clip BlendTree + direct_out) and top-down
+    // depth-ordered Transform slot grouping stay bit-exact between serial and parallel paths.
+    {
+        auto run_anim61_parity = [](bool parallel, bool check_depth_order) {
+            anim::set_parallel_anim_for_test(parallel);
+            std::vector<std::unique_ptr<AnimationClip>> clips;
+            std::vector<std::unique_ptr<RuntimeAnimatorController>> ctrls;
+            render::Sprite sp0, sp1;
+            auto make_loop_clip = [&](int variant) {
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = true;
+                d->loop_blend = true;
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                auto curve = [&](float start, float slope) {
+                    d->segs.push_back({0.f, .02f, -.01f, slope, start});
+                    d->segs.push_back({.4f, -.01f, .02f, -slope, start + slope * .4f});
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    ++d->streamed_count;
+                };
+                // Bind deep child bones FIRST (B4 -> B0) to exercise top-down depth sorting.
+                const std::string paths[5] = {
+                    "B0", "B0/B1", "B0/B1/B2", "B0/B1/B2/B3", "B0/B1/B2/B3/B4"
+                };
+                const float s = variant ? -1.f : 1.f;
+                for (int bi = 4; bi >= 0; --bi) {
+                    const uint32_t ph = hash(paths[bi]);
+                    d->bindings.push_back({ph, anim::kTransformPosition, 4, 0, false, false, 3, d->streamed_count});
+                    for (int k = 0; k < 3; ++k) curve(.1f * float(bi + 1), s * .25f * float(k + 1));
+                    if (bi & 1) {
+                        d->bindings.push_back({ph, anim::kTransformEuler, 4, uint8_t(bi % 6), false, false, 3, d->streamed_count});
+                        for (int k = 0; k < 3; ++k) curve(10.f * float(bi + k), s * 30.f);
+                    } else {
+                        d->bindings.push_back({ph, anim::kTransformRotation, 4, 0, false, false, 4, d->streamed_count});
+                        for (int k = 0; k < 4; ++k) curve(k == 3 ? 1.f : .1f * s, .2f);
+                    }
+                }
+                d->bindings.push_back({0, hash("ParamOut"), int(ClassID::Animator), 0, false, false, 1, d->streamed_count});
+                curve(.2f, s * .5f);
+                d->continuous_streamed_count = d->streamed_count;
+                d->bindings.push_back({0, 0, int(ClassID::SpriteRenderer), anim::kCustomSpriteRenderer, true, false, 1, d->streamed_count});
+                curve(float(variant), 0.f);
+                d->segs.back().d = float(1 - variant);
+                d->pptrs.resize(2);
+                d->pptr_ids = {sp0.instance_id, sp1.instance_id};
+                d->pptr_resolved = {1, 1};
+                // Constant scale bindings: one with zero loop_delta, one with non-zero loop_delta.
+                const uint32_t cb = d->streamed_count;
+                d->bindings.push_back({hash(paths[0]), anim::kTransformScale, 4, 0, false, false, 3, cb});
+                d->bindings.push_back({hash(paths[4]), anim::kTransformScale, 4, 0, false, false, 3, cb + 3});
+                d->constants = {1.1f, 1.2f, 1.3f, 0.9f, 0.95f, 1.05f};
+                d->loop_deltas.resize(d->bindings.size(), {0, 0, 0, 1});
+                // Non-zero loop_deltas on pos, rot(quat), rot(euler), float1, and 2nd constant scale:
+                d->loop_deltas[0] = {-.15f, .05f, .02f, 1.f};
+                d->loop_deltas[1] = {.03f, -.02f, .04f, .998f};
+                d->loop_deltas[3] = {-.02f, .05f, -.01f, .998f};
+                d->loop_deltas[10] = {.25f, 0.f, 0.f, 1.f};
+                d->loop_deltas[d->bindings.size() - 1] = {.1f, -.05f, .02f, 1.f};
+                auto& c = clips.emplace_back(std::make_unique<AnimationClip>());
+                c->data = d;
+                c->length = 1.f;
+                c->loop_time = true;
+                return c.get();
+            };
+
+            auto make_ctrl = [&](bool blend) {
+                auto& ctrl = ctrls.emplace_back(std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorController));
+                ctrl->clips = {make_loop_clip(0), make_loop_clip(1)};
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->parameters = {{hash("Blend"), anim::kParamFloat, .37f}, {hash("ParamOut"), anim::kParamFloat, 0.f}};
+                cd->needs_hold_tracking = false;
+                auto& layer = cd->layers.emplace_back();
+                layer.state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("Loop");
+                st.full_path_hash = hash("Base.Loop");
+                st.blend_tree_index = {0};
+                auto& nodes = st.blend_trees.emplace_back().nodes;
+                if (blend) {
+                    auto& root_n = nodes.emplace_back();
+                    root_n.type = anim::kBlend1D;
+                    root_n.param_x = hash("Blend");
+                    root_n.children = {1, 2};
+                    root_n.thresholds = {0.f, 1.f};
+                    nodes.emplace_back().clip_index = 0;
+                    nodes.emplace_back().clip_index = 1;
+                } else {
+                    nodes.emplace_back().clip_index = 0;
+                }
+                ctrl->data = cd;
+                return ctrl.get();
+            };
+
+            auto* ctrl_single = make_ctrl(false);
+            auto* ctrl_blend = make_ctrl(true);
+            struct RigActor {
+                Animator* a;
+                std::vector<Transform*> chain;
+                render::SpriteRenderer* sr;
+            };
+            std::vector<RigActor> rigs;
+            for (int i = 0; i < 6; ++i) {
+                auto* root = object("Anim61Rig_" + std::to_string(i));
+                auto* sr = new render::SpriteRenderer();
+                root->add_component(sr);
+                auto* a = new Animator();
+                a->controller = (i & 1) ? ctrl_blend : ctrl_single;
+                a->culling_mode = 0;
+                root->add_component(a);
+                std::vector<Transform*> chain;
+                Transform* p = root->transform();
+                for (int bi = 0; bi < 5; ++bi) {
+                    auto* bgo = object("B" + std::to_string(bi), p);
+                    p = bgo->transform();
+                    chain.push_back(p);
+                }
+                rigs.push_back({a, std::move(chain), sr});
+            }
+
+            anim::update(0.f, 0.f, 1.f);
+            if (check_depth_order) {
+                for (const auto& r : rigs) {
+                    const auto* rt = r.a->runtime.get();
+                    check(rt != nullptr && rt->bound, "anim61 rig bound");
+                    uint16_t prev_depth = 0;
+                    for (const anim::Slot& sl : rt->slots) {
+                        if (sl.kind <= anim::Kind::Scale && sl.target_ptr &&
+                            sl.target_ptr->class_id == ClassID::Transform) {
+                            const uint16_t d = anim::transform_depth(static_cast<const Transform*>(sl.target_ptr));
+                            check(d >= prev_depth, "group_transform_trs_slots top-down depth order");
+                            prev_depth = d;
+                        }
+                    }
+                }
+            }
+            std::vector<unsigned char> snap;
+            auto append = [&](const auto& v) {
+                const auto* bytes = reinterpret_cast<const unsigned char*>(&v);
+                snap.insert(snap.end(), bytes, bytes + sizeof v);
+            };
+            for (int step = 0; step < 6; ++step) {
+                // Warm world-pose cache on deepest bone before step so top-down dirty invalidation is exercised.
+                for (const auto& r : rigs) (void)r.chain.back()->position();
+                anim::update(dt, dt, 1.f);
+                if (parallel) {
+                    check(anim::parallel_anim_jobs_for_test() == 6, "anim61 parallel loop-delta job count");
+                    check(anim::parallel_anim_commits_for_test() == 6, "anim61 parallel loop-delta commit count");
+                }
+                for (const auto& r : rigs) {
+                    for (Transform* tr : r.chain) {
+                        append(tr->local_position);
+                        append(tr->local_rotation);
+                        append(tr->local_scale);
+                        append(tr->position());
+                    }
+                    const float pval = anim::get_float(r.a, hash("ParamOut"));
+                    append(pval);
+                    const int32_t sid = r.sr->sprite == &sp0 ? 1 : (r.sr->sprite == &sp1 ? 2 : 0);
+                    append(sid);
+                }
+            }
+            for (const auto& r : rigs) {
+                for (Transform* tr : r.chain) retire_object(tr->game_object);
+                retire_object(r.a->game_object);
+            }
+            flush_graveyard();
+            return snap;
+        };
+        check(run_anim61_parity(false, true) == run_anim61_parity(true, false),
+              "loop-delta FastClipMap + direct_out + top-down depth order bit parity");
+    }
+    // Multi-clip Direct BlendTree (4 simultaneous positive weights) with mixed constant
+    // (quat/euler/pos/scale/float1) + dynamic curves: compare forced-unsplit reference against
+    // const-split serial & parallel paths byte-for-byte, and verify has_changed, transform_version,
+    // and skip_write_stats.
+    {
+        auto run_multiclip_const_split_parity = [](bool parallel, bool force_unsplit, bool check_stats) {
+            anim::set_parallel_anim_for_test(parallel);
+            anim::set_skip_unchanged_for_test(1);
+            anim::set_write_eps_for_test(0.0f);
+            std::vector<std::unique_ptr<AnimationClip>> clips;
+            std::vector<std::unique_ptr<RuntimeAnimatorController>> ctrls;
+            auto make_bt_clip = [&](int variant, bool heavy) {
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = true;
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                auto curve = [&](float start, float slope) {
+                    d->segs.push_back({0.f, .01f, -.005f, slope, start});
+                    d->segs.push_back({.5f, -.01f, .005f, -slope, start + slope * .5f});
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    ++d->streamed_count;
+                };
+                const float s = float(variant + 1);
+                // Dynamic curves on B0 (pos + quat), B1 (euler):
+                d->bindings.push_back({hash("B0"), anim::kTransformPosition, 4, 0, false, false, 3, d->streamed_count});
+                for (int k = 0; k < 3; ++k) curve(.1f * s, .2f * float(k + 1) * (variant & 1 ? -1.f : 1.f));
+                d->bindings.push_back({hash("B0"), anim::kTransformRotation, 4, 0, false, false, 4, d->streamed_count});
+                for (int k = 0; k < 4; ++k) curve(k == 3 ? 1.f : .05f * s, .15f);
+                if (heavy) {
+                    d->bindings.push_back({hash("B0/B1"), anim::kTransformEuler, 4, 4, false, false, 3, d->streamed_count});
+                    for (int k = 0; k < 3; ++k) curve(15.f * s, 25.f * (k == 1 ? -1.f : 1.f));
+                }
+                d->continuous_streamed_count = d->streamed_count;
+                // Constant curves: unnormalized quat, euler, pos, scale, float1
+                uint32_t cidx = d->streamed_count;
+                auto add_const = [&](uint32_t path, uint32_t attr, int tid, uint8_t ct, std::initializer_list<float> vals) {
+                    d->bindings.push_back({path, attr, tid, ct, false, false, uint8_t(vals.size()), cidx});
+                    for (float v : vals) {
+                        d->constants.push_back(v);
+                        ++cidx;
+                    }
+                };
+                // Constant curves on independent sibling bones B2/B3 (children of root, not under
+                // moving B0/B1 so B0's move does not propagate has_changed down to B2/B3):
+                const float qsign = (variant == 1) ? -1.f : 1.f;
+                add_const(hash("B2"), anim::kTransformRotation, 4, 0,
+                          {qsign * .2f, qsign * .4f, qsign * -.1f, qsign * 1.8f});
+                add_const(hash("B2"), anim::kTransformPosition, 4, 0, {.5f * s, -.25f, .75f});
+                add_const(hash("B2"), anim::kTransformScale, 4, 0, {1.f, 1.f + .1f * s, 1.f});
+                add_const(hash("B3"), anim::kTransformEuler, 4, 4, {10.f * s, -20.f, 5.f});
+                add_const(0, hash("ParamConst"), int(ClassID::Animator), 0, {.25f * s});
+                if (force_unsplit) {
+                    // Two bindings to an isolated dummy parameter force fcm->all_unique_slots == false
+                    // (exercising the unsplit fcm->binds reference loop) without altering B0..B3/ParamConst.
+                    add_const(0, hash("DummyDup"), int(ClassID::Animator), 0, {1.f});
+                    add_const(0, hash("DummyDup"), int(ClassID::Animator), 0, {1.f});
+                }
+                auto& c = clips.emplace_back(std::make_unique<AnimationClip>());
+                c->data = d;
+                c->length = 1.f;
+                c->loop_time = true;
+                return c.get();
+            };
+
+            auto make_4clip_direct_bt = [&](bool heavy) {
+                auto& ctrl = ctrls.emplace_back(std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorController));
+                ctrl->clips = {make_bt_clip(0, heavy), make_bt_clip(1, heavy), make_bt_clip(2, heavy), make_bt_clip(3, heavy)};
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->parameters = {
+                    {hash("W0"), anim::kParamFloat, .40f},
+                    {hash("W1"), anim::kParamFloat, .25f},
+                    {hash("W2"), anim::kParamFloat, .20f},
+                    {hash("W3"), anim::kParamFloat, .15f},
+                    {hash("ParamConst"), anim::kParamFloat, 0.f},
+                    {hash("DummyDup"), anim::kParamFloat, 0.f},
+                };
+                cd->needs_hold_tracking = false;
+                auto& layer = cd->layers.emplace_back();
+                layer.state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("DirectBT");
+                st.full_path_hash = hash("Base.DirectBT");
+                st.blend_tree_index = {0};
+                auto& nodes = st.blend_trees.emplace_back().nodes;
+                auto& root_n = nodes.emplace_back();
+                root_n.type = anim::kBlendDirect;
+                root_n.children = {1, 2, 3, 4};
+                root_n.direct_params = {hash("W0"), hash("W1"), hash("W2"), hash("W3")};
+                for (int ci = 0; ci < 4; ++ci) nodes.emplace_back().clip_index = uint32_t(ci);
+                ctrl->data = cd;
+                return ctrl.get();
+            };
+
+            auto* ctrl_light = make_4clip_direct_bt(false);
+            auto* ctrl_heavy = make_4clip_direct_bt(true);
+            struct Actor {
+                Animator* a;
+                Transform* b0;
+                Transform* b1;
+                Transform* b2;
+                Transform* b3;
+            };
+            std::vector<Actor> actors;
+            for (int i = 0; i < 6; ++i) {
+                auto* root = object("BTConstSplit_" + std::to_string(i));
+                auto* a = new Animator();
+                a->controller = (i >= 3) ? ctrl_heavy : ctrl_light;
+                a->culling_mode = 0;
+                root->add_component(a);
+                auto* b0 = object("B0", root->transform())->transform();
+                auto* b1 = object("B1", b0)->transform();
+                auto* b2 = object("B2", root->transform())->transform();
+                auto* b3 = object("B3", root->transform())->transform();
+                actors.push_back({a, b0, b1, b2, b3});
+            }
+            anim::update(0.f, 0.f, 1.f);
+            std::vector<unsigned char> snap;
+            auto append = [&](const auto& v) {
+                const auto* bytes = reinterpret_cast<const unsigned char*>(&v);
+                snap.insert(snap.end(), bytes, bytes + sizeof v);
+            };
+            for (int step = 0; step < 8; ++step) {
+                const float dstep = (step == 4) ? 0.f : dt;
+                uint64_t b0_ver_before = actors[3].b0->transform_version;
+                uint64_t b2_ver_before = actors[3].b2->transform_version;
+                uint64_t b3_ver_before = actors[3].b3->transform_version;
+                for (const auto& ac : actors) {
+                    ac.b0->set_has_changed(false);
+                    ac.b1->set_has_changed(false);
+                    ac.b2->set_has_changed(false);
+                    ac.b3->set_has_changed(false);
+                }
+                anim::reset_skip_write_stats();
+                anim::update(dstep, dstep, 1.f);
+                const auto stats = anim::skip_write_stats();
+                if (parallel) {
+                    const size_t expected = (dstep == 0.f) ? 0u : 6u;
+                    check(anim::parallel_anim_jobs_for_test() == expected, "multiclip const-split parallel jobs");
+                    check(anim::parallel_anim_commits_for_test() == expected, "multiclip const-split parallel commits");
+                }
+                if (check_stats && step >= 1 && dstep > 0.f) {
+                    // Moving bone B0 must bump transform_version & has_changed via proven_tr_changed;
+                    // constant-only bones B2/B3 must skip writes with unchanged transform_version & has_changed=false.
+                    check(actors[3].b0->has_changed() && actors[3].b0->transform_version > b0_ver_before,
+                          "multiclip direct BT: dynamic bone bumps has_changed and transform_version");
+                    check(!actors[3].b2->has_changed() && actors[3].b2->transform_version == b2_ver_before,
+                          "multiclip direct BT: constant bone B2 skips write (no spurious dirty)");
+                    check(!actors[3].b3->has_changed() && actors[3].b3->transform_version == b3_ver_before,
+                          "multiclip direct BT: constant bone B3 skips write (no spurious dirty)");
+                    check(stats.slot_written > 0 && stats.slot_skipped > 0,
+                          "multiclip direct BT: skip_write_stats records both written and skipped slots");
+                }
+                for (const auto& ac : actors) {
+                    for (Transform* tr : {ac.b0, ac.b1, ac.b2, ac.b3}) {
+                        append(tr->local_position);
+                        append(tr->local_rotation);
+                        append(tr->local_scale);
+                        const bool hc = tr->has_changed();
+                        append(hc);
+                    }
+                    const float p = anim::get_float(ac.a, hash("ParamConst"));
+                    append(p);
+                }
+            }
+            for (const auto& ac : actors) {
+                retire_object(ac.b3->game_object);
+                retire_object(ac.b2->game_object);
+                retire_object(ac.b1->game_object);
+                retire_object(ac.b0->game_object);
+                retire_object(ac.a->game_object);
+            }
+            flush_graveyard();
+            anim::set_skip_unchanged_for_test(-1);
+            anim::set_write_eps_for_test(-1.f);
+            return snap;
+        };
+        const auto ref_unsplit = run_multiclip_const_split_parity(false, true, false);
+        const auto split_serial = run_multiclip_const_split_parity(false, false, true);
+        const auto split_parallel = run_multiclip_const_split_parity(true, false, true);
+        check(ref_unsplit == split_serial, "Direct 4-clip BT: const-split serial matches forced-unsplit reference byte-for-byte");
+        check(ref_unsplit == split_parallel, "Direct 4-clip BT: const-split parallel matches forced-unsplit reference byte-for-byte");
+    }
+    // Regression (High #1): humanoid rig with overlapping generic Transform curve on a mapped joint.
+    // apply_human() overwrites mapped joints after the slot loop without bumping Transform write epoch,
+    // so proven_tr_changed must NOT assume tr still holds sb.last_v on humanoid Animators.
+    {
+        auto run_humanoid_overlap = [](bool skip_unchanged) {
+            anim::set_parallel_anim_for_test(false);
+            anim::set_skip_unchanged_for_test(skip_unchanged ? 1 : 0);
+            anim::set_write_eps_for_test(0.0f);
+
+            Avatar av;
+            auto& ad = av.data;
+            ad.scale = 1.f;
+            ad.human_pose.resize(2);
+            auto& ax = ad.human.axes.emplace_back();
+            ax.min = {-1.f, -1.f, -1.f};
+            ax.max = {1.f, 1.f, 1.f};
+            ad.body.assign(25, -1);
+            ad.body[0] = 0;  // Hips -> Joint0
+            ad.body[7] = 1;  // Spine -> Joint1
+            ad.names = {hash("Joint0"), hash("Joint1")};
+            ad.human.nodes = {{-1, 0}, {0, 0}};
+
+            // First measure what apply_human() actually writes to Joint1 when muscle 0 == 0.25f.
+            auto make_scene_and_step = [&](const Quaternion& step2_generic_rot, bool& step2_has_changed,
+                                           uint64_t& step2_ver_delta, Quaternion& out_human_rot) {
+                auto clip = std::make_unique<AnimationClip>();
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = false;
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                auto step_curve = [&](float v0, float v1) {
+                    d->segs.push_back({0.f, 0.f, 0.f, 0.f, v0});
+                    d->segs.push_back({.25f, 0.f, 0.f, 0.f, v1});
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    ++d->streamed_count;
+                };
+                // Generic Transform rotation on Joint1: at t=0 writes identity (differs from human),
+                // at t>=0.25 writes step2_generic_rot (matches what apply_human() already wrote!).
+                d->bindings.push_back({hash("Joint0/Joint1"), anim::kTransformRotation, 4, 0, false, false, 4, d->streamed_count});
+                step_curve(0.f, step2_generic_rot.x);
+                step_curve(0.f, step2_generic_rot.y);
+                step_curve(0.f, step2_generic_rot.z);
+                step_curve(1.f, step2_generic_rot.w);
+                // Humanoid muscle channel driving Spine (Joint1) constantly to the same pose on both steps.
+                for (uint32_t attr = 0; attr < anim::HumanRig::channels; ++attr) {
+                    d->bindings.push_back({0, attr, int(ClassID::Animator), anim::kCustomAnimatorMuscle, false, false, 1,
+                                           d->streamed_count});
+                    const float val = (attr == 42u) ? 0.25f : anim::human_default(attr);
+                    step_curve(val, val);
+                }
+                d->continuous_streamed_count = d->streamed_count;
+                clip->data = d;
+                clip->length = 1.f;
+
+                auto ctrl = std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorController);
+                ctrl->clips = {clip.get()};
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->needs_hold_tracking = false;
+                cd->layers.emplace_back().state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("H");
+                st.full_path_hash = hash("Base.H");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                ctrl->data = cd;
+
+                auto* root = object("HumanOverlapRoot");
+                auto* j0 = object("Joint0", root->transform())->transform();
+                auto* j1 = object("Joint1", j0)->transform();
+                auto* a = new Animator();
+                a->controller = ctrl.get();
+                a->culling_mode = 0;
+                root->add_component(a);
+                a->set_avatar(&av);
+
+                anim::update(0.f, 0.f, 1.f);
+                out_human_rot = j1->local_rotation;
+                j1->set_has_changed(false);
+                const uint64_t ver_before = j1->transform_version;
+                anim::update(0.3f, 0.3f, 1.f);
+                step2_has_changed = j1->has_changed();
+                step2_ver_delta = j1->transform_version - ver_before;
+
+                retire_object(j1->game_object);
+                retire_object(j0->game_object);
+                retire_object(root);
+                flush_graveyard();
+            };
+
+            Quaternion human_rot{0, 0, 0, 1};
+            bool dummy_hc = false;
+            uint64_t dummy_vd = 0;
+            make_scene_and_step({0, 0, 0, 1}, dummy_hc, dummy_vd, human_rot);
+
+            bool step2_hc = false;
+            uint64_t step2_vd = 0;
+            Quaternion rot2{};
+            make_scene_and_step(human_rot, step2_hc, step2_vd, rot2);
+
+            anim::set_skip_unchanged_for_test(-1);
+            anim::set_write_eps_for_test(-1.f);
+            return std::pair<bool, uint64_t>{step2_hc, step2_vd};
+        };
+        const auto off = run_humanoid_overlap(false);
+        const auto on = run_humanoid_overlap(true);
+        check(on == off && !on.first && on.second == 0u,
+              "humanoid joint overlap: no spurious dirty Transform write on frame 2");
+    }
+    // Regression (Medium #3): serial partial override layer with Write Defaults off and a non-pure
+    // registered float getter must preserve exact unsplit binding order (const vs dyn).
+    {
+        static Transform* s_mutated_tr = nullptr;
+        static bool s_armed = false;
+        static bool s_fired = false;
+        anim::register_float_property(
+            int(ClassID::SpriteRenderer), "m_SideEffectOrderProbe",
+            [](Component*) -> float {
+                if (s_armed && !s_fired && s_mutated_tr) {
+                    s_fired = true;
+                    s_mutated_tr->set_local_position({10.0f, 0.0f, 0.0f});
+                }
+                return s_armed ? 2.0f : 1.0f;
+            },
+            [](Component*, float) {}, /*pure=*/false);
+
+        auto run_partial_override_order = [&](bool dyn_first) -> float {
+            anim::set_parallel_anim_for_test(false);
+            s_armed = false;
+            s_fired = false;
+            std::vector<std::unique_ptr<AnimationClip>> clips;
+            auto make_c = [&](float pos_x) {
+                auto d = std::make_shared<anim::ClipData>();
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                // Dynamic curve for m_SideEffectOrderProbe (value 1.0)
+                d->segs.push_back({0.f, 0.f, 0.f, 0.f, 1.f});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->streamed_count = 1;
+                d->continuous_streamed_count = 1;
+                // Constant Transform.localPosition = {pos_x, 0, 0}
+                d->constants = {pos_x, 0.f, 0.f};
+                if (dyn_first) {
+                    d->bindings.push_back({hash("Child"), hash("m_SideEffectOrderProbe"), int(ClassID::SpriteRenderer), 0, false, false, 1, 0});
+                    d->bindings.push_back({hash("Child"), anim::kTransformPosition, 4, 0, false, false, 3, 1});
+                } else {
+                    d->bindings.push_back({hash("Child"), anim::kTransformPosition, 4, 0, false, false, 3, 1});
+                    d->bindings.push_back({hash("Child"), hash("m_SideEffectOrderProbe"), int(ClassID::SpriteRenderer), 0, false, false, 1, 0});
+                }
+                auto& c = clips.emplace_back(std::make_unique<AnimationClip>());
+                c->data = d;
+                c->length = 1.f;
+                return c.get();
+            };
+            // Empty clip for Layer 0 (Write Defaults OFF)
+            auto empty_clip = std::make_unique<AnimationClip>();
+            empty_clip->data = std::make_shared<anim::ClipData>();
+            empty_clip->length = 1.f;
+
+            RuntimeAnimatorController ctrl(ClassID::AnimatorController);
+            ctrl.clips = {empty_clip.get(), make_c(4.0f), make_c(4.0f)};
+            auto cd = std::make_shared<anim::ControllerData>();
+            cd->parameters = {{hash("M"), anim::kParamFloat, .5f}};
+            cd->needs_hold_tracking = true;
+            // Layer 0: empty state, write_defaults = false
+            {
+                auto& l0 = cd->layers.emplace_back();
+                l0.state_machine = 0;
+                l0.default_weight = 1.f;
+                auto& sm0 = cd->state_machines.emplace_back();
+                auto& st0 = sm0.states.emplace_back();
+                st0.name_hash = hash("Empty");
+                st0.full_path_hash = hash("L0.Empty");
+                st0.write_defaults = false;
+                st0.blend_tree_index = {0};
+                st0.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+            }
+            // Layer 1: partial override (weight 0.5), 2-clip BlendTree -> enters multi-clip layer()
+            {
+                auto& l1 = cd->layers.emplace_back();
+                l1.state_machine = 1;
+                l1.default_weight = .5f;
+                l1.blending = anim::kLayerOverride;
+                auto& sm1 = cd->state_machines.emplace_back();
+                auto& st1 = sm1.states.emplace_back();
+                st1.name_hash = hash("Part");
+                st1.full_path_hash = hash("L1.Part");
+                st1.write_defaults = false;
+                st1.blend_tree_index = {0};
+                auto& nodes = st1.blend_trees.emplace_back().nodes;
+                auto& mix = nodes.emplace_back();
+                mix.type = anim::kBlend1D;
+                mix.param_x = hash("M");
+                mix.children = {1, 2};
+                mix.thresholds = {0.f, 1.f};
+                nodes.emplace_back().clip_index = 1;
+                nodes.emplace_back().clip_index = 2;
+            }
+            ctrl.data = cd;
+
+            auto* root = object("PartialOverrideRoot");
+            auto* child_go = object("Child", root->transform());
+            child_go->add_component(new render::SpriteRenderer());
+            auto* child = child_go->transform();
+            child->set_local_position({0.0f, 0.0f, 0.0f});
+            s_mutated_tr = child;
+            auto* a = new Animator();
+            a->controller = &ctrl;
+            a->culling_mode = 0;
+            root->add_component(a);
+
+            // Step 0 binds slots while getter side-effect is disarmed; then reset child and arm getter for step 1.
+            anim::update(0.f, 0.f, 1.f);
+            child->set_local_position({0.0f, 0.0f, 0.0f});
+            s_armed = true;
+            anim::update(dt, dt, 1.f);
+            const float out_x = child->local_position.x;
+            s_armed = false;
+            s_mutated_tr = nullptr;
+            retire_object(child->game_object);
+            retire_object(root);
+            flush_graveyard();
+            return out_x;
+        };
+        // If dyn getter runs first: child.x becomes 10 before rest_value() reads it -> 0.5*10 + 0.5*4 = 7.0.
+        // If const pos runs first: rest_value() reads child.x = 0 -> 0.5*0 + 0.5*4 = 2.0.
+        const float x_dyn_first = run_partial_override_order(true);
+        const float x_const_first = run_partial_override_order(false);
+        check(std::fabs(x_dyn_first - 7.0f) < 1e-4f && std::fabs(x_const_first - 2.0f) < 1e-4f,
+              "partial override with Write Defaults off preserves exact unsplit binding order");
+    }
+    // Regression (Medium #5, M2): earlier Animator modifying Camera.fieldOfView mid-pass bumps
+    // canvas_drive_generation() without firing a script callback; speculative valid_job() (FOV narrow)
+    // and cull_visual_hint (FOV widen) must both revalidate against canvas_drive_generation() for both
+    // CullUpdateTransforms (1) and CullCompletely (2).
+    {
+        struct FovResult {
+            float cam_fov = 0.f;
+            float child_x = 0.f;
+            float param = 0.f;
+        };
+        auto run_fov_cull = [](bool parallel, bool widen, int culling_mode) -> FovResult {
+            anim::set_parallel_anim_for_test(parallel);
+            const int prev_w = player::state.screen_width;
+            const int prev_h = player::state.screen_height;
+            player::state.screen_width = 640;
+            player::state.screen_height = 480;
+
+            const float fov0 = widen ? 10.f : 90.f;
+            const float fov1 = widen ? 90.f : 10.f;
+
+            // Clip 0: steps Camera "field of view" from fov0 at t=0 to fov1 at t>=0.02.
+            auto cam_clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                d->segs.push_back({0.f, 0.f, 0.f, 0.f, fov0});
+                d->segs.push_back({0.02f, 0.f, 0.f, 0.f, fov1});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->streamed_count = 1;
+                d->continuous_streamed_count = 1;
+                d->bindings.push_back({0, hash("field of view"), int(ClassID::Camera), 0, false, false, 1, 0});
+                cam_clip->data = d;
+                cam_clip->length = 1.f;
+            }
+            RuntimeAnimatorController cam_ctrl(ClassID::AnimatorController);
+            cam_ctrl.clips = {cam_clip.get()};
+            {
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->layers.emplace_back().state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("CamFov");
+                st.full_path_hash = hash("Base.CamFov");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                cam_ctrl.data = cd;
+            }
+
+            // Clip 1: target animates Child.localPosition.x and float parameter "FovParam" linearly.
+            auto tgt_clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                auto add_ramp = [&](float v0, float slope) {
+                    d->segs.push_back({0.f, 0.f, 0.f, slope, v0});
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    ++d->streamed_count;
+                };
+                d->bindings.push_back({hash("Child"), anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                add_ramp(0.f, 100.f);
+                add_ramp(0.f, 0.f);
+                add_ramp(0.f, 0.f);
+                d->bindings.push_back({0, hash("FovParam"), int(ClassID::Animator), 0, false, false, 1, 3});
+                add_ramp(0.f, 100.f);
+                d->continuous_streamed_count = d->streamed_count;
+                tgt_clip->data = d;
+                tgt_clip->length = 1.f;
+            }
+            RuntimeAnimatorController tgt_ctrl(ClassID::AnimatorController);
+            tgt_ctrl.clips = {tgt_clip.get()};
+            {
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->parameters = {{hash("FovParam"), anim::kParamFloat, 0.f}};
+                cd->layers.emplace_back().state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("Move");
+                st.full_path_hash = hash("Base.Move");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                tgt_ctrl.data = cd;
+            }
+
+            auto* cam_go = object("FovCam");
+            auto* cam = new Camera();
+            cam->orthographic = false;
+            cam->near_clip = 0.1f;
+            cam->far_clip = 100.f;
+            cam->field_of_view = fov0;
+            cam_go->add_component(cam);
+            auto* cam_anim = new Animator();
+            cam_anim->controller = &cam_ctrl;
+            cam_anim->culling_mode = 0;
+            cam_go->add_component(cam_anim);
+
+            // Target at (3, 0, 5): inside 90 deg FOV (~31 deg off axis), outside 10 deg FOV.
+            // Created BEFORE filler Animators so no filler mutates any Transform (advancing
+            // transform_change_generation()) before tgt_anim checks its cull_visual_hint after
+            // cam_anim updates Camera.field_of_view — isolating canvas_drive_generation().
+            render::Sprite spr;
+            spr.rect = {0.f, 0.f, 100.f, 100.f};
+            spr.pixels_per_unit = 100.f;
+            auto* tgt_go = object("FovTarget");
+            tgt_go->transform()->set_local_position({3.f, 0.f, 5.f});
+            auto* sr = new render::SpriteRenderer();
+            sr->sprite = &spr;
+            tgt_go->add_component(sr);
+            auto* child_go = object("Child", tgt_go->transform());
+            auto* tgt_anim = new Animator();
+            tgt_anim->controller = &tgt_ctrl;
+            tgt_anim->culling_mode = culling_mode;
+            tgt_go->add_component(tgt_anim);
+
+            // Filler Animators created AFTER tgt_go ensure candidates >= kMinParallelJobs
+            // so gather_frame dispatches workers without perturbing transform_change_generation()
+            // between cam_anim and tgt_anim.
+            std::vector<GameObject*> fillers;
+            for (int i = 0; i < 3; ++i) {
+                auto* fgo = object("FovFiller_" + std::to_string(i));
+                object("Child", fgo->transform());
+                auto* fa = new Animator();
+                fa->controller = &tgt_ctrl;
+                fa->culling_mode = 0;
+                fgo->add_component(fa);
+                fillers.push_back(fgo);
+            }
+
+            // Frame 0: establish initial visibility under fov0 (t=0 -> child_x=0, param=0).
+            anim::update(0.f, 0.f, 1.f);
+            // Frame 1: cam_anim changes Camera.field_of_view to fov1 mid-pass before tgt_anim commits.
+            anim::update(dt, dt, 1.f);
+            if (parallel) {
+                check(anim::parallel_anim_jobs_for_test() >= 4,
+                      "Camera FOV mid-pass change: gather_frame dispatched workers");
+            }
+            FovResult out{cam->field_of_view, child_go->transform()->local_position.x,
+                          anim::get_float(tgt_anim, hash("FovParam"))};
+
+            retire_object(child_go);
+            retire_object(tgt_go);
+            for (GameObject* fgo : fillers) {
+                if (!fgo->transform()->children.empty()) retire_object(fgo->transform()->children[0]->game_object);
+                retire_object(fgo);
+            }
+            retire_object(cam_go);
+            flush_graveyard();
+            player::state.screen_width = prev_w;
+            player::state.screen_height = prev_h;
+            return out;
+        };
+
+        for (bool widen : {false, true}) {
+            for (int mode : {1, 2}) {
+                const FovResult ser = run_fov_cull(false, widen, mode);
+                const FovResult par = run_fov_cull(true, widen, mode);
+                check(std::fabs(ser.cam_fov - par.cam_fov) < 1e-4f &&
+                          std::fabs(ser.child_x - par.child_x) < 1e-4f &&
+                          std::fabs(ser.param - par.param) < 1e-4f,
+                      "Camera FOV mid-pass change: parallel matches serial for widen/narrow & culling mode");
+                if (!widen) {
+                    // Narrowed offscreen: Transform must NOT be written in either mode;
+                    // mode 1 (CullUpdateTransforms) still advances param, mode 2 (CullCompletely) does not.
+                    check(std::fabs(par.child_x) < 1e-4f,
+                          "Camera FOV narrow: offscreen target skips Transform write in parallel");
+                    if (mode == 1) check(par.param > 1.f, "Camera FOV narrow (mode 1): unculled param still advances");
+                    else check(std::fabs(par.param) < 1e-4f, "Camera FOV narrow (mode 2): CullCompletely skips param");
+                } else {
+                    // Widened onscreen: both Transform and param MUST advance in both modes!
+                    check(par.child_x > 1.f && par.param > 1.f,
+                          "Camera FOV widen: newly visible target updates Transform and param in parallel");
+                }
+            }
         }
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) benchmark();

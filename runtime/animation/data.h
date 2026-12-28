@@ -382,6 +382,13 @@ struct ControllerData {
     bool needs_hold_tracking = true;  // false iff layer 0's states all have write_defaults == true
     bool finalized = false;
 
+    struct BehaviourBinding {
+        uint32_t path;
+        int32_t layer;
+        int32_t source;
+    };
+    std::vector<BehaviourBinding> behaviour_bindings;
+
     void finalize();
 
     int32_t parameter_index(uint32_t hash) const {

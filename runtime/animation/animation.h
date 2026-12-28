@@ -47,6 +47,8 @@ inline bool float_to_bool(float v) { return v > 0.001f || v < -0.001f; }
 void update(float delta_time, float unscaled_delta_time, float time_scale);
 // AnimatePhysics Animators, for one fixed step.
 void update_fixed(float fixed_delta_time, float time_scale);
+// After a camera culls, expose the current pose of a newly visible skinned humanoid.
+void apply_newly_visible_humanoids();
 // Animator.Update(deltaTime): one step of one Animator now, whatever its update mode.
 void update_one(Animator* a, float delta_time);
 // Called from player::set_behaviour_enabled() so the active-Animator index tracks enabled toggles.

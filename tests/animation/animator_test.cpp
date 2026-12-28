@@ -54,6 +54,9 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "core/object.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/rigidbody.h"
+#endif
 #include "player/player.h"
 #include "player/player_test_hooks.h"
 #include "render/camera.h"
@@ -450,7 +453,80 @@ void test_human_layers() {
            "ApplyBuiltinRootMotion applies translation and slow rotation");
     player::destroy_immediate(a->game_object);
     delete ctrl;
+    // Only MotionT/MotionQ curves, no Avatar and no Transform-position binding.
+    anim::StateMachine generic_sm;
+    generic_sm.states = {state("Travel", 0)};
+    auto* generic_ctrl = make_ctrl({empty}, {}, {generic_sm}, {anim::Layer{}});
+    auto* generic = make_animator("Generic", generic_ctrl);
+    generic->apply_root_motion = true;
+    anim::update_one(generic, 0);
+    anim::update_one(generic, .5f);
+    expect(near(anim::delta_position(generic).x, .5f) &&
+           near(generic->game_object->transform()->position().x, .5f) &&
+           near(anim::delta_rotation(generic).y, .00005f, 1e-7f),
+           "generic Animator samples MotionT and MotionQ without humanoid retargeting");
+    const auto position = generic->game_object->transform()->position();
+    anim::update_one(generic, 0);
+    anim::update_one(generic, 0);
+    expect(near(anim::delta_position(generic).x, 0) && near(anim::delta_rotation(generic).y, 0)
+               && near(generic->game_object->transform()->position().x, position.x),
+           "repeated zero-time updates do not repeat generic motion");
+    player::destroy_immediate(generic->game_object);
+#ifdef RADICAL_PHYSICS3D
+    auto* turning = make_animator("DynamicTurn", generic_ctrl);
+    auto* body = new physics3d::Rigidbody();
+    body->dynamics.use_gravity = false;
+    turning->game_object->add_component(body);
+    turning->apply_root_motion = true;
+    anim::update_one(turning, 0);
+    for (int i = 0; i < 2; ++i) anim::update_one(turning, .25f);
+    expect(body->move_rotation && near(body->move_rotation->y, .000025f, 1e-7f) &&
+               near(turning->game_object->transform()->rotation().y, 0, 1e-7f),
+           "two render updates before physics queue only the latest root rotation");
+    player::destroy_immediate(turning->game_object);
+#endif
+    delete generic_ctrl;
     for (auto* c : {base, flipped, empty, delta}) delete c;
+}
+
+void test_humanoid_model_space() {
+    Avatar avatar;
+    auto& d = avatar.data;
+    d.human.nodes = {{-1, -1}, {0, -1}};
+    d.body.assign(25, -1);
+    d.body[0] = 0;
+    d.body[anim::native_bone(17)] = 1;
+    d.to_avatar = {2, 3};
+    d.skeleton.nodes = {{-1, -1}, {0, -1}, {1, -1}, {2, -1}};
+    d.skeleton.ids = {0, h("Rig"), h("Rig/Hips"), h("Rig/Hips/Hand")};
+    d.names = {0, h("Rig"), h("Hips"), h("Hand")};
+    auto* a = make_animator("Actor", nullptr);
+    auto* model = make_go("Model", a->game_object->transform())->transform();
+    auto* armature = make_go("Rig", model)->transform();
+    auto* hips = make_go("Hips", armature)->transform();
+    make_go("Hand", hips);
+    model->set_local_position({2, 3, 4});
+    model->set_local_rotation({0, 0, .6f, .8f});
+    armature->set_local_position({0, .25f, 0});
+    a->set_avatar(&avatar);
+    auto* rig = anim::human_rig(a);
+    anim::apply_human(a, *rig);
+    expect(near(hips->local_position.y, .75f) && near(hips->local_rotation.w, 1),
+           "humanoid body keeps the model transform and compensates only for the imported armature");
+    rig->present[28] = true;
+    rig->values[28] = 1;
+    anim::begin_ik(a, *rig);
+    expect(near(rig->goals[2].position.x, 2.28f) && near(rig->goals[2].position.y, 3.96f),
+           "humanoid goal tracks use the same model space as the body");
+    d.names[1] = h("Other");
+    anim::apply_human(a, *rig);
+    expect(near(hips->position().x, 0) && near(hips->position().y, 1) && near(hips->rotation().w, 1),
+           "an incomplete armature path leaves the pose relative to the Animator");
+    d.skeleton.nodes[2].parent = -1;
+    d.skeleton.ids[2] = 0;
+    anim::apply_human(a, *rig);
+    expect(near(hips->position().y, 1), "a root hip does not feed its previous pose back into RootT");
+    player::destroy_immediate(a->game_object);
 }
 
 void test_humanoid_ortho_culling() {
@@ -504,6 +580,21 @@ void test_humanoid_ortho_culling() {
     anim::update_one(a, .25f);
     expect(near(spine->local_rotation.z, visible),
            "CullUpdateTransforms skips Humanoid outside projected bounds even when world XY matches");
+    // Unity 2020.3 exposes a culled humanoid's sampled pose when the camera
+    // first sees it, before OnPreRender. The next animation pass still sees
+    // that renderer even if the camera has since moved out of range.
+    skin->update_when_offscreen = true;
+    anim::update_one(a, .125f);
+    anim::apply_newly_visible_humanoids();
+    expect(near(spine->local_rotation.z, visible), "a hidden skinned pose stays deferred");
+    skin->seen_frame = render::detail::g_visibility.frame;
+    anim::apply_newly_visible_humanoids();
+    expect(near(spine->local_rotation.z, std::sin(.4375f)), "first visible cull exposes the sampled pose");
+    spine->set_local_rotation({0, 0, 0, 1});
+    anim::apply_newly_visible_humanoids();
+    expect(near(spine->local_rotation.z, 0), "a second camera does not replay the pose");
+    anim::update_one(a, .125f);
+    expect(near(spine->local_rotation.z, std::sin(.5f)), "a visible skin animates before the next cull");
     player::destroy_immediate(camera);
     player::destroy_immediate(a->game_object);
     delete ctrl;
@@ -1270,6 +1361,7 @@ int main() {
     test_ik_signatures();
     test_human_layers();
     test_humanoid();
+    test_humanoid_model_space();
     test_humanoid_ortho_culling();
 
     // The scene: root (Animator) / body (SpriteRenderer).
@@ -1530,6 +1622,154 @@ int main() {
            "deltaPosition and velocity report the last step's motion");
     step(10, 0.1f);  // across the loop: motion keeps accumulating
     expect(near(mover->transform()->position().x, 3.0f, 1e-2f), "root motion accumulates across loops");
+
+    {
+        auto travel = state("Travel", 0);
+        anim::BlendNode mix, forward, reverse;
+        mix.type = anim::kBlend1D;
+        mix.param_x = h("Direction");
+        mix.children = {1, 2};
+        mix.thresholds = {0, 1};
+        forward.clip_index = reverse.clip_index = 0;
+        reverse.duration = -.5f;
+        travel.blend_trees[0].nodes = {mix, forward, reverse};
+        anim::StateMachine sm;
+        sm.states = {travel};
+        auto* ctrl = make_ctrl({move}, {param("Direction", anim::kParamFloat)}, {sm}, {anim::Layer{}});
+        auto* a = make_animator("ReverseBlend", ctrl);
+        a->apply_root_motion = true;
+        anim::set_float(a, int32_t(h("Direction")), 1);
+        anim::update_one(a, 0);
+        anim::update_one(a, .125f);
+        anim::StateInfo info{};
+        expect(anim::state_info(a, 0, false, &info) && near(info.length, .5f) && near(info.normalized_time, .25f) &&
+                   near(anim::delta_position(a).x, -.5f),
+               "negative blend child rate reverses motion while the state clock advances");
+        anim::set_float(a, int32_t(h("Direction")), .5f);
+        anim::update_one(a, .125f);
+        expect(near(anim::delta_position(a).x, 0), "opposing blend children cancel even when sharing a clip");
+        player::destroy_immediate(a->game_object);
+        delete ctrl;
+    }
+
+    {
+        auto* parent = make_go("RotatedParent", nullptr);
+        parent->transform()->set_local_rotation({-.70710683f, 0, 0, .70710683f});
+        auto* a = make_animator("PausedMover", move_ctrl);
+        a->apply_root_motion = true;
+        auto* t = a->game_object->transform();
+        t->set_parent(parent->transform(), false);
+        t->set_local_position({0, 0, 1024});
+        for (int i = 0; i < 10; ++i) anim::update_one(a, 0);
+        expect(t->local_position.z == 1024 && t->local_position.y == 0,
+               "zero root motion preserves local position under a rotated parent");
+        anim::update_one(a, .1f);
+        expect(near(t->local_position.x, .2f), "moving root motion resumes under a rotated parent");
+        player::destroy_immediate(parent);
+    }
+
+#ifdef RADICAL_PHYSICS3D
+    {
+        auto* a = make_animator("DynamicMover", move_ctrl);
+        auto* go = a->game_object;
+        auto* body = new physics3d::Rigidbody();
+        body->dynamics.use_gravity = false;
+        go->add_component(body);
+        a->apply_root_motion = true;
+        anim::update_one(a, 0);
+        anim::update_one(a, .1f);
+        expect(near(body->velocity.linear.x, 2) && near(go->transform()->position().x, 0),
+               "root motion drives dynamic body velocity without teleporting the Transform");
+        body->velocity.linear = {0, 3, 4};
+        anim::update_one(a, 0);
+        expect(near(body->velocity.linear.y, 3), "zero-time evaluation preserves body velocity");
+        anim::update_one(a, .1f);
+        expect(near(body->velocity.linear.y, 3) && near(body->velocity.linear.z, 0),
+               "idle axes drop lateral contact motion and preserve vertical velocity");
+        go->transform()->set_rotation({.70710678f, 0, 0, .70710678f});
+        body->velocity.linear = {0, 3, 4};
+        anim::update_one(a, .1f);
+        expect(near(body->velocity.linear.x, 2) && near(body->velocity.linear.y, 0) && near(body->velocity.linear.z, 4),
+               "root velocity follows rotated animator up");
+        go->transform()->set_rotation({0, 0, 0, 1});
+        body->dynamics.kinematic = true;
+        body->velocity.linear = {};
+        anim::update_one(a, .1f);
+        expect(near(go->transform()->position().x, .2f) && near(body->velocity.linear.x, 0),
+               "kinematic root motion retains Transform movement");
+        body->dynamics.kinematic = false;
+        body->dynamics.use_gravity = true;
+        anim::update_one(a, .1f);
+        expect(near(go->transform()->position().x, .4f) && near(body->velocity.linear.x, 0),
+               "gravity blending retains Transform movement");
+        player::destroy_immediate(go);
+    }
+    {
+        auto d = std::make_shared<anim::ClipData>();
+        for (uint32_t i = 0; i < 4; ++i) {
+            anim::Binding b;
+            b.attribute = 3 + i;
+            b.type_id = int(ClassID::Animator);
+            b.custom_type = anim::kCustomAnimatorMuscle;
+            b.first_curve = i;
+            b.curves = 1;
+            d->bindings.push_back(b);
+            add_streamed_curve(*d, {{0, i == 3 ? 1.f : 0.f}}, false);
+        }
+        auto* clip = make_clip("Turn", 1, false, d);
+        anim::StateMachine sm;
+        sm.states.push_back(state("Turn", 0));
+        auto* ctrl = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        auto* a = make_animator("Turn", ctrl);
+        auto* body = new physics3d::Rigidbody();
+        body->dynamics.use_gravity = false;
+        a->game_object->add_component(body);
+        a->apply_root_motion = true;
+        body->velocity.linear = {1, 0, 2};
+        anim::update_one(a, .1f);
+        expect(near(body->velocity.linear.x, 1) && near(body->velocity.linear.z, 2),
+               "a rotation-only controller leaves body translation alone");
+        player::destroy_immediate(a->game_object);
+        delete ctrl;
+        delete clip;
+    }
+    for (int mode : {0, 1, 2}) {
+        const bool vertical = mode == 1;
+        const bool planar = mode == 2;
+        auto d = std::make_shared<anim::ClipData>();
+        d->bindings = move_data->bindings;
+        d->has_root_curve = true;
+        d->root_binding = 0;
+        add_streamed_curve(*d, {{0, 0}, {1, planar ? 2.f : 0.f}}, true);
+        add_streamed_curve(*d, {{0, 0}, {1, vertical ? 2.f : planar ? 6e-6f : 0.f}}, true);
+        add_streamed_curve(*d, {{0, 0}}, false);
+        auto* clip = make_clip("Lift", 1, false, d);
+        anim::StateMachine sm;
+        sm.states.push_back(state("Lift", 0));
+        auto* ctrl = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        auto* a = make_animator("Lift", ctrl);
+        auto* go = a->game_object;
+        auto* body = new physics3d::Rigidbody();
+        body->dynamics.use_gravity = false;
+        go->add_component(body);
+        go->transform()->set_rotation({.70710678f, 0, 0, .70710678f});
+        a->apply_root_motion = true;
+        anim::update_one(a, 0);
+        body->velocity.linear = {1, 0, 3};
+        for (int i = 0; i < 3; ++i) anim::update_one(a, .1f);
+        expect(near(body->velocity.linear.z, 3), "root translation never adds vertical speed each frame");
+        if (vertical)
+            expect(near(go->transform()->position().z, .6f), "vertical root translation retains Transform movement");
+        else if (planar)
+            expect(near(go->transform()->position().x, 0) && near(body->velocity.linear.x, 2),
+                   "roundoff in the vertical axis does not apply both velocity and direct motion");
+        else
+            expect(near(body->velocity.linear.x, 0), "stationary root translation clears lateral speed");
+        player::destroy_immediate(go);
+        delete ctrl;
+        delete clip;
+    }
+#endif
 
     {
         auto* root = make_go("NestedMover", nullptr);
@@ -4181,6 +4421,57 @@ int main() {
             std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
         };
 
+        // The wrapper shadows the first bone by name but cannot match the rest
+        // of the skeleton. Direct non-bone paths must still target the wrapper hierarchy.
+        {
+            auto* root = make_go("Controller", nullptr);
+            auto* wrapper = make_go("Rig", root->transform())->transform();
+            auto* bone = make_go("Rig", wrapper)->transform();
+            auto* tip = make_go("Tip", bone)->transform();
+            auto* direct = make_go("Extra", root->transform())->transform();
+            auto* nested = make_go("Extra", wrapper)->transform();
+            auto* avatar = new Avatar();
+            avatar->data.skeleton.ids = {0, h("Rig"), h("Rig/Tip")};
+            auto data = std::make_shared<anim::ClipData>();
+            for (auto path : {"Rig", "Rig/Tip", "Extra"}) {
+                auto b = pos_binding(path);
+                b.first_curve = data->constants.size();
+                data->bindings.push_back(b);
+                data->constants.insert(data->constants.end(), {4, 0, 0});
+            }
+            auto* clip = make_clip("Pose", 1, true, data);
+            anim::StateMachine sm;
+            sm.states = {state("Base", 0)};
+            auto* ctrl = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(ctrl);
+            auto* a = new Animator();
+            root->add_component(a);
+            a->set_avatar(avatar);
+            a->controller = ctrl;
+            auto correct = [&]() {
+                return near(wrapper->local_position.x, 0) && near(bone->local_position.x, 4) &&
+                       near(tip->local_position.x, 4) && near(direct->local_position.x, 4) &&
+                       near(nested->local_position.x, 0);
+            };
+            anim::update_one(a, 0);
+            expect(correct(), "compiled bindings keep a same-named wrapper out of the selected skeleton");
+            anim::materialize_path_snapshot(*a->runtime);
+            expect(a->runtime->paths.at(h("Rig")) == bone->instance_id &&
+                       a->runtime->paths.at(h("Extra")) == direct->instance_id,
+                   "late clips see the same bone and non-bone precedence");
+            wrapper->local_position = bone->local_position = tip->local_position = direct->local_position = {};
+            PlayableDirector director;
+            anim::set_timeline_pose(a, director.instance_id, {{{clip->instance_id, 0, 1}}});
+            anim::apply_timeline_now(a);
+            expect(correct(), "Timeline keeps the selected skeleton together under a same-named wrapper");
+            anim::release_timeline(a, director.instance_id);
+            player::destroy_immediate(root);
+            retire_object(avatar);
+            retire_object(ctrl);
+            retire_object(clip);
+            flush_graveyard();
+        }
+
         // Generic Avatar paths are relative to the model, including extra children
         // and component curves. Layer masks still use the original clip hashes.
         for (int depth : {1, 2}) {
@@ -6427,10 +6718,13 @@ int main() {
 
             // set_float_damp must also bump param_version and update state_info length immediately.
             anim::set_float_damp(a32b, int32_t(h("Blend")), 0.0f, 0.1f, 0.1f);
-            const float expected_blend = 1.0f - (1.0f - std::exp(-1.0f));
+            const float expected_blend = .5f;
             const float expected_len = (1.0f - expected_blend) * 1.0f + expected_blend * 3.0f;
             expect(anim::state_info(a32b, 0, false, &si) && near(si.length, expected_len, 2e-3f),
                    "32b: BlendTree state_info length updates immediately after set_float_damp");
+            anim::set_float_damp(a32b, int32_t(h("Blend")), 1.0f, .1f, 1.0f / 60);
+            expect(near(anim::get_float(a32b, int32_t(h("Blend"))), 4.0f / 7),
+                   "32b: a 60 Hz step with 100 ms damping covers one seventh of the remaining distance");
 
             anim::set_float(a32b, int32_t(h("Blend")), 0.5f);
             anim::play(a32b, int32_t(h("Scaled")), 0, 0, false);
@@ -9831,6 +10125,17 @@ int main() {
             expect(near(m54d->transform()->local_position.x, 3.0f),
                    "cull54d: RendererBoundCache detects 2nd mutation on dynamic Mesh");
 
+            // The original clip only animated a child. The first sample after a
+            // late override must find MotionT before binding any new slots.
+            auto travel = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*travel, {{0.f, 0.f}, {1.f, 4.f}}, true);
+            travel->bindings.push_back({0, 0, int(ClassID::Animator), anim::kCustomAnimatorMuscle});
+            auto* moving = make_clip("LateTravel", 1, true, travel);
+            ov54d->overrides.set_override(c_m_base, moving);
+            anim::update_one(a54d, .25f);
+            expect(near(anim::delta_position(a54d).x, 1.f),
+                   "cull54d: first update of a late MotionT override extracts motion");
+
             // Late override with both root + new non-root slot writes extrabone cleanly and applies root motion.
             ov54d->overrides.set_override(c_m_base, c_m_ov);
             anim::update_one(a54d, 0.25f);
@@ -9840,9 +10145,117 @@ int main() {
             player::destroy_immediate(p54d);
             retire_object(ov54d);
             retire_object(ctrl54d);
+            retire_object(moving);
             retire_object(c_m_ov);
             retire_object(c_m_base);
             retire_object(mesh54d);
+            flush_graveyard();
+        }
+
+        // Engine Review M2: CullCompletely must detect mid-pass Camera projection changes
+        // (field_of_view / orthographic_size animated by another Animator, which bump
+        // canvas_drive_generation() without bumping transform_change_generation()).
+        {
+            GameObject* cam_m2_go = make_go("CamM2", nullptr);
+            cam_m2_go->transform()->local_position = {0.0f, 0.0f, -10.0f};
+            auto* cam_m2 = new Camera();
+            cam_m2->orthographic = false;
+            cam_m2->aspect = 1.0f;
+            cam_m2->field_of_view = 10.0f;  // narrow initial frustum: x=4 at z=0 is outside (~tan(5deg)*10 ~ 0.87)
+            cam_m2->near_clip = 0.1f;
+            cam_m2->far_clip = 100.0f;
+            cam_m2->culling_mask = ~0u;
+            cam_m2_go->add_component(cam_m2);
+
+            // Disable the outer cam_go so only cam_m2 determines visibility.
+            player::set_active(cam_go, false);
+
+            // Animator 1 (AlwaysAnimate): animates Camera.field_of_view from 10 -> 100 deg.
+            auto fov_clip_data = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*fov_clip_data, {{0.0f, 100.0f}, {1.0f, 100.0f}}, true);
+            fov_clip_data->bindings.push_back({0, h("field of view"), int(ClassID::Camera), 0});
+            auto* fov_clip = make_clip("WidenFov", 1.0f, true, fov_clip_data);
+            auto* fov_ctrl = make_ctrl({fov_clip}, {}, {sm54}, {anim::Layer{}});
+            finalize_ctrl(fov_ctrl);
+            auto* fov_anim = new Animator();
+            fov_anim->controller = fov_ctrl;
+            fov_anim->culling_mode = 0;  // AlwaysAnimate
+            cam_m2_go->add_component(fov_anim);
+            fov_anim->ensure_initialized();
+
+            // Animator 2 (CullCompletely): renderer sits at x=4, z=0 (outside 10 deg FOV, inside 100 deg FOV).
+            GameObject* m2_target = make_go("M2Target", nullptr);
+            m2_target->transform()->local_position = {4.0f, 0.0f, 0.0f};
+            auto* m2_mesh = new render::Mesh();
+            m2_mesh->center = {0, 0, 0};
+            m2_mesh->extents = {0.2f, 0.2f, 0.2f};
+            auto* m2_mf = new render::MeshFilter();
+            m2_mf->shared_mesh = m2_mesh;
+            auto* m2_mr = new render::MeshRenderer();
+            m2_target->add_component(m2_mf);
+            m2_target->add_component(m2_mr);
+
+            GameObject* m2_child = make_go("M2Child", m2_target->transform());
+            auto m2_move_data = std::make_shared<anim::ClipData>();
+            m2_move_data->bindings = {pos_binding("M2Child")};
+            m2_move_data->constants = {5.0f, 0.0f, 0.0f};
+            auto* m2_move_clip = make_clip("M2Move", 1.0f, true, m2_move_data);
+            auto* m2_ctrl = make_ctrl({m2_move_clip}, {}, {sm54}, {anim::Layer{}});
+            finalize_ctrl(m2_ctrl);
+            auto* m2_anim = new Animator();
+            m2_anim->controller = m2_ctrl;
+            m2_anim->culling_mode = 2;  // CullCompletely
+            m2_target->add_component(m2_anim);
+            m2_anim->ensure_initialized();
+
+            // Prime CullingCache while camera FOV is still narrow (10 deg): m2_anim must be culled.
+            player::set_behaviour_enabled(fov_anim, false);
+            anim::update(0.1f, 0.1f, 1.0f);
+            expect(near(m2_child->transform()->local_position.x, 0.0f),
+                   "cull M2: target culled under narrow 10 deg FOV");
+
+            // Now enable fov_anim (created before m2_anim, so it runs first in the SAME update pass)
+            // and widen FOV to 100 deg without moving any Transform.
+            player::set_behaviour_enabled(fov_anim, true);
+            anim::update(0.1f, 0.1f, 1.0f);
+            expect(near(cam_m2->field_of_view, 100.0f), "cull M2: camera FOV animated to 100 deg");
+            expect(near(m2_child->transform()->local_position.x, 5.0f),
+                   "cull M2: CullCompletely observes mid-pass animated FOV change on CullingCache hit");
+
+            // Also verify orthographicSize widening mid-pass without moving any Transform.
+            cam_m2->orthographic = true;
+            cam_m2->orthographic_size = 1.0f;
+            bump_canvas_drive_generation();
+            m2_child->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            player::set_behaviour_enabled(fov_anim, false);
+            anim::update(0.1f, 0.1f, 1.0f);
+            expect(near(m2_child->transform()->local_position.x, 0.0f),
+                   "cull M2: target culled under small orthographic_size=1");
+
+            auto ortho_clip_data = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*ortho_clip_data, {{0.0f, 10.0f}, {1.0f, 10.0f}}, true);
+            ortho_clip_data->bindings.push_back({0, h("orthographic size"), int(ClassID::Camera), 0});
+            auto* ortho_clip = make_clip("WidenOrtho", 1.0f, true, ortho_clip_data);
+            auto* ortho_ctrl = make_ctrl({ortho_clip}, {}, {sm54}, {anim::Layer{}});
+            finalize_ctrl(ortho_ctrl);
+            fov_anim->controller = ortho_ctrl;
+            anim::rebind(fov_anim);
+            player::set_behaviour_enabled(fov_anim, true);
+            anim::update(0.1f, 0.1f, 1.0f);
+            expect(near(cam_m2->orthographic_size, 10.0f), "cull M2: orthographic_size animated to 10");
+            expect(near(m2_child->transform()->local_position.x, 5.0f),
+                   "cull M2: CullCompletely observes mid-pass animated orthographic_size change");
+
+            player::set_active(cam_go, true);
+            player::destroy_immediate(m2_target);
+            player::destroy_immediate(cam_m2_go);
+            retire_object(ortho_ctrl);
+            retire_object(ortho_clip);
+            retire_object(m2_ctrl);
+            retire_object(m2_move_clip);
+            retire_object(fov_ctrl);
+            retire_object(fov_clip);
+            retire_object(m2_mesh);
             flush_graveyard();
         }
 

@@ -1259,7 +1259,24 @@ Object* load_avatar_mask(ser::ObjectHandle h) {
     return mask;
 }
 
+struct BehaviourRange {
+    uint32_t path = 0;
+    int32_t layer = 0;
+    uint32_t start = 0, count = 0;
+};
+const ser::Field kBehaviourRangeFields[] = {
+    {"first.m_StateID", ser::FieldKind::U32, RADICAL_SER_OFF(BehaviourRange, path)},
+    {"first.m_LayerIndex", ser::FieldKind::I32, RADICAL_SER_OFF(BehaviourRange, layer)},
+    {"second.m_StartIndex", ser::FieldKind::U32, RADICAL_SER_OFF(BehaviourRange, start)},
+    {"second.m_Count", ser::FieldKind::U32, RADICAL_SER_OFF(BehaviourRange, count)},
+};
+const ser::FieldTable kBehaviourRangeTable = {"pair", kBehaviourRangeFields, 4};
+const ser::ArrayOps kBehaviourRangeVec = {&kBehaviourRangeTable, ser::vec_resize<std::vector<BehaviourRange>>,
+                                         ser::vec_at<std::vector<BehaviourRange>>};
+
 struct ControllerRaw {
+    std::vector<BehaviourRange> ranges;
+    std::vector<uint32_t> indices;
     std::string name;
     std::vector<LayerData> layers;
     std::vector<StateMachineData> machines;
@@ -1286,6 +1303,10 @@ const ser::Field kControllerFields[] = {
      &kU8Vec, true},
     {"m_TOS", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, tos), nullptr, &kTosVec, true},
     {"m_AnimationClips", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, clips), nullptr, &kPPtrVec, true},
+    {"m_StateMachineBehaviourVectorDescription.m_StateMachineBehaviourRanges", ser::FieldKind::Array,
+     RADICAL_SER_OFF(ControllerRaw, ranges), nullptr, &kBehaviourRangeVec, true},
+    {"m_StateMachineBehaviourVectorDescription.m_StateMachineBehaviourIndices", ser::FieldKind::Array,
+     RADICAL_SER_OFF(ControllerRaw, indices), nullptr, &kU32Vec, true},
     {"m_StateMachineBehaviours", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, behaviours), nullptr, &kPPtrVec, true},
 };
 const ser::FieldTable kControllerTable = {"AnimatorController", kControllerFields,
@@ -1380,9 +1401,21 @@ Object* load_animator_controller(ser::ObjectHandle h) {
     }
 
     auto d = std::make_shared<ControllerData>();
+    // The serialized ranges refer to indices into the unfiltered PPtr table.
+    // Preserve empty entries so a missing template never shifts another binding.
+    std::vector<int32_t> templates;
     for (const u::PPtr& p : r.behaviours) {
         auto* mb = fast_object_cast<MonoBehaviour>(assets::load(h.file, p));
-        if (mb && !mb->game_object) d->behaviour_ids.push_back(mb->instance_id);
+        templates.push_back(mb && !mb->game_object ? mb->instance_id : 0);
+        if (templates.back()) d->behaviour_ids.push_back(templates.back());
+    }
+    for (const BehaviourRange& range : r.ranges) {
+        if (range.start > r.indices.size() || range.count > r.indices.size() - range.start) continue;
+        for (uint32_t i = 0; i < range.count; ++i) {
+            const uint32_t index = r.indices[size_t(range.start) + i];
+            if (index < templates.size() && templates[index])
+                d->behaviour_bindings.push_back({range.path, range.layer, templates[index]});
+        }
     }
     for (TosData& t : r.tos) d->names.emplace(t.first, std::move(t.second));
     for (const ValueData& v : r.values) {

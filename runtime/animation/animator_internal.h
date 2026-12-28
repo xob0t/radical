@@ -163,7 +163,10 @@ struct SlotBlend {
     float w_state[2] = {0, 0};  // the part of w from the layer's current (0) and next (1) state
     float acc[4] = {0, 0, 0, 0};
     float out[4] = {0, 0, 0, 0};
+    // Last value written/verified by this Animator for unchanged-write skipping (hot alongside out[] in commit_pose).
+    float last_v[4] = {0, 0, 0, 0};
     int32_t out_obj = 0;
+    int32_t last_obj = 0;
     // Cold additive / hold / write-skip / object-reference fields.
     float ref_acc[4] = {0, 0, 0, 0};  // additive layers: the clips' reference poses (their first frames), weighted
     // What the scene holds under this Animator's layers where its base layer leaves a property alone (a state
@@ -176,9 +179,6 @@ struct SlotBlend {
     float wrote[4] = {0, 0, 0, 0};
     int32_t wrote_obj = 0;
     bool has_wrote = false;
-    // Last value written/verified by this Animator for unchanged-write skipping (not pinned as a saved asset).
-    float last_v[4] = {0, 0, 0, 0};
-    int32_t last_obj = 0;
     int32_t obj = 0;
     Object* obj_ptr = nullptr;
     float obj_w = -1;
@@ -204,7 +204,9 @@ struct Leaf {
     uint32_t clip_index;
     float weight;
     float cycle_offset;
-    float duration_scale;
+    float duration_scale;  // signed reciprocal playback rate
+
+    float sample_time(float normalized) const { return duration_scale < 0 ? 1.0f - normalized : normalized; }
 };
 
 struct LayerWeights {
@@ -435,6 +437,7 @@ struct AnimatorBindCache {
     bool has_callback_capable_slot = false;
     bool has_unculled_slots = false;
     bool has_root_slots = false;
+    bool has_root_translation = false;
 
     std::vector<SlotTemplate> slots;
     std::vector<int32_t> non_skippable_slots;
@@ -535,21 +538,50 @@ struct AnimatorRuntime {
         uint16_t bind_idx;  // index in ClipData::bindings (for loop_deltas / fallback)
         uint8_t mode;
         uint8_t flags;
-        static uint8_t pack(bool constant, uint8_t order) {
-            return uint8_t(constant | ((order < 6 ? order : 4) << 1));
+        static constexpr uint8_t kFlagConst = 1u << 0;
+        static constexpr uint8_t kFlagHasLoopDelta = 1u << 4;
+        static uint8_t pack(bool constant, uint8_t order, bool has_loop_delta = false) {
+            return uint8_t((constant ? kFlagConst : 0u) |
+                           (((order < 6 ? order : 4) & 0x7u) << 1) |
+                           (has_loop_delta ? kFlagHasLoopDelta : 0u));
         }
-        bool is_const() const { return flags & 1; }
-        uint8_t euler_order() const { return flags >> 1; }
+        bool is_const() const { return (flags & kFlagConst) != 0; }
+        uint8_t euler_order() const { return (flags >> 1) & 0x7u; }
+        bool has_loop_delta() const { return (flags & kFlagHasLoopDelta) != 0; }
     };
     static_assert(sizeof(FastBind) == 12);
+    struct FastConstBind {
+        int32_t slot_idx;
+        float single_val[4];
+        float layer_val[4];
+    };
+    // Pre-evaluated constant bindings for multi-clip layer accumulation (single-normalized,
+    // exact match to PoseSampler::layer() non-additive accumulation). Split by slot kind so
+    // BlendTree/transition accumulation runs branchless loops without mode/const/loop-delta checks.
+    struct FastConstAccumBind {
+        int32_t slot_idx;
+        float val[4];
+    };
+    struct FastConstFloatBind {
+        int32_t slot_idx;
+        float val;
+    };
     struct FastClipMap {
         const ClipData* data = nullptr;
         const std::vector<int32_t>* map_ptr = nullptr;
         uint64_t data_version = 0;
+        size_t loop_deltas_size = 0;
         bool has_root = false;
         bool has_dynamic = false;
+        bool has_any_loop_delta = false;
+        bool all_unique_slots = true;
         std::vector<uint32_t> root_first_curves;
         std::vector<FastBind> binds;
+        std::vector<FastConstBind> const_binds;
+        std::vector<FastConstAccumBind> const_rot_binds;
+        std::vector<FastConstAccumBind> const_vec3_binds;
+        std::vector<FastConstFloatBind> const_f1_binds;
+        std::vector<FastBind> dyn_binds;
     };
     std::unordered_map<int32_t, FastClipMap> fast_clip_maps;
     int32_t last_fast_clip_id = 0;
@@ -579,7 +611,7 @@ struct AnimatorRuntime {
         Object* obj = nullptr;
         const Transform* tf = nullptr;
         const render::Mesh* mesh = nullptr;
-        uint64_t flush_epoch = 0;
+        uint64_t cull_retire_epoch = 0;
         uint64_t tgen = 0;
         uint64_t ui_tgen = 0;
         uint64_t tf_chain_hash = 0;
@@ -599,11 +631,13 @@ struct AnimatorRuntime {
         Vector3 e{0, 0, 0};
     };
     std::vector<int32_t> renderers;                                // culling (captured at bind time)
-    std::vector<Object*> renderer_ptrs;                            // cached renderer pointers (graveyard_flush_epoch)
+    std::vector<Object*> renderer_ptrs;                            // cached renderer pointers (cull_retire_epoch + id_epoch)
     std::vector<RendererBoundCache> renderer_bounds;               // cached world bounds per renderer for animator_visible()
     uint64_t renderer_ptrs_epoch = 0;
+    uint64_t renderer_ptrs_id_epoch = 0;
     uint32_t last_visible_renderer = 0;
     uint32_t stamp = 0;
+    uint64_t state_version = 0;  // bumped on non-parameter state mutations (Play, CrossFade, layer weights, serial eval)
 
     // Single-layer (or layer-0-only active), single-clip same-(clip, t) evaluation cache (skips sample + binding loop when unchanged).
     static constexpr uint8_t kSinglePptrNone = 0;
@@ -660,6 +694,7 @@ struct AnimatorRuntime {
     bool has_callback_capable_slot = false;
     bool has_unculled_slots = false;
     bool has_root_slots = false;
+    bool has_root_translation = false;
     bool written_valid = false;
     bool slots_out_synced = true;
     std::vector<int32_t> non_skippable_slots;
@@ -730,8 +765,7 @@ void resume_binding(AnimatorRuntime& rt);
 
 // animator_binding.cpp
 Avatar* live_avatar(const Animator* a);
-std::unordered_map<uint32_t, int32_t> generic_model_paths(
-    const Avatar* avatar, Transform* root, const std::vector<AnimatorRuntimePathEntry>* snapshot = nullptr);
+void collect_animator_paths(const Avatar* avatar, Transform* root, std::unordered_map<uint32_t, int32_t>& out);
 void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
                         std::unordered_map<uint32_t, int32_t>& out, int depth);
 void materialize_path_snapshot(AnimatorRuntime& rt);
@@ -771,9 +805,12 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
                           std::vector<Leaf>* leaves_scratch = nullptr);
 const std::vector<Leaf>* cached_blend_leaves(AnimatorRuntime& rt, int32_t layer, int slot_idx, int32_t state_idx,
                                              const RuntimeAnimatorController* ctrl);
-int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume);
-void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t asset_epoch = 0,
-                  std::vector<Leaf>* leaves_scratch = nullptr);
+// The owner is absent for preview lookups. A managed callback can invalidate the runtime.
+bool machine_enter(Animator* a, AnimatorRuntime& rt, int32_t layer, uint32_t path, bool& ran_scripts);
+int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume, Animator* owner = nullptr,
+                    bool* ran_scripts = nullptr, bool* speculative_abort = nullptr);
+void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, bool& ran_scripts, uint64_t asset_epoch = 0,
+                  std::vector<Leaf>* leaves_scratch = nullptr, bool* speculative_abort = nullptr);
 
 // animator_timeline.cpp
 void apply_timelines();
@@ -888,17 +925,18 @@ inline Object* slot_target(const Slot& s) {
     return o && !o->destroying ? o : nullptr;
 }
 
-inline Object* slot_target_fast(Slot& s, uint64_t flush_epoch) {
+inline Object* slot_target_fast(Slot& s, uint64_t retire_epoch) {
     if (s.target == 0) return nullptr;
-    if (s.target_ptr && s.target_flush_epoch == flush_epoch) {
+    if (s.target_ptr && s.target_flush_epoch == retire_epoch) {
         Object* o = s.target_ptr;
         if (!o->destroyed && !o->destroying && o->instance_id == s.target) return o;
         s.target_ptr = nullptr;
     }
     Object* o = find_object(s.target);
     if (o && !o->destroying) {
+        o->mark_cull_bound();
         s.target_ptr = o;
-        s.target_flush_epoch = flush_epoch;
+        s.target_flush_epoch = retire_epoch;
         return o;
     }
     s.target_ptr = nullptr;

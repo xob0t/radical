@@ -21,6 +21,9 @@
 #endif
 
 #include "animation/animation.h"
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/rigidbody.h"
+#endif
 #include "animation/animator_internal.h"
 #include "animation/data.h"
 #include "animation/legacy.h"
@@ -497,8 +500,9 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
             const auto& cd = c->ensure_bindings();
             if (!cd) continue;
             if (events_only && cd->events.empty()) continue;
-            out.list.push_back({c, cd.get(), events_only ? 0.0f : sw * l.weight, prev_nt, nt, p.fresh, c->loop_time,
-                                c->length, offset + l.cycle_offset, which, events_only, l.clip_index});
+            out.list.push_back({c, cd.get(), events_only ? 0.0f : sw * l.weight, l.sample_time(prev_nt),
+                                l.sample_time(nt), p.fresh, c->loop_time, c->length, offset + l.cycle_offset,
+                                which, events_only, l.clip_index});
         }
     };
     for (const Playing& p : m->dropped) add(p, 0.0f, 2);
@@ -814,10 +818,12 @@ struct CullingCache {
     bool valid = false;
     bool needs_verify = true;
     bool has_unattached = false;
+    bool has_custom_matrices = false;
     uint64_t cam_gen = ~uint64_t(0);
-    uint64_t flush_epoch = 0;
+    uint64_t cull_retire = 0;
     uint64_t last_tgen = ~uint64_t(0);
     uint64_t last_ui_tgen = ~uint64_t(0);
+    uint64_t last_canvas_gen = ~uint64_t(0);
     int screen_w = 0;
     int screen_h = 0;
     std::vector<Camera*> cams;
@@ -885,6 +891,7 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
     out.rect = cam->rect;
     out.lens_shift = cam->lens_shift;
     out.target_texture = cam->target_texture;
+    if (cam->target_texture) cam->target_texture->mark_cull_bound();
     out.target_tex_alive = cam->target_texture && !cam->target_texture->is_destroyed();
     out.target_tex_w = 0;
     out.target_tex_h = 0;
@@ -974,7 +981,7 @@ bool canvas_renderer_visible(const render::CanvasRenderer* cr, const std::vector
 }
 
 bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
-                      AnimatorRuntime::RendererBoundCache* bc = nullptr, uint64_t flush_epoch = 0,
+                      AnimatorRuntime::RendererBoundCache* bc = nullptr, uint64_t cur_cull_retire = 0,
                       uint64_t cur_tgen = 0, uint64_t cur_ui_tgen = 0, uint64_t cur_mc_epoch = 0,
                       uint64_t cur_mf_cgen = 0) {
     if (o->class_id == ClassID::CanvasRenderer)
@@ -984,7 +991,7 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
     if (!r->enabled || !r->game_object || !player::active_in_hierarchy(r->game_object)) return false;
     Vector3 c, e;
     bool bounds_cached = false;
-    if (bc && flush_epoch != 0) {
+    if (bc && cur_cull_retire != 0) {
         if (o->class_id == ClassID::MeshRenderer) {
             auto* mr = static_cast<const render::MeshRenderer*>(o);
             if (!mr->has_custom_bounds) {
@@ -992,7 +999,7 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                     bc->mesh_cull_epoch == cur_mc_epoch && bc->mf_class_gen == cur_mf_cgen &&
                     (!bc->mesh_is_dynamic ||
                      (bc->mesh && !bc->mesh->is_destroyed() && bc->mesh->revision() == bc->mesh_rev));
-                if (bc->valid && bc->obj == o && bc->flush_epoch == flush_epoch && mesh_ok &&
+                if (bc->valid && bc->obj == o && bc->cull_retire_epoch == cur_cull_retire && mesh_ok &&
                     !bc->has_custom_bounds && bc->first_submesh == mr->first_submesh &&
                     bc->batch_count == mr->batch_count && bc->aux_id == mr->batch_root_id) {
                     if (!bc->tf) {
@@ -1023,10 +1030,13 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                     if (mesh) mesh->watch_cull();
                     r->compute_world_bounds(c, e);
                     Transform* tf = r->render_transform();
+                    o->mark_cull_bound();
+                    if (tf) tf->mark_cull_bound();
+                    if (mesh) mesh->mark_cull_bound();
                     bc->obj = o;
                     bc->tf = tf;
                     bc->mesh = mesh;
-                    bc->flush_epoch = flush_epoch;
+                    bc->cull_retire_epoch = cur_cull_retire;
                     bc->tgen = cur_tgen;
                     bc->ui_tgen = cur_ui_tgen;
                     bc->tf_chain_hash = tf ? cam_chain_transform_version(tf) : 0;
@@ -1053,7 +1063,7 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                 const bool has_cb = smr->has_custom_bounds;
                 Vector3 lc{0, 0, 0}, le{0, 0, 0};
                 if (has_cb) smr->get_custom_bounds(lc, le);
-                if (bc->valid && bc->obj == o && bc->flush_epoch == flush_epoch &&
+                if (bc->valid && bc->obj == o && bc->cull_retire_epoch == cur_cull_retire &&
                     bc->aux_id == smr->root_bone_id && bc->has_custom_bounds == has_cb &&
                     (!has_cb || (bc->lc.x == lc.x && bc->lc.y == lc.y && bc->lc.z == lc.z &&
                                  bc->le.x == le.x && bc->le.y == le.y && bc->le.z == le.z))) {
@@ -1081,9 +1091,11 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                 if (!bounds_cached) {
                     r->compute_world_bounds(c, e);
                     Transform* tf = r->render_transform();
+                    o->mark_cull_bound();
+                    if (tf) tf->mark_cull_bound();
                     bc->obj = o;
                     bc->tf = tf;
-                    bc->flush_epoch = flush_epoch;
+                    bc->cull_retire_epoch = cur_cull_retire;
                     bc->tgen = cur_tgen;
                     bc->ui_tgen = cur_ui_tgen;
                     bc->tf_chain_hash = tf ? cam_chain_transform_version(tf) : 0;
@@ -1146,10 +1158,12 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
     const float sh = float(sh_i);
     const uint64_t cur_tgen = transform_change_generation();
     const uint64_t cur_ui_tgen = ui_transform_change_generation();
+    const uint64_t cur_canvas_gen = canvas_drive_generation();
+    const uint64_t cur_cull_retire = cull_retire_epoch();
     if (cache) {
         const uint64_t gen = class_generation(ClassID::Camera);
         const bool rebuild_list = !cache->valid || cache->cam_gen != gen ||
-                                  (flush_epoch != 0 && cache->flush_epoch != flush_epoch) ||
+                                  cache->cull_retire != cur_cull_retire ||
                                   cache->screen_w != sw_i || cache->screen_h != sh_i ||
                                   (cache->needs_verify && cache->has_unattached);
         bool built_camera = false;
@@ -1170,29 +1184,36 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                     continue;
                 }
                 if (cam->game_object->persistent_asset) continue;
+                cam->mark_cull_bound();
                 cache->cams.push_back(cam);
             }
             cache->has_unattached = has_unattached;
             cache->cam_gen = gen;
-            cache->flush_epoch = flush_epoch;
+            cache->cull_retire = cur_cull_retire;
             cache->screen_w = sw_i;
             cache->screen_h = sh_i;
             cache->active_cams.clear();
             cache->active_cams.reserve(cache->cams.size());
+            bool any_custom = false;
             for (Camera* cam : cache->cams) {
                 if (!culling_cam_active(cam)) continue;
                 CullingCam cc;
                 rebuild(cam, cc);
+                any_custom |= cc.custom_matrices;
                 cache->active_cams.push_back(cc);
             }
+            cache->has_custom_matrices = any_custom;
             cache->valid = true;
             cache->needs_verify = false;
             cache->last_tgen = cur_tgen;
             cache->last_ui_tgen = cur_ui_tgen;
+            cache->last_canvas_gen = cur_canvas_gen;
         } else {
             g_culling_stats.cache_hits++;
             const bool check_transforms =
                 cache->needs_verify || cache->last_tgen != cur_tgen || cache->last_ui_tgen != cur_ui_tgen;
+            const bool check_cam_props =
+                check_transforms || cache->has_custom_matrices || cache->last_canvas_gen != cur_canvas_gen;
             if (cache->needs_verify) {
                 // Verify whether the active camera subset changed after scripts or frame boundaries without
                 // re-querying player::cameras() or re-extracting frustums for unchanged cameras.
@@ -1206,6 +1227,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                     }
                     ++active_idx;
                 }
+                bool any_custom = false;
                 if (!active_set_same || active_idx != cache->active_cams.size()) {
                     cache->active_cams.clear();
                     cache->active_cams.reserve(cache->cams.size());
@@ -1213,22 +1235,30 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                         if (!culling_cam_active(cam)) continue;
                         CullingCam cc;
                         rebuild(cam, cc);
+                        any_custom |= cc.custom_matrices;
                         cache->active_cams.push_back(cc);
                     }
                 } else {
                     for (CullingCam& cc : cache->active_cams) {
                         if (!culling_cam_matches(cc, cc.cam, true)) rebuild(cc.cam, cc);
+                        any_custom |= cc.custom_matrices;
                     }
                 }
+                cache->has_custom_matrices = any_custom;
                 cache->needs_verify = false;
-            } else {
-                // Recompute frustum only if an active camera's Transform or projection settings changed mid-pass.
+            } else if (check_cam_props) {
+                // Recompute frustum when a Transform moved, a camera uses custom matrices, or a camera
+                // projection property (FOV / orthographicSize / clip / rect) changed mid-pass.
+                bool any_custom = false;
                 for (CullingCam& cc : cache->active_cams) {
                     if (!culling_cam_matches(cc, cc.cam, check_transforms)) rebuild(cc.cam, cc);
+                    any_custom |= cc.custom_matrices;
                 }
+                cache->has_custom_matrices = any_custom;
             }
             cache->last_tgen = cur_tgen;
             cache->last_ui_tgen = cur_ui_tgen;
+            cache->last_canvas_gen = cur_canvas_gen;
         }
         // Only the persistent cache publishes this hint. Arm it after *all* cameras
         // were checked, since two cameras can share one moved Transform. An unrelated
@@ -1257,16 +1287,23 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
         }
         active_cams = &local_active;
     }
-    if (flush_epoch != 0 && rt.renderer_ptrs_epoch != flush_epoch) {
+    (void)flush_epoch;
+    const uint64_t cur_id_epoch = instance_id_change_epoch();
+    if (rt.renderer_ptrs_epoch != cur_cull_retire || rt.renderer_ptrs_id_epoch != cur_id_epoch ||
+        rt.renderer_ptrs.size() != rends.size()) {
         rt.renderer_ptrs.assign(rends.size(), nullptr);
         rt.renderer_bounds.assign(rends.size(), AnimatorRuntime::RendererBoundCache{});
         for (size_t i = 0; i < rends.size(); i++) {
             Object* o = find_object(rends[i]);
-            if (o && !o->destroying) rt.renderer_ptrs[i] = o;
+            if (o && !o->destroying) {
+                o->mark_cull_bound();
+                rt.renderer_ptrs[i] = o;
+            }
         }
-        rt.renderer_ptrs_epoch = flush_epoch;
+        rt.renderer_ptrs_epoch = cur_cull_retire;
+        rt.renderer_ptrs_id_epoch = cur_id_epoch;
     }
-    if (flush_epoch != 0 && rt.renderer_ptrs.size() == rends.size()) {
+    if (rt.renderer_ptrs.size() == rends.size()) {
         if (rt.renderer_bounds.size() != rends.size())
             rt.renderer_bounds.assign(rends.size(), AnimatorRuntime::RendererBoundCache{});
         const uint64_t cur_mc_epoch = mesh_cull_epoch();
@@ -1278,6 +1315,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             if (o->destroyed || o->destroying || o->instance_id != rends[i]) {
                 Object* fresh = find_object(rends[i]);
                 o = (fresh && !fresh->destroying) ? fresh : nullptr;
+                if (o) o->mark_cull_bound();
                 rt.renderer_ptrs[i] = o;
                 rt.renderer_bounds[i].valid = false;
                 if (!o) return false;
@@ -1287,7 +1325,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             if (active_cams->empty()) return false;
             auto* r = static_cast<render::Renderer*>(o);
             if (!r->enabled || !r->game_object || !r->game_object->active_in_hierarchy()) return false;
-            return renderer_visible(o, *active_cams, &rt.renderer_bounds[i], flush_epoch, cur_tgen, cur_ui_tgen,
+            return renderer_visible(o, *active_cams, &rt.renderer_bounds[i], cur_cull_retire, cur_tgen, cur_ui_tgen,
                                     cur_mc_epoch, cur_mf_cgen);
         };
         const size_t hint = rt.last_visible_renderer < n ? size_t(rt.last_visible_renderer) : 0;
@@ -1355,7 +1393,8 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
         set_hold(s, sb, s.def, s.def_obj);
         return;
     }
-    if (Object* o = pre_target ? pre_target : (flush_epoch ? slot_target_fast(s, flush_epoch) : slot_target(s))) {
+    (void)flush_epoch;
+    if (Object* o = pre_target ? pre_target : slot_target_fast(s, cull_retire_epoch())) {
         float cur[4];
         int32_t cur_obj;
         read_slot(s, o, cur, &cur_obj);
@@ -1605,13 +1644,15 @@ auto lookup_fast_clip_map(AnimatorRuntime* rt, const AnimationClip* clip, const 
     if (!map_ptr || d.bindings.size() > 0xffffu) return nullptr;
     const int32_t cid = clip->instance_id;
     const uint64_t cver = clip->data_version;
+    const size_t nld = d.loop_deltas.size();
     if (cid == rt->last_fast_clip_id && rt->last_fast_clip && rt->last_fast_clip->data == &d &&
-        rt->last_fast_clip->map_ptr == map_ptr && rt->last_fast_clip->data_version == cver) {
+        rt->last_fast_clip->map_ptr == map_ptr && rt->last_fast_clip->data_version == cver &&
+        rt->last_fast_clip->loop_deltas_size == nld) {
         return rt->last_fast_clip;
     }
     auto it = rt->fast_clip_maps.find(cid);
     if (it != rt->fast_clip_maps.end() && it->second.data == &d && it->second.map_ptr == map_ptr &&
-        it->second.data_version == cver) {
+        it->second.data_version == cver && it->second.loop_deltas_size == nld) {
         rt->last_fast_clip_id = cid;
         rt->last_fast_clip = &it->second;
         return &it->second;
@@ -1620,12 +1661,17 @@ auto lookup_fast_clip_map(AnimatorRuntime* rt, const AnimationClip* clip, const 
     fcm.data = &d;
     fcm.map_ptr = map_ptr;
     fcm.data_version = cver;
+    fcm.loop_deltas_size = nld;
     const size_t nbind = std::min(d.bindings.size(), map_ptr->size());
     const int32_t* const unique_slots = compiled_map ? rt->compiled_unique_slots.data() : nullptr;
     const int32_t* const map_data = map_ptr->data();
     const Slot* const sdata = rt->slots.data();
     const uint32_t const_base = d.streamed_count + d.dense_count;
     const bool unit_const_q = d.all_const_quats_unit;
+    const size_t nlayers = rt->data ? rt->data->layers.size() : 1u;
+    const float* const const_data = d.constants.data();
+    const Vector4* const ld_data = nld >= nbind ? d.loop_deltas.data() : nullptr;
+    std::vector<uint8_t> seen_slot(rt->slots.size(), 0);
     fcm.binds.reserve(nbind);
     for (size_t bi = 0; bi < nbind; ++bi) {
         const int32_t si = compiled_map ? unique_slots[size_t(map_data[bi])] : map_data[bi];
@@ -1636,6 +1682,8 @@ auto lookup_fast_clip_map(AnimatorRuntime* rt, const AnimationClip* clip, const 
             fcm.root_first_curves.push_back(d.bindings[bi].first_curve);
             continue;
         }
+        if (seen_slot[size_t(si)]) fcm.all_unique_slots = false;
+        else seen_slot[size_t(si)] = 1;
         const Binding& b = d.bindings[bi];
         const bool is_c = b.first_curve >= const_base;
         if (!is_c) fcm.has_dynamic = true;
@@ -1652,7 +1700,79 @@ auto lookup_fast_clip_map(AnimatorRuntime* rt, const AnimationClip* clip, const 
                 mode = AnimatorRuntime::FastBind::kFloat1;
             }
         }
-        fcm.binds.push_back({si, off, uint16_t(bi), mode, AnimatorRuntime::FastBind::pack(is_c, b.custom_type)});
+        const bool has_ld =
+            ld_data != nullptr && !s.discrete && !s.human_rotation() &&
+            (ld_data[bi].x != 0.0f || ld_data[bi].y != 0.0f || ld_data[bi].z != 0.0f);
+        if (has_ld) fcm.has_any_loop_delta = true;
+        const AnimatorRuntime::FastBind entry{si, off, uint16_t(bi), mode,
+                                              AnimatorRuntime::FastBind::pack(is_c, b.custom_type, has_ld)};
+        fcm.binds.push_back(entry);
+        if (is_c && !has_ld && mode != AnimatorRuntime::FastBind::kFallback) {
+            const float* const src = const_data + off;
+            AnimatorRuntime::FastConstBind cb{};
+            cb.slot_idx = si;
+            switch (mode) {
+                case AnimatorRuntime::FastBind::kRotEuler: {
+                    float accum_q[4];
+                    d.read_euler(uint16_t(bi), entry.euler_order(), src, accum_q);
+                    fcm.const_rot_binds.push_back({si, {accum_q[0], accum_q[1], accum_q[2], accum_q[3]}});
+                    d.read_euler(uint16_t(bi), entry.euler_order(), src, cb.single_val, nlayers > 1);
+                    d.read_euler(uint16_t(bi), entry.euler_order(), src, cb.layer_val, true);
+                    break;
+                }
+                case AnimatorRuntime::FastBind::kRotQuat: {
+                    cb.single_val[0] = src[0];
+                    cb.single_val[1] = src[1];
+                    cb.single_val[2] = src[2];
+                    cb.single_val[3] = src[3];
+                    normalize_quat_inline(cb.single_val);
+                    fcm.const_rot_binds.push_back(
+                        {si, {cb.single_val[0], cb.single_val[1], cb.single_val[2], cb.single_val[3]}});
+                    std::memcpy(cb.layer_val, cb.single_val, sizeof cb.layer_val);
+#if !RADICAL_ANIM_NEON
+                    if (nlayers > 1) normalize_quat_inline(cb.single_val);
+                    const float n2 = cb.layer_val[0] * cb.layer_val[0] + cb.layer_val[1] * cb.layer_val[1] +
+                                     cb.layer_val[2] * cb.layer_val[2] + cb.layer_val[3] * cb.layer_val[3];
+                    if (n2 != 1.0f) normalize_quat_inline(cb.layer_val);
+#endif
+                    break;
+                }
+                case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
+                    cb.single_val[0] = src[0];
+                    cb.single_val[1] = src[1];
+                    cb.single_val[2] = src[2];
+                    cb.single_val[3] = src[3];
+                    fcm.const_rot_binds.push_back({si, {src[0], src[1], src[2], src[3]}});
+                    std::memcpy(cb.layer_val, cb.single_val, sizeof cb.layer_val);
+#if !RADICAL_ANIM_NEON
+                    if (nlayers > 1) normalize_quat_inline(cb.single_val);
+                    const float n2 = cb.layer_val[0] * cb.layer_val[0] + cb.layer_val[1] * cb.layer_val[1] +
+                                     cb.layer_val[2] * cb.layer_val[2] + cb.layer_val[3] * cb.layer_val[3];
+                    if (n2 != 1.0f) normalize_quat_inline(cb.layer_val);
+#endif
+                    break;
+                }
+                case AnimatorRuntime::FastBind::kPosOrScale:
+                    cb.single_val[0] = src[0];
+                    cb.single_val[1] = src[1];
+                    cb.single_val[2] = src[2];
+                    cb.single_val[3] = 0.0f;
+                    fcm.const_vec3_binds.push_back({si, {src[0], src[1], src[2], 0.0f}});
+                    std::memcpy(cb.layer_val, cb.single_val, sizeof cb.layer_val);
+                    break;
+                case AnimatorRuntime::FastBind::kFloat1:
+                    cb.single_val[0] = src[0];
+                    cb.single_val[1] = cb.single_val[2] = cb.single_val[3] = 0.0f;
+                    fcm.const_f1_binds.push_back({si, src[0]});
+                    std::memcpy(cb.layer_val, cb.single_val, sizeof cb.layer_val);
+                    break;
+                default:
+                    break;
+            }
+            fcm.const_binds.push_back(cb);
+        } else {
+            fcm.dyn_binds.push_back(entry);
+        }
     }
     auto& ref = rt->fast_clip_maps[cid];
     ref = std::move(fcm);
@@ -1719,10 +1839,13 @@ struct FrameJob {
     const HumanRig* rig;
     int32_t avatar;
     uint64_t avatar_sig = 0;
-    uint64_t flush, retire, assets, mutation, params, overrides, names, ids;
+    uint64_t flush, retire, assets, mutation, params, overrides, names, ids, state_ver, canvas_gen;
     uint32_t binding, hierarchy, cached_stamp, write_stamp = 0;
     uint32_t slot_write_first = 0;
     size_t slot_count = 0;
+    float speed, dt, time_scale;
+    int32_t culling_mode, update_mode;
+    bool apply_root_motion, fire_events;
     uint32_t dirty_slot_count = 0;
     uint32_t worker_skipped_slots = 0;
     uint16_t worker_clean_domains = 0;
@@ -1731,6 +1854,16 @@ struct FrameJob {
     bool has_pptr_writes = false;
     size_t first_layer, end_layer, first_clip;
     bool sync_fallback, single;
+    bool cull_visual_hint = false;
+    bool defer_human_hint = false;
+    uint64_t cull_hint_tgen = 0;
+    uint64_t cull_hint_ui_tgen = 0;
+    uint64_t cull_hint_retire = 0;
+    uint64_t cull_hint_cam_gen = 0;
+    uint64_t cull_hint_mc_epoch = 0;
+    uint64_t cull_hint_mf_cgen = 0;
+    uint64_t cull_hint_canvas_gen = 0;
+    uint32_t sample_cost = 0;
     float base_wd, single_t;
     bool time_invariant;
     uint8_t pptr_kind;
@@ -1759,6 +1892,8 @@ struct FrameJob {
 
 struct FrameArena {
     bool busy = false;  // Nested updates from a callback use the serial evaluator.
+    // First callback in the last normal and fixed passes, retained across clear().
+    uint32_t first_callback[2]{UINT32_MAX, UINT32_MAX};
     std::vector<FrameJob> jobs;
     std::vector<size_t> eligible;
     std::vector<PreparedClip> all_contribs;
@@ -1797,7 +1932,7 @@ struct FrameArena {
     }
 };
 
-constexpr size_t kMinParallelJobs = 4;
+constexpr size_t kMinParallelJobs = 2;
 int parallel_anim_override = -1;
 size_t last_parallel_jobs = 0;
 size_t last_parallel_commits = 0;
@@ -1993,9 +2128,9 @@ struct PoseSampler {
         const uint32_t const_base = d.streamed_count + d.dense_count;
         const float* const const_data = d.constants.data();
         const float phase = d.loop_phase(t);
-        const auto* fcm = (!phase && !track_hold)
-                              ? fast_map(c, compiled_map, direct_slots)
-                              : nullptr;
+        const Vector4* const loop_deltas =
+            (phase != 0.0f && d.loop_deltas.size() >= d.bindings.size()) ? d.loop_deltas.data() : nullptr;
+        const auto* fcm = !track_hold ? fast_map(c, compiled_map, direct_slots) : nullptr;
         const bool need_dynamic = const_base > 0 && (!fcm || fcm->has_dynamic || fcm->has_root);
         const float* vals = nullptr;
         if (!need_dynamic) {
@@ -2072,8 +2207,19 @@ struct PoseSampler {
             stamp(s) = out_stamp;
         };
         if (fcm) {
-            const auto* fb = fcm->binds.data();
-            const size_t nfb = fcm->binds.size();
+            const auto* cb = fcm->const_binds.data();
+            const size_t ncb = fcm->const_binds.size();
+            for (size_t k = 0; k < ncb; ++k) {
+                const auto& e = cb[k];
+                auto& sb = blend_data[size_t(e.slot_idx)];
+                std::memcpy(sb.out, e.single_val, sizeof sb.out);
+                sb.out_obj = 0;
+                if constexpr (Worker) sb.pptr_clip = nullptr;
+                stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
+            }
+            const bool has_ld_active = loop_deltas != nullptr && fcm->has_any_loop_delta;
+            const auto* fb = fcm->dyn_binds.data();
+            const size_t nfb = fcm->dyn_binds.size();
             for (size_t k = 0; k < nfb; ++k) {
                 const auto& e = fb[k];
                 const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
@@ -2081,6 +2227,13 @@ struct PoseSampler {
                 switch (e.mode) {
                     case AnimatorRuntime::FastBind::kRotEuler: {
                         d.read_euler(e.bind_idx, e.euler_order(), src, sb.out, nlayers > 1);
+                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                            const Vector4& ld = loop_deltas[e.bind_idx];
+                            const Quaternion r = unity_math::qnormalize(
+                                Quaternion{sb.out[0], sb.out[1], sb.out[2], sb.out[3]} *
+                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                            sb.out[0] = r.x, sb.out[1] = r.y, sb.out[2] = r.z, sb.out[3] = r.w;
+                        }
                         sb.out_obj = 0;
                         if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
@@ -2092,6 +2245,13 @@ struct PoseSampler {
 #if !RADICAL_ANIM_NEON
                         if (nlayers > 1) normalize_quat_inline(sb.out);
 #endif
+                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                            const Vector4& ld = loop_deltas[e.bind_idx];
+                            const Quaternion r = unity_math::qnormalize(
+                                Quaternion{sb.out[0], sb.out[1], sb.out[2], sb.out[3]} *
+                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                            sb.out[0] = r.x, sb.out[1] = r.y, sb.out[2] = r.z, sb.out[3] = r.w;
+                        }
                         sb.out_obj = 0;
                         if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
@@ -2101,18 +2261,34 @@ struct PoseSampler {
 #if !RADICAL_ANIM_NEON
                         if (nlayers > 1) normalize_quat_inline(sb.out);
 #endif
+                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                            const Vector4& ld = loop_deltas[e.bind_idx];
+                            const Quaternion r = unity_math::qnormalize(
+                                Quaternion{sb.out[0], sb.out[1], sb.out[2], sb.out[3]} *
+                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                            sb.out[0] = r.x, sb.out[1] = r.y, sb.out[2] = r.z, sb.out[3] = r.w;
+                        }
                         sb.out_obj = 0;
                         if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
                         break;
                     case AnimatorRuntime::FastBind::kPosOrScale:
                         sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = 0.0f;
+                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                            const Vector4& ld = loop_deltas[e.bind_idx];
+                            sb.out[0] += phase * ld.x;
+                            sb.out[1] += phase * ld.y;
+                            sb.out[2] += phase * ld.z;
+                        }
                         sb.out_obj = 0;
                         if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
                         break;
                     case AnimatorRuntime::FastBind::kFloat1:
                         sb.out[0] = src[0], sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
+                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                            sb.out[0] += phase * loop_deltas[e.bind_idx].x;
+                        }
                         sb.out_obj = 0;
                         if constexpr (Worker) sb.pptr_clip = nullptr;
                         stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
@@ -2131,7 +2307,7 @@ struct PoseSampler {
     template<class Motions>
     void layer(const Motions& motions, size_t l, float lw, float base_wd, bool has_mask,
                const HumanRig* human, Vector3& root_delta, Vector3& human_delta,
-               Quaternion& root_rot, uint8_t& multi_pptr_kind) {
+               Quaternion& root_rot, uint8_t& multi_pptr_kind, bool direct_job_out = false) {
         auto& values = scratch.values;
         auto& ref_values = scratch.ref_values;
         auto& touched = scratch.touched;
@@ -2139,7 +2315,10 @@ struct PoseSampler {
         const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
         const bool full_override = is_base_layer || (lw >= 1.0f && !additive);
         const auto& mask = rt->data->layers[l].skeleton_mask;
-        if (human && rt->root_motion && human_active(rt->data->layers[l], 0)) {
+        // Generic clips can carry MotionT/MotionQ channels without a humanoid
+        // Avatar. Their translation is already in model units.
+        // A late clip override may introduce motion before maps() binds its slots.
+        if (rt->root_motion && human_active(rt->data->layers[l], 0)) {
             Vector3 translation{};
             Quaternion rotation{0,0,0,1};
             bool has_motion = false;
@@ -2147,8 +2326,11 @@ struct PoseSampler {
                 if (c.events_only || !c.data) continue;
                 if (!Worker && c.clip) c.clip->ensure_curves();
                 if (!Worker && !c.data->meta_ready) c.data->ensure_meta();
-                for (int curve : c.data->motion_curves) has_motion |= curve >= 0;
-                human_motion(c, c.weight, human->avatar->data.scale, translation, rotation);
+                bool contributes = false;
+                for (int curve : c.data->motion_curves) contributes |= curve >= 0;
+                if (!contributes) continue;
+                has_motion = true;
+                human_motion(c, c.weight, human ? human->avatar->data.scale : 1.f, translation, rotation);
             }
             if (has_motion) {
                 const float w = is_base_layer ? 1.f : lw;
@@ -2200,7 +2382,7 @@ struct PoseSampler {
                 const Vector4* const loop_deltas =
                     (phase != 0.0f && d.loop_deltas.size() >= nbind) ? d.loop_deltas.data() : nullptr;
                 const auto* direct_fcm =
-                    (full_override && !active_mask_binds && !loop_deltas && !track_hold)
+                    (full_override && !active_mask_binds && !track_hold)
                         ? fast_map(c, compiled_map, direct_slots)
                         : nullptr;
                 const bool need_dynamic =
@@ -2232,6 +2414,8 @@ struct PoseSampler {
                 const Binding* const bind_data = d.bindings.data();
 
                 if (full_override) {
+                    const bool direct_out = Worker && direct_job_out;
+                    OutputSlotWrite* const jw_data = direct_out ? job_writes : nullptr;
                     auto write_direct = [&](size_t bi) {
                         const int32_t si = compiled_map ? unique_slots[size_t(map_data[bi])] : map_data[bi];
                         if (si < 0) return;
@@ -2311,6 +2495,23 @@ struct PoseSampler {
                             sb.out[0] = sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
                             write_reference(sb, d, round_pptr_index(src[0]));
                         }
+                        if constexpr (Worker) {
+                            if (direct_out) {
+                                auto& ow = jw_data[size_t(si)];
+                                std::memcpy(ow.out, sb.out, sizeof ow.out);
+                                if (s.discrete && sb.out_obj) {
+                                    const auto& ref = ws->references[size_t(sb.out_obj - 1)];
+                                    ow.pptr_clip = ref.clip;
+                                    ow.out_obj = ref.index;
+                                    job->has_pptr_writes = true;
+                                } else {
+                                    ow.pptr_clip = nullptr;
+                                    ow.out_obj = s.discrete ? s.def_obj : 0;
+                                }
+                                ow.stamp = out_stamp;
+                                return;
+                            }
+                        }
                         if (!Worker && is_base_layer && track_hold) set_hold(s, sb, sb.out, sb.out_obj);
                         stamp(s) = out_stamp;
                     };
@@ -2329,56 +2530,111 @@ struct PoseSampler {
                                 root_delta.z += p1.z - p0.z;
                             }
                         }
-                        const auto* fb = fcm->binds.data();
-                        const size_t nfb = fcm->binds.size();
-                        for (size_t k = 0; k < nfb; ++k) {
-                            const auto& e = fb[k];
-                            const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
-                            SlotBlend& sb = blend_data[size_t(e.slot_idx)];
-                            switch (e.mode) {
-                                case AnimatorRuntime::FastBind::kRotEuler: {
-                                    d.read_euler(e.bind_idx, e.euler_order(), src, sb.out, true);
-                                    sb.out_obj = 0;
-                                    stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
-                                    break;
-                                }
-                                case AnimatorRuntime::FastBind::kRotQuat: {
-                                    sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
-                                    normalize_quat_inline(sb.out);
-#if !RADICAL_ANIM_NEON
-                                    const float n2 = sb.out[0] * sb.out[0] + sb.out[1] * sb.out[1] +
-                                                     sb.out[2] * sb.out[2] + sb.out[3] * sb.out[3];
-                                    if (n2 != 1.0f) normalize_quat_inline(sb.out);
-#endif
-                                    sb.out_obj = 0;
-                                    stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
-                                    break;
-                                }
-                                case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
-                                    sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
-#if !RADICAL_ANIM_NEON
-                                    const float n2 = sb.out[0] * sb.out[0] + sb.out[1] * sb.out[1] +
-                                                     sb.out[2] * sb.out[2] + sb.out[3] * sb.out[3];
-                                    if (n2 != 1.0f) normalize_quat_inline(sb.out);
-#endif
-                                    sb.out_obj = 0;
-                                    stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
-                                    break;
-                                }
-                                case AnimatorRuntime::FastBind::kPosOrScale:
-                                    sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = 0.0f;
-                                    sb.out_obj = 0;
-                                    stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
-                                    break;
-                                case AnimatorRuntime::FastBind::kFloat1:
-                                    sb.out[0] = src[0], sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
-                                    sb.out_obj = 0;
-                                    stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
-                                    break;
-                                default:
-                                    write_direct(size_t(e.bind_idx));
-                                    break;
+                        const bool has_ld_active = loop_deltas != nullptr && fcm->has_any_loop_delta;
+                        auto run_direct_fcm = [&](auto* out_arr, auto set_meta) {
+                            const auto* cb = fcm->const_binds.data();
+                            const size_t ncb = fcm->const_binds.size();
+                            for (size_t k = 0; k < ncb; ++k) {
+                                const auto& e = cb[k];
+                                auto& dst = out_arr[size_t(e.slot_idx)];
+                                std::memcpy(dst.out, e.layer_val, sizeof dst.out);
+                                set_meta(dst, size_t(e.slot_idx));
                             }
+                            const auto* fb = fcm->dyn_binds.data();
+                            const size_t nfb = fcm->dyn_binds.size();
+                            for (size_t k = 0; k < nfb; ++k) {
+                                const auto& e = fb[k];
+                                const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
+                                auto& dst = out_arr[size_t(e.slot_idx)];
+                                switch (e.mode) {
+                                    case AnimatorRuntime::FastBind::kRotEuler: {
+                                        d.read_euler(e.bind_idx, e.euler_order(), src, dst.out, true);
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            const Quaternion r = unity_math::qnormalize(
+                                                Quaternion{dst.out[0], dst.out[1], dst.out[2], dst.out[3]} *
+                                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                                            dst.out[0] = r.x, dst.out[1] = r.y, dst.out[2] = r.z, dst.out[3] = r.w;
+                                        }
+                                        set_meta(dst, size_t(e.slot_idx));
+                                        break;
+                                    }
+                                    case AnimatorRuntime::FastBind::kRotQuat: {
+                                        dst.out[0] = src[0], dst.out[1] = src[1], dst.out[2] = src[2], dst.out[3] = src[3];
+                                        normalize_quat_inline(dst.out);
+#if !RADICAL_ANIM_NEON
+                                        const float n2 = dst.out[0] * dst.out[0] + dst.out[1] * dst.out[1] +
+                                                         dst.out[2] * dst.out[2] + dst.out[3] * dst.out[3];
+                                        if (n2 != 1.0f) normalize_quat_inline(dst.out);
+#endif
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            const Quaternion r = unity_math::qnormalize(
+                                                Quaternion{dst.out[0], dst.out[1], dst.out[2], dst.out[3]} *
+                                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                                            dst.out[0] = r.x, dst.out[1] = r.y, dst.out[2] = r.z, dst.out[3] = r.w;
+                                        }
+                                        set_meta(dst, size_t(e.slot_idx));
+                                        break;
+                                    }
+                                    case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
+                                        dst.out[0] = src[0], dst.out[1] = src[1], dst.out[2] = src[2], dst.out[3] = src[3];
+#if !RADICAL_ANIM_NEON
+                                        const float n2 = dst.out[0] * dst.out[0] + dst.out[1] * dst.out[1] +
+                                                         dst.out[2] * dst.out[2] + dst.out[3] * dst.out[3];
+                                        if (n2 != 1.0f) normalize_quat_inline(dst.out);
+#endif
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            const Quaternion r = unity_math::qnormalize(
+                                                Quaternion{dst.out[0], dst.out[1], dst.out[2], dst.out[3]} *
+                                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                                            dst.out[0] = r.x, dst.out[1] = r.y, dst.out[2] = r.z, dst.out[3] = r.w;
+                                        }
+                                        set_meta(dst, size_t(e.slot_idx));
+                                        break;
+                                    }
+                                    case AnimatorRuntime::FastBind::kPosOrScale:
+                                        dst.out[0] = src[0], dst.out[1] = src[1], dst.out[2] = src[2], dst.out[3] = 0.0f;
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            dst.out[0] += phase * ld.x;
+                                            dst.out[1] += phase * ld.y;
+                                            dst.out[2] += phase * ld.z;
+                                        }
+                                        set_meta(dst, size_t(e.slot_idx));
+                                        break;
+                                    case AnimatorRuntime::FastBind::kFloat1:
+                                        dst.out[0] = src[0], dst.out[1] = dst.out[2] = dst.out[3] = 0.0f;
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            dst.out[0] += phase * loop_deltas[e.bind_idx].x;
+                                        }
+                                        set_meta(dst, size_t(e.slot_idx));
+                                        break;
+                                    default:
+                                        write_direct(size_t(e.bind_idx));
+                                        break;
+                                }
+                            }
+                        };
+                        if constexpr (Worker) {
+                            if (direct_out) {
+                                run_direct_fcm(jw_data, [&](OutputSlotWrite& dst, size_t) {
+                                    dst.out_obj = 0;
+                                    dst.pptr_clip = nullptr;
+                                    dst.stamp = out_stamp;
+                                });
+                            } else {
+                                run_direct_fcm(blend_data, [&](SlotBlend& dst, size_t si) {
+                                    dst.out_obj = 0;
+                                    stamp(slot_data[si]) = out_stamp;
+                                });
+                            }
+                        } else {
+                            run_direct_fcm(blend_data, [&](SlotBlend& dst, size_t si) {
+                                dst.out_obj = 0;
+                                stamp(slot_data[si]) = out_stamp;
+                            });
                         }
                     } else {
                         for (size_t bi = 0; bi < nbind; bi++) write_direct(bi);
@@ -2826,10 +3082,7 @@ struct PoseSampler {
                         if (bi >= nbind) break;
                         process_non_additive(size_t(bi));
                     }
-                } else if (const auto* fcm = !loop_deltas
-                                                 ? fast_map(c, compiled_map, direct_slots)
-                                                 : nullptr;
-                           fcm) {
+                } else if (const auto* fcm = fast_map(c, compiled_map, direct_slots); fcm) {
                     if (has_root && fcm->has_root) {
                         const float rw = cw * (l == 0 ? 1.0f : lw);
                         for (uint32_t rfc : fcm->root_first_curves) {
@@ -2840,27 +3093,147 @@ struct PoseSampler {
                             root_delta.z += (p1.z - p0.z) * rw;
                         }
                     }
-                    const auto* fb = fcm->binds.data();
-                    const size_t nfb = fcm->binds.size();
                     const float ws0 = (cstate == 0) ? cw : 0.0f;
                     const float ws1 = (cstate == 1) ? cw : 0.0f;
-                    for (size_t k = 0; k < nfb; ++k) {
-                        const auto& e = fb[k];
-                        const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
-                        SlotBlend& sb = blend_data[size_t(e.slot_idx)];
-                        switch (e.mode) {
-                            case AnimatorRuntime::FastBind::kRotEuler:
-                            case AnimatorRuntime::FastBind::kRotQuat:
-                            case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
-                                float qv[4];
-                                if (e.mode == AnimatorRuntime::FastBind::kRotEuler) {
-                                    d.read_euler(e.bind_idx, e.euler_order(), src, qv);
-                                } else {
-                                    qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
-                                    if (e.mode == AnimatorRuntime::FastBind::kRotQuat) normalize_quat_inline(qv);
+                    const bool has_ld_active = loop_deltas != nullptr && fcm->has_any_loop_delta;
+                    // Retain unsplit binding order on serial partial-override layers with Write Defaults off,
+                    // where rest_value() can invoke a non-pure registered getter that mutates another Transform.
+                    if (fcm->all_unique_slots && (Worker || full_override || base_wd >= 1.0f)) {
+                        const auto* cr = fcm->const_rot_binds.data();
+                        const size_t ncr = fcm->const_rot_binds.size();
+                        const auto* cv = fcm->const_vec3_binds.data();
+                        const size_t ncv = fcm->const_vec3_binds.size();
+                        const auto* cf = fcm->const_f1_binds.data();
+                        const size_t ncf = fcm->const_f1_binds.size();
+                        const auto* db = fcm->dyn_binds.data();
+                        const size_t ndb = fcm->dyn_binds.size();
+                        if (active_clips_in_layer == 1) {
+                            touched.reserve(fcm->binds.size());
+                            for (size_t k = 0; k < ncr; ++k) {
+                                const auto& e = cr[k];
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                touched.push_back(e.slot_idx);
+                                sb.layer_stamp = layer_stamp;
+                                sb.acc[0] = cw * e.val[0];
+                                sb.acc[1] = cw * e.val[1];
+                                sb.acc[2] = cw * e.val[2];
+                                sb.acc[3] = cw * e.val[3];
+                                sb.w = cw;
+                                sb.w_state[0] = ws0;
+                                sb.w_state[1] = ws1;
+                            }
+                            for (size_t k = 0; k < ncv; ++k) {
+                                const auto& e = cv[k];
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                touched.push_back(e.slot_idx);
+                                sb.layer_stamp = layer_stamp;
+                                sb.acc[0] = cw * e.val[0];
+                                sb.acc[1] = cw * e.val[1];
+                                sb.acc[2] = cw * e.val[2];
+                                sb.acc[3] = 0.0f;
+                                sb.w = cw;
+                                sb.w_state[0] = ws0;
+                                sb.w_state[1] = ws1;
+                            }
+                            for (size_t k = 0; k < ncf; ++k) {
+                                const auto& e = cf[k];
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                touched.push_back(e.slot_idx);
+                                sb.layer_stamp = layer_stamp;
+                                sb.acc[0] = cw * e.val;
+                                sb.acc[1] = sb.acc[2] = sb.acc[3] = 0.0f;
+                                sb.w = cw;
+                                sb.w_state[0] = ws0;
+                                sb.w_state[1] = ws1;
+                            }
+                            for (size_t k = 0; k < ndb; ++k) {
+                                const auto& e = db[k];
+                                const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                switch (e.mode) {
+                                    case AnimatorRuntime::FastBind::kRotEuler:
+                                    case AnimatorRuntime::FastBind::kRotQuat:
+                                    case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
+                                        float qv[4];
+                                        if (e.mode == AnimatorRuntime::FastBind::kRotEuler) {
+                                            d.read_euler(e.bind_idx, e.euler_order(), src, qv);
+                                        } else {
+                                            qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
+                                            if (e.mode == AnimatorRuntime::FastBind::kRotQuat)
+                                                normalize_quat_inline(qv);
+                                        }
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            const Quaternion r = unity_math::qnormalize(
+                                                Quaternion{qv[0], qv[1], qv[2], qv[3]} *
+                                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                                            qv[0] = r.x, qv[1] = r.y, qv[2] = r.z, qv[3] = r.w;
+                                        }
+                                        touched.push_back(e.slot_idx);
+                                        sb.layer_stamp = layer_stamp;
+                                        sb.acc[0] = cw * qv[0];
+                                        sb.acc[1] = cw * qv[1];
+                                        sb.acc[2] = cw * qv[2];
+                                        sb.acc[3] = cw * qv[3];
+                                        sb.w = cw;
+                                        sb.w_state[0] = ws0;
+                                        sb.w_state[1] = ws1;
+                                        break;
+                                    }
+                                    case AnimatorRuntime::FastBind::kPosOrScale: {
+                                        float v0 = src[0], v1 = src[1], v2 = src[2];
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            v0 += phase * ld.x;
+                                            v1 += phase * ld.y;
+                                            v2 += phase * ld.z;
+                                        }
+                                        touched.push_back(e.slot_idx);
+                                        sb.layer_stamp = layer_stamp;
+                                        sb.acc[0] = cw * v0;
+                                        sb.acc[1] = cw * v1;
+                                        sb.acc[2] = cw * v2;
+                                        sb.acc[3] = 0.0f;
+                                        sb.w = cw;
+                                        sb.w_state[0] = ws0;
+                                        sb.w_state[1] = ws1;
+                                        break;
+                                    }
+                                    case AnimatorRuntime::FastBind::kFloat1: {
+                                        float v0 = src[0];
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            v0 += phase * loop_deltas[e.bind_idx].x;
+                                        }
+                                        touched.push_back(e.slot_idx);
+                                        sb.layer_stamp = layer_stamp;
+                                        sb.acc[0] = cw * v0;
+                                        sb.acc[1] = sb.acc[2] = sb.acc[3] = 0.0f;
+                                        sb.w = cw;
+                                        sb.w_state[0] = ws0;
+                                        sb.w_state[1] = ws1;
+                                        break;
+                                    }
+                                    default:
+                                        process_non_additive(size_t(e.bind_idx));
+                                        break;
                                 }
-                                const float v0 = qv[0], v1 = qv[1], v2 = qv[2], v3 = qv[3];
-                                if (sb.layer_stamp != layer_stamp) {
+                            }
+                        } else {
+                            for (size_t k = 0; k < ncr; ++k) {
+                                const auto& e = cr[k];
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                const float v0 = e.val[0], v1 = e.val[1], v2 = e.val[2], v3 = e.val[3];
+                                if (__builtin_expect(sb.layer_stamp == layer_stamp, 1)) {
+                                    const float dot =
+                                        sb.acc[0] * v0 + sb.acc[1] * v1 + sb.acc[2] * v2 + sb.acc[3] * v3;
+                                    const float sw = (dot < 0.0f) ? -cw : cw;
+                                    sb.acc[0] += sw * v0;
+                                    sb.acc[1] += sw * v1;
+                                    sb.acc[2] += sw * v2;
+                                    sb.acc[3] += sw * v3;
+                                    sb.w += cw;
+                                    if (cstate < 2) sb.w_state[cstate] += cw;
+                                } else {
                                     touched.push_back(e.slot_idx);
                                     sb.layer_stamp = layer_stamp;
                                     sb.acc[0] = cw * v0;
@@ -2870,59 +3243,245 @@ struct PoseSampler {
                                     sb.w = cw;
                                     sb.w_state[0] = ws0;
                                     sb.w_state[1] = ws1;
-                                } else {
-                                    const float dot = sb.acc[0] * v0 + sb.acc[1] * v1 + sb.acc[2] * v2 + sb.acc[3] * v3;
-                                    const float sw = (dot < 0.0f) ? -cw : cw;
-                                    sb.acc[0] += sw * v0;
-                                    sb.acc[1] += sw * v1;
-                                    sb.acc[2] += sw * v2;
-                                    sb.acc[3] += sw * v3;
+                                }
+                            }
+                            for (size_t k = 0; k < ncv; ++k) {
+                                const auto& e = cv[k];
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                if (__builtin_expect(sb.layer_stamp == layer_stamp, 1)) {
+                                    sb.acc[0] += cw * e.val[0];
+                                    sb.acc[1] += cw * e.val[1];
+                                    sb.acc[2] += cw * e.val[2];
                                     sb.w += cw;
                                     if (cstate < 2) sb.w_state[cstate] += cw;
-                                }
-                                break;
-                            }
-                            case AnimatorRuntime::FastBind::kPosOrScale: {
-                                const float v0 = src[0], v1 = src[1], v2 = src[2];
-                                if (sb.layer_stamp != layer_stamp) {
+                                } else {
                                     touched.push_back(e.slot_idx);
                                     sb.layer_stamp = layer_stamp;
-                                    sb.acc[0] = cw * v0;
-                                    sb.acc[1] = cw * v1;
-                                    sb.acc[2] = cw * v2;
+                                    sb.acc[0] = cw * e.val[0];
+                                    sb.acc[1] = cw * e.val[1];
+                                    sb.acc[2] = cw * e.val[2];
                                     sb.acc[3] = 0.0f;
                                     sb.w = cw;
                                     sb.w_state[0] = ws0;
                                     sb.w_state[1] = ws1;
-                                } else {
-                                    sb.acc[0] += cw * v0;
-                                    sb.acc[1] += cw * v1;
-                                    sb.acc[2] += cw * v2;
+                                }
+                            }
+                            for (size_t k = 0; k < ncf; ++k) {
+                                const auto& e = cf[k];
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                if (__builtin_expect(sb.layer_stamp == layer_stamp, 1)) {
+                                    sb.acc[0] += cw * e.val;
                                     sb.w += cw;
                                     if (cstate < 2) sb.w_state[cstate] += cw;
-                                }
-                                break;
-                            }
-                            case AnimatorRuntime::FastBind::kFloat1: {
-                                const float v0 = src[0];
-                                if (sb.layer_stamp != layer_stamp) {
+                                } else {
                                     touched.push_back(e.slot_idx);
                                     sb.layer_stamp = layer_stamp;
-                                    sb.acc[0] = cw * v0;
+                                    sb.acc[0] = cw * e.val;
                                     sb.acc[1] = sb.acc[2] = sb.acc[3] = 0.0f;
                                     sb.w = cw;
                                     sb.w_state[0] = ws0;
                                     sb.w_state[1] = ws1;
-                                } else {
-                                    sb.acc[0] += cw * v0;
-                                    sb.w += cw;
-                                    if (cstate < 2) sb.w_state[cstate] += cw;
                                 }
-                                break;
                             }
-                            default:
-                                process_non_additive(size_t(e.bind_idx));
-                                break;
+                            for (size_t k = 0; k < ndb; ++k) {
+                                const auto& e = db[k];
+                                const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                switch (e.mode) {
+                                    case AnimatorRuntime::FastBind::kRotEuler:
+                                    case AnimatorRuntime::FastBind::kRotQuat:
+                                    case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
+                                        float qv[4];
+                                        if (e.mode == AnimatorRuntime::FastBind::kRotEuler) {
+                                            d.read_euler(e.bind_idx, e.euler_order(), src, qv);
+                                        } else {
+                                            qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
+                                            if (e.mode == AnimatorRuntime::FastBind::kRotQuat)
+                                                normalize_quat_inline(qv);
+                                        }
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            const Quaternion r = unity_math::qnormalize(
+                                                Quaternion{qv[0], qv[1], qv[2], qv[3]} *
+                                                Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                                            qv[0] = r.x, qv[1] = r.y, qv[2] = r.z, qv[3] = r.w;
+                                        }
+                                        const float v0 = qv[0], v1 = qv[1], v2 = qv[2], v3 = qv[3];
+                                        if (__builtin_expect(sb.layer_stamp == layer_stamp, 1)) {
+                                            const float dot =
+                                                sb.acc[0] * v0 + sb.acc[1] * v1 + sb.acc[2] * v2 + sb.acc[3] * v3;
+                                            const float sw = (dot < 0.0f) ? -cw : cw;
+                                            sb.acc[0] += sw * v0;
+                                            sb.acc[1] += sw * v1;
+                                            sb.acc[2] += sw * v2;
+                                            sb.acc[3] += sw * v3;
+                                            sb.w += cw;
+                                            if (cstate < 2) sb.w_state[cstate] += cw;
+                                        } else {
+                                            touched.push_back(e.slot_idx);
+                                            sb.layer_stamp = layer_stamp;
+                                            sb.acc[0] = cw * v0;
+                                            sb.acc[1] = cw * v1;
+                                            sb.acc[2] = cw * v2;
+                                            sb.acc[3] = cw * v3;
+                                            sb.w = cw;
+                                            sb.w_state[0] = ws0;
+                                            sb.w_state[1] = ws1;
+                                        }
+                                        break;
+                                    }
+                                    case AnimatorRuntime::FastBind::kPosOrScale: {
+                                        float v0 = src[0], v1 = src[1], v2 = src[2];
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            const Vector4& ld = loop_deltas[e.bind_idx];
+                                            v0 += phase * ld.x;
+                                            v1 += phase * ld.y;
+                                            v2 += phase * ld.z;
+                                        }
+                                        if (__builtin_expect(sb.layer_stamp == layer_stamp, 1)) {
+                                            sb.acc[0] += cw * v0;
+                                            sb.acc[1] += cw * v1;
+                                            sb.acc[2] += cw * v2;
+                                            sb.w += cw;
+                                            if (cstate < 2) sb.w_state[cstate] += cw;
+                                        } else {
+                                            touched.push_back(e.slot_idx);
+                                            sb.layer_stamp = layer_stamp;
+                                            sb.acc[0] = cw * v0;
+                                            sb.acc[1] = cw * v1;
+                                            sb.acc[2] = cw * v2;
+                                            sb.acc[3] = 0.0f;
+                                            sb.w = cw;
+                                            sb.w_state[0] = ws0;
+                                            sb.w_state[1] = ws1;
+                                        }
+                                        break;
+                                    }
+                                    case AnimatorRuntime::FastBind::kFloat1: {
+                                        float v0 = src[0];
+                                        if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                            v0 += phase * loop_deltas[e.bind_idx].x;
+                                        }
+                                        if (__builtin_expect(sb.layer_stamp == layer_stamp, 1)) {
+                                            sb.acc[0] += cw * v0;
+                                            sb.w += cw;
+                                            if (cstate < 2) sb.w_state[cstate] += cw;
+                                        } else {
+                                            touched.push_back(e.slot_idx);
+                                            sb.layer_stamp = layer_stamp;
+                                            sb.acc[0] = cw * v0;
+                                            sb.acc[1] = sb.acc[2] = sb.acc[3] = 0.0f;
+                                            sb.w = cw;
+                                            sb.w_state[0] = ws0;
+                                            sb.w_state[1] = ws1;
+                                        }
+                                        break;
+                                    }
+                                    default:
+                                        process_non_additive(size_t(e.bind_idx));
+                                        break;
+                                }
+                            }
+                        }
+                    } else {
+                        const auto* fb = fcm->binds.data();
+                        const size_t nfb = fcm->binds.size();
+                        for (size_t k = 0; k < nfb; ++k) {
+                            const auto& e = fb[k];
+                            const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
+                            SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                            switch (e.mode) {
+                                case AnimatorRuntime::FastBind::kRotEuler:
+                                case AnimatorRuntime::FastBind::kRotQuat:
+                                case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
+                                    float qv[4];
+                                    if (e.mode == AnimatorRuntime::FastBind::kRotEuler) {
+                                        d.read_euler(e.bind_idx, e.euler_order(), src, qv);
+                                    } else {
+                                        qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
+                                        if (e.mode == AnimatorRuntime::FastBind::kRotQuat) normalize_quat_inline(qv);
+                                    }
+                                    if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                        const Vector4& ld = loop_deltas[e.bind_idx];
+                                        const Quaternion r = unity_math::qnormalize(
+                                            Quaternion{qv[0], qv[1], qv[2], qv[3]} *
+                                            Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                                        qv[0] = r.x, qv[1] = r.y, qv[2] = r.z, qv[3] = r.w;
+                                    }
+                                    const float v0 = qv[0], v1 = qv[1], v2 = qv[2], v3 = qv[3];
+                                    if (sb.layer_stamp != layer_stamp) {
+                                        touched.push_back(e.slot_idx);
+                                        sb.layer_stamp = layer_stamp;
+                                        sb.acc[0] = cw * v0;
+                                        sb.acc[1] = cw * v1;
+                                        sb.acc[2] = cw * v2;
+                                        sb.acc[3] = cw * v3;
+                                        sb.w = cw;
+                                        sb.w_state[0] = ws0;
+                                        sb.w_state[1] = ws1;
+                                    } else {
+                                        const float dot = sb.acc[0] * v0 + sb.acc[1] * v1 + sb.acc[2] * v2 + sb.acc[3] * v3;
+                                        const float sw = (dot < 0.0f) ? -cw : cw;
+                                        sb.acc[0] += sw * v0;
+                                        sb.acc[1] += sw * v1;
+                                        sb.acc[2] += sw * v2;
+                                        sb.acc[3] += sw * v3;
+                                        sb.w += cw;
+                                        if (cstate < 2) sb.w_state[cstate] += cw;
+                                    }
+                                    break;
+                                }
+                                case AnimatorRuntime::FastBind::kPosOrScale: {
+                                    float v0 = src[0], v1 = src[1], v2 = src[2];
+                                    if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                        const Vector4& ld = loop_deltas[e.bind_idx];
+                                        v0 += phase * ld.x;
+                                        v1 += phase * ld.y;
+                                        v2 += phase * ld.z;
+                                    }
+                                    if (sb.layer_stamp != layer_stamp) {
+                                        touched.push_back(e.slot_idx);
+                                        sb.layer_stamp = layer_stamp;
+                                        sb.acc[0] = cw * v0;
+                                        sb.acc[1] = cw * v1;
+                                        sb.acc[2] = cw * v2;
+                                        sb.acc[3] = 0.0f;
+                                        sb.w = cw;
+                                        sb.w_state[0] = ws0;
+                                        sb.w_state[1] = ws1;
+                                    } else {
+                                        sb.acc[0] += cw * v0;
+                                        sb.acc[1] += cw * v1;
+                                        sb.acc[2] += cw * v2;
+                                        sb.w += cw;
+                                        if (cstate < 2) sb.w_state[cstate] += cw;
+                                    }
+                                    break;
+                                }
+                                case AnimatorRuntime::FastBind::kFloat1: {
+                                    float v0 = src[0];
+                                    if (__builtin_expect(has_ld_active && e.has_loop_delta(), 0)) {
+                                        v0 += phase * loop_deltas[e.bind_idx].x;
+                                    }
+                                    if (sb.layer_stamp != layer_stamp) {
+                                        touched.push_back(e.slot_idx);
+                                        sb.layer_stamp = layer_stamp;
+                                        sb.acc[0] = cw * v0;
+                                        sb.acc[1] = sb.acc[2] = sb.acc[3] = 0.0f;
+                                        sb.w = cw;
+                                        sb.w_state[0] = ws0;
+                                        sb.w_state[1] = ws1;
+                                    } else {
+                                        sb.acc[0] += cw * v0;
+                                        sb.w += cw;
+                                        if (cstate < 2) sb.w_state[cstate] += cw;
+                                    }
+                                    break;
+                                }
+                                default:
+                                    process_non_additive(size_t(e.bind_idx));
+                                    break;
+                            }
                         }
                     }
                 } else {
@@ -3062,14 +3621,49 @@ struct PoseSampler {
                 }
             };
             if (full_override && !s.discrete) {
+                if constexpr (Worker) {
+                    if (direct_job_out) {
+                        auto& ow = job_writes[size_t(si)];
+                        layer_value(sb.acc, ow.out);
+                        ow.pptr_clip = nullptr;
+                        ow.out_obj = 0;
+                        ow.stamp = out_stamp;
+                        continue;
+                    }
+                }
                 // Direct write to sb.out (base layer or full-weight override layer): avoids temporary lv/res copies.
                 layer_value(sb.acc, sb.out);
                 sb.out_obj = sb.obj;
-                sb.out_obj_ptr = sb.obj_ptr;
-                sb.out_obj_flush_epoch = sb.obj_ptr ? flush_epoch : 0;
-                if (!Worker && is_base_layer && track_hold) set_hold(s, sb, sb.out, sb.out_obj);
+                if (!Worker) {
+                    sb.out_obj_ptr = sb.obj_ptr;
+                    sb.out_obj_flush_epoch = sb.obj_ptr ? flush_epoch : 0;
+                    if (is_base_layer && track_hold) set_hold(s, sb, sb.out, sb.out_obj);
+                }
                 stamp(s) = out_stamp;
                 continue;
+            }
+            if constexpr (Worker) {
+                if (direct_job_out && full_override) {
+                    auto& ow = job_writes[size_t(si)];
+                    int32_t lobj = sb.obj;
+                    if (wd_rest > sb.w) {
+                        std::memcpy(ow.out, s.def, sizeof ow.out);
+                        lobj = 0;
+                    } else {
+                        std::memcpy(ow.out, sb.acc, sizeof ow.out);
+                    }
+                    if (lobj) {
+                        const auto& ref = ws->references[size_t(lobj - 1)];
+                        ow.pptr_clip = ref.clip;
+                        ow.out_obj = ref.index;
+                        job->has_pptr_writes = true;
+                    } else {
+                        ow.pptr_clip = nullptr;
+                        ow.out_obj = s.def_obj;
+                    }
+                    ow.stamp = out_stamp;
+                    continue;
+                }
             }
             float lv[4], ref[4];
             int32_t lobj = sb.obj;
@@ -3241,6 +3835,65 @@ bool settled_pose(const Animator& a, const AnimatorRuntime& rt, const HumanRig* 
     return true;
 }
 
+#ifdef RADICAL_PHYSICS3D
+physics3d::Rigidbody* root_motion_body(Transform* t, float dt) {
+    if (!(dt > 0) || !t->game_object->has_activity_observer(GameObject::kObserverRigidbody)) return nullptr;
+    for (auto* c : t->game_object->components) {
+        auto* rb = fast_object_cast<physics3d::Rigidbody>(c);
+        if (!rb || rb->destroyed || rb->destroying) continue;
+        return rb->dynamics.kinematic || rb->dynamics.use_gravity ? nullptr : rb;
+    }
+    return nullptr;
+}
+#endif
+
+void apply_root_rotation(Transform* t, const Quaternion& delta, float dt) {
+    const Quaternion target = t->rotation() * delta;
+#ifdef RADICAL_PHYSICS3D
+    if (auto* rb = root_motion_body(t, dt)) {
+        // As with velocity, the last evaluation supplies the next physics step.
+        // A render frame without a simulation step must not add another turn.
+        rb->move_rotation = target;
+        rb->set_sleeping(false);
+        return;
+    }
+#else
+    (void)dt;
+#endif
+    t->set_rotation(target);
+}
+
+void apply_root_translation(Transform* t, const Vector3& delta, float dt, bool planar_motion) {
+#ifdef RADICAL_PHYSICS3D
+    // With a dynamic body, root translation drives the next simulation step.
+    // Preserve the physical velocity along the animator's up axis, even when
+    // the character's parent is rotated. Keep gravity blending on the old path.
+    if (auto* rb = planar_motion ? root_motion_body(t, dt) : nullptr) {
+        const auto up = t->transform_direction({0, 1, 0});
+        const float norm2 = up.x * up.x + up.y * up.y + up.z * up.z;
+        if (norm2 > 0) {
+            auto& v = rb->velocity.linear;
+            const Vector3 speed{delta.x / dt, delta.y / dt, delta.z / dt};
+            const float adjust = ((v.x - speed.x) * up.x + (v.y - speed.y) * up.y + (v.z - speed.z) * up.z) / norm2;
+            const Vector3 target{speed.x + up.x * adjust, speed.y + up.y * adjust, speed.z + up.z * adjust};
+            if (v.x != target.x || v.y != target.y || v.z != target.z) {
+                v = target;
+                rb->set_sleeping(false);
+            }
+            return;
+        }
+    }
+#else
+    (void)dt;
+    (void)planar_motion;
+#endif
+    const Vector3 p = t->position();
+    const Vector3 next{p.x + delta.x, p.y + delta.y, p.z + delta.z};
+    // Reprojecting an unchanged world position through the parent introduces
+    // round-off that accumulates every frame, even while the clock is paused.
+    if (next.x != p.x || next.y != p.y || next.z != p.z) t->set_position(next);
+}
+
 // The sole scene-writing path, including all callbacks, re-entrancy and destruction checks.
 bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float dt, float time_scale, bool unscaled,
                  uint64_t flush_epoch, bool cull_visual, HumanRig* human, Vector3 root_delta, Vector3 human_delta,
@@ -3301,6 +3954,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
         const bool skip_on = skip_unchanged_enabled();
         const float write_eps = skip_on ? anim_write_eps() : 0.0f;
         const uint64_t cur_retire_ep = anim_retire_epoch();
+        uint64_t cur_cull_retire = cull_retire_epoch();
         uint16_t clean_domains = skip_on ? compute_clean_domains(*rt, cur_retire_ep) : 0;
         const bool all_skippable_clean =
             skip_on && rt->written_valid && rt->skippable_domain_mask != 0 &&
@@ -3320,7 +3974,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                 Slot& s = slot_data[si];
                 const bool animated = s.out_stamp == out_stamp;
                 if (!animated && base_wd <= 0.0f) continue;
-                Object* o = slot_target_fast(s, flush_epoch);
+                Object* o = slot_target_fast(s, cur_cull_retire);
                 if (!o) continue;
                 if (s.kind <= Kind::Scale && __builtin_expect(o->anim_shared, 0)) {
                     rt->written_valid = false;
@@ -3482,6 +4136,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                 float v_buf[4];
                 const float* v = nullptr;
                 int32_t obj = 0;
+                bool proven_tr_changed = false;
                 if (animated) {
                     SlotBlend& sb = blend_data[si];
                     v = sb.out;
@@ -3502,10 +4157,14 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                             local_skipped++;
                             continue;
                         }
+                        // Clean write domain guarantees the Transform still holds our recorded last value on
+                        // non-humanoid Animators without mid-pass script writes (humanoid apply_human() writes
+                        // mapped joints after the slot loop without bumping the Transform write epoch).
+                        proven_tr_changed = (s.kind <= Kind::Scale && !human && !write_ran_scripts);
                     }
                 }
 
-                Object* o = slot_target_fast(s, flush_epoch);
+                Object* o = slot_target_fast(s, cur_cull_retire);
                 if (!o) {
                     s.wrote_valid = false;
                     s.last_write_was_def = false;
@@ -3516,6 +4175,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                     saw_shared_transform = true;
                     s.wrote_valid = false;
                     s.last_write_was_def = false;
+                    proven_tr_changed = false;
                     auto* tr = static_cast<Transform*>(o);
                     if (!allow_controller_transform_write(tr, s.kind, get_anim_depth(), tr == anim_root)) continue;
                 }
@@ -3557,6 +4217,32 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                 if (kind <= Kind::Scale && o->class_id == ClassID::Transform) {
                     auto* tr = static_cast<Transform*>(o);
                     if (pending_dirty_tr && pending_dirty_tr != tr) flush_pending_tr();
+                    if (proven_tr_changed) {
+                        if (kind == Kind::Rotation) {
+                            tr->local_rotation = {v[0], v[1], v[2], v[3]};
+                            SlotBlend& sb = blend_data[si];
+                            sb.last_v[0] = v[0];
+                            sb.last_v[1] = v[1];
+                            sb.last_v[2] = v[2];
+                            sb.last_v[3] = v[3];
+                        } else if (kind == Kind::Position) {
+                            tr->local_position = {v[0], v[1], v[2]};
+                            SlotBlend& sb = blend_data[si];
+                            sb.last_v[0] = v[0];
+                            sb.last_v[1] = v[1];
+                            sb.last_v[2] = v[2];
+                        } else {
+                            tr->local_scale = {v[0], v[1], v[2]};
+                            SlotBlend& sb = blend_data[si];
+                            sb.last_v[0] = v[0];
+                            sb.last_v[1] = v[1];
+                            sb.last_v[2] = v[2];
+                        }
+                        pending_dirty_tr = tr;
+                        local_written++;
+                        s.last_write_was_def = false;
+                        continue;
+                    }
                     bool wrote_tr = false;
                     if (kind == Kind::Rotation) {
                         const float cur[4] = {tr->local_rotation.x, tr->local_rotation.y, tr->local_rotation.z,
@@ -3663,6 +4349,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                     if (!still_ours()) return true;
                     bail_dirty_to_linear(si);
                     flush_epoch = graveyard_flush_epoch();
+                    cur_cull_retire = cull_retire_epoch();
                     last_wrap_obj = nullptr;
                     last_wrap = nullptr;
                 }
@@ -3687,6 +4374,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                         if (!still_ours()) return true;
                         bail_dirty_to_linear(si);
                         flush_epoch = graveyard_flush_epoch();
+                        cur_cull_retire = cull_retire_epoch();
                         last_wrap_obj = nullptr;
                         last_wrap = nullptr;
                     }
@@ -3772,13 +4460,18 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
         } else if (a->apply_root_motion) {
             if (Transform* t = a->game_object->transform()) {
                 if (!t->anim_shared || allow_controller_transform_write(t, Kind::Position, get_anim_depth(), true)) {
-                    const Vector3 p = t->position();
-                    t->set_position({p.x + rt->delta_position.x, p.y + rt->delta_position.y, p.z + rt->delta_position.z});
+                    // A controller with root translation still drives zero planar speed on
+                    // idle frames. Allow roundoff in the local axis after motion extraction.
+                    const float horizontal = std::max(std::fabs(root_delta.x + human_delta.x),
+                                                      std::fabs(root_delta.z + human_delta.z));
+                    const bool planar = rt->has_root_translation &&
+                                        std::fabs(root_delta.y + human_delta.y) <= 32 * FLT_EPSILON * horizontal;
+                    apply_root_translation(t, rt->delta_position, dt, planar);
                 }
                 const auto& dq = rt->delta_rotation;
                 if ((dq.x != 0 || dq.y != 0 || dq.z != 0) &&
                     (!t->anim_shared || allow_controller_transform_write(t, Kind::Rotation, get_anim_depth(), true))) {
-                    t->set_rotation(t->rotation() * rt->delta_rotation);
+                    apply_root_rotation(t, dq, dt);
                 }
             }
         }
@@ -3834,18 +4527,50 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
 }
 
 // Borrow only mappings that human_rig would reuse without validating or registering joints.
-bool rig_ready(const Animator* a, uint64_t flush_epoch) {
+bool rig_ready(const Animator* a, uint64_t /*flush_epoch*/) {
     const auto* rig = a->human.get();
     if (!rig) {
         const auto* av = live_avatar(a);
         return !av || !av->data.is_human();
     }
     const auto* root = a->game_object->transform();
-    return rig->epoch == flush_epoch && rig->id_epoch == instance_id_change_epoch() &&
+    // Every mapped bone is anim_bound (retiring any bone advances anim_retire_epoch), and live_avatar()
+    // validates the Avatar pointer directly. Unrelated graveyard flushes leave the rig ready for workers.
+    return rig->id_epoch == instance_id_change_epoch() &&
            rig->retire_epoch == anim_retire_epoch() && rig->avatar == live_avatar(a) &&
            rig->root_id == root->instance_id && rig->hierarchy == root->subtree_structure_version &&
            rig->names == compact_name_any_write_epoch();
 }
+
+enum class SkinVisibility { None, Hidden, Visible };
+
+SkinVisibility offscreen_skin_visibility(const AnimatorRuntime& rt) {
+    const auto& ids = rt.bind_cache_ref ? rt.bind_cache_ref->renderers : rt.renderers;
+    SkinVisibility state = SkinVisibility::None;
+    for (int32_t id : ids) {
+        auto* skin = fast_object_cast<render::SkinnedMeshRenderer>(find_object(id));
+        if (!skin || skin->destroying || !skin->enabled || skin->force_rendering_off ||
+            !skin->update_when_offscreen || !skin->game_object || !skin->game_object->active_in_hierarchy())
+            continue;
+        // The first read starts visibility tracking. Its fallback for an
+        // unstamped frame is not evidence that a camera saw this skin.
+        if (render::renderer_is_visible(skin) && skin->seen_frame) return SkinVisibility::Visible;
+        state = SkinVisibility::Hidden;
+    }
+    return state;
+}
+
+// A camera can move in LateUpdate and expose a previously culled rig.
+// Keep the sampled channels until the first camera that draws its skin.
+struct PendingHumanPose {
+    int32_t id;
+    std::weak_ptr<AnimatorRuntime> runtime;
+    std::weak_ptr<HumanRig> rig;
+    uint32_t stamp, out_stamp;
+    float base_wd;
+};
+std::vector<PendingHumanPose> pending_human_poses;
+int32_t pending_pose_frame = -1;
 
 // Gather leaves a hit as a serial fallback. Recheck at the Animator's turn:
 // earlier callbacks or Timeline writes may have invalidated the snapshot.
@@ -3891,7 +4616,7 @@ bool paused_pose_clean(Animator* a, AnimatorRuntime& rt, CullingCache* culling,
 // frame's flush, core/object.h) and still has this runtime. A nested Update() of the same runtime is ignored.
 bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCache* culling = nullptr,
               bool runtime_validated = false, uint64_t flush_epoch = 0, uint64_t asset_epoch = 0,
-              FrameArena* frame = nullptr, FrameJob* job = nullptr) {
+              FrameArena* frame = nullptr, FrameJob* job = nullptr, const FrameJob* cull_hint = nullptr) {
     if (flush_epoch == 0) flush_epoch = graveyard_flush_epoch();
     if (asset_epoch == 0) asset_epoch = anim_asset_retire_epoch();
     if (!runtime_validated && !runtime_fast(a, asset_epoch, job != nullptr)) return false;
@@ -3919,6 +4644,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     bool ran_scripts = false;
     const uint64_t initial_params = rt->param_version;
     if (!job) {
+        ++rt->state_version;
         ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
         rt->prebound_only = false;
     }
@@ -3929,25 +4655,42 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         rt->delta_rotation = {0, 0, 0, 1};
     }
 
-    bool cull_visual = false;
-    if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
+    bool cull_visual = false, defer_human = false;
+    if (cull_hint && cull_hint->cull_visual_hint) {
+        cull_visual = true;
+        defer_human = cull_hint->defer_human_hint;
+    } else if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
         if (a->culling_mode == 2) return false;  // CullCompletely: nothing moves
-        cull_visual = true;  // CullUpdateTransforms: skip Transform & visible-only renderer writes
+        const auto skin = human ? offscreen_skin_visibility(*rt) : SkinVisibility::None;
+        cull_visual = skin != SkinVisibility::Visible;
+        defer_human = skin == SkinVisibility::Hidden;
     }
 
     const size_t nlayers = rt->data->layers.size();
-    bool has_active_upper_layer = false;
-    for (size_t l = 1; l < nlayers; l++) {
-        if (rt->layer_weights[l] > 0.0f) {
-            has_active_upper_layer = true;
-            break;
-        }
-    }
+    const auto upper_layer_active = [&] {
+        for (size_t l = 1; l < nlayers; ++l)
+            if (rt->layer_weights[l] > 0.0f) return true;
+        return false;
+    };
 
     if (job) {
         // Offscreen state and live holds depend on earlier scene writes. Leave those
         // jobs untouched for the normal serial turn in the commit loop.
-        if (cull_visual || (has_active_upper_layer && rt->data->needs_hold_tracking)) return false;
+        if (cull_visual) {
+            job->runtime = hold;
+            job->culling_mode = a->culling_mode;
+            job->cull_visual_hint = true;
+            job->defer_human_hint = defer_human;
+            job->cull_hint_tgen = transform_change_generation();
+            job->cull_hint_ui_tgen = ui_transform_change_generation();
+            job->cull_hint_retire = cull_retire_epoch();
+            job->cull_hint_cam_gen = class_generation(ClassID::Camera);
+            job->cull_hint_mc_epoch = mesh_cull_epoch();
+            job->cull_hint_mf_cgen = class_generation(ClassID::MeshFilter);
+            job->cull_hint_canvas_gen = canvas_drive_generation();
+            return false;
+        }
+        if (rt->data->needs_hold_tracking && upper_layer_active()) return false;
         job->runtime = hold;
         job->controller = a->controller;
         job->rig = human;
@@ -3961,6 +4704,15 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         job->overrides = a->controller->overrides.version();
         job->names = compact_name_any_write_epoch();
         job->ids = instance_id_change_epoch();
+        job->state_ver = rt->state_version;
+        job->canvas_gen = canvas_drive_generation();
+        job->speed = a->speed;
+        job->dt = dt;
+        job->time_scale = time_scale;
+        job->culling_mode = a->culling_mode;
+        job->update_mode = a->update_mode;
+        job->apply_root_motion = a->apply_root_motion;
+        job->fire_events = a->fire_events;
         job->binding = rt->stamp;
         job->cached_stamp = 0;
         job->hierarchy = a->game_object->transform()->subtree_structure_version;
@@ -3977,14 +4729,29 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         job->root_delta = job->human_delta = {};
         job->root_rot = {0, 0, 0, 1};
     }
+    const int32_t owner = a->instance_id;
     std::vector<uint8_t>& stepped = scope.scratch->stepped;
     stepped.assign(rt->machines.size(), 0);
+    bool speculative_abort = false;
     for (size_t l = 0; l < nlayers; l++) {
         const uint32_t m = rt->data->layers[l].state_machine;
         if (m >= stepped.size() || stepped[m]) continue;
         stepped[m] = 1;
-        step_machine(a, *rt, int32_t(l), step, asset_epoch, &scope.scratch->leaves);
+        step_machine(a, *rt, int32_t(l), step, ran_scripts, asset_epoch, &scope.scratch->leaves,
+                     job ? &speculative_abort : nullptr);
+        if (speculative_abort) {
+            // Submachine entry has a StateMachineBehaviour binding: roll back and run serially.
+            job->swap_state(*rt);
+            return false;
+        }
+        if (ran_scripts) {
+            if (find_object(owner) != a || a->runtime.get() != rt) return true;
+            flush_epoch = graveyard_flush_epoch();
+            asset_epoch = anim_asset_retire_epoch();
+        }
     }
+    // Entry callbacks can change the layer weights before this frame is sampled.
+    const bool has_active_upper_layer = upper_layer_active();
     // Every layer has seen this step's triggers: those a transition took are reset now.
     flush_triggers(*rt);
 
@@ -3997,7 +4764,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         a->controller, rt->compiled_plan.get(), rt->data.get(), asset_epoch, clip_data_mutation_epoch());
     const bool needs_root_motion =
         rt->root_motion && (rt->has_root_slots || rt->has_on_animator_move || !plan_covers_clips);
-    if (cull_visual && !rt->has_unculled_slots && !needs_root_motion && !rt->data->needs_hold_tracking) {
+    if (cull_visual && !defer_human && !rt->has_unculled_slots && !needs_root_motion && !rt->data->needs_hold_tracking) {
         std::vector<PendingEvent>& events = scope.scratch->events;
         events.clear();
         if (a->fire_events) {
@@ -4098,9 +4865,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (dc && dl.weight > 0.0f) {
                                     const auto& dcd = dc->ensure_bindings();
                                     if (dcd && !dcd->events.empty()) {
-                                        const Contribution dcon{dc, dcd.get(), 0.0f, ddir * dp.prev, ddir * dp.time,
-                                                                dp.fresh, dc->loop_time, dc->length,
-                                                                doff + dl.cycle_offset, 2, true};
+                                        const Contribution dcon{dc, dcd.get(), 0.0f, dl.sample_time(ddir * dp.prev),
+                                                                dl.sample_time(ddir * dp.time), dp.fresh, dc->loop_time,
+                                                                dc->length, doff + dl.cycle_offset, 2, true};
                                         collect_events(a, dcon, events);
                                     }
                                 }
@@ -4289,8 +5056,15 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     }
     if (!used_single_fast_path && !skip_multi_eval)
         cache_multi(rt, ctrl_ptr, cur_ov_ver, asset_epoch, base_wd, out_stamp, multi_pptr_kind, has_active_upper_layer);
+    if (defer_human) {
+        if (pending_pose_frame != player::state.frame_count) {
+            pending_human_poses.clear();
+            pending_pose_frame = player::state.frame_count;
+        }
+        pending_human_poses.push_back({a->instance_id, hold, keep_rig, rt->stamp, out_stamp, base_wd});
+    }
     return commit_pose(a, rt, *scope.scratch, dt, time_scale, unscaled, flush_epoch, cull_visual, human,
-                       root_delta, human_delta, out_stamp, base_wd, same_pose, events, initial_params);
+                       root_delta, human_delta, out_stamp, base_wd, same_pose, events, initial_params) || ran_scripts;
 }
 
 // ---- animation events: SendMessage to the GameObject's scripts ----
@@ -4658,26 +5432,30 @@ void sample_job(void* data, size_t index, uint32_t worker_id) {
     if (job.single) {
         sampler.single(frame.all_contribs[job.first_clip], job.single_t, job.pptr_kind, job.time_invariant);
     } else {
+        const bool direct_out = (job.end_layer == job.first_layer + 1) &&
+                                (frame.all_layers[job.first_layer].index == 0);
         for (size_t i = job.first_layer; i < job.end_layer; ++i) {
             const auto& layer = frame.all_layers[i];
             const auto* data = frame.all_contribs.data();
             PreparedMotions motions{layer, {data + layer.first, data + layer.end}};
             sampler.layer(motions, layer.index, layer.weight, job.base_wd, false, job.rig,
-                          job.root_delta, job.human_delta, job.root_rot, job.pptr_kind);
+                          job.root_delta, job.human_delta, job.root_rot, job.pptr_kind, direct_out);
         }
-        for (size_t i = 0; i < job.slot_count; ++i) {
-            auto& out = jw[i];
-            if (out.stamp != ws_stamp) continue;
-            const auto& sb = ws.blends[i];
-            std::memcpy(out.out, sb.out, sizeof out.out);
-            if (rt->slots[i].discrete && sb.out_obj) {
-                const auto& ref = ws.references[size_t(sb.out_obj - 1)];
-                out.pptr_clip = ref.clip;
-                out.out_obj = ref.index;
-                job.has_pptr_writes = true;
-            } else {
-                out.pptr_clip = nullptr;
-                out.out_obj = rt->slots[i].discrete ? rt->slots[i].def_obj : 0;
+        if (!direct_out) {
+            for (size_t i = 0; i < job.slot_count; ++i) {
+                auto& out = jw[i];
+                if (out.stamp != ws_stamp) continue;
+                const auto& sb = ws.blends[i];
+                std::memcpy(out.out, sb.out, sizeof out.out);
+                if (rt->slots[i].discrete && sb.out_obj) {
+                    const auto& ref = ws.references[size_t(sb.out_obj - 1)];
+                    out.pptr_clip = ref.clip;
+                    out.out_obj = ref.index;
+                    job.has_pptr_writes = true;
+                } else {
+                    out.pptr_clip = nullptr;
+                    out.out_obj = rt->slots[i].discrete ? rt->slots[i].def_obj : 0;
+                }
             }
         }
     }
@@ -4744,6 +5522,11 @@ void sample_job(void* data, size_t index, uint32_t worker_id) {
 
 void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32_t start_creation,
                   int which, float dt, float unscaled_dt, float time_scale, CullingCache& culling) {
+    // A callback invalidates every later speculative result. If the same Animator
+    // is still present, speculate only through it this pass. The commit loop still
+    // visits the entire snapshot in order, even if the callback no longer fires.
+    const uint32_t previous_callback = frame.first_callback[which];
+    frame.first_callback[which] = UINT32_MAX;
     if (++frame.write_stamp == 0) {
         for (auto& sw : frame.all_slot_writes) sw.stamp = 0;
         frame.write_stamp = 1;
@@ -4765,6 +5548,8 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
         auto& job = frame.jobs[i];
         job.creation = a->creation;
         job.sync_fallback = true;
+        job.cull_visual_hint = false;
+        job.sample_cost = 0;
         job.dirty_slot_count = 0;
         job.worker_skipped_slots = 0;
         job.worker_clean_domains = 0;
@@ -4777,8 +5562,19 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
             if (skip_on && job.runtime) {
                 job.worker_clean_domains = compute_clean_domains(*job.runtime, cur_retire_ep);
             }
+            // Curve-weighted LPT estimate: dynamic curve sampling dominates multi-clip BlendTree
+            // workers far more than slot count alone, so weight streamed/dense curves directly.
+            uint32_t cost = job.rig ? 250u : 0u;
+            const size_t end_clip = frame.all_contribs.size();
+            for (size_t ci = job.first_clip; ci < end_clip; ++ci) {
+                const auto& pc = frame.all_contribs[ci];
+                if (pc.events_only || !pc.data || pc.data->bindings.empty()) continue;
+                cost += pc.data->streamed_count * 4u + pc.data->dense_count * 2u + uint32_t(pc.data->bindings.size());
+            }
+            job.sample_cost = cost ? cost : uint32_t(job.slot_count);
             frame.eligible.push_back(i);
         }
+        if (job.creation == previous_callback) break;
     }
     if (frame.eligible.size() < kMinParallelJobs || !FrameWorkers::available()) {
         // A stationary cache hit still owns its speculative step and needs no sampling.
@@ -4807,16 +5603,29 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
         ws.references.reserve(frame.max_refs);
         if (ws.blends.size() < frame.max_slots) ws.blends.resize(frame.max_slots);
     }
+    // Longest-Processing-Time-first (LPT) scheduling: dispatch heaviest Animators first so
+    // workers start stragglers at t=0 and pack small jobs into tail slack (commit order unchanged).
+    if (frame.eligible.size() > 2) {
+        std::stable_sort(frame.eligible.begin(), frame.eligible.end(), [&](size_t lhs, size_t rhs) {
+            return frame.jobs[lhs].sample_cost > frame.jobs[rhs].sample_cost;
+        });
+    }
     last_parallel_jobs = frame.eligible.size();
     FrameWorkers::dispatch(&frame, frame.eligible.size(), sample_job);
 }
 
-// A managed callback can also change unversioned inputs (Play, speed, layer weights,
-// or a nested Update). Discard remaining speculative steps after any such barrier.
+// Validate every versioned and scalar input sampled by the speculative job.
+// Callbacks on earlier Animators (e.g. OnAnimatorIK) that do not invalidate
+// this Animator's runtime, parameters, controller, hierarchy, or epochs keep
+// this speculative job valid and committable.
 bool valid_job(const FrameJob& job, Animator* a, AnimatorRuntime* rt, bool any_callback_ran,
-               CullingCache& culling, uint64_t flush_epoch, uint64_t asset_epoch) {
-    if (job.sync_fallback || any_callback_ran || job.runtime.get() != rt || rt->evaluating || !rt->bound ||
+               float dt, float time_scale, CullingCache& culling, uint64_t flush_epoch, uint64_t asset_epoch) {
+    if (job.sync_fallback || job.runtime.get() != rt || rt->evaluating || !rt->bound ||
         rt->revalidate || job.controller != a->controller || job.params != rt->param_version ||
+        job.state_ver != rt->state_version || job.speed != a->speed || job.dt != dt ||
+        job.time_scale != time_scale || job.culling_mode != a->culling_mode ||
+        job.update_mode != a->update_mode || job.apply_root_motion != a->apply_root_motion ||
+        job.fire_events != a->fire_events ||
         job.binding != rt->stamp || job.flush != flush_epoch || job.assets != asset_epoch ||
         job.retire != anim_retire_epoch() || job.mutation != clip_data_mutation_epoch() ||
         job.ids != instance_id_change_epoch() || job.avatar != a->avatar_id ||
@@ -4827,7 +5636,9 @@ bool valid_job(const FrameJob& job, Animator* a, AnimatorRuntime* rt, bool any_c
     auto* root = a->game_object->transform();
     if (!root || job.hierarchy != root->subtree_structure_version ||
         (job.rig && job.names != compact_name_any_write_epoch())) return false;
-    return !a->culling_mode || animator_visible(*rt, &culling, flush_epoch);
+    if (!a->culling_mode) return true;
+    if (!any_callback_ran && job.canvas_gen == canvas_drive_generation()) return true;
+    return animator_visible(*rt, &culling, flush_epoch);
 }
 
 bool commit_job(FrameArena& frame, FrameJob& job, Animator* a, float dt, float time_scale, bool unscaled) {
@@ -4931,6 +5742,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     }
     size_t next_job = 0;
     bool any_callback_ran = false;
+    uint32_t first_cb_creation = UINT32_MAX;
     while (idx < anims->size()) {
         const auto previous_flush = flush_epoch;
         Animator* a = (*anims)[idx++];
@@ -4961,9 +5773,28 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                         if (next_job < frame->used && frame->jobs[next_job].creation == last_creation)
                             job = &frame->jobs[next_job++];
                     }
-                    const bool ready = job && valid_job(*job, a, rt, any_callback_ran, s_culling, flush_epoch, asset_epoch);
+                    const bool ready = job && valid_job(*job, a, rt, any_callback_ran, delta, time_scale, s_culling, flush_epoch, asset_epoch);
+                    if (frame && any_callback_ran && first_cb_creation != UINT32_MAX &&
+                        job && !job->sync_fallback && !ready &&
+                        frame->first_callback[which] == UINT32_MAX) {
+                        frame->first_callback[which] = first_cb_creation;
+                    }
+                    const FrameJob* cull_hint = nullptr;
+                    if (!ready && job && job->cull_visual_hint && !any_callback_ran &&
+                        job->runtime.get() == rt && job->culling_mode == a->culling_mode &&
+                        job->cull_hint_tgen == transform_change_generation() &&
+                        job->cull_hint_ui_tgen == ui_transform_change_generation() &&
+                        job->cull_hint_retire == cull_retire_epoch() &&
+                        job->cull_hint_cam_gen == class_generation(ClassID::Camera) &&
+                        job->cull_hint_mc_epoch == mesh_cull_epoch() &&
+                        job->cull_hint_mf_cgen == class_generation(ClassID::MeshFilter) &&
+                        job->cull_hint_canvas_gen == canvas_drive_generation()) {
+                        cull_hint = job;
+                    }
                     if (ready ? commit_job(*frame, *job, a, delta, time_scale, unscaled)
-                              : evaluate(a, delta, time_scale, unscaled, &s_culling, true, flush_epoch, asset_epoch)) {
+                              : evaluate(a, delta, time_scale, unscaled, &s_culling, true, flush_epoch, asset_epoch,
+                                         nullptr, nullptr, cull_hint)) {
+                        if (!any_callback_ran) first_cb_creation = last_creation;
                         any_callback_ran = true;
                         s_culling.needs_verify = true;
                         flush_epoch = graveyard_flush_epoch();
@@ -5246,6 +6077,43 @@ void update_fixed(float fixed_delta_time, float time_scale) {
     update_legacy_fixed(fixed_delta_time);
 }
 
+void apply_newly_visible_humanoids() {
+    if (pending_pose_frame != player::state.frame_count) return;
+    for (auto& pose : pending_human_poses) {
+        if (!pose.id) continue;
+        auto* a = fast_object_cast<Animator>(find_object(pose.id));
+        auto rt = pose.runtime.lock();
+        auto rig = pose.rig.lock();
+        if (!a || !rt || !rig || !animator_runs(a) || a->runtime != rt || a->human != rig || rt->evaluating ||
+            !rt->bound || rt->revalidate || rt->stamp != pose.stamp || a->timeline || a->culling_mode != 1 ||
+            offscreen_skin_visibility(*rt) != SkinVisibility::Visible || human_rig(a) != rig.get())
+            continue;
+        pose.id = 0;
+        // Restore only the sampled muscles. Advancing the state machine a
+        // second time would repeat root motion, scripts and animation events.
+        rig->begin_pose();
+        for (size_t i = 0; i < rt->slots.size(); ++i) {
+            auto& s = rt->slots[i];
+            if (s.kind != Kind::Human) continue;
+            const bool animated = s.out_stamp == pose.out_stamp;
+            if (!animated && pose.base_wd <= 0) continue;
+            auto& sb = rt->slot_blends[i];
+            float rest[4];
+            int32_t obj = 0;
+            if (!animated) rest_value(s, sb, pose.base_wd, rest, &obj, a);
+            const float* v = animated ? sb.out : rest;
+            rig->write(s.index, s.width, v, animated);
+            if (rt->data->needs_hold_tracking) {
+                std::memcpy(sb.wrote, v, sizeof sb.wrote);
+                sb.has_wrote = true;
+                s.wrote_is_def = !animated && pose.base_wd >= 1;
+            }
+            s.wrote_valid = false;
+        }
+        if (rig->has_pose) apply_human(a, *rig, skip_unchanged_enabled() ? anim_write_eps() : 0.f);
+    }
+}
+
 void update_one(Animator* a, float delta_time) {
     if (!a || !a->game_object || !player::active_in_hierarchy(a->game_object)) return;
     if (a->timeline) return;  // a director holds it (see update_mode)
@@ -5307,6 +6175,7 @@ static void begin_script_state(Animator* a, AnimatorRuntime* rt, MachineRuntime*
     m->no_trans_state = -1;
     rt->multi_pose.valid = false;
     rt->paused.valid = false;
+    ++rt->state_version;
 }
 
 void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed_time) {
@@ -5419,6 +6288,7 @@ void write_defaults(Animator* a) {
     AnimatorRuntime* rt = hold.get();
     if (!rt || !rt->bound || rt->prebound_only) return;
     if (auto* r = human_rig(a)) r->begin_pose();
+    ++rt->state_version;
     rt->written_valid = false;
     const int32_t id = a->instance_id;
     for (size_t i = 0; i < rt->slots.size(); i++) {
@@ -5452,6 +6322,7 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
         // The same state machines (an AnimatorOverrideController on this controller, or back): the state and the
         // parameters carry over, as in Unity. The new controller's clips bind as they first play.
         a->controller = c;
+        ++rt->state_version;
         rt->controller_id = c->instance_id;
         rt->paused.valid = false;
         rt->cached_controller = nullptr;
@@ -5480,13 +6351,14 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
     a->ensure_initialized();
 }
 
-std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first) {
+static std::vector<int32_t> behaviour_ids_for(Animator* a, Il2CppClass* type, bool first, int32_t source_id) {
     std::vector<int32_t> result;
     if (!a || !type) return result;
     const auto data = data_of(a->controller);
     if (!data) return result;
     const int32_t owner = a->instance_id;
     for (int32_t id : data->behaviour_ids) {
+        if (source_id && source_id != id) continue;
         auto* source = fast_object_cast<MonoBehaviour>(find_object(id));
         if (!source || !managed::is_subclass(source->managed_class.load(), type)) continue;
         auto& instances = a->behaviour_instances;
@@ -5522,6 +6394,39 @@ std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first) {
         }
     }
     return result;
+}
+
+std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first) {
+    return behaviour_ids_for(a, type, first, 0);
+}
+
+bool machine_enter(Animator* a, AnimatorRuntime& rt, int32_t layer, uint32_t path, bool& ran_scripts) {
+    const int32_t id = a->instance_id;
+    auto live = [&] {
+        return find_object(id) == a && a->runtime.get() == &rt &&
+               runtime_fast(a, anim_asset_retire_epoch(), true) == &rt;
+    };
+    for (const auto& binding : rt.data->behaviour_bindings) {
+        if (binding.path != path || binding.layer != layer) continue;
+        auto* source = fast_object_cast<MonoBehaviour>(find_object(binding.source));
+        auto* klass = source ? source->managed_class.load() : nullptr;
+        const auto* method = klass ? il2cpp::il2cpp_class_get_method_from_name(klass, "OnStateMachineEnter", 2) : nullptr;
+        if (!method || !il2cpp::il2cpp_method_is_instance(method) || managed::takes_byref(method)) continue;
+        auto* animator = managed::wrapper_of(a);
+        if (!animator || il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(method, 0)) !=
+                             il2cpp::il2cpp_object_get_class(animator) ||
+            il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_method_get_param(method, 1)) != IL2CPP_TYPE_I4) continue;
+        ran_scripts = true;  // Instantiating the behaviour may run a constructor.
+        const auto ids = behaviour_ids_for(a, klass, true, binding.source);
+        if (!live()) return false;
+        if (ids.empty()) continue;
+        auto* instance = managed::wrapper_of(find_object(ids.front()));
+        if (!instance) continue;
+        void* args[] = {animator, &path};
+        managed::invoke(method, instance, args, "OnStateMachineEnter");
+        if (!live()) return false;
+    }
+    return true;
 }
 
 bool state_info(Animator* a, int32_t layer, bool next, StateInfo* out) {
@@ -5626,8 +6531,11 @@ float layer_weight(Animator* a, int32_t layer) {
 void set_layer_weight(Animator* a, int32_t layer, float weight) {
     AnimatorRuntime* rt = runtime(a);
     if (!rt || layer <= 0 || size_t(layer) >= rt->layer_weights.size()) return;  // the base layer stays at 1
-    if (rt->layer_weights[size_t(layer)] != weight) rt->paused.valid = false;
-    rt->layer_weights[size_t(layer)] = weight;
+    if (rt->layer_weights[size_t(layer)] != weight) {
+        rt->layer_weights[size_t(layer)] = weight;
+        rt->paused.valid = false;
+        ++rt->state_version;
+    }
 }
 
 int32_t layer_index(Animator* a, const std::string& name) {
@@ -5758,8 +6666,8 @@ void set_float_damp(Animator* a, int32_t hash, float v, float damp_time, float d
     if (damp_time <= 0.0f || delta_time <= 0.0f) {
         cur = v;
     } else {
-        // Critically damped towards the target, as Unity's damper does over one step.
-        const float k = 1.0f - detmath::exp(-delta_time / damp_time);
+        // Unity's Animator takes one implicit damping step per SetFloat call.
+        const float k = delta_time / (damp_time + delta_time);
         cur += (v - cur) * k;
     }
     if (cur != prev) rt->param_version++;

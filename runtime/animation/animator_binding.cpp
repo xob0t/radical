@@ -170,9 +170,10 @@ Avatar* live_avatar(const Animator* a) {
 // Generic skeleton paths are relative to the imported model. Humanoid retargeting
 // has its own bone mapping. Whether Unity aliases additional non-muscle curves
 // under a nested Humanoid wrapper is unverified, so leave those paths root-relative.
-std::unordered_map<uint32_t, int32_t> generic_model_paths(
-    const Avatar* avatar, Transform* root, const std::vector<AnimatorRuntimePathEntry>* snapshot) {
-    if (!avatar || avatar->data.is_human()) return {};
+template<class Visit>
+static void visit_generic_model_paths(const Avatar* avatar, Transform* root,
+                                      const std::vector<AnimatorRuntimePathEntry>* snapshot, const Visit& emit) {
+    if (!avatar || avatar->data.is_human()) return;
     const auto& ids = avatar->data.skeleton.ids;
     // Keep a per-candidate visit stamp beside the sorted hashes in one allocation.
     // Duplicate siblings must not inflate a partial match into a complete one.
@@ -183,7 +184,7 @@ std::unordered_map<uint32_t, int32_t> generic_model_paths(
     std::sort(skeleton.begin(), skeleton.end());
     skeleton.erase(std::unique(skeleton.begin(), skeleton.end()), skeleton.end());
     const size_t count = skeleton.size();
-    if (!count) return {};
+    if (!count) return;
     skeleton.resize(count * 2);
     const auto end = skeleton.begin() + count;
     uint32_t stamp = 0;
@@ -223,11 +224,22 @@ std::unordered_map<uint32_t, int32_t> generic_model_paths(
         }
     };
     visit(visit, root, 0);
-    if (!best_model || best_model == root) return {};
+    if (!best_model || best_model == root) return;
     std::unordered_map<uint32_t, int32_t> model;
     collect_paths_full(best_model, 0xffffffffu, false, model, best_depth);
     model.erase(0);  // Empty paths always address the Animator root.
-    return model;
+    // A wrapper can have the same name as the first bone. Keep the selected
+    // skeleton together, but let direct paths win for non-skeleton properties.
+    for (auto [hash, id] : model)
+        emit(hash, id, std::binary_search(skeleton.begin(), end, hash));
+}
+
+void collect_animator_paths(const Avatar* avatar, Transform* root, std::unordered_map<uint32_t, int32_t>& out) {
+    collect_paths_full(root, 0xffffffffu, false, out, 0);
+    visit_generic_model_paths(avatar, root, nullptr, [&](uint32_t hash, int32_t id, bool bone) {
+        if (bone) out.insert_or_assign(hash, id);
+        else out.emplace(hash, id);
+    });
 }
 
 namespace {
@@ -1089,9 +1101,10 @@ bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding
     }
     if (b.is_int) s.discrete = true;
 
+    target->mark_cull_bound();
     s.target = target->instance_id;
     s.target_ptr = target;
-    s.target_flush_epoch = graveyard_flush_epoch();
+    s.target_flush_epoch = cull_retire_epoch();
     s.key_attr = attr;
     s.key_custom_type = key_custom;
     s.write_domain = slot_write_domain(s.kind, target, s.prop);
@@ -1118,6 +1131,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     rt.slot_keys.emplace(key, index);
     if (s.kind != Kind::Root && !s.culled_offscreen) rt.has_unculled_slots = true;
     if (s.kind == Kind::Root || (s.kind == Kind::Human && s.index < 14)) rt.has_root_slots = true;
+    if (s.kind == Kind::Root || (s.kind == Kind::Human && s.index < 3)) rt.has_root_translation = true;
     if (slot_may_run_scripts(s.kind, s.prop) || s.kind == Kind::RendererEnabled)
         rt.has_callback_capable_slot = true;
     if (s.write_domain < kAnimWriteDomainCount) {
@@ -1590,7 +1604,7 @@ void apply_prebound_defs(AnimatorRuntime& rt) {
 // mark_transform_changed_from_animator() at most once per dirty bone per frame.
 void group_transform_trs_slots(AnimatorRuntime& rt) {
     const size_t n = rt.slots.size();
-    if (n < 3) return;
+    if (n < 2) return;
     auto is_plain_trs = [](const Slot& s) -> bool {
         return s.kind <= Kind::Scale && s.target_ptr && s.target_ptr->class_id == ClassID::Transform;
     };
@@ -1599,48 +1613,67 @@ void group_transform_trs_slots(AnimatorRuntime& rt) {
                s.kind == Kind::ManagedValue || s.kind == Kind::ManagedObject;
     };
 
+    struct BoneGroup {
+        uint16_t depth;
+        uint32_t first_idx;
+    };
+
     std::vector<int32_t> next_same(n, -1);
     std::unordered_map<int32_t, int32_t> last_for_target;
+    std::vector<int32_t> new_order;
+    new_order.reserve(n);
+    std::vector<BoneGroup> groups;
+    std::vector<int32_t> non_trs;
     bool needs_reorder = false;
 
     size_t seg_start = 0;
     while (seg_start < n) {
         if (is_barrier(rt.slots[seg_start])) {
+            new_order.push_back(int32_t(seg_start));
             ++seg_start;
             continue;
         }
         size_t seg_end = seg_start;
         while (seg_end < n && !is_barrier(rt.slots[seg_end])) ++seg_end;
-        if (seg_end - seg_start >= 3) {
-            last_for_target.clear();
-            for (size_t i = seg_start; i < seg_end; ++i) {
-                const Slot& s = rt.slots[i];
-                if (!is_plain_trs(s)) continue;
-                auto [it, inserted] = last_for_target.emplace(s.target, int32_t(i));
-                if (!inserted) {
-                    const int32_t prev = it->second;
-                    next_same[size_t(prev)] = int32_t(i);
-                    if (size_t(prev) + 1u != i) needs_reorder = true;
-                    it->second = int32_t(i);
-                }
+        last_for_target.clear();
+        groups.clear();
+        non_trs.clear();
+        for (size_t i = seg_start; i < seg_end; ++i) {
+            const Slot& s = rt.slots[i];
+            if (!is_plain_trs(s)) {
+                non_trs.push_back(int32_t(i));
+                continue;
             }
+            auto [it, inserted] = last_for_target.emplace(s.target, int32_t(i));
+            if (inserted) {
+                const uint16_t depth = transform_depth(static_cast<const Transform*>(s.target_ptr));
+                groups.push_back({depth, uint32_t(i)});
+            } else {
+                const int32_t prev = it->second;
+                next_same[size_t(prev)] = int32_t(i);
+                it->second = int32_t(i);
+            }
+        }
+        if (groups.size() > 1) {
+            std::stable_sort(groups.begin(), groups.end(), [](const BoneGroup& a, const BoneGroup& b) {
+                return a.depth < b.depth;
+            });
+        }
+        // Emit plain-Transform bone groups in top-down parent-before-child depth order so writing
+        // the rootmost bone clears kSubtreeHasCache across its entire descendant chain once.
+        for (const BoneGroup& g : groups) {
+            for (int32_t j = int32_t(g.first_idx); j >= 0; j = next_same[size_t(j)]) {
+                if (new_order.size() != size_t(j)) needs_reorder = true;
+                new_order.push_back(j);
+            }
+        }
+        for (int32_t idx : non_trs) {
+            if (new_order.size() != size_t(idx)) needs_reorder = true;
+            new_order.push_back(idx);
         }
         seg_start = seg_end;
     }
     if (!needs_reorder) return;
-
-    std::vector<uint8_t> emitted(n, 0);
-    std::vector<int32_t> new_order;
-    new_order.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        if (emitted[i]) continue;
-        emitted[i] = 1;
-        new_order.push_back(int32_t(i));
-        for (int32_t j = next_same[i]; j >= 0; j = next_same[size_t(j)]) {
-            emitted[size_t(j)] = 1;
-            new_order.push_back(j);
-        }
-    }
 
     std::vector<Slot> reordered;
     reordered.reserve(n);
@@ -1721,6 +1754,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.has_callback_capable_slot = false;
     rt.has_unculled_slots = false;
     rt.has_root_slots = false;
+    rt.has_root_translation = false;
     rt.written_valid = false;
     rt.slots_out_synced = true;
     rt.non_skippable_slots.clear();
@@ -1740,7 +1774,6 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     const uint64_t cur_id_ep = instance_id_change_epoch();
     const uint64_t cur_mc_ep = managed_class_epoch();
     const uint64_t cur_props_ver = g_registered_props_version.load(std::memory_order_relaxed);
-    const uint64_t cur_flush_ep = graveyard_flush_epoch();
 
     // Fast path: reuse per-Animator structural bind cache across pooled SetActive(false)/SetActive(true) cycles
     // when hierarchy structure, controller plan, and global epochs are unchanged.
@@ -1778,6 +1811,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                 rt.has_callback_capable_slot = bc.has_callback_capable_slot;
                 rt.has_unculled_slots = bc.has_unculled_slots;
                 rt.has_root_slots = bc.has_root_slots;
+                rt.has_root_translation = bc.has_root_translation;
                 rt.non_skippable_slots = bc.non_skippable_slots;
                 rt.written_valid = false;
                 rt.slots_out_synced = true;
@@ -1794,9 +1828,11 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                     s.comp = st.comp;
                     s.vtype = st.vtype;
                     s.write_domain = st.write_domain;
+                    if (st.target_ptr && !st.target_ptr->destroyed && !st.target_ptr->destroying)
+                        st.target_ptr->mark_cull_bound();
                     s.target = st.target;
                     s.target_ptr = st.target_ptr;
-                    s.target_flush_epoch = cur_flush_ep;
+                    s.target_flush_epoch = cull_retire_epoch();
                     s.prop = st.prop;
                     s.field_class = st.field_class;
                     s.prop_id = st.prop_id;
@@ -1844,16 +1880,18 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                                plan->path_bloom1, resolved, rt.path_snapshot, rt.renderers, child_names,
                                has_empty_child_name, 0);
         if (av) {
-            const auto model = generic_model_paths(av, root, &rt.path_snapshot);
-            // Append aliases after direct paths for late override clips in materialize_path_snapshot.
-            for (auto [hash, id] : model) rt.path_snapshot.push_back({hash, id});
-            if (!model.empty()) {
-                for (size_t i = 0; i < npaths; ++i) {
-                    if (resolved[i]) continue;
-                    auto it = model.find(plan->unique_paths[i]);
-                    if (it != model.end()) resolved[i] = fast_object_cast<Transform>(find_object(it->second));
-                }
-            }
+            // Late overrides materialize the first entry for each hash. Use the
+            // same precedence here and in the compiled Transform lookup.
+            std::vector<AnimatorRuntime::PathEntry> bones;
+            const auto& wanted = plan->unique_paths;
+            visit_generic_model_paths(av, root, &rt.path_snapshot, [&](uint32_t hash, int32_t id, bool bone) {
+                (bone ? bones : rt.path_snapshot).push_back({hash, id});
+                auto it = std::lower_bound(wanted.begin(), wanted.end(), hash);
+                if (it == wanted.end() || *it != hash) return;
+                auto& target = resolved[it - wanted.begin()];
+                if (bone || !target) target = fast_object_cast<Transform>(find_object(id));
+            });
+            if (!bones.empty()) rt.path_snapshot.insert(rt.path_snapshot.begin(), bones.begin(), bones.end());
         }
         rt.compiled_unique_slots.reserve(plan->unique.size());
         for (const auto& ub : plan->unique) {
@@ -1885,6 +1923,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
             bc->has_callback_capable_slot = rt.has_callback_capable_slot;
             bc->has_unculled_slots = rt.has_unculled_slots;
             bc->has_root_slots = rt.has_root_slots;
+            bc->has_root_translation = rt.has_root_translation;
             bc->non_skippable_slots = rt.non_skippable_slots;
             bc->slots.reserve(rt.slots.size());
             for (const Slot& s : rt.slots) {
@@ -1904,8 +1943,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     } else {
         a->bind_cache.reset();
         collect_renderers(root, rt.renderers, 0);
-        collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
-        if (av) rt.paths.merge(generic_model_paths(av, root));
+        collect_animator_paths(av, root, rt.paths);
         rt.paths_full = true;
         for (AnimationClip* c : a->controller->all_clips()) {
             if (!c) continue;

@@ -1353,6 +1353,7 @@ void render_cameras(const std::string& where) {
         dispatch_camera_message(cam, &Messages::pre_cull_msg, "OnPreCull");
     };
     hooks.pre_render = [&](Camera* cam) {
+        anim::apply_newly_visible_humanoids();
         fire_camera_callback(cam, g_camera_cbs.on_pre_render, g_camera_cbs.fire_pre_render, "onPreRender",
                              "Camera.FireOnPreRender");
         dispatch_camera_message(cam, &Messages::pre_render_msg, "OnPreRender");
@@ -5422,11 +5423,30 @@ int run(const Options& options) {
             render::flush_animated_rect_transforms();
 #ifdef RADICAL_PHYSICS3D
             player_loop::run_to(player_loop::Native::PhysicsFixedUpdate);
-            physics3d::fixed_update(step_dt);
-#endif
+            const bool allow_p2d_overlap =
+                !player_loop::has_delegates() &&
+                physics2d::has_fixed_step_work() &&
+                !physics2d::shares_transform_with_3d_rigidbody();
+            if (physics3d::fixed_update_begin(step_dt, allow_p2d_overlap)) {
+                // PxScene::simulate() is in flight on background worker(s); run disjoint
+                // Physics2D simulation (without callbacks) concurrently on the main thread.
+                const bool stepped_2d = physics2d::fixed_update_step_only(step_dt, state.fixed_time);
+                physics3d::fixed_update_finish();
+                player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
+                if (stepped_2d) {
+                    icalls::set_phase(where + " Physics2D");
+                    physics2d::fixed_update_dispatch_only();
+                }
+            } else {
+                player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
+                icalls::set_phase(where + " Physics2D");
+                physics2d::fixed_update(step_dt, state.fixed_time);
+            }
+#else
             player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
             icalls::set_phase(where + " Physics2D");
             physics2d::fixed_update(step_dt, state.fixed_time);
+#endif
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             // Unity's delayed calls of this step: first the Start of scripts enabled since the last such pass (in
             // this step's FixedUpdate or physics callbacks), then the WaitForFixedUpdate coroutines, then what was

@@ -254,7 +254,7 @@ void collect_leaves(const AnimatorRuntime& rt, const BlendTree& tree, uint32_t n
     if (n.children.empty()) {
         // m_Duration stores the reciprocal child playback rate. A missing value
         // leaves the original clip duration intact.
-        out.push_back({n.clip_index, weight, n.cycle_offset, n.duration != 0 ? std::fabs(n.duration) : 1.0f});
+        out.push_back({n.clip_index, weight, n.cycle_offset, n.duration != 0 ? n.duration : 1.0f});
         return;
     }
     const size_t k = n.children.size();
@@ -389,7 +389,7 @@ float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st
         AnimationClip* c =
             a->controller ? resolve_clip_fast(a->controller, rt_mut, l.clip_index, asset_epoch) : nullptr;
         if (!c) continue;
-        len += l.weight * (c->length * l.duration_scale);
+        len += l.weight * (c->length * std::fabs(l.duration_scale));
         wsum += l.weight;
         any_loop = any_loop || c->loop_time;
     }
@@ -448,7 +448,7 @@ float length_from_leaves(const Animator* a, AnimatorRuntime* rt_mut, const std::
         AnimationClip* c =
             a->controller ? resolve_clip_fast(a->controller, rt_mut, l.clip_index, asset_epoch) : nullptr;
         if (!c) continue;
-        len += l.weight * (c->length * l.duration_scale);
+        len += l.weight * (c->length * std::fabs(l.duration_scale));
         wsum += l.weight;
         any_loop = any_loop || c->loop_time;
     }
@@ -585,20 +585,42 @@ namespace {
 
 // ---- the state machine ----
 
+// Stop the entire lookup if a callback destroyed the owner or replaced the controller.
+constexpr int32_t kOwnerLost = -2;
+
 // Where a destination leads: a state, or through a selector (an Entry or Exit node) to one. A selector takes its
 // first transition whose conditions hold, the unconditional (default) ones last. Triggers the taken transitions test
 // are consumed when `consume` is set.
 int32_t resolve_destination(AnimatorRuntime& rt, const StateMachine& sm, uint32_t dest, float nt, int depth,
-                            bool consume) {
+                            bool consume, Animator* a = nullptr, int32_t layer = -1, bool* ran_scripts = nullptr,
+                            bool* speculative_abort = nullptr) {
     if (dest < kSelectorBase) return dest < sm.states.size() ? int32_t(dest) : -1;
     if (depth > 8) return -1;
     const uint32_t sel = dest - kSelectorBase;
     if (sel >= sm.selectors.size()) return -1;
-    const std::vector<SelectorTransition>& ts = sm.selectors[sel].transitions;
+    const Selector& node = sm.selectors[sel];
+    // A submachine's entry callback can change parameters used by its entry conditions.
+    // Do not run it while predicting a destination or entering the layer's root machine.
+    if (a && ran_scripts && node.is_entry && !rt.data->behaviour_bindings.empty() &&
+        node.full_path_hash != rt.data->layers[size_t(layer)].name_hash) {
+        if (speculative_abort) {
+            for (const auto& binding : rt.data->behaviour_bindings) {
+                if (binding.path == node.full_path_hash && binding.layer == layer) {
+                    *speculative_abort = true;
+                    return kOwnerLost;
+                }
+            }
+        } else if (!machine_enter(a, rt, layer, node.full_path_hash, *ran_scripts)) {
+            return kOwnerLost;
+        }
+    }
+    const std::vector<SelectorTransition>& ts = node.transitions;
     for (int pass = 0; pass < 2; pass++) {
         for (const SelectorTransition& t : ts) {
             if (t.conditions.empty() != (pass == 1) || !conditions_hold(rt, t.conditions, nt)) continue;
-            const int32_t d = resolve_destination(rt, sm, t.destination, nt, depth + 1, consume);
+            const int32_t d = resolve_destination(rt, sm, t.destination, nt, depth + 1, consume, a, layer, ran_scripts,
+                                                  speculative_abort);
+            if (d == kOwnerLost) return d;
             if (d < 0) continue;
             if (consume) consume_triggers(rt, t.conditions);
             return d;
@@ -616,14 +638,18 @@ int32_t default_state(const StateMachine& sm) {
 
 // The state a layer's machine starts in: through its Entry node (the entry selector whose path is the layer's name),
 // whose conditional transitions come before the default one; the stored default state when it has none.
-int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume) {
+int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume, Animator* owner, bool* ran_scripts,
+                    bool* speculative_abort) {
     if (machine >= rt.data->state_machines.size()) return -1;
     const StateMachine& sm = rt.data->state_machines[machine];
     for (const Layer& layer : rt.data->layers) {
         if (layer.state_machine != machine) continue;
         for (size_t i = 0; i < sm.selectors.size(); i++) {
             if (!sm.selectors[i].is_entry || sm.selectors[i].full_path_hash != layer.name_hash) continue;
-            const int32_t d = resolve_destination(rt, sm, kSelectorBase + uint32_t(i), 0.0f, 0, consume);
+            const int32_t d = resolve_destination(rt, sm, kSelectorBase + uint32_t(i), 0.0f, 0, consume,
+                                                  owner, int32_t(&layer - rt.data->layers.data()), ran_scripts,
+                                                  speculative_abort);
+            if (d == kOwnerLost) return d;
             if (d >= 0) return d;
         }
     }
@@ -725,8 +751,13 @@ Playing cut_step(const Playing& p, float f) {
 // (and plays the destination), so the blend spans exactly the source's [exit time, exit time + duration].
 void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const StateMachine& sm,
                       const Transition& t, bool any_state, int32_t index, int32_t layer, uint32_t motion_set, float dt,
-                      float exit_at, uint64_t asset_epoch = 0, std::vector<Leaf>* leaves_scratch = nullptr) {
-    const int32_t dest = resolve_destination(rt, sm, t.destination, m.cur.time, 0, true);
+                      float exit_at, bool& ran_scripts, uint64_t asset_epoch = 0, std::vector<Leaf>* leaves_scratch = nullptr,
+                      bool* speculative_abort = nullptr) {
+    const int32_t dest = resolve_destination(rt, sm, t.destination, m.cur.time, 0, true, a, layer, &ran_scripts,
+                                             speculative_abort);
+    if (dest == kOwnerLost) return;
+    // Entry scripts can retire clips before we advance the destination.
+    if (ran_scripts) asset_epoch = anim_asset_retire_epoch();
     consume_triggers(rt, t.conditions);
     if (dest < 0) {
         if (a->log_warnings) RLOG("anim", "%s: a transition goes nowhere (destination %u)", a->name.c_str(), t.destination);
@@ -814,8 +845,8 @@ bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine&
 
 }  // namespace
 
-void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t asset_epoch,
-                  std::vector<Leaf>* leaves_scratch) {
+void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, bool& ran_scripts, uint64_t asset_epoch,
+                  std::vector<Leaf>* leaves_scratch, bool* speculative_abort) {
     const StateMachine* smp = machine_of(rt, layer);
     MachineRuntime* mp = machine_rt(rt, layer);
     if (!smp || !mp) return;
@@ -825,7 +856,10 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
     const uint32_t motion_set = rt.data->layers[size_t(layer)].motion_set;
     if (!m.started || m.entry_pending) {
         // The first step enters through Entry, whose conditions see the parameters scripts have set by now.
-        const int32_t s = entry_state(rt, rt.data->layers[size_t(layer)].state_machine, true);
+        const int32_t s = entry_state(rt, rt.data->layers[size_t(layer)].state_machine, true, a, &ran_scripts,
+                                      speculative_abort);
+        if (s == kOwnerLost) return;
+        if (ran_scripts) asset_epoch = anim_asset_retire_epoch();
         if (!m.started || s != m.cur.state) m.cur = make_playing(s, 0);
         m.started = true;
         m.entry_pending = false;
@@ -856,8 +890,8 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
                                                       &exit_at))
                         : pick_transition(rt, sm, sm.any_state, m.cur, m.cur.state, &exit_at);
         if (i >= 0) {
-            begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i, layer, motion_set, dt, exit_at,
-                             asset_epoch, leaves_scratch);
+            begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i, layer, motion_set, dt, exit_at, ran_scripts,
+                             asset_epoch, leaves_scratch, speculative_abort);
         } else if (st) {
             i = skip_param_only
                     ? (st->time_trans_indices.empty()
@@ -865,8 +899,8 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
                            : pick_time_transition(rt, sm, st->transitions, st->time_trans_indices, m.cur, -1, &exit_at))
                     : pick_transition(rt, sm, st->transitions, m.cur, -1, &exit_at);
             if (i >= 0) {
-                begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i, layer, motion_set, dt, exit_at,
-                                 asset_epoch, leaves_scratch);
+                begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i, layer, motion_set, dt, exit_at, ran_scripts,
+                                 asset_epoch, leaves_scratch, speculative_abort);
             } else if (!skip_param_only && rt.data->finalized && !sm.selectors_have_exit_time) {
                 m.no_trans_state = m.cur.state;
                 m.no_trans_param_ver = rt.param_version;
@@ -912,8 +946,8 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
                     m.next = Playing{};
                     m.in_transition = false;
                 }
-                begin_transition(a, rt, m, sm, list[i], src == kAny, int32_t(i), layer, motion_set, dt, exit_at,
-                                 asset_epoch, leaves_scratch);
+                begin_transition(a, rt, m, sm, list[i], src == kAny, int32_t(i), layer, motion_set, dt, exit_at, ran_scripts,
+                                 asset_epoch, leaves_scratch, speculative_abort);
                 return;
             }
             if (active && m.ordered) {

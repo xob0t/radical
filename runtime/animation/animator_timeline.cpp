@@ -322,8 +322,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
         rt.root_motion = false;
         rt.slot_keys_built = true;
         rt.paths.clear();
-        collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
-        if (av) rt.paths.merge(generic_model_paths(av, root));
+        collect_animator_paths(av, root, rt.paths);
         rt.paths_full = true;
     }
 
