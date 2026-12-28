@@ -143,10 +143,13 @@ bool is_light_texture(int32_t prop) {
 // Shadow reception belongs to the current renderer and camera.
 AddKind forward_kind(const ObjectLights& lights, uint32_t i) {
 #ifndef __vita__
-    if (lights.add[i]->spot_depth) {
+    const LightBlock* block = lights.add[i];
+    if (block->spot_depth) {
         const LightTarget* target = light_target();
-        if (target && (target->renderer ? target->renderer->receive_shadows : target->receive_shadows))
-            return AddKind::SpotShadow;
+        if (target && (target->renderer ? target->renderer->receive_shadows : target->receive_shadows)) {
+            const uint32_t mask = target->renderer ? target->renderer->rendering_layer_mask : 1u;
+            if (mask & block->spot_shadow_mask) return AddKind::SpotShadow;
+        }
     }
 #endif
     return lights.add_kind[i];
@@ -4734,9 +4737,10 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
         for (uint32_t i = 0; i < ol.add_count; i++) {
             gfx::Viewport volume;
             if (!begin_forward_add_scissor(ol, i, cam, &volume)) continue;
-            if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(forward_kind(ol, i)))) {
+            const AddKind kind = forward_kind(ol, i);
+            if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(kind))) {
                 g_lit_block = ol.add[i];
-                if (sprite && b && b->plan_sprite && ol.add_kind[i] == AddKind::Spot &&
+                if (sprite && b && b->plan_sprite && kind == AddKind::Spot &&
                     sprite->submit(material, sd, sub->passes[size_t(lp.add_index)], *b, *a,
                                    lp.sprite_spot_pair[ol.vertex_lights], cam, c,
                                    g_light_scissor_active ? &volume : nullptr))

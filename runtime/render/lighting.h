@@ -133,6 +133,7 @@ struct LightBlock {
     gfx::Sampler sampler_b0;
 #ifndef __vita__
     gfx::Texture* spot_depth = nullptr;
+    uint32_t spot_shadow_mask = 0;  // Light::rendering_layer_mask of the forward spot shadow map
     Matrix4 world_to_shadow{};
     float shadow_data[4]{};
 #endif

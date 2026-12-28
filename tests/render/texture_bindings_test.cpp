@@ -20,6 +20,7 @@
 namespace {
 std::atomic<bool> g_count_allocs{false};
 std::atomic<uint64_t> g_alloc_count{0};
+std::atomic<uint64_t> g_delete_count{0};
 }  // namespace
 
 void* operator new(size_t n) {
@@ -28,8 +29,14 @@ void* operator new(size_t n) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
+void operator delete(void* p) noexcept {
+    if (p) g_delete_count.fetch_add(1, std::memory_order_relaxed);
+    std::free(p);
+}
+void operator delete(void* p, size_t) noexcept {
+    if (p) g_delete_count.fetch_add(1, std::memory_order_relaxed);
+    std::free(p);
+}
 
 namespace {
 using namespace radical;
@@ -210,6 +217,78 @@ void volume_pixels() {
     dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
     dev->set_render_target(nullptr, nullptr);
 #endif
+}
+
+void volume_unsupported_device() {
+    struct NoVolumeDevice final : gfx::Device {
+        std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc&, const void*, size_t) override {
+            return nullptr;
+        }
+        void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+        void generate_mips(gfx::Texture*) override {}
+        std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*, gfx::BufferUsage) override {
+            return nullptr;
+        }
+        bool update_buffer(gfx::Buffer*, const void*, size_t) override { return false; }
+        bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+        uint64_t insert_fence() override { return 1; }
+        bool fence_done(uint64_t) override { return true; }
+        std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t,
+                                                     const gfx::ProgramLayout*) override {
+            return nullptr;
+        }
+        void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+        void target_size(int& w, int& h) const override { w = 4; h = 4; }
+        void set_viewport(const gfx::Viewport&) override {}
+        void set_scissor(const gfx::Viewport&) override {}
+        void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+        void set_constants(gfx::Stage, int, const void*, size_t) override {}
+        void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+        void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+        void draw(const gfx::DrawCall&) override {}
+        void backbuffer_size(int& w, int& h) const override { w = 4; h = 4; }
+        void resize(int, int) override {}
+        void present(int) override {}
+        bool pump_events() override { return true; }
+        bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+        void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+    };
+    NoVolumeDevice no_vol_dev;
+    set_device_for_test(&no_vol_dev);
+    struct RestoreDev {
+        ~RestoreDev() { set_device_for_test(nullptr); }
+    } restore;
+
+    intptr_t ptr = 0;
+    auto* wrapper = reinterpret_cast<Il2CppObject*>(&ptr);
+    auto create = icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, intptr_t)>(
+        "UnityEngine.Texture3D::Internal_CreateImpl(UnityEngine.Texture3D,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)");
+    auto readable = icall<bool (*)(Il2CppObject*)>("UnityEngine.Texture::get_isReadable()");
+    auto volume_readable = icall<bool (*)(Il2CppObject*)>("UnityEngine.Texture3D::get_isReadable()");
+    auto set = icall<void (*)(Il2CppObject*, Il2CppArray*, int32_t)>("UnityEngine.Texture3D::SetPixels(UnityEngine.Color[],System.Int32)");
+    auto apply = icall<void (*)(Il2CppObject*, bool, bool)>("UnityEngine.Texture3D::ApplyImpl(System.Boolean,System.Boolean)");
+
+    check(create(wrapper, 4, 4, 4, 1, fmt::R8G8B8A8_UNorm, 0, 0) && ptr, "create 4x4x4 volume on unsupported device");
+    if (!ptr) return;
+    std::unique_ptr<Texture> volume(object_cast<Texture>(ptr));
+    std::vector<Color> colors(64, Color{0.25f, 0.5f, 0.75f, 1.0f});
+    SyntheticArray array{64, reinterpret_cast<uint8_t*>(colors.data())};
+    set(wrapper, reinterpret_cast<Il2CppArray*>(&array), 0);
+    apply(wrapper, true, false);
+    check(!volume->gpu() && readable(wrapper) && volume_readable(wrapper),
+          "unsupported device Apply(discard=false) keeps CPU copy readable");
+
+    const uint64_t deletes_before = g_delete_count.load(std::memory_order_relaxed);
+    apply(wrapper, false, true);
+    const uint64_t deletes_after = g_delete_count.load(std::memory_order_relaxed);
+    check(!volume->gpu() && !readable(wrapper) && !volume_readable(wrapper) && deletes_after > deletes_before,
+          "unsupported device Apply(discard=true) clears readability and frees CPU pixel buffer");
+    {
+        ScopedZeroAllocCheck zc("SetPixels/Apply after discard on unsupported device allocates nothing");
+        set(wrapper, reinterpret_cast<Il2CppArray*>(&array), 0);
+        apply(wrapper, false, false);
+    }
+    check(!readable(wrapper) && !volume_readable(wrapper), "discarded volume stays non-readable");
 }
 
 void formats() {
@@ -1008,5 +1087,6 @@ int main(int argc, char**) {
     render_buffers();
     u2020_texture_and_image_conversion();
     volume_pixels();
+    volume_unsupported_device();
     return failures ? 1 : 0;
 }

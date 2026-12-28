@@ -1450,13 +1450,13 @@ public:
             desc.format = pixel_format;
             auto* dev = device();
             auto tex = dev ? dev->create_volume(desc, depth_or_slices, pixels) : nullptr;
-            if (!tex) {
+            if (tex) {
+                bump_texture_state_generation();
+                volume = std::move(tex);
+            } else {
                 RWARN("render", "failed to upload %dx%dx%d Texture3D (format %d)", width, height, depth_or_slices,
                       graphics_format);
-                return;
             }
-            bump_texture_state_generation();
-            volume = std::move(tex);
         }
         if (discard) {
             readable = false;

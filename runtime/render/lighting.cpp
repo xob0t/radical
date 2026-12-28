@@ -2234,7 +2234,10 @@ void begin_camera_lighting() {
     ++g_camera_serial;
 #ifndef __vita__
     // The light assignment cache can survive a camera change. Shadow maps cannot.
-    for (auto& l : g_frame.lights) l.add.spot_depth = nullptr;
+    for (auto& l : g_frame.lights) {
+        l.add.spot_depth = nullptr;
+        l.add.spot_shadow_mask = 0;
+    }
 #endif
 }
 
@@ -2247,6 +2250,7 @@ void forward_spot_lights(uint32_t camera_mask, std::vector<ForwardSpot>& out) {
             !(l.mask & camera_mask) || !l.light->rendering_layer_mask) continue;
         add_block(f, l);
         l.add.version = next_block_version();
+        l.add.spot_shadow_mask = l.light->rendering_layer_mask;
         out.push_back({l.light, l.world_to_local, &l.add});
     }
 }

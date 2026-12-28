@@ -903,6 +903,7 @@ void render_forward_spot_shadows(Camera* cam, const std::vector<Item>& items) {
         if (!shadow.map) continue;
         auto& b = *spot.block;
         b.spot_depth = shadow.map;
+        b.spot_shadow_mask = spot.light->rendering_layer_mask;
         b.world_to_shadow = clip_to_uv * shadow.tiles[0].world_to_clip;
         b.shadow_data[0] = 1.0f - std::clamp(spot.light->shadow_strength, 0.0f, 1.0f);
         b.shadow_data[2] = 10.0f / distance;

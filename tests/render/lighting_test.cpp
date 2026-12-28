@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "assets/settings.h"
 #include "core/env_switch.h"
 #include "core/object.h"
 #include "gfx/device.h"
@@ -26,6 +27,7 @@
 #include "render/objects.h"
 #include "render/program_source.h"
 #include "render/renderer.h"
+#include "render/renderer_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
@@ -2540,6 +2542,325 @@ int main() {
         set_sprite_onepass_lights_for_test(-1);
         set_device_for_test(nullptr);
     }
+
+#ifndef __vita__
+    // Forward spot shadow reception must respect Light::rendering_layer_mask (matching scene_collect.cpp),
+    // even when excluded and included receivers share identical bounds and cached ObjectLights.
+    {
+        struct SpotShadowDev final : gfx::Device {
+            struct DrawRec {
+                gfx::Program* ps = nullptr;
+                gfx::Texture* shadow_tex = nullptr;
+            };
+            gfx::Texture* bound_shadow_tex = nullptr;
+            std::vector<DrawRec> draws;
+
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = d;
+                return t;
+            }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind k, size_t sz, const void*,
+                                                       gfx::BufferUsage u) override {
+                auto b = std::make_unique<gfx::Buffer>();
+                b->kind = k;
+                b->usage = u;
+                b->size = sz;
+                return b;
+            }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return true; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return true; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage st, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                auto p = std::make_unique<gfx::Program>();
+                p->stage = st;
+                return p;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 128; h = 128; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage stage, int slot, gfx::Texture* t) override {
+                if (stage == gfx::Stage::Fragment && slot == 1) bound_shadow_tex = t;
+            }
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall& c) override {
+                draws.push_back({c.ps, bound_shadow_tex});
+            }
+            void backbuffer_size(int& w, int& h) const override { w = 128; h = 128; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        SpotShadowDev dev;
+        set_device_for_test(&dev);
+
+        std::vector<Object*> owned;
+        auto track = [&](Object* o) {
+            owned.push_back(o);
+            return o;
+        };
+
+        auto* cam_go = static_cast<GameObject*>(track(new GameObject()));
+        auto* cam_tr = static_cast<Transform*>(track(new Transform()));
+        cam_go->add_component(cam_tr);
+        auto* cam = static_cast<Camera*>(track(new Camera()));
+        cam->rendering_path = 1;  // RenderingPath.Forward
+        cam->orthographic = true;
+        cam->orthographic_size = 2.0f;
+        cam->near_clip = 0.1f;
+        cam->far_clip = 20.0f;
+        cam->allow_hdr = false;
+        cam_go->add_component(cam);
+
+        auto* spot_go = static_cast<GameObject*>(track(new GameObject()));
+        auto* spot_tr = static_cast<Transform*>(track(new Transform()));
+        spot_go->add_component(spot_tr);
+        auto* spot = static_cast<Light*>(track(new Light()));
+        spot->type = Light::Spot;
+        spot->render_mode = Light::ForcePixel;
+        spot->spot_angle = 90.0f;
+        spot->range = 10.0f;
+        spot->intensity = 1.0f;
+        spot->shadows = 1;
+        spot->shadow_strength = 1.0f;
+        spot->rendering_layer_mask = 1u << 1;
+        spot_go->add_component(spot);
+
+        auto* quad = static_cast<Mesh*>(track(new Mesh()));
+        const Vector3 verts[] = {{-1, -1, 0}, {-1, 1, 0}, {1, 1, 0}, {1, -1, 0}};
+        const Vector3 norms[] = {{0, 0, -1}, {0, 0, -1}, {0, 0, -1}, {0, 0, -1}};
+        const uint32_t idx[] = {0, 1, 2, 0, 2, 3};
+        quad->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+        quad->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(norms), 4);
+        quad->set_indices(-1, 0, idx, 6, true, 0);
+        quad->center = {0, 0, 0};
+        quad->extents = {1, 1, 0.05f};
+
+        auto* shader = static_cast<Shader*>(track(new Shader()));
+        shader->data = std::make_shared<ShaderData>();
+        shader->data->name = "Test/ForwardSpotShadowMask";
+        shader->data->ok = true;
+        shader->data->keyword_names = {"DIRECTIONAL", "SPOT", "SHADOWS_DEPTH"};
+        SubShader sub;
+
+        auto make_light_cb = [&]() {
+            CBLayout cb;
+            cb.name = "UnityPerDraw";
+            cb.slot = 0;
+            cb.size = 16;
+            CBParam lc;
+            lc.prop = property_id("_LightColor0");
+            lc.name = "_LightColor0";
+            lc.offset = 0;
+            lc.rows = 4;
+            lc.columns = 1;
+            cb.params.push_back(lc);
+            return cb;
+        };
+
+        ShaderPass base_pass;
+        base_pass.type = 0;
+        base_pass.tags["LightMode"] = "ForwardBase";
+        gfx::Program* ps_base = nullptr;
+        {
+            ProgramVariant vs;
+            vs.materialized = true;
+            vs.keywords = {0};
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            vs.cbs.push_back(make_light_cb());
+            base_pass.vs.variants.push_back(std::move(vs));
+
+            ProgramVariant ps;
+            ps.materialized = true;
+            ps.keywords = {0};
+            ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            ps.cbs.push_back(make_light_cb());
+            ps_base = ps.program.get();
+            base_pass.ps.variants.push_back(std::move(ps));
+        }
+        sub.passes.push_back(std::move(base_pass));
+
+        ShaderPass add_pass;
+        add_pass.type = 0;
+        add_pass.tags["LightMode"] = "ForwardAdd";
+        gfx::Program* ps_spot = nullptr;
+        gfx::Program* ps_spot_shadow = nullptr;
+        {
+            ProgramVariant vs_spot;
+            vs_spot.materialized = true;
+            vs_spot.keywords = {1};
+            vs_spot.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            vs_spot.cbs.push_back(make_light_cb());
+            add_pass.vs.variants.push_back(std::move(vs_spot));
+
+            ProgramVariant p_spot;
+            p_spot.materialized = true;
+            p_spot.keywords = {1};
+            p_spot.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            p_spot.cbs.push_back(make_light_cb());
+            ps_spot = p_spot.program.get();
+            add_pass.ps.variants.push_back(std::move(p_spot));
+
+            ProgramVariant vs_sh;
+            vs_sh.materialized = true;
+            vs_sh.keywords = {1, 2};
+            vs_sh.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            vs_sh.cbs.push_back(make_light_cb());
+            add_pass.vs.variants.push_back(std::move(vs_sh));
+
+            ProgramVariant p_sh;
+            p_sh.materialized = true;
+            p_sh.keywords = {1, 2};
+            p_sh.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            p_sh.cbs.push_back(make_light_cb());
+            TexBinding sb;
+            sb.prop = property_id("_ShadowMapTexture");
+            sb.name = "_ShadowMapTexture";
+            sb.slot = 1;
+            sb.sampler_slot = 1;
+            p_sh.textures.push_back(sb);
+            ps_spot_shadow = p_sh.program.get();
+            add_pass.ps.variants.push_back(std::move(p_sh));
+        }
+        sub.passes.push_back(std::move(add_pass));
+        shader->data->subshaders.push_back(std::move(sub));
+
+        auto* mat = static_cast<Material*>(track(new Material()));
+        mat->shader = shader;
+
+        auto make_receiver = [&](uint32_t rendering_mask, bool receive_shadows, int cast_mode, float z) {
+            auto* go = static_cast<GameObject*>(track(new GameObject()));
+            auto* tr = static_cast<Transform*>(track(new Transform()));
+            tr->local_position = {0, 0, z};
+            go->add_component(tr);
+            auto* mf = static_cast<MeshFilter*>(track(new MeshFilter()));
+            mf->shared_mesh = quad;
+            go->add_component(mf);
+            auto* mr = static_cast<MeshRenderer*>(track(new MeshRenderer()));
+            mr->set_shared_material(0, mat);
+            mr->rendering_layer_mask = rendering_mask;
+            mr->receive_shadows = receive_shadows;
+            mr->shadow_casting_mode = cast_mode;
+            go->add_component(mr);
+            return mr;
+        };
+
+        MeshRenderer* matched = make_receiver(1u << 1, true, 0, 2.0f);
+        MeshRenderer* excluded = make_receiver(1u << 0, true, 0, 2.0f);
+        MeshRenderer* no_recv = make_receiver(1u << 1, false, 0, 2.0f);
+
+        auto draw_target = [&](const LightTarget& target) {
+            dev.draws.clear();
+            dev.bound_shadow_tex = nullptr;
+            ScopedLightTarget slt(&target);
+            Matrix4 world = Matrix4::identity();
+            world.m[14] = 2.0f;
+            detail::MeshCall mc;
+            detail::submit_mesh_draw_cached(mc, quad, 0, world, mat, nullptr, nullptr, nullptr, nullptr, ~uint32_t(0));
+        };
+
+        auto has_ps = [&](gfx::Program* want_ps, gfx::Texture* want_shadow) {
+            for (const auto& d : dev.draws) {
+                if (d.ps == want_ps && (!want_shadow || d.shadow_tex == want_shadow)) return true;
+            }
+            return false;
+        };
+
+        // 1) Cross-platform variant selection check (shared bounds/layer, distinct rendering_layer_mask).
+        note_light_changed();
+        begin_camera_lighting();
+        detail::g_current = cam;
+        detail::g_target_w = 128;
+        detail::g_target_h = 128;
+        detail::g_target_is_texture = false;
+        detail::g_gl.view = camera_world_to_camera(cam);
+        detail::g_gl.proj = camera_projection(cam);
+        ++detail::g_gl_ver;
+        std::vector<ForwardSpot> spots;
+        forward_spot_lights(cam->culling_mask, spots);
+        gfx::Texture fake_shadow;
+        expect(spots.size() == 1 && spots[0].block->spot_shadow_mask == (1u << 1),
+               "forward spot shadow mask: forward_spot_lights records Light::rendering_layer_mask");
+        if (spots.size() == 1) {
+            spots[0].block->spot_depth = &fake_shadow;
+            LightTarget t_match;
+            t_match.renderer = matched;
+            draw_target(t_match);
+            expect(has_ps(ps_base, nullptr) && has_ps(ps_spot_shadow, &fake_shadow) && !has_ps(ps_spot, nullptr),
+                   "forward spot shadow mask: matching rendering_layer_mask selects SpotShadow and binds shadow map");
+
+            LightTarget t_excl;
+            t_excl.renderer = excluded;
+            draw_target(t_excl);
+            expect(has_ps(ps_base, nullptr) && has_ps(ps_spot, nullptr) && !has_ps(ps_spot_shadow, nullptr),
+                   "forward spot shadow mask: excluded rendering_layer_mask does not select SpotShadow");
+
+            LightTarget t_norecv;
+            t_norecv.renderer = no_recv;
+            draw_target(t_norecv);
+            expect(has_ps(ps_base, nullptr) && has_ps(ps_spot, nullptr) && !has_ps(ps_spot_shadow, nullptr),
+                   "forward spot shadow mask: receive_shadows=false does not select SpotShadow");
+
+            // DrawMesh-style target without a Renderer uses Unity's default rendering layer mask (1u).
+            auto box_bounds = [](const void*, Vector3& c, Vector3& e) {
+                c = {0, 0, 2.0f};
+                e = {1, 1, 0.05f};
+            };
+            LightTarget t_drawmesh;
+            t_drawmesh.renderer = nullptr;
+            t_drawmesh.bounds = box_bounds;
+            t_drawmesh.receive_shadows = true;
+            draw_target(t_drawmesh);
+            expect(has_ps(ps_spot, nullptr) && !has_ps(ps_spot_shadow, nullptr),
+                   "forward spot shadow mask: DrawMesh target (default mask 1) excluded from layer-1-only spot");
+
+            spots[0].block->spot_shadow_mask = 1u | (1u << 1);
+            draw_target(t_drawmesh);
+            expect(has_ps(ps_spot_shadow, &fake_shadow) && !has_ps(ps_spot, nullptr),
+                   "forward spot shadow mask: DrawMesh target (default mask 1) receives shadow when bit 0 matches");
+        }
+        detail::g_current = nullptr;
+        ++detail::g_gl_ver;
+
+#ifdef _WIN32
+        // 2) Full render_camera_scene end-to-end check on PC (render_forward_spot_shadows + draw submission).
+        //    Four visible meshes are drawn (caster + matched + excluded + no_recv); only `matched`
+        //    (matching Light::rendering_layer_mask with receive_shadows=true) selects SPOT+SHADOWS_DEPTH.
+        const float saved_shadow_dist = assets::settings().shadow_distance;
+        assets::set_shadow_distance(50.0f);
+        MeshRenderer* caster = make_receiver(1u << 1, false, 1, 1.0f);
+        (void)caster;
+        dev.draws.clear();
+        dev.bound_shadow_tex = nullptr;
+        render_camera_scene(cam);
+        int base_draws = 0, spot_shadow_draws = 0, spot_plain_draws = 0;
+        for (const auto& d : dev.draws) {
+            if (d.ps == ps_base) ++base_draws;
+            if (d.ps == ps_spot_shadow && d.shadow_tex != nullptr) ++spot_shadow_draws;
+            if (d.ps == ps_spot) ++spot_plain_draws;
+        }
+        expect(base_draws == 4 && spot_shadow_draws == 1 && spot_plain_draws == 3,
+               "forward spot shadow mask: render_camera_scene shadows only the matching rendering_layer_mask receiver");
+        assets::set_shadow_distance(saved_shadow_dist);
+#endif
+
+        for (auto it = owned.rbegin(); it != owned.rend(); ++it) retire_object(*it);
+        flush_graveyard();
+        set_device_for_test(nullptr);
+        begin_camera_lighting();
+        note_light_changed();
+    }
+#endif
 
     // Light shadow resolution defaults, TypeTree deserialization, clone_light, and bindings.
     {
