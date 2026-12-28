@@ -85,6 +85,7 @@ struct MeshColliderData {
     bool enabled = true;
     bool is_trigger = false;
     bool convex = false;
+    int32_t cooking_options = 0;
 };
 const ser::Field kMeshFields[] = {
     RADICAL_SER_STRUCT_OPT(MeshColliderData, "m_GameObject", game_object, &u::PPtr::kFields),
@@ -92,6 +93,7 @@ const ser::Field kMeshFields[] = {
     RADICAL_SER_FIELD_OPT(MeshColliderData, "m_Enabled", Bool, enabled),
     RADICAL_SER_FIELD_OPT(MeshColliderData, "m_IsTrigger", Bool, is_trigger),
     RADICAL_SER_FIELD_OPT(MeshColliderData, "m_Convex", Bool, convex),
+    RADICAL_SER_FIELD_OPT(MeshColliderData, "m_CookingOptions", I32, cooking_options),
     RADICAL_SER_STRUCT_OPT(MeshColliderData, "m_Mesh", mesh, &u::PPtr::kFields),
 };
 const ser::FieldTable kMeshTable{"MeshCollider", kMeshFields, std::size(kMeshFields)};
@@ -104,6 +106,7 @@ Object* load_mesh_collider(ser::ObjectHandle h) {
     c->enabled = d.enabled;
     c->is_trigger = d.is_trigger;
     c->convex = d.convex;
+    c->cooking_options = d.cooking_options;
     c->material_id = load_material_id(h.file, d.material);
     assets::adopt(h, c);
     assets::attach_game_object(h, d.game_object);
@@ -118,6 +121,7 @@ Component* clone_mesh_collider(const Component* src) {
     c->enabled = s->enabled;
     c->is_trigger = s->is_trigger;
     c->convex = s->convex;
+    c->cooking_options = s->cooking_options;
     c->mesh_id = s->mesh_id;
     c->material_id = s->material_id;
     c->material_instanced = false;
@@ -241,6 +245,12 @@ struct ManagerData {
     u::Vector3 gravity{0, -9.81f, 0};
     Matrix matrix;
     bool queries_hit_triggers = true;
+    bool queries_hit_backfaces = false;
+    bool enable_adaptive_force = false;
+    bool enable_enhanced_determinism = false;
+    int32_t contacts_generation = 1;  // 0 = Legacy SAT, 1 = PCM
+    int32_t friction_type = 0;        // 0 = Patch, 1 = OneDirectional, 2 = TwoDirectional
+    int32_t solver_type = 0;          // 0 = PGS, 1 = TGS
     bool auto_sync_transforms = false;
     u::PPtr default_material;
 };
@@ -256,8 +266,14 @@ const ser::Field kManagerFields[] = {
     RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultSolverIterations", I32, iterations),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultSolverVelocityIterations", I32, velocity_iterations),
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_Gravity", gravity, &u::Vector3::kFields),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_QueriesHitBackfaces", Bool, queries_hit_backfaces),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_QueriesHitTriggers", Bool, queries_hit_triggers),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_EnableAdaptiveForce", Bool, enable_adaptive_force),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_ContactsGeneration", I32, contacts_generation),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_AutoSyncTransforms", Bool, auto_sync_transforms),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_FrictionType", I32, friction_type),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_EnableEnhancedDeterminism", Bool, enable_enhanced_determinism),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_SolverType", I32, solver_type),
     RADICAL_SER_ARRAY_OPT(ManagerData, "m_LayerCollisionMatrix", matrix, &kMatrix),
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_DefaultMaterial", default_material, &u::PPtr::kFields),
 };
@@ -301,7 +317,15 @@ Settings load_settings() {
         body.iterations = std::clamp(d.iterations, 1, 255);
         body.velocity_iterations = std::clamp(d.velocity_iterations, 1, 255);
         result.queries_hit_triggers = d.queries_hit_triggers;
+        result.queries_hit_backfaces = d.queries_hit_backfaces;
         result.auto_sync_transforms = d.auto_sync_transforms;
+        result.scene_options.enable_pcm = (d.contacts_generation != 0);
+        result.scene_options.enable_adaptive_force = d.enable_adaptive_force;
+        result.scene_options.enable_enhanced_determinism = d.enable_enhanced_determinism;
+        result.scene_options.friction_type = (d.friction_type == 1)
+            ? FrictionType::OneDirectional
+            : (d.friction_type == 2 ? FrictionType::TwoDirectional : FrictionType::Patch);
+        result.scene_options.solver_type = (d.solver_type == 1) ? SolverType::TGS : SolverType::PGS;
         result.gravity = {d.gravity.x, d.gravity.y, d.gravity.z};
         std::copy_n(d.matrix.begin(), std::min(d.matrix.size(), result.layers.size()), result.layers.begin());
         result.default_material_id = load_material_id(ggm, d.default_material);

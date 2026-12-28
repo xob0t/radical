@@ -36,6 +36,7 @@ using Shape = std::variant<Box, Sphere, Capsule, Convex>;
 struct TriangleMesh {
     std::vector<Vector3> vertices;
     std::vector<uint32_t> indices;
+    bool fast_midphase = false;
 };
 
 enum class Motion { Static, Dynamic, Kinematic };
@@ -90,6 +91,20 @@ struct Attachment {
 // PhysX 4.1 defaults for unit scale, retained when the player has no PhysicsManager fields.
 constexpr float kDefaultContactOffset = 0.02f;
 constexpr float kDefaultBounceThreshold = 2.0f;
+
+// Unity PhysicsManager::m_FrictionType values (matching PhysX PxFrictionType).
+enum class FrictionType : int32_t { Patch = 0, OneDirectional = 1, TwoDirectional = 2 };
+
+// Unity PhysicsManager::m_SolverType values (matching PhysX PxSolverType).
+enum class SolverType : int32_t { PGS = 0, TGS = 1 };
+
+struct SceneOptions {
+    bool enable_pcm = true;                   // PhysicsManager::m_ContactsGeneration (0 = Legacy SAT, 1 = PCM)
+    bool enable_adaptive_force = false;       // PhysicsManager::m_EnableAdaptiveForce
+    bool enable_enhanced_determinism = false; // PhysicsManager::m_EnableEnhancedDeterminism
+    FrictionType friction_type = FrictionType::Patch;
+    SolverType solver_type = SolverType::PGS;
+};
 struct Dynamics {
     static constexpr int32_t freeze_rotation = 16 | 32 | 64;
     float mass = 1, drag = 0, angular_drag = 0.05f;
@@ -206,7 +221,8 @@ public:
     static std::unique_ptr<Scene> create(Vector3 gravity = {0, -9.81f, 0},
                                          float contact_offset = kDefaultContactOffset,
                                          float bounce_threshold = kDefaultBounceThreshold,
-                                         int worker_count = -1);
+                                         int worker_count = -1,
+                                         SceneOptions options = {});
     ~Scene();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
@@ -219,10 +235,13 @@ public:
     uint64_t dynamic_pose_writes_for_test() const;
     uint64_t moved_dynamic_marks_for_test() const;
     uint64_t triangle_mesh_cook_count_for_test() const;
+    bool triangle_mesh_fast_midphase_for_test(BodyId id) const;
     uint64_t inline_step_count_for_test() const;
     uint64_t parallel_step_count_for_test() const;
     uint64_t controller_static_trigger_tests_for_test() const;
     uint64_t dynamic_trigger_full_evals_for_test() const;
+    uint64_t direct_dynamic_sweeps_for_test() const;
+    SceneOptions options_for_test() const;
     uint64_t mass_solves_for_test() const;
     uint64_t shape_pose_updates_for_test() const;
     void set_batch_compound_mass_for_test(bool enabled);
@@ -312,6 +331,11 @@ public:
     bool is_collision_ignored(uint32_t a, uint32_t b) const;
     void clear_ignored_collisions(uint32_t collider);
     bool step(float seconds);  // one synchronous step, including fetchResults
+    // Split asynchronous step for overlapping PxScene::simulate() on background worker(s)
+    // with independent main-thread work (e.g. disjoint Physics2D). step_begin() returns false
+    // when no background worker is available or seconds is invalid (leaving the scene unstepped).
+    bool step_begin(float seconds);
+    bool step_finish();
     std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
     void take_contacts(std::vector<ContactReport>& out);
     bool has_body(BodyId id) const;
@@ -328,6 +352,15 @@ public:
     std::optional<ControllerMove> move_controller(ControllerId id, Vector3 displacement, float seconds,
                                                   float min_distance = 0.0001f);
 
+    // Optional worker-pool dispatcher (e.g., FrameWorkers::dispatch) for read-only parallel phases
+    // such as sample_trigger_pairs(). Pass nullptr to disable parallel dispatch.
+    using ParallelTask = void (*)(void* work, size_t index, uint32_t worker_id);
+    using ParallelDispatch = void (*)(void* work, size_t count, ParallelTask task);
+    void set_parallel_dispatch(ParallelDispatch dispatch, uint32_t worker_count);
+    void set_force_parallel_triggers_for_test(bool force);
+    uint64_t parallel_trigger_dispatches_for_test() const;
+    uint64_t sq_flushes_before_parallel_for_test() const;
+
     // Discrete overlaps after a step, one per pair. Participants need unique collider identifiers.
     // The view is valid until the next sample. Copy before dispatching user callbacks.
     const std::vector<TriggerPair>& sample_trigger_pairs() const;
@@ -336,20 +369,25 @@ public:
     // Query masks select layers independently of simulation filtering. Directions are normalized
     // internally. By default, hits include initial overlaps (distance zero, point unspecified).
     std::optional<Hit> raycast(Vector3 origin, Vector3 direction, float distance, QueryMask mask = {},
-                               InitialOverlap initial = InitialOverlap::Include) const;
+                               InitialOverlap initial = InitialOverlap::Include,
+                               bool hit_backfaces = false) const;
     bool raycast_any(Vector3 origin, Vector3 direction, float distance, QueryMask mask = {},
-                     InitialOverlap initial = InitialOverlap::Include) const;
+                     InitialOverlap initial = InitialOverlap::Include,
+                     bool hit_backfaces = false) const;
     std::optional<Hit> sweep(const Shape& shape, Pose start, Vector3 direction, float distance,
-                             QueryMask mask = {}, InitialOverlap initial = InitialOverlap::Include) const;
+                             QueryMask mask = {}, InitialOverlap initial = InitialOverlap::Include,
+                             bool hit_backfaces = false) const;
     std::vector<BodyId> overlap(const Shape& shape, Pose pose, QueryMask mask = {}) const;
 
     // Visit every matching shape in unspecified order. Return false to stop.
     // The visitor runs inside the query and must not mutate the scene.
     using Visitor = bool (*)(void*, const Hit&);
     void raycast_all(Vector3 origin, Vector3 direction, float distance, QueryMask mask,
-                     InitialOverlap initial, Visitor visit, void* context) const;
+                     InitialOverlap initial, Visitor visit, void* context,
+                     bool hit_backfaces = false) const;
     void sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
-                   InitialOverlap initial, Visitor visit, void* context) const;
+                   InitialOverlap initial, Visitor visit, void* context,
+                   bool hit_backfaces = false) const;
     void overlap_all(const Shape& shape, Pose pose, QueryMask mask, Visitor visit, void* context) const;
 
 private:

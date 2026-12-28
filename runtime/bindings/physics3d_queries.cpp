@@ -93,8 +93,11 @@ bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float dis
     // Unity defaults to positive infinity. PhysX requires a finite length.
     distance = cast_distance(distance);
     const auto layers = query_mask(mask, interaction);
-    auto result = sphere ? scene->sweep(*sphere, Pose{ray->origin}, ray->direction, distance, layers, InitialOverlap::Exclude)
-                         : scene->raycast(ray->origin, ray->direction, distance, layers, InitialOverlap::Exclude);
+    const bool backfaces = settings().queries_hit_backfaces;
+    auto result = sphere ? scene->sweep(*sphere, Pose{ray->origin}, ray->direction, distance, layers,
+                                        InitialOverlap::Exclude, backfaces)
+                         : scene->raycast(ray->origin, ray->direction, distance, layers,
+                                          InitialOverlap::Exclude, backfaces);
     if (!result) return false;
     const auto value = payload(*result);
     if (!value.collider) return false;
@@ -109,7 +112,8 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_RaycastTest_Injected(UnityEngi
     const auto* current = query_scene(uint32_t(mask));
     if (!current) return false;
     return current->raycast_any(ray->origin, ray->direction, cast_distance(distance),
-                                query_mask(mask, interaction), InitialOverlap::Exclude);
+                                query_mask(mask, interaction), InitialOverlap::Exclude,
+                                settings().queries_hit_backfaces);
 }
 
 RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)",
@@ -161,7 +165,8 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Query_CapsuleCast_Injected(UnityEngine.
     const auto* scene = query_scene(uint32_t(mask));
     if (!scene) return false;
     auto result = scene->sweep(shape, pose, *direction, cast_distance(distance),
-                               query_mask(mask, interaction), InitialOverlap::Exclude);
+                               query_mask(mask, interaction), InitialOverlap::Exclude,
+                               settings().queries_hit_backfaces);
     if (!result) return false;
     const auto value = payload(*result);
     if (!value.collider) return false;
@@ -184,7 +189,7 @@ std::vector<RaycastHit> capsule_cast_all(const int32_t* handle, const Vector3* p
                 auto value = payload(hit);
                 if (value.collider) static_cast<std::vector<RaycastHit>*>(ctx)->push_back(value);
                 return true;
-            }, &values);
+            }, &values, settings().queries_hit_backfaces);
     }
     return values;
 }
@@ -227,7 +232,7 @@ int32_t capsule_cast_nonalloc_impl(const int32_t* handle, const Vector3* p1, con
             auto value = payload(hit);
             if (value.collider) buffer.values[buffer.count++] = value;
             return buffer.count < buffer.capacity;
-        }, &out);
+        }, &out, settings().queries_hit_backfaces);
     return int32_t(out.count);
 }
 
@@ -264,7 +269,7 @@ std::vector<RaycastHit> raycast_all(const int32_t* handle, const Ray* ray, float
                 auto value = payload(hit);
                 if (value.collider) static_cast<std::vector<RaycastHit>*>(ctx)->push_back(value);
                 return true;
-            }, &values);
+            }, &values, settings().queries_hit_backfaces);
     }
     return values;
 }
@@ -436,7 +441,8 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Query_BoxCast_Injected(UnityEngine.Phys
     const auto* scene = query_scene(uint32_t(mask));
     if (!scene) return false;
     auto result = scene->sweep(shape, pose, *direction, cast_distance(distance),
-                               query_mask(mask, interaction), InitialOverlap::Exclude);
+                               query_mask(mask, interaction), InitialOverlap::Exclude,
+                               settings().queries_hit_backfaces);
     if (!result) return false;
     const auto value = payload(*result);
     if (!value.collider) return false;
@@ -458,7 +464,7 @@ int32_t raycast_nonalloc_impl(const int32_t* handle, const Ray* ray, RaycastHit*
             auto value = payload(hit);
             if (value.collider) buffer.values[buffer.count++] = value;
             return buffer.count < buffer.capacity;
-        }, &out);
+        }, &out, settings().queries_hit_backfaces);
     return int32_t(out.count);
 }
 
@@ -515,7 +521,7 @@ RADICAL_ICALL("UnityEngine.Collider::Raycast_Injected(System.IntPtr,UnityEngine.
                 s.found = true;
             }
             return true;
-        }, &state);
+        }, &state, settings().queries_hit_backfaces);
     if (!state.found) return;
     const auto value = payload(state.best);
     if (!value.collider) return;
@@ -543,7 +549,7 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_SphereCastNonAlloc_Injected(Un
             auto value = payload(hit);
             if (value.collider) buffer.values[buffer.count++] = value;
             return buffer.count < buffer.capacity;
-        }, &out);
+        }, &out, settings().queries_hit_backfaces);
     return int32_t(out.count);
 }
 

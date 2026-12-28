@@ -35,11 +35,20 @@ public:
         Behaviour::on_retire();
     }
 
+    // Unity 2020.3 default MeshCollider.cookingOptions for runtime-created components:
+    // CookForFasterSimulation | EnableMeshCleaning | WeldColocatedVertices | UseFastMidphase (30).
+    // Older serialized assets without m_CookingOptions still load as 0 in load.cpp.
+    static constexpr int32_t kDefaultCookingOptions = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
+    int32_t cooking_options = kDefaultCookingOptions;
+    bool fast_midphase() const { return (cooking_options & (1 << 4)) != 0; }
+
     int32_t mesh_id = 0;
     bool convex = false;
     bool is_trigger = false;
     int32_t material_id = 0;
     bool material_instanced = false;
+    mutable uint32_t physics3d_slot_ = ~0u;
+    mutable uint32_t physics3d_convex_slot_ = ~0u;
 };
 
 struct SphereShape {
@@ -63,6 +72,7 @@ public:
     SphereShape shape;
     int32_t material_id = 0;
     bool material_instanced = false;
+    mutable uint32_t physics3d_slot_ = ~0u;
 };
 
 float scaled_radius(const SphereShape& shape, Vector3 scale);
@@ -91,6 +101,7 @@ public:
     CapsuleShape shape;
     int32_t material_id = 0;
     bool material_instanced = false;
+    mutable uint32_t physics3d_slot_ = ~0u;
 };
 
 struct CapsuleGeometry {
@@ -135,6 +146,7 @@ struct Settings {
     bool queries_hit_triggers = true;
     bool queries_hit_backfaces = false;
     bool auto_sync_transforms = false;
+    SceneOptions scene_options{};
     Surface default_material{};
     int32_t default_material_id = 0;
     Settings() { layers.fill(~0u); }
@@ -177,6 +189,7 @@ struct SyncStats {
     uint64_t trigger_evals = 0;
     uint64_t listener_events = 0;
     uint64_t hull_prunes = 0;
+    uint64_t overlapped_2d_steps = 0;
 };
 SyncStats sync_stats_for_test();
 void reset_sync_stats_for_test();
@@ -190,6 +203,11 @@ void apply_constant_forces();
 void reset_interpolation();
 void interpolate(float fraction);
 void fixed_update(float seconds);
+// Split FixedUpdate entry points for overlapping async PxScene::simulate() on a background
+// worker with disjoint Physics2D simulation on the main thread. fixed_update_begin() returns
+// true ONLY when an async PhysX step is in flight and fixed_update_finish() must be called.
+bool fixed_update_begin(float seconds, bool allow_overlap_2d = false);
+void fixed_update_finish();
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();
 

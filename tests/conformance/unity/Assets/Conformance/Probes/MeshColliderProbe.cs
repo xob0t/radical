@@ -19,11 +19,18 @@ namespace RadicalConformance
             if (Frame != 0) return;
             var floor = GetComponentInChildren<MeshCollider>();
             var mesh = floor.sharedMesh;
+            var options = floor.cookingOptions;
+            const MeshColliderCookingOptions fast = MeshColliderCookingOptions.UseFastMidphase;
+            if ((options & fast) == 0) Conf.Line("missing authored fast midphase");
             Conf.Line("asset " + mesh.vertexCount + " convex " + Conf.B(floor.convex));
             Cast("floor", floor, 1, 1);
             Cast("gap", floor, 3, 3);
             Cast("excluded", floor, 1, 1, 1 << 9);
             var clone = Object.Instantiate(floor);
+            if (clone.cookingOptions != options) Conf.Line("clone lost cooking options");
+            clone.cookingOptions = options & ~fast;
+            if (clone.cookingOptions != (options & ~fast) || floor.cookingOptions != options)
+                Conf.Line("midphase not independent per collider");
             clone.transform.localScale = new Vector3(-2, 1, 1);
             clone.transform.position = Vector3.down;
             Conf.Line("shared " + Conf.B(clone.sharedMesh == mesh));
@@ -32,7 +39,9 @@ namespace RadicalConformance
             Cast("disabled", floor, 1, 1);
             clone.sharedMesh = null;
             Cast("removed", clone, -5, 1);
+            clone.cookingOptions = options;
             clone.sharedMesh = mesh;
+            if (clone.cookingOptions != options) Conf.Line("restoring the mesh lost cooking options");
             Cast("restored", clone, -5, 1);
             Object.DestroyImmediate(clone.gameObject);
             Cast("destroyed", floor, -5, 1);

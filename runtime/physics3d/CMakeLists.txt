@@ -53,6 +53,7 @@ foreach(lib PhysX PhysXExtensions)
   set_property(TARGET ${lib} PROPERTY INTERFACE_LINK_LIBRARIES "${libs}")
 endforeach()
 add_compile_definitions(PX_PHYSX_STATIC_LIB NDEBUG DISABLE_CUDA_PHYSX PX_SUPPORT_PVD=0)
+target_sources(PhysX PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/px_shape_pose.cpp")
 include_directories(SYSTEM "${PHYSX_ROOT_DIR}/include" "${PXSHARED_PATH}/include")
 
 include(platform.cmake)

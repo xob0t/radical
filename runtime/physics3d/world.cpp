@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "bindings/box_collider.h"
 #include "core/class_cache.h"
+#include "core/frame_workers.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
@@ -78,6 +80,7 @@ struct ConvexShape {
 
 struct TriangleMeshShape {
     uint64_t revision = 0;
+    bool fast_midphase = false;
     std::shared_ptr<const CookedTriangleMesh> mesh;  // null when baked per-instance (sheared/extreme scale)
 };
 
@@ -486,6 +489,123 @@ struct PendingIndexTable {
     }
 };
 
+// Dense open-addressed table keyed by globally-unique monotonic component creation serial,
+// supporting O(1) validated slot hints on Collider objects with zero dangling-pointer risk.
+template<class T>
+struct StaticTable {
+    static constexpr size_t npos = ~size_t(0);
+    struct Item {
+        uint32_t serial = 0;
+        T value{};
+    };
+    std::vector<Item> entries;
+    std::vector<uint32_t> slots;  // 1-based index into entries, 0 = empty
+
+    bool empty() const { return entries.empty(); }
+    size_t size() const { return entries.size(); }
+    T& at(size_t idx) { return entries[idx].value; }
+    const T& at(size_t idx) const { return entries[idx].value; }
+    uint32_t serial_at(size_t idx) const { return entries[idx].serial; }
+    void clear() {
+        entries.clear();
+        slots.clear();
+    }
+
+    void rehash(size_t cap) {
+        slots.assign(cap, 0);
+        const size_t mask = cap - 1;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            size_t pos = (entries[i].serial * 2654435761u) & mask;
+            while (slots[pos]) pos = (pos + 1) & mask;
+            slots[pos] = uint32_t(i + 1);
+        }
+    }
+
+    size_t find_index(uint32_t serial) const {
+        if (entries.empty()) return npos;
+        const size_t mask = slots.size() - 1;
+        size_t pos = (serial * 2654435761u) & mask;
+        while (uint32_t idx1 = slots[pos]) {
+            if (entries[idx1 - 1].serial == serial) return size_t(idx1 - 1);
+            pos = (pos + 1) & mask;
+        }
+        return npos;
+    }
+
+    bool count(uint32_t serial) const { return find_index(serial) != npos; }
+
+    T* find_ptr(uint32_t serial) {
+        const size_t idx = find_index(serial);
+        return idx != npos ? &entries[idx].value : nullptr;
+    }
+
+    T* find_ptr(uint32_t serial, uint32_t& hint) {
+        if (hint < entries.size() && entries[hint].serial == serial) return &entries[hint].value;
+        const size_t idx = find_index(serial);
+        if (idx == npos) return nullptr;
+        hint = uint32_t(idx);
+        return &entries[idx].value;
+    }
+
+    T& get_or_create(uint32_t serial, uint32_t& hint) {
+        if (hint < entries.size() && entries[hint].serial == serial) return entries[hint].value;
+        if (slots.empty() || (entries.size() + 1) * 2 > slots.size()) {
+            size_t cap = std::max<size_t>(16, slots.size() * 2);
+            while (cap < (entries.size() + 1) * 2) cap *= 2;
+            rehash(cap);
+        }
+        const size_t mask = slots.size() - 1;
+        size_t pos = (serial * 2654435761u) & mask;
+        while (uint32_t idx1 = slots[pos]) {
+            if (entries[idx1 - 1].serial == serial) {
+                hint = idx1 - 1;
+                return entries[idx1 - 1].value;
+            }
+            pos = (pos + 1) & mask;
+        }
+        const uint32_t idx = uint32_t(entries.size());
+        entries.push_back({serial, T{}});
+        slots[pos] = idx + 1;
+        hint = idx;
+        return entries[idx].value;
+    }
+
+    void erase_at(size_t idx) {
+        const uint32_t serial = entries[idx].serial;
+        const size_t mask = slots.size() - 1;
+        size_t pos = (serial * 2654435761u) & mask;
+        while (slots[pos] != uint32_t(idx + 1)) pos = (pos + 1) & mask;
+        size_t hole = pos;
+        size_t cur = (hole + 1) & mask;
+        while (uint32_t idx1 = slots[cur]) {
+            const size_t home = (entries[idx1 - 1].serial * 2654435761u) & mask;
+            if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                slots[hole] = idx1;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots[hole] = 0;
+
+        const size_t last = entries.size() - 1;
+        if (idx != last) {
+            const uint32_t moved_serial = entries[last].serial;
+            entries[idx] = std::move(entries[last]);
+            size_t mpos = (moved_serial * 2654435761u) & mask;
+            while (slots[mpos] != uint32_t(last + 1)) mpos = (mpos + 1) & mask;
+            slots[mpos] = uint32_t(idx + 1);
+        }
+        entries.pop_back();
+    }
+
+    bool erase_serial(uint32_t serial) {
+        const size_t idx = find_index(serial);
+        if (idx == npos) return false;
+        erase_at(idx);
+        return true;
+    }
+};
+
 // Key components by creation serial. A retired component can be freed between
 // two syncs, and both its address and its Unity instance ID can be reused.
 struct World {
@@ -493,13 +613,14 @@ struct World {
     Rigidbodies bodies;
     CharacterJoints joints;
     RemovalBatch removals;
-    std::unordered_map<uint32_t, StaticCollider<TriangleMeshShape>> meshes;  // geometry revision + shared cooked mesh
-    std::unordered_map<uint32_t, StaticCollider<ConvexShape>> convexes;
+    StaticTable<StaticCollider<TriangleMeshShape>> meshes;  // geometry revision + shared cooked mesh
+    StaticTable<StaticCollider<ConvexShape>> convexes;
     std::unordered_multimap<uint64_t, HullEntry> hulls;  // shared across instances of one mesh revision
-    std::unordered_map<uint64_t, std::shared_ptr<const CookedTriangleMesh>> tri_meshes;  // shared local-space meshes
-    std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
-    std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
-    std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
+    // Separate revision caches for legacy and fast triangle mesh midphases.
+    std::unordered_map<uint64_t, std::shared_ptr<const CookedTriangleMesh>> tri_meshes[2];
+    StaticTable<StaticCollider<BoxShape>> boxes;
+    StaticTable<StaticCollider<SphereShape>> spheres;
+    StaticTable<StaticCollider<CapsuleShape>> capsules;
     std::unordered_map<uint32_t, ControllerEntry> controllers;
     ColliderIndex colliders;
     std::unordered_set<uint64_t> ignored_pairs;
@@ -580,6 +701,9 @@ struct World {
     // Cached active subtree query layer bitmask per Transform creation serial (cleared on structural sync).
     SubtreeLayerTable subtree_layers;
     bool has_triggers = false;
+    bool async_fixed_in_flight = false;
+    uint64_t col_listener_mb_gen = ~uint64_t(0);
+    bool has_any_col_listener = false;
     bool has_pending_dynamic_move = false;
     uint64_t instance_epoch = 0;
     uint64_t layer_epoch = 0;
@@ -816,13 +940,13 @@ void merge_overlaps(const std::vector<TriggerPair>& added) {
 
 void refresh_listeners_for_go(GameObject* go) {
     if (!world.scene || !go || go->destroyed || go->destroying || go->persistent_asset) return;
-    auto update_static = [&](auto& map, uint32_t creation) {
-        auto it = map.find(creation);
-        if (it == map.end() || !it->second.id || it->second.trigger_listen) return;
-        it->second.trigger_listen = true;
-        world.scene->set_trigger_listen(it->second.id, true);
-        if (it->second.created_step < world.fixed_step_count) {
-            merge_overlaps(world.scene->trigger_pairs_for_actor(it->second.id));
+    auto update_static = [&](auto& table, uint32_t creation) {
+        auto* e = table.find_ptr(creation);
+        if (!e || !e->id || e->trigger_listen) return;
+        e->trigger_listen = true;
+        world.scene->set_trigger_listen(e->id, true);
+        if (e->created_step < world.fixed_step_count) {
+            merge_overlaps(world.scene->trigger_pairs_for_actor(e->id));
         }
     };
     Transform* t = go->transform();
@@ -1196,7 +1320,7 @@ Convex convex_geometry(const render::Mesh& mesh, const Transform& t) {
 bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidbody* rb, uint64_t version,
                  bool mark_seen = true, bool* trigger_out = nullptr, bool attach_bodies = true) {
     if (rb && rb->persistent_asset) return false;
-    auto& entry = world.convexes[c->creation];
+    auto& entry = world.convexes.get_or_create(c->creation, c->physics3d_convex_slot_);
     if (mark_seen) entry.seen = true;
     const unsigned layer = c->game_object->layer;
     const auto mask = settings().layers[layer];
@@ -1285,13 +1409,13 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
     auto* rb = attached_body_and_version(t, version);
     if (rb && body_attached) body_attached->push_back(c);
     if (c->convex) {
-        auto& centry = world.convexes[c->creation];
+        auto& centry = world.convexes.get_or_create(c->creation, c->physics3d_convex_slot_);
         const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
         auto* mesh = resolve_mesh_fast(c->mesh_id, centry.mesh_id, centry.mesh_ptr, centry.mesh_flush_epoch, flush);
         if (!mesh) {
             if (!mark_seen && centry.shape.geometry.hull) {
                 if (centry.id) world.scene->remove(centry.id);
-                world.convexes.erase(c->creation);
+                world.convexes.erase_serial(c->creation);
                 return kSyncMeshConvexChanged;
             }
             return 0;
@@ -1301,11 +1425,10 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
     }
     if (c->is_trigger || rb) return 0;
     const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
-    auto existing_it = world.meshes.find(c->creation);
+    auto* existing = world.meshes.find_ptr(c->creation, c->physics3d_slot_);
     render::Mesh* mesh = nullptr;
-    if (existing_it != world.meshes.end()) {
-        auto& e = existing_it->second;
-        mesh = resolve_mesh_fast(c->mesh_id, e.mesh_id, e.mesh_ptr, e.mesh_flush_epoch, flush);
+    if (existing) {
+        mesh = resolve_mesh_fast(c->mesh_id, existing->mesh_id, existing->mesh_ptr, existing->mesh_flush_epoch, flush);
     } else if (c->mesh_id != 0) {
         int32_t cid = 0;
         render::Mesh* cptr = nullptr;
@@ -1313,15 +1436,15 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
         mesh = resolve_mesh_fast(c->mesh_id, cid, cptr, cflush, flush);
     }
     if (!mesh) {
-        if (!mark_seen && existing_it != world.meshes.end()) {
-            const bool had_tri = existing_it->second.shape.mesh != nullptr;
-            if (existing_it->second.id) world.scene->remove(existing_it->second.id);
-            world.meshes.erase(existing_it);
+        if (!mark_seen && existing) {
+            const bool had_tri = existing->shape.mesh != nullptr;
+            if (existing->id) world.scene->remove(existing->id);
+            world.meshes.erase_serial(c->creation);
             return had_tri ? kSyncMeshTriChanged : 0;
         }
         return 0;
     }
-    auto& entry = existing_it != world.meshes.end() ? existing_it->second : world.meshes[c->creation];
+    auto& entry = existing ? *existing : world.meshes.get_or_create(c->creation, c->physics3d_slot_);
     entry.mesh_id = c->mesh_id;
     entry.mesh_ptr = mesh;
     entry.mesh_flush_epoch = flush;
@@ -1332,7 +1455,9 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
     const auto surface = surface_of(c->material_id);
     const uint8_t listen = contact_listen_for(c->game_object);
     const bool trig_listen = trigger_listen_for(c->game_object);
-    if (entry.version == version && entry.shape.revision == mesh->revision() && entry.layer == layer &&
+    const bool fast = c->fast_midphase();
+    const bool same_geometry = entry.shape.revision == mesh->revision() && entry.shape.fast_midphase == fast;
+    if (entry.version == version && same_geometry && entry.layer == layer &&
         entry.mask == mask && entry.surface == surface) {
         if (entry.id && entry.contact_listen != listen) {
             world.scene->set_contact_listen(entry.id, listen);
@@ -1347,7 +1472,10 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
     Vector3 pos, wa, wb, wc;
     Quaternion rot;
     t->world_pose_and_basis(pos, rot, wa, wb, wc);
-    const Quaternion inv = unity_math::inverse(rot);
+    // Normalize before conjugating (matching Transform::lossy_scale() / Unity GetWorldScaleLossy())
+    // so near-unit quaternions (len2 = 1 + 1 ULP) do not shrink PxMeshScale by 3 ULPs.
+    const Quaternion qn = unity_math::qnormalize(rot);
+    const Quaternion inv{-qn.x, -qn.y, -qn.z, qn.w};
     const Vector3 a = rotate(inv, wa);
     const Vector3 b = rotate(inv, wb);
     const Vector3 cv = rotate(inv, wc);
@@ -1355,7 +1483,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
         const Vector3 d{u.x - v.x, u.y - v.y, u.z - v.z};
         return d.x * d.x + d.y * d.y + d.z * d.z < 1e-10f;
     };
-    if (entry.id && entry.shape.revision == mesh->revision() && entry.layer == layer && entry.mask == mask &&
+    if (entry.id && same_geometry && entry.layer == layer && entry.mask == mask &&
         entry.surface == surface && basis_close(entry.basis_a, a) && basis_close(entry.basis_b, b) &&
         basis_close(entry.basis_c, cv)) {
         entry.version = version;
@@ -1380,6 +1508,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
     entry = {};
     entry.version = version;
     entry.shape.revision = mesh->revision();
+    entry.shape.fast_midphase = fast;
     entry.layer = layer;
     entry.mask = mask;
     entry.seen = mark_seen;
@@ -1411,7 +1540,8 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
 
     if (can_share_cooked) {
         std::shared_ptr<const CookedTriangleMesh> cooked;
-        if (auto it = world.tri_meshes.find(mesh->revision()); it != world.tri_meshes.end()) {
+        auto& cache = world.tri_meshes[fast];
+        if (auto it = cache.find(mesh->revision()); it != cache.end()) {
             cooked = it->second;
         } else {
             if (!mesh->ensure_cpu_data()) return prev_mesh ? kSyncMeshTriChanged : 0;
@@ -1419,6 +1549,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
             if (!positions || !mesh->has_cpu_data() || positions->count() < 3)
                 return prev_mesh ? kSyncMeshTriChanged : 0;
             TriangleMesh data;
+            data.fast_midphase = fast;
             data.vertices.reserve(positions->count());
             for (uint32_t i = 0; i < positions->count(); ++i) {
                 float p[4];
@@ -1434,7 +1565,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
             }
             if (data.indices.empty()) return prev_mesh ? kSyncMeshTriChanged : 0;
             cooked = world.scene->cook_triangle_mesh(data);
-            if (cooked) world.tri_meshes.emplace(mesh->revision(), cooked);
+            if (cooked) cache.emplace(mesh->revision(), cooked);
         }
         if (cooked) {
             entry.id = world.scene->add_static_mesh(cooked, {sx, sy, sz}, {pos, rot}, layer, mask, c->creation,
@@ -1449,6 +1580,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
     if (!positions || !mesh->has_cpu_data() || positions->count() < 3)
         return prev_mesh ? kSyncMeshTriChanged : 0;
     TriangleMesh data;
+    data.fast_midphase = fast;
     data.vertices.reserve(positions->count());
     for (uint32_t i = 0; i < positions->count(); ++i) {
         float p[4];
@@ -1473,7 +1605,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
 }
 
 template<class C, class T>
-void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticCollider<T>>& statics,
+void sync_collider(C* c, const T& shape, StaticTable<StaticCollider<T>>& statics,
                    bool mark_seen = true, std::vector<C*>* body_attached = nullptr, bool* trigger_out = nullptr,
                    const Pose* known_static_pose = nullptr, const Vector3* known_static_scale = nullptr,
                    uint64_t known_version = 0, bool check_listen = true, bool attach_bodies = true,
@@ -1518,7 +1650,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
         world.colliders.set_owner_rb(c->creation, nullptr, 0);
     }
 
-    auto& entry = statics[c->creation];
+    auto& entry = statics.get_or_create(c->creation, c->physics3d_slot_);
     if (mark_seen) entry.seen = true;
     const uint8_t listen = (check_listen || !entry.id) ? contact_listen_for(c->game_object) : entry.contact_listen;
     const bool trig_listen = (check_listen || !entry.id) ? trigger_listen_for(c->game_object) : entry.trigger_listen;
@@ -2211,9 +2343,11 @@ static void prune_unused_hulls() {
 }
 
 static void prune_unused_tri_meshes() {
-    for (auto it = world.tri_meshes.begin(); it != world.tri_meshes.end();) {
-        if (it->second.use_count() == 1) it = world.tri_meshes.erase(it);
-        else ++it;
+    for (auto& cache : world.tri_meshes) {
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (it->second.use_count() == 1) it = cache.erase(it);
+            else ++it;
+        }
     }
 }
 
@@ -2342,10 +2476,18 @@ static void sync_world(bool simulate, bool force_all = false) {
         return;
     }
     if (!world.scene) {
-        world.scene = Scene::create(settings().gravity, settings().contact_offset, settings().bounce_threshold);
+        world.scene = Scene::create(settings().gravity, settings().contact_offset, settings().bounce_threshold,
+                                    -1, settings().scene_options);
         if (!world.scene) {
             RERROR("physics3d", "Could not create PhysX scene");
             return;
+        }
+        {
+            const char* env = std::getenv("RADICAL_PARALLEL_TRIGGERS");
+            const bool par_trig = !env || (env[0] != '0' || env[1] != '\0');
+            if (par_trig && FrameWorkers::available()) {
+                world.scene->set_parallel_dispatch(&FrameWorkers::dispatch, FrameWorkers::count());
+            }
         }
         for (uint64_t k : world.ignored_pairs)
             world.scene->set_ignore_collision(uint32_t(k >> 32), uint32_t(k), true);
@@ -2382,8 +2524,8 @@ static void sync_world(bool simulate, bool force_all = false) {
         const auto& act_meshes = world.active_meshes.get(live_meshes, meshes.generation(), cur_mesh_act);
         for (auto* mesh : act_meshes)
             sync_mesh(mesh, true, cur_flush, &world.body_attached_meshes, &world.has_triggers_meshes, false);
-        world.removals.collect(world.meshes);
-        world.removals.collect(world.convexes);
+        world.removals.collect_table(world.meshes);
+        world.removals.collect_table(world.convexes);
     }
     if (run_boxes) {
         world.body_attached_boxes.clear();
@@ -2392,7 +2534,7 @@ static void sync_world(bool simulate, bool force_all = false) {
         for (auto* box : act_boxes)
             sync_collider(box, BoxShape{box->center, box->size}, world.boxes, true,
                           &world.body_attached_boxes, &world.has_triggers_boxes, nullptr, nullptr, 0, true, false);
-        world.removals.collect(world.boxes);
+        world.removals.collect_table(world.boxes);
     }
     if (run_spheres) {
         world.body_attached_spheres.clear();
@@ -2401,7 +2543,7 @@ static void sync_world(bool simulate, bool force_all = false) {
         for (auto* sphere : act_spheres)
             sync_collider(sphere, sphere->shape, world.spheres, true,
                           &world.body_attached_spheres, &world.has_triggers_spheres, nullptr, nullptr, 0, true, false);
-        world.removals.collect(world.spheres);
+        world.removals.collect_table(world.spheres);
     }
     if (run_capsules) {
         world.body_attached_capsules.clear();
@@ -2410,7 +2552,7 @@ static void sync_world(bool simulate, bool force_all = false) {
         for (auto* capsule : act_capsules)
             sync_collider(capsule, capsule->shape, world.capsules, true,
                           &world.body_attached_capsules, &world.has_triggers_capsules, nullptr, nullptr, 0, true, false);
-        world.removals.collect(world.capsules);
+        world.removals.collect_table(world.capsules);
     }
     world.has_triggers = world.has_triggers_meshes | world.has_triggers_boxes |
                          world.has_triggers_spheres | world.has_triggers_capsules;
@@ -4218,14 +4360,14 @@ static bool try_sync_structural_incremental() {
         auto handle_prim = [&](auto* c, const auto& shape, auto& static_map) {
             Transform* t = c ? active_transform(c) : nullptr;
             if (!t) {
-                world.removals.collect_one(static_map, item.creation);
+                world.removals.collect_one_table(static_map, item.creation);
                 if (c && c->game_object)
                     if (Transform* ct = c->game_object->transform()) push_body_ptr(attached_rigidbody(ct));
                 return;
             }
             world.colliders.upsert(c, cur_flush);
             if (Rigidbody* rb = attached_rigidbody(t)) {
-                world.removals.collect_one(static_map, item.creation);
+                world.removals.collect_one_table(static_map, item.creation);
                 push_body_ptr(rb);
                 return;
             }
@@ -4267,26 +4409,26 @@ static bool try_sync_structural_incremental() {
                 auto* mc = obj ? fast_object_cast<MeshCollider>(obj) : nullptr;
                 Transform* t = mc ? active_transform(mc) : nullptr;
                 if (!t) {
-                    tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
-                    convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
+                    tri_rebuilt |= world.removals.collect_one_table(world.meshes, item.creation);
+                    convex_rebuilt |= world.removals.collect_one_table(world.convexes, item.creation);
                     if (mc && mc->game_object)
                         if (Transform* ct = mc->game_object->transform()) push_body_ptr(attached_rigidbody(ct));
                     break;
                 }
                 world.colliders.upsert(mc, cur_flush);
                 if (Rigidbody* rb = attached_rigidbody(t)) {
-                    tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
-                    convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
+                    tri_rebuilt |= world.removals.collect_one_table(world.meshes, item.creation);
+                    convex_rebuilt |= world.removals.collect_one_table(world.convexes, item.creation);
                     push_body_ptr(rb);
                     break;
                 }
                 if (mc->convex) {
-                    tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
-                    if (!mc->mesh_id) convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
+                    tri_rebuilt |= world.removals.collect_one_table(world.meshes, item.creation);
+                    if (!mc->mesh_id) convex_rebuilt |= world.removals.collect_one_table(world.convexes, item.creation);
                 } else {
-                    convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
+                    convex_rebuilt |= world.removals.collect_one_table(world.convexes, item.creation);
                     if (mc->is_trigger || !mc->mesh_id)
-                        tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
+                        tri_rebuilt |= world.removals.collect_one_table(world.meshes, item.creation);
                 }
                 const uint8_t flags = sync_mesh(mc, false, cur_flush);
                 convex_rebuilt |= (flags & kSyncMeshConvexChanged) != 0;
@@ -4707,45 +4849,52 @@ static void sync_for_fixed_step(bool prof) {
     world.has_pending_dynamic_move = false;
 }
 
-void fixed_update(float seconds) {
-    // Games using colliders only as data need no SDK until the first query or explicit sync.
-    if (!world.scene && controllers.view().empty() && world.bodies.empty()) return;
+static bool has_any_collision_listener_cached() {
+    const uint64_t gen = class_generation(ClassID::MonoBehaviour);
+    if (gen == world.col_listener_mb_gen) return world.has_any_col_listener;
+    constexpr uint8_t kAnyCol = player::kPhysicsCollisionEnter3D | player::kPhysicsCollisionStay3D |
+                                player::kPhysicsCollisionExit3D;
+    bool found = false;
+    for (Object* obj : objects_of_class_raw(ClassID::MonoBehaviour)) {
+        auto* mb = fast_object_cast<MonoBehaviour>(obj);
+        if (!mb || mb->destroying || mb->persistent_asset || !mb->game_object) continue;
+        if (player::physics3d_message_mask(mb->game_object) & kAnyCol) {
+            found = true;
+            break;
+        }
+    }
+    world.col_listener_mb_gen = gen;
+    world.has_any_col_listener = found;
+    return found;
+}
+
+static bool any_rb3d_under_rb2d() {
+    for (Object* obj : objects_of_class_raw(ClassID::Rigidbody)) {
+        auto* rb = fast_object_cast<Rigidbody>(obj);
+        if (!rb || rb->destroying || rb->persistent_asset || !rb->game_object) continue;
+        for (Transform* t = rb->game_object->transform(); t; t = t->parent) {
+            GameObject* go = t->game_object;
+            if (!go) continue;
+            for (Component* c : go->components) {
+                if (c && c->class_id == ClassID::Rigidbody2D && !c->destroyed && !c->destroying) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void finish_fixed_step_tail(bool run_step) {
     const bool prof = profile::enabled();
-    static profile::Counter* const c_sync = profile::counter("physics3d: fixed_sync");
-    static profile::Counter* const c_step = profile::counter("physics3d: step");
     static profile::Counter* const c_writeback = profile::counter("physics3d: write_back");
     static profile::Counter* const c_triggers = profile::counter("physics3d: trigger_pairs");
     static profile::Counter* const c_dispatch = profile::counter("physics3d: dispatch");
-    {
-        std::optional<profile::Scope> sc;
-        if (prof) sc.emplace(c_sync);
-        sync_for_fixed_step(prof);
-    }
-    // An empty scene skips the simulation and fetch. PhysX returns released constraint IDs
-    // to the pool at fetch, so even an otherwise idle step would reorder the next joint group.
-    if (!world.scene || world.scene->empty()) return;
-
-    const bool run_step = world.scene->needs_simulation_step() || !world.touching.empty();
     if (run_step) {
-        {
-            std::optional<profile::Scope> sc;
-            if (prof) sc.emplace(c_step);
-            ++g_sync_stats.sim_steps;
-            if (!world.scene->step(seconds)) {
-                // sync_step dequeued managed inputs, but write_back won't consume their move targets.
-                world.bodies.invalidate_step_slots();
-                RWARN("physics3d", "PhysX step failed");
-                return;
-            }
-        }
-        {
-            std::optional<profile::Scope> sc;
-            if (prof) sc.emplace(c_writeback);
-            world.bodies.write_back(*world.scene);
-            // The actors already have these poses. Later callback edits must remain visible.
-            clear_physics3d_dirty_transforms();
-            world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
-        }
+        std::optional<profile::Scope> sc;
+        if (prof) sc.emplace(c_writeback);
+        world.bodies.write_back(*world.scene);
+        // The actors already have these poses. Later callback edits must remain visible.
+        clear_physics3d_dirty_transforms();
+        world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     } else if (world.bodies.needs_write_back_without_step()) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_writeback);
@@ -4776,6 +4925,78 @@ void fixed_update(float seconds) {
     triggers.swap(world.trigger_scratch);
     ++world.fixed_step_count;
     world.bodies.note_fixed_step();
+}
+
+bool fixed_update_begin(float seconds, bool allow_overlap_2d) {
+    world.async_fixed_in_flight = false;
+    // Games using colliders only as data need no SDK until the first query or explicit sync.
+    if (!world.scene && controllers.view().empty() && world.bodies.empty()) return false;
+    const bool prof = profile::enabled();
+    static profile::Counter* const c_sync = profile::counter("physics3d: fixed_sync");
+    static profile::Counter* const c_step = profile::counter("physics3d: step");
+    {
+        std::optional<profile::Scope> sc;
+        if (prof) sc.emplace(c_sync);
+        sync_for_fixed_step(prof);
+    }
+    // An empty scene skips the simulation and fetch. PhysX returns released constraint IDs
+    // to the pool at fetch, so even an otherwise idle step would reorder the next joint group.
+    if (!world.scene || world.scene->empty()) return false;
+
+    const bool run_step = world.scene->needs_simulation_step() || !world.touching.empty();
+    if (run_step && allow_overlap_2d && world.scene->worker_count() > 0 &&
+        !world.has_triggers && world.overlaps.empty() && world.touching.empty() &&
+        !has_any_collision_listener_cached() && !any_rb3d_under_rb2d()) {
+        std::optional<profile::Scope> sc;
+        if (prof) sc.emplace(c_step);
+        ++g_sync_stats.sim_steps;
+        if (world.scene->step_begin(seconds)) {
+            ++g_sync_stats.overlapped_2d_steps;
+            world.async_fixed_in_flight = true;
+            return true;
+        }
+        // step_begin rejected invalid dt without advancing the scene.
+        world.bodies.invalidate_step_slots();
+        RWARN("physics3d", "PhysX async step_begin failed");
+        return false;
+    }
+    if (run_step) {
+        std::optional<profile::Scope> sc;
+        if (prof) sc.emplace(c_step);
+        ++g_sync_stats.sim_steps;
+        if (!world.scene->step(seconds)) {
+            // sync_step dequeued managed inputs, but write_back won't consume their move targets.
+            world.bodies.invalidate_step_slots();
+            RWARN("physics3d", "PhysX step failed");
+            return false;
+        }
+    }
+    finish_fixed_step_tail(run_step);
+    return false;
+}
+
+void fixed_update_finish() {
+    if (!world.async_fixed_in_flight) return;
+    world.async_fixed_in_flight = false;
+    if (!world.scene) return;
+    const bool prof = profile::enabled();
+    static profile::Counter* const c_step = profile::counter("physics3d: step");
+    bool ok = false;
+    {
+        std::optional<profile::Scope> sc;
+        if (prof) sc.emplace(c_step);
+        ok = world.scene->step_finish();
+    }
+    if (!ok) {
+        world.bodies.invalidate_step_slots();
+        RWARN("physics3d", "PhysX async step_finish failed");
+        return;
+    }
+    finish_fixed_step_tail(true);
+}
+
+void fixed_update(float seconds) {
+    if (fixed_update_begin(seconds, false)) fixed_update_finish();
 }
 
 int32_t move(CharacterController* c, Vector3 displacement) {

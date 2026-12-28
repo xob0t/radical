@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 using namespace radical;
@@ -67,6 +68,54 @@ void repeated_rays() {
     CHECK(scene->set_shape_local_poses(id, {shape}, d) && !ray({high_bit, 0}));
     CHECK(scene->set_pose(id, {{4, -3, 0}}) && ray({high_bit, 0}) == id);
     CHECK(scene->remove(id) && !ray({high_bit, 0}));
+}
+
+void compound_trigger_self_filter() {
+    auto scene = Scene::create({});
+    Dynamics kin;
+    kin.kinematic = true;
+    // A trigger and its siblings share an actor. Other actors at the same
+    // pose still contribute solids and triggers, including across touch batches.
+    std::vector<Attachment> parts{{unit, {}, 0, ~0u, 1, true}};
+    for (unsigned i = 0; i < 20; ++i) parts.push_back({unit, {}, 0, ~0u, 2 + i});
+    auto source = scene->add_moving({}, kin, parts);
+    CHECK(source && scene->trigger_pairs().empty());
+    auto solid = scene->add({unit, {}, Motion::Static, 1, 0, ~0u, 30});
+    auto other = scene->add({unit, {}, Motion::Kinematic, 1, 0, ~0u, 31, true});
+    CHECK(solid && other);
+    std::vector<TriggerPair> expected{{1, 30}, {1, 31}};
+    for (unsigned i = 0; i < 20; ++i) expected.emplace_back(2 + i, 31);
+    expected.emplace_back(30, 31);
+    CHECK(scene->trigger_pairs() == expected);
+    CHECK(scene->set_pose(source, {{4, 0, 0}}));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{30, 31}}));
+    CHECK(scene->set_pose(source, {}));
+    CHECK(scene->trigger_pairs() == expected);
+}
+
+void sleeping_trigger_target() {
+    auto scene = Scene::create({});
+    Dynamics kin;
+    kin.kinematic = true;
+    // Only layer 1 is visible to the trigger. Neither shape on its actor can
+    // select the dynamic pruner until a separate dynamic target is added.
+    const auto source = scene->add_moving({}, kin, {{unit, {}, 0, 1u << 1, 1, true}, {unit, {}, 0, 1u, 2}});
+    const auto solid = scene->add({unit, {}, Motion::Static, 1, 1, 1u, 3});
+    CHECK(source && solid);
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 3}}));
+
+    // Move the source to force fresh mixed and then dynamic-only queries.
+    const auto target = scene->add({unit, {}, Motion::Dynamic, 1, 1, 1u, 4});
+    CHECK(target);
+    scene->set_sleeping(target, true);
+    CHECK(scene->set_pose(source, {{0.25f, 0, 0}}) && scene->sleeping(target));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 3}, {1, 4}}));
+    CHECK(scene->sleeping(target));
+
+    CHECK(scene->remove(solid));
+    CHECK(scene->set_pose(source, {}) && scene->sleeping(target));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 4}}));
+    CHECK(scene->sleeping(target));
 }
 
 void mixed_trigger_pruners() {
@@ -2251,6 +2300,28 @@ void compound_mass_frame_edit_order() {
     CHECK(trigger_pose_changed);
 }
 
+// A locked translation follows the root's center of mass even as local
+// collider edits repeatedly change the principal axes.
+void compound_locked_position() {
+    auto scene = Scene::create({});
+    Dynamics dyn;
+    dyn.constraints = 2;  // FreezePositionX
+    dyn.use_gravity = false;
+    const Pose root{{4.2f, -6.15f, 0.33f}, {0.20019138f, -0.3503349f, 0.41039234f, 0.81778175f}};
+    std::vector<Attachment> parts{
+        {Box{{0.5f, 1.5f, 0.75f}}, {{0.25f, 1.5f, -0.75f}}},
+        {Box{{0.25f, 0.5f, 0.375f}}, {{-0.55f, 0.65f, 0.05f}}}
+    };
+    const auto id = scene->add_moving(root, dyn, parts);
+    CHECK(id);
+    for (int i = 0; i < 256; ++i) {
+        parts.back().local.position.x = -0.55f + (i % 17) / 128.f;
+        CHECK(scene->set_shape_local_poses(id, parts, dyn, nullptr, nullptr, &root));
+        const auto pose = scene->pose(id);
+        CHECK(pose && near(pose->position.x, root.position.x, 2e-5f));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2261,6 +2332,8 @@ int main(int argc, char** argv) {
     }
     repeated_rays();
     sparse_static_triggers();
+    compound_trigger_self_filter();
+    sleeping_trigger_target();
     mixed_trigger_pruners();
     moving_trigger_filters();
     moving_trigger_compound();
@@ -2274,6 +2347,37 @@ int main(int argc, char** argv) {
     dynamics();
     locked_contacts();
     rotation_locks();
+    {
+        // SceneOptions mapping into PhysX PxSceneDesc flags/friction/solver and backface raycast/sweep queries.
+        SceneOptions custom;
+        custom.enable_pcm = false;
+        custom.enable_adaptive_force = true;
+        custom.enable_enhanced_determinism = true;
+        custom.friction_type = FrictionType::TwoDirectional;
+        custom.solver_type = SolverType::TGS;
+        auto s = Scene::create({0, -9.81f, 0}, kDefaultContactOffset, kDefaultBounceThreshold, 0, custom);
+        CHECK(s);
+        const auto got = s->options_for_test();
+        CHECK(!got.enable_pcm && got.enable_adaptive_force && got.enable_enhanced_determinism &&
+              got.friction_type == FrictionType::TwoDirectional && got.solver_type == SolverType::TGS);
+
+        // Single-sided triangle in XZ at y=0 with outward normal +Y.
+        TriangleMesh tri;
+        tri.vertices = {{-2, 0, -2}, {-2, 0, 2}, {2, 0, 2}};
+        tri.indices = {0, 1, 2};
+        const BodyId mid = s->add_static_mesh(tri, Pose{}, 0, ~0u, 77);
+        CHECK(mid != no_body);
+        // Raycast from below (+Y direction) hits backface ONLY when hit_backfaces == true; CastCache respects flag.
+        CHECK(!s->raycast({-0.5f, -1, 0.5f}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, false));
+        const auto bh = s->raycast({-0.5f, -1, 0.5f}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, true);
+        CHECK(bh && bh->collider == 77 && near(bh->distance, 1.0f, 1e-3f));
+        CHECK(!s->raycast_any({-0.5f, -1, 0.5f}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, false));
+        CHECK(s->raycast_any({-0.5f, -1, 0.5f}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, true));
+        // Box sweep from below (+Y direction) respects hit_backfaces and does not alias CastCache.
+        CHECK(!s->sweep(Box{{0.1f, 0.1f, 0.1f}}, Pose{{-0.5f, -1, 0.5f}}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, false));
+        const auto sh = s->sweep(Box{{0.1f, 0.1f, 0.1f}}, Pose{{-0.5f, -1, 0.5f}}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, true);
+        CHECK(sh && sh->collider == 77 && near(sh->distance, 0.9f, 1e-2f));
+    }
     compound();
     trigger_pairs();
     static_pose_and_contact_listen();
@@ -2302,6 +2406,1221 @@ int main(int argc, char** argv) {
     pruner_rebuild_throttle_and_accuracy();
     stationary_controller_trigger_cache();
     compound_mass_frame_edit_order();
+    compound_locked_position();
+
+    // Below kParallelDynamicThreshold (12 bodies), 5 awake compound bodies stay inline to avoid cross-core overhead.
+    {
+        auto make_compound = [](int workers) {
+            auto s = Scene::create({0, -9.81f, 0}, kDefaultContactOffset, kDefaultBounceThreshold, workers);
+            CHECK(s);
+            CHECK(s->add({Box{{30, 0.5f, 30}}, {{0, -0.5f, 0}}, Motion::Static, 1, 0, ~0u, 1}));
+            std::vector<BodyId> ids;
+            for (int b = 0; b < 5; ++b) {
+                Dynamics d;
+                d.mass = 2.0f;
+                std::vector<Attachment> parts;
+                for (int k = 0; k < 8; ++k) {
+                    parts.push_back({Box{{0.25f, 0.25f, 0.25f}},
+                                     {{float(k % 4) * 0.4f - 0.6f, float(k / 4) * 0.4f, 0}},
+                                     0, ~0u, uint32_t(100 + b * 10 + k)});
+                }
+                auto id = s->add_moving({{float(b) * 3.0f - 6.0f, 3.0f, 0}}, d, parts);
+                CHECK(id);
+                ids.push_back(id);
+            }
+            return std::make_pair(std::move(s), std::move(ids));
+        };
+        auto [s_inl, ids_inl] = make_compound(0);
+        auto [s_par, ids_par] = make_compound(1);
+        CHECK(s_par->worker_count() == 1);
+        for (int step = 0; step < 30; ++step) {
+            CHECK(s_inl->step(1.0f / 60.0f));
+            CHECK(s_par->step(1.0f / 60.0f));
+        }
+        CHECK(s_inl->inline_step_count_for_test() == 30 && s_inl->parallel_step_count_for_test() == 0);
+        CHECK(s_par->inline_step_count_for_test() == 30 && s_par->parallel_step_count_for_test() == 0);
+        for (size_t i = 0; i < ids_inl.size(); ++i) {
+            auto pi = s_inl->pose(ids_inl[i]);
+            auto pp = s_par->pose(ids_par[i]);
+            CHECK(pi && pp && near(pi->position.x, pp->position.x, 1e-4f) &&
+                  near(pi->position.y, pp->position.y, 1e-4f) && near(pi->position.z, pp->position.z, 1e-4f));
+        }
+    }
+    // Async step_begin() + step_finish() matches synchronous step() with exact poses & contacts.
+    {
+        auto make_pair = [](int workers) {
+            auto s = Scene::create({0, -9.81f, 0}, kDefaultContactOffset, kDefaultBounceThreshold, workers);
+            CHECK(s);
+            CHECK(s->add({Box{{20, 0.5f, 20}}, {{0, -0.5f, 0}}, Motion::Static, 1, 0, ~0u, 1}));
+            std::vector<BodyId> ids;
+            for (int i = 0; i < 4; ++i) {
+                auto id = s->add({Sphere{0.5f}, {{float(i) * 2.0f - 3.0f, 2.0f + float(i) * 0.25f, 0}},
+                                  Motion::Dynamic, 1, 0, ~0u, uint32_t(10 + i)});
+                CHECK(id);
+                ids.push_back(id);
+            }
+            return std::make_pair(std::move(s), std::move(ids));
+        };
+        auto [s_sync, ids_sync] = make_pair(0);
+        auto [s_async, ids_async] = make_pair(1);
+        CHECK(!s_sync->step_begin(1.0f / 60.0f));  // no background workers -> returns false
+        uint64_t sync_contacts = 0, async_contacts = 0;
+        for (int step = 0; step < 40; ++step) {
+            CHECK(s_sync->step(1.0f / 60.0f));
+            CHECK(s_async->step_begin(1.0f / 60.0f));
+            // Simulate independent main-thread work while PhysX runs on worker.
+            volatile int spin = 0;
+            for (int k = 0; k < 200; ++k) spin += k;
+            (void)spin;
+            CHECK(s_async->step_finish());
+            sync_contacts += s_sync->take_contacts().size();
+            async_contacts += s_async->take_contacts().size();
+        }
+        CHECK(s_async->parallel_step_count_for_test() == 40);
+        CHECK(sync_contacts > 0 && sync_contacts == async_contacts);
+        for (size_t i = 0; i < ids_sync.size(); ++i) {
+            auto ps = s_sync->pose(ids_sync[i]);
+            auto pa = s_async->pose(ids_async[i]);
+            CHECK(ps && pa && near(ps->position.x, pa->position.x, 1e-4f) &&
+                  near(ps->position.y, pa->position.y, 1e-4f) && near(ps->position.z, pa->position.z, 1e-4f));
+        }
+    }
+    // Parallel sample_trigger_pairs() via ParallelDispatch matches serial bit-for-bit
+    // across static triggers, moving & stationary dynamic triggers (both direct <=32 and
+    // PxScene::overlap >32 dynamic actor paths), pose-only/geom compound updates, controllers,
+    // and ignored collider pairs.
+    {
+        auto test_parallel_dispatch = [](void* work, size_t count, Scene::ParallelTask task) {
+            if (count == 0) return;
+            std::atomic<size_t> next{0};
+            auto run_worker = [&](uint32_t wid) {
+                for (;;) {
+                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= count) break;
+                    task(work, i, wid);
+                }
+            };
+            std::thread t1(run_worker, 1u);
+            std::thread t2(run_worker, 2u);
+            run_worker(0u);
+            t1.join();
+            t2.join();
+        };
+
+        auto run_scenario = [&](bool large_scene) {
+            auto s_ser = Scene::create({0, 0, 0});
+            auto s_par = Scene::create({0, 0, 0});
+            CHECK(s_ser && s_par);
+            s_par->set_parallel_dispatch(test_parallel_dispatch, 2);
+            s_par->set_force_parallel_triggers_for_test(true);
+
+            // 8 static trigger boxes on layer 1 (masks: all).
+            uint32_t cid = 100;
+            for (int i = 0; i < 8; ++i) {
+                Body bd;
+                bd.shape = Box{{1.0f, 1.0f, 1.0f}};
+                bd.pose = {{float(i) * 1.5f, 0.0f, 0.0f}};
+                bd.motion = Motion::Static;
+                bd.layer = 1;
+                bd.collision_mask = ~0u;
+                bd.collider = cid++;
+                bd.trigger = true;
+                CHECK(s_ser->add(bd) && s_par->add(bd));
+            }
+            // Static solid wall on layer 2.
+            {
+                Body bd;
+                bd.shape = Box{{8.0f, 2.0f, 0.5f}};
+                bd.pose = {{5.0f, 0.0f, 1.0f}};
+                bd.motion = Motion::Static;
+                bd.layer = 2;
+                bd.collision_mask = ~0u;
+                bd.collider = cid++;
+                CHECK(s_ser->add(bd) && s_par->add(bd));
+            }
+
+            // Dynamic compound actors (some with dynamic triggers colliding with dyn-only or static+dyn).
+            const int num_dyn = large_scene ? 40 : 12;
+            std::vector<BodyId> ser_ids, par_ids;
+            std::vector<std::vector<Attachment>> compound_shapes;
+            for (int i = 0; i < num_dyn; ++i) {
+                std::vector<Attachment> shapes;
+                Attachment solid;
+                solid.shape = Box{{0.4f, 0.4f, 0.4f}};
+                solid.local = {{0.0f, 0.0f, 0.0f}};
+                solid.layer = 0;
+                solid.collision_mask = ~0u;
+                solid.collider = cid++;
+                solid.trigger = false;
+                shapes.push_back(solid);
+                if (i < 8) {
+                    Attachment trig;
+                    trig.shape = Sphere{0.9f};
+                    trig.local = {{0.2f, 0.0f, 0.0f}};
+                    trig.layer = 3;
+                    // Half collide with dynamic-only (layer 0|3), half also with static wall (layer 2).
+                    trig.collision_mask = (i & 1) ? ((1u << 0) | (1u << 3)) : ((1u << 0) | (1u << 2) | (1u << 3));
+                    trig.collider = cid++;
+                    trig.trigger = true;
+                    shapes.push_back(trig);
+                }
+                Dynamics d{};
+                d.mass = 1.0f;
+                d.constraints = Dynamics::freeze_rotation;
+                Pose p{{float(i % 10) * 1.1f, 0.0f, (i >= 10) ? 0.4f : 0.0f}};
+                BodyId bs = s_ser->add_moving(p, d, shapes);
+                BodyId bp = s_par->add_moving(p, d, shapes);
+                CHECK(bs && bp);
+                ser_ids.push_back(bs);
+                par_ids.push_back(bp);
+                compound_shapes.push_back(std::move(shapes));
+            }
+
+            // Ignore one overlapping collider pair to verify filter parity.
+            s_ser->set_ignore_collision(compound_shapes[0][0].collider, compound_shapes[1][1].collider, true);
+            s_par->set_ignore_collision(compound_shapes[0][0].collider, compound_shapes[1][1].collider, true);
+
+            // CharacterController moving through triggers.
+            CapsuleController cc{};
+            cc.position = {1.0f, 0.0f, 0.0f};
+            cc.radius = 0.35f;
+            cc.height = 1.6f;
+            cc.layer = 0;
+            cc.collision_mask = ~0u;
+            cc.collider = cid++;
+            ControllerId cs = s_ser->add_controller(cc);
+            ControllerId cp = s_par->add_controller(cc);
+            CHECK(cs != no_controller && cp != no_controller);
+
+            for (int step = 0; step < 6; ++step) {
+                for (int i = 0; i < num_dyn; ++i) {
+                    if (i % 2 == 0) {
+                        Pose next{{float(i % 10) * 1.1f + float(step) * 0.35f, 0.0f, (i >= 10) ? 0.3f : 0.1f * step}};
+                        CHECK(s_ser->set_pose(ser_ids[i], next));
+                        CHECK(s_par->set_pose(par_ids[i], next));
+                    }
+                    if (i < 6) {
+                        auto& sh = compound_shapes[i];
+                        sh[0].local.position.y = 0.05f * float(step);
+                        if (step == 3) sh[0].shape = Box{{0.45f, 0.45f, 0.45f}};  // test geometry change in-place
+                        Dynamics d{};
+                        d.mass = 1.0f;
+                        d.constraints = Dynamics::freeze_rotation;
+                        CHECK(s_ser->set_shape_local_poses(ser_ids[i], sh, d, nullptr, nullptr, nullptr, step == 3));
+                        CHECK(s_par->set_shape_local_poses(par_ids[i], sh, d, nullptr, nullptr, nullptr, step == 3));
+                    }
+                }
+                CHECK(s_ser->move_controller(cs, {0.4f, 0.0f, 0.0f}, 1.0f / 60.0f));
+                CHECK(s_par->move_controller(cp, {0.4f, 0.0f, 0.0f}, 1.0f / 60.0f));
+                CHECK(s_ser->step(1.0f / 60.0f));
+                CHECK(s_par->step(1.0f / 60.0f));
+                const auto& p_ser = s_ser->sample_trigger_pairs();
+                const auto& p_par = s_par->sample_trigger_pairs();
+                CHECK(!p_ser.empty());
+                CHECK(p_ser == p_par);
+            }
+            CHECK(s_par->parallel_trigger_dispatches_for_test() > 0);
+        };
+        run_scenario(false);
+        run_scenario(true);
+
+        // Regression test: parallel sample_trigger_pairs() must commit PhysX SQ pruners via
+        // flushQueryUpdates() on the main thread before workers call scene->overlap(), even when
+        // static/dynamic add counts stay below kQuery*RebuildThreshold so ensure_pruners_built()
+        // performs no full rebuild.
+        {
+            auto s_ser = Scene::create({0, 0, 0});
+            auto s_par = Scene::create({0, 0, 0});
+            CHECK(s_ser && s_par);
+            s_par->set_parallel_dispatch(test_parallel_dispatch, 2);
+            s_par->set_force_parallel_triggers_for_test(true);
+
+            uint32_t cid = 5000;
+            // 4 static solid boxes on layer 0 (well below kQueryStaticRebuildThreshold = 64).
+            std::vector<BodyId> st_ser, st_par;
+            for (int i = 0; i < 4; ++i) {
+                Body bd;
+                bd.shape = Box{{0.75f, 0.75f, 0.75f}};
+                bd.pose = {{float(i) * 1.5f, 0.0f, 0.0f}};
+                bd.motion = Motion::Static;
+                bd.layer = 0;
+                bd.collision_mask = ~0u;
+                bd.collider = cid++;
+                bd.trigger = false;
+                st_ser.push_back(s_ser->add(bd));
+                st_par.push_back(s_par->add(bd));
+            }
+
+            // 8 kinematic dynamic trigger actors colliding with static layer 0 (forces pxov_entries >= 2).
+            std::vector<BodyId> dyn_ser, dyn_par;
+            for (int i = 0; i < 8; ++i) {
+                std::vector<Attachment> shapes;
+                Attachment trig;
+                trig.shape = Box{{0.6f, 0.6f, 0.6f}};
+                trig.local = {{0.0f, 0.0f, 0.0f}};
+                trig.layer = 1;
+                trig.collision_mask = 1u << 0;  // static layer 0 only -> scene->overlap() path
+                trig.collider = cid++;
+                trig.trigger = true;
+                shapes.push_back(trig);
+                Dynamics d{};
+                d.mass = 1.0f;
+                d.kinematic = true;
+                Pose p{{float(i % 4) * 1.5f, 0.0f, 0.0f}};
+                dyn_ser.push_back(s_ser->add_moving(p, d, shapes));
+                dyn_par.push_back(s_par->add_moving(p, d, shapes));
+            }
+
+            for (int step = 0; step < 32; ++step) {
+                // Dirty both static and dynamic SQ pruners below rebuild threshold on every step.
+                const size_t idx = size_t(step % 4);
+                CHECK(s_ser->remove(st_ser[idx]));
+                CHECK(s_par->remove(st_par[idx]));
+                Body bd;
+                bd.shape = Box{{0.75f, 0.75f, 0.75f}};
+                bd.pose = {{float(idx) * 1.5f + (step & 1 ? 0.1f : -0.1f), 0.0f, 0.0f}};
+                bd.motion = Motion::Static;
+                bd.layer = 0;
+                bd.collision_mask = ~0u;
+                bd.collider = 5000u + uint32_t(idx);
+                bd.trigger = false;
+                st_ser[idx] = s_ser->add(bd);
+                st_par[idx] = s_par->add(bd);
+                CHECK(st_ser[idx] && st_par[idx]);
+                for (int i = 0; i < 8; ++i) {
+                    const Pose dp{{float(i % 4) * 1.5f + float((step + i) % 3) * 0.15f, 0.0f, 0.0f}};
+                    CHECK(s_ser->set_pose(dyn_ser[i], dp));
+                    CHECK(s_par->set_pose(dyn_par[i], dp));
+                }
+                CHECK(s_ser->step(1.0f / 60.0f));
+                CHECK(s_par->step(1.0f / 60.0f));
+                const auto& p_ser = s_ser->sample_trigger_pairs();
+                const auto& p_par = s_par->sample_trigger_pairs();
+                CHECK(!p_ser.empty());
+                CHECK(p_ser == p_par);
+            }
+            CHECK(s_par->parallel_trigger_dispatches_for_test() >= 32u);
+            CHECK(s_par->sq_flushes_before_parallel_for_test() >= 32u);
+            // Serial scene never dispatches parallel workers, so it must never increment sq_flushes_before_parallel.
+            CHECK(s_ser->sq_flushes_before_parallel_for_test() == 0u);
+        }
+
+        // Skipped-step SQ flush regression test: static solids + >=2 kinematic triggers, primed once,
+        // then BOTH triggers moved via set_pose() and a static solid moved via set_static_pose() so
+        // !needs_simulation_step(). Sampling immediately WITHOUT step() must flush SQ pruners before
+        // parallel overlap dispatch, observe the changed overlap pairs, and match serial bit-for-bit.
+        {
+            auto s_ser = Scene::create({0, -9.81f, 0}, 100);
+            auto s_par = Scene::create({0, -9.81f, 0}, 100);
+            CHECK(s_ser && s_par);
+            s_par->set_parallel_dispatch([](void* work, size_t count, Scene::ParallelTask execute) {
+                std::vector<std::thread> workers;
+                workers.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    workers.emplace_back([work, i, execute]() { execute(work, i, uint32_t(i)); });
+                }
+                for (auto& t : workers) t.join();
+            }, 2u);
+
+            uint32_t cid = 7000;
+            BodyId st_ser[2], st_par[2];
+            for (int i = 0; i < 2; ++i) {
+                Body bd;
+                bd.shape = Box{{0.75f, 0.75f, 0.75f}};
+                bd.pose = {{float(i) * 10.0f, 0.0f, 0.0f}};
+                bd.motion = Motion::Static;
+                bd.layer = 0;
+                bd.collision_mask = ~0u;
+                bd.collider = cid++;
+                bd.trigger = false;
+                st_ser[i] = s_ser->add(bd);
+                st_par[i] = s_par->add(bd);
+                CHECK(st_ser[i] && st_par[i]);
+            }
+
+            BodyId kt_ser[2], kt_par[2];
+            for (int i = 0; i < 2; ++i) {
+                Body bd;
+                bd.shape = Box{{0.6f, 0.6f, 0.6f}};
+                bd.pose = {{float(i) * 10.0f, 0.0f, 0.0f}};  // initially overlapping static solid i
+                bd.motion = Motion::Kinematic;
+                bd.layer = 1;
+                bd.collision_mask = 1u << 0;  // static layer 0 only -> scene->overlap() path
+                bd.collider = cid++;
+                bd.trigger = true;
+                kt_ser[i] = s_ser->add(bd);
+                kt_par[i] = s_par->add(bd);
+                CHECK(kt_ser[i] && kt_par[i]);
+            }
+
+            // Prime once.
+            const auto init_ser = s_ser->sample_trigger_pairs();
+            const auto init_par = s_par->sample_trigger_pairs();
+            CHECK(init_ser.size() == 2u && init_ser == init_par);
+            const uint64_t par_before = s_par->parallel_trigger_dispatches_for_test();
+            const uint64_t flush_before = s_par->sq_flushes_before_parallel_for_test();
+
+            // Move both kinematic triggers and static solid 0 WITHOUT calling step().
+            // Trigger 0 moves away from static 0's old pose to x=4.0; static 0 moves to x=4.0 (still overlaps!);
+            // Trigger 1 moves away from static 1 (x=10.0 -> x=20.0, no longer overlaps!).
+            CHECK(s_ser->set_static_pose(st_ser[0], {{4.0f, 0.0f, 0.0f}}));
+            CHECK(s_par->set_static_pose(st_par[0], {{4.0f, 0.0f, 0.0f}}));
+            CHECK(s_ser->set_pose(kt_ser[0], {{4.0f, 0.0f, 0.0f}}));
+            CHECK(s_par->set_pose(kt_par[0], {{4.0f, 0.0f, 0.0f}}));
+            CHECK(s_ser->set_pose(kt_ser[1], {{20.0f, 0.0f, 0.0f}}));
+            CHECK(s_par->set_pose(kt_par[1], {{20.0f, 0.0f, 0.0f}}));
+
+            CHECK(!s_ser->needs_simulation_step());
+            CHECK(!s_par->needs_simulation_step());
+
+            const auto next_ser = s_ser->sample_trigger_pairs();
+            const auto next_par = s_par->sample_trigger_pairs();
+            CHECK(next_ser.size() == 1u);
+            CHECK(next_ser != init_ser);
+            CHECK(next_ser == next_par);
+            CHECK(s_par->parallel_trigger_dispatches_for_test() == par_before + 1u);
+            CHECK(s_par->sq_flushes_before_parallel_for_test() == flush_before + 1u);
+            CHECK(s_ser->sq_flushes_before_parallel_for_test() == 0u);
+        }
+
+        // Direct dynamic-only Scene::sweep() fast path vs PhysX PxScene::sweep() parity test.
+        // `s_ref` adds a distant static solid on the same query layer so `want_static == true`
+        // forces PhysX's scene->sweep() reference path, while `s_dir` exercises try_direct_dynamic_sweep().
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+
+            const unsigned kLayer = 11;
+            const uint32_t kBit = 1u << kLayer;
+            const unsigned kTrigLayer = 12;
+            const uint32_t kTrigBit = 1u << kTrigLayer;
+            const unsigned kOtherLayer = 13;
+
+            // Distant static sentinel on kLayer/kTrigLayer in s_ref only to force scene->sweep().
+            {
+                Body sentinel;
+                sentinel.shape = Box{{0.5f, 0.5f, 0.5f}};
+                sentinel.pose = {{5000.0f, 0.0f, 0.0f}};
+                sentinel.motion = Motion::Static;
+                sentinel.layer = kLayer;
+                sentinel.collision_mask = ~0u;
+                sentinel.collider = 9000;
+                CHECK(s_ref->add(sentinel));
+                sentinel.layer = kTrigLayer;
+                sentinel.trigger = true;
+                sentinel.collider = 9001;
+                CHECK(s_ref->add(sentinel));
+            }
+
+            // Cook a convex hull (octahedron-like box) for convex-mesh overlap & sweep tests.
+            const std::vector<Vector3> hull_pts = {
+                {-0.3f, -0.4f, -0.25f}, {0.3f, -0.4f, -0.25f}, {-0.3f, 0.4f, -0.25f}, {0.3f, 0.4f, -0.25f},
+                {-0.2f, -0.3f,  0.35f}, {0.2f, -0.3f,  0.35f}, {-0.2f, 0.3f,  0.35f}, {0.2f, 0.3f,  0.35f},
+            };
+            auto hull_dir = s_dir->cook_convex(hull_pts);
+            auto hull_ref = s_ref->cook_convex(hull_pts);
+            CHECK(hull_dir && hull_ref);
+
+            auto rot_y = [](float rad) -> Quaternion {
+                return {0.f, std::sin(rad * 0.5f), 0.f, std::cos(rad * 0.5f)};
+            };
+            auto rot_xyz = [](float rx, float ry, float rz) -> Quaternion {
+                Quaternion qx{std::sin(rx * 0.5f), 0.f, 0.f, std::cos(rx * 0.5f)};
+                Quaternion qy{0.f, std::sin(ry * 0.5f), 0.f, std::cos(ry * 0.5f)};
+                Quaternion qz{0.f, 0.f, std::sin(rz * 0.5f), std::cos(rz * 0.5f)};
+                auto mul = [](Quaternion a, Quaternion b) -> Quaternion {
+                    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+                };
+                return mul(mul(qz, qy), qx);
+            };
+
+            // Compound dynamic actor near origin with rotated Box, Sphere, Capsule, ConvexMesh, and Trigger.
+            std::vector<Attachment> comp_dir = {
+                {Box{{0.25f, 0.4f, 0.2f}}, {{0.3f, 0.5f, -0.2f}, rot_xyz(0.3f, 0.7f, 0.2f)}, kLayer, ~0u, 101, false},
+                {Sphere{0.35f}, {{-0.8f, 0.2f, 0.4f}}, kLayer, ~0u, 102, false},
+                {Capsule{0.2f, 0.45f}, {{0.0f, 1.1f, 0.5f}, rot_xyz(0.4f, 0.2f, 0.5f)}, kLayer, ~0u, 103, false},
+                {Convex{hull_dir, {0.8f, 1.2f, 1.1f}}, {{0.25f, 1.6f, -1.2f}, rot_y(0.9f)}, kLayer, ~0u, 104, false},
+                {Box{{0.5f, 0.5f, 0.5f}}, {{2.5f, 0.0f, 0.0f}}, kTrigLayer, ~0u, 105, true},
+            };
+            std::vector<Attachment> comp_ref = comp_dir;
+            comp_ref[3].shape = Convex{hull_ref, {0.8f, 1.2f, 1.1f}};
+            Dynamics dyn{};
+            dyn.mass = 2.0f;
+            dyn.kinematic = false;
+            dyn.constraints = Dynamics::freeze_rotation;
+            BodyId comp_id_dir = s_dir->add_moving({{0.0f, 0.0f, 0.0f}, rot_y(0.35f)}, dyn, comp_dir);
+            BodyId comp_id_ref = s_ref->add_moving({{0.0f, 0.0f, 0.0f}, rot_y(0.35f)}, dyn, comp_ref);
+            CHECK(comp_id_dir && comp_id_ref);
+
+            // Corner-straddling rotated dynamic box at edge of the giant (3.2, 3.2, 3.2) box.
+            Body edge_box;
+            edge_box.shape = Box{{0.4f, 0.4f, 0.4f}};
+            edge_box.pose = {{3.35f, 0.0f, 0.0f}, rot_y(0.785398f)};
+            edge_box.motion = Motion::Kinematic;
+            edge_box.layer = kLayer;
+            edge_box.collision_mask = ~0u;
+            edge_box.collider = 106;
+            CHECK(s_dir->add(edge_box) && s_ref->add(edge_box));
+
+            // Farther non-overlapping targets along +X at x=5.5 (Box) and x=7.5 (Convex).
+            Body far_box;
+            far_box.shape = Box{{0.4f, 0.5f, 0.4f}};
+            far_box.pose = {{5.5f, 0.2f, 0.0f}, rot_y(0.4f)};
+            far_box.motion = Motion::Kinematic;
+            far_box.layer = kLayer;
+            far_box.collision_mask = ~0u;
+            far_box.collider = 107;
+            BodyId far_dir = s_dir->add(far_box);
+            BodyId far_ref = s_ref->add(far_box);
+            CHECK(far_dir && far_ref);
+
+            Body far_hull;
+            far_hull.shape = Convex{hull_dir, {1.0f, 1.0f, 1.0f}};
+            far_hull.pose = {{7.5f, 0.0f, 0.0f}, rot_y(0.2f)};
+            far_hull.motion = Motion::Kinematic;
+            far_hull.layer = kLayer;
+            far_hull.collision_mask = ~0u;
+            far_hull.collider = 108;
+            CHECK(s_dir->add(far_hull));
+            far_hull.shape = Convex{hull_ref, {1.0f, 1.0f, 1.0f}};
+            CHECK(s_ref->add(far_hull));
+
+            // Unmatched-layer dynamic actor + CharacterController (eSCENE_QUERY_SHAPE == false).
+            Body other_dyn;
+            other_dyn.shape = Box{{1.0f, 1.0f, 1.0f}};
+            other_dyn.pose = {{4.0f, 0.0f, 0.0f}};
+            other_dyn.motion = Motion::Kinematic;
+            other_dyn.layer = kOtherLayer;
+            other_dyn.collision_mask = ~0u;
+            other_dyn.collider = 109;
+            CHECK(s_dir->add(other_dyn) && s_ref->add(other_dyn));
+
+            CapsuleController cc;
+            cc.position = {4.2f, 0.0f, 0.0f};
+            cc.layer = kLayer;
+            cc.collision_mask = ~0u;
+            cc.collider = 110;
+            CHECK(s_dir->add_controller(cc) != no_controller && s_ref->add_controller(cc) != no_controller);
+
+            auto check_sweep_parity = [&](const Shape& qshape, Pose qpose, Vector3 qdir, float qdist, QueryMask qmask,
+                                          InitialOverlap qinit, bool expect_direct, uint32_t expected_collider) {
+                const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+                const auto hd = s_dir->sweep(qshape, qpose, qdir, qdist, qmask, qinit);
+                const auto hr = s_ref->sweep(qshape, qpose, qdir, qdist, qmask, qinit);
+                if (expect_direct) {
+                    CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+                } else {
+                    CHECK(s_dir->direct_dynamic_sweeps_for_test() == before);
+                }
+                CHECK(s_ref->direct_dynamic_sweeps_for_test() == 0u);
+                CHECK(hd.has_value() == hr.has_value());
+                if (expected_collider == 0u) {
+                    CHECK(!hd.has_value());
+                } else {
+                    CHECK(hd.has_value() && hr.has_value());
+                    CHECK(hd->collider == expected_collider);
+                    CHECK(hr->collider == expected_collider);
+                }
+                if (hd && hr) {
+                    CHECK(hd->collider == hr->collider);
+                    CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+                    CHECK(std::abs(hd->normal.x - hr->normal.x) < 1e-3f);
+                    CHECK(std::abs(hd->normal.y - hr->normal.y) < 1e-3f);
+                    CHECK(std::abs(hd->normal.z - hr->normal.z) < 1e-3f);
+                    if (hd->distance > 0.f) {
+                        CHECK(std::abs(hd->point.x - hr->point.x) < 1e-3f);
+                        CHECK(std::abs(hd->point.y - hr->point.y) < 1e-3f);
+                        CHECK(std::abs(hd->point.z - hr->point.z) < 1e-3f);
+                    }
+                }
+            };
+
+            // 1. Giant (3.2, 3.2, 3.2) rotated BoxCast with Exclude: rejects overlapping
+            //    compound shapes (Box/Sphere/Capsule/Convex) + corner-straddling edge_box, hits far_box (107).
+            check_sweep_parity(Box{{3.2f, 3.2f, 3.2f}}, {{0.0f, 0.0f, 0.0f}, rot_y(0.25f)}, {1.0f, 0.0f, 0.0f},
+                               3.2f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, true, 107u);
+            // 2. Same giant BoxCast with short distance -> misses far_box cleanly (returns empty).
+            check_sweep_parity(Box{{3.2f, 3.2f, 3.2f}}, {{0.0f, 0.0f, 0.0f}, rot_y(0.25f)}, {1.0f, 0.0f, 0.0f},
+                               1.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, true, 0u);
+            // 3. Axis-aligned BoxCast uses direct path (even against non-identity-COM compounds!);
+            //    SphereCast & CapsuleCast fall back cleanly to PxScene::sweep.
+            check_sweep_parity(Box{{0.4f, 0.4f, 0.4f}}, {{-3.0f, 0.2f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                               12.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, true, 102u);
+            check_sweep_parity(Sphere{0.35f}, {{4.0f, 0.2f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                               6.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, false, 107u);
+            check_sweep_parity(Capsule{0.25f, 0.4f}, {{4.0f, 0.2f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                               6.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, false, 107u);
+            // 4. Solid vs Trigger mask separation: trigger-only mask hits shape 105 directly.
+            check_sweep_parity(Box{{0.3f, 0.3f, 0.3f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                               5.0f, QueryMask{0u, kTrigBit}, InitialOverlap::Exclude, true, 105u);
+            // 4b. Identity-COM dynamic trigger hits directly on the fast path.
+            {
+                Body id_trig;
+                id_trig.shape = Box{{0.4f, 0.4f, 0.4f}};
+                id_trig.pose = {{0.0f, 6.0f, 0.0f}};
+                id_trig.motion = Motion::Kinematic;
+                id_trig.layer = kTrigLayer;
+                id_trig.collision_mask = ~0u;
+                id_trig.trigger = true;
+                id_trig.collider = 112;
+                CHECK(s_dir->add(id_trig) && s_ref->add(id_trig));
+                check_sweep_parity(Box{{0.3f, 0.3f, 0.3f}}, {{-3.0f, 6.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                   5.0f, QueryMask{0u, kTrigBit}, InitialOverlap::Exclude, true, 112u);
+            }
+            // 5. InitialOverlap::Include falls back cleanly to PxScene::sweep (direct_count unchanged)
+            //    and matches PhysX bit-for-bit including normal direction.
+            {
+                const uint64_t before_inc = s_dir->direct_dynamic_sweeps_for_test();
+                const auto hd = s_dir->sweep(Box{{3.2f, 3.2f, 3.2f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                             3.2f, QueryMask{kBit, 0u}, InitialOverlap::Include);
+                const auto hr = s_ref->sweep(Box{{3.2f, 3.2f, 3.2f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                             3.2f, QueryMask{kBit, 0u}, InitialOverlap::Include);
+                CHECK(s_dir->direct_dynamic_sweeps_for_test() == before_inc);
+                CHECK(hd.has_value() && hr.has_value());
+                CHECK(hd->distance == 0.f && hr->distance == 0.f);
+                CHECK(std::abs(hd->normal.x - hr->normal.x) < 1e-4f);
+                CHECK(std::abs(hd->normal.y - hr->normal.y) < 1e-4f);
+                CHECK(std::abs(hd->normal.z - hr->normal.z) < 1e-4f);
+            }
+            // 6. set_detect_collisions(false) hides far_box (107), so direct BoxCast hits far_hull (108).
+            s_dir->set_detect_collisions(far_dir, false);
+            s_ref->set_detect_collisions(far_ref, false);
+            check_sweep_parity(Box{{0.35f, 0.35f, 0.35f}}, {{4.5f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                               5.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, true, 108u);
+            s_dir->set_detect_collisions(far_dir, true);
+            s_ref->set_detect_collisions(far_ref, true);
+            // 7. In-place set_shape_local_poses on an identity-COM kinematic actor:
+            //    prime ensure_dyn_meta(), then move child box 113 onto the +X cast axis in front of
+            //    far_box (107). Stale metadata would still report 107; refreshed metadata hits 113 directly!
+            {
+                std::vector<Attachment> kin_sh = {
+                    {Box{{0.25f, 0.25f, 0.25f}}, {{0.0f, 0.0f, 0.0f}}, kLayer, ~0u, 113, false},
+                };
+                Dynamics kd{};
+                kd.mass = 1.0f;
+                kd.kinematic = true;
+                BodyId kid_d = s_dir->add_moving({{0.0f, 12.0f, 0.0f}}, kd, kin_sh);
+                BodyId kid_r = s_ref->add_moving({{0.0f, 12.0f, 0.0f}}, kd, kin_sh);
+                CHECK(kid_d && kid_r);
+                check_sweep_parity(Box{{0.25f, 0.25f, 0.25f}}, {{3.8f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                   4.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, true, 107u);
+                kin_sh[0].local = {{4.6f, -12.0f, 0.0f}};
+                CHECK(s_dir->set_shape_local_poses(kid_d, kin_sh, kd));
+                CHECK(s_ref->set_shape_local_poses(kid_r, kin_sh, kd));
+                check_sweep_parity(Box{{0.25f, 0.25f, 0.25f}}, {{3.8f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                   4.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, true, 113u);
+                CHECK(s_dir->remove(kid_d) && s_ref->remove(kid_r));
+            }
+            // 8. Long distance (> 256m) cleanly falls back to PxScene::sweep (direct_count unchanged).
+            check_sweep_parity(Box{{0.35f, 0.35f, 0.35f}}, {{4.5f, 0.2f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                               300.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, false, 107u);
+            // 9. Preflight has_query_only_shapes: dynamic collider with collision_mask == 0 added AFTER
+            //    normal actors must still be hit (direct path falls back cleanly across all actors).
+            Body qonly;
+            qonly.shape = Box{{0.4f, 0.4f, 0.4f}};
+            qonly.pose = {{4.4f, 0.2f, 0.0f}};
+            qonly.motion = Motion::Kinematic;
+            qonly.layer = kLayer;
+            qonly.collision_mask = 0u;
+            qonly.collider = 111;
+            BodyId qonly_dir = s_dir->add(qonly);
+            BodyId qonly_ref = s_ref->add(qonly);
+            CHECK(qonly_dir && qonly_ref);
+            check_sweep_parity(Box{{0.25f, 0.25f, 0.25f}}, {{3.5f, 0.2f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                               3.0f, QueryMask{kBit, 0u}, InitialOverlap::Exclude, false, 111u);
+            CHECK(s_dir->remove(qonly_dir) && s_ref->remove(qonly_ref));
+        }
+
+        // Regression tests on try_direct_dynamic_sweep():
+        // (A) GJK box sweep margin at (3.002, 0, 0) where unpadded AABBs miss by 0.002m.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9100;
+            CHECK(s_ref->add(sent));
+
+            Body tgt;
+            tgt.shape = Box{{1.0f, 1.0f, 1.0f}};
+            tgt.pose = {{3.002f, 0.0f, 0.0f}};
+            tgt.motion = Motion::Kinematic;
+            tgt.layer = kL;
+            tgt.collision_mask = ~0u;
+            tgt.collider = 201;
+            CHECK(s_dir->add(tgt) && s_ref->add(tgt));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{1.0f, 1.0f, 1.0f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         1.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{1.0f, 1.0f, 1.0f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         1.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() && hr.has_value());
+            CHECK(hd->collider == 201u && hr->collider == 201u);
+            CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+        }
+
+        // (B) Large-world (65536.25, 65535.75, 0) rotated separated boxes with OVERLAPPING
+        //     starting AABBs so try_direct_dynamic_sweep() enters strict_initial_overlap()
+        //     and verifies it returns false (no false overlap rejection from float cancellation).
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9101;
+            CHECK(s_ref->add(sent));
+
+            const Quaternion q45{0.f, std::sin(0.39269908f), 0.f, std::cos(0.39269908f)};
+            const Vector3 origin{65536.25f, 65535.75f, 0.0f};
+            // Place `sep` along the (1,0,1)/sqrt(2) diagonal at distance 1.55m (dx = dz = 1.096m):
+            // AABBs extend ±1.414m and ±0.707m so starting AABBs overlap by >1.0m (entering
+            // strict_initial_overlap()), while the OBBs are genuinely separated by 0.05m!
+            Body sep;
+            sep.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sep.pose = {{origin.x + 1.096f, origin.y, origin.z + 1.096f}, q45};
+            sep.motion = Motion::Kinematic;
+            sep.layer = kL;
+            sep.collision_mask = ~0u;
+            sep.collider = 202;
+            CHECK(s_dir->add(sep) && s_ref->add(sep));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{1.0f, 1.0f, 1.0f}}, {origin, q45}, {0.70710678f, 0.0f, 0.70710678f},
+                                         1.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{1.0f, 1.0f, 1.0f}}, {origin, q45}, {0.70710678f, 0.0f, 0.70710678f},
+                                         1.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() && hr.has_value());
+            CHECK(hd->collider == 202u && hr->collider == 202u);
+            CHECK(std::abs(hd->distance - hr->distance) < 1e-3f);
+        }
+
+        // (C) Equal-distance tie across distinct dynamic shapes falls back cleanly
+        //     to PxScene::sweep() so tie-breaking collider ID matches PhysX pruner order 100%.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9102;
+            CHECK(s_ref->add(sent));
+
+            Body a, b;
+            a.shape = Box{{0.5f, 0.5f, 0.5f}};
+            a.pose = {{5.0f, -0.4f, 0.0f}};
+            a.motion = Motion::Kinematic;
+            a.layer = kL;
+            a.collision_mask = ~0u;
+            a.collider = 203;
+            b = a;
+            b.pose = {{5.0f, 0.4f, 0.0f}};
+            b.collider = 204;
+            CHECK(s_dir->add(a) && s_ref->add(a));
+            CHECK(s_dir->add(b) && s_ref->add(b));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{0.5f, 1.0f, 0.5f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.5f, 1.0f, 0.5f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before);  // tie triggered clean fallback
+            CHECK(hd.has_value() && hr.has_value());
+            CHECK(hd->collider == hr->collider);
+            CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+        }
+
+        // (D) Multi-edit geometry change (1.0 -> 2.0 -> 1.000005) before ensure_dyn_meta()
+        //     must unconditionally refresh cached geometry rather than skipping via 1e-5f tolerance.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9103;
+            CHECK(s_ref->add(sent));
+
+            std::vector<Attachment> sh = {{Box{{1.0f, 1.0f, 1.0f}}, {}, kL, ~0u, 205, false}};
+            Dynamics d{};
+            d.mass = 1.0f;
+            d.kinematic = true;
+            BodyId id_d = s_dir->add_moving({{5.0f, 0.0f, 0.0f}}, d, sh);
+            BodyId id_r = s_ref->add_moving({{5.0f, 0.0f, 0.0f}}, d, sh);
+            CHECK(id_d && id_r);
+            // Prime ensure_dyn_meta() with half-extent = 1.0.
+            const auto h0 = s_dir->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(h0.has_value() && h0->collider == 205u);
+            // Multi-edit: 1.0 -> 2.0 -> 1.000005 without sweeping in between.
+            sh[0].shape = Box{{2.0f, 1.0f, 1.0f}};
+            CHECK(s_dir->set_shape_local_poses(id_d, sh, d, nullptr, nullptr, nullptr, true));
+            CHECK(s_ref->set_shape_local_poses(id_r, sh, d, nullptr, nullptr, nullptr, true));
+            sh[0].shape = Box{{1.000005f, 1.0f, 1.0f}};
+            CHECK(s_dir->set_shape_local_poses(id_d, sh, d, nullptr, nullptr, nullptr, true));
+            CHECK(s_ref->set_shape_local_poses(id_r, sh, d, nullptr, nullptr, nullptr, true));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() && hr.has_value() && hd->collider == 205u && hr->collider == 205u);
+            CHECK(std::abs(hd->distance - hr->distance) < 1e-6f);
+        }
+
+        // (E) 64 vs 65 dynamic-actor boundary + alternating direct sweeps with parallel trigger sampling.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            s_dir->set_parallel_dispatch([](void* work, size_t count, Scene::ParallelTask execute) {
+                std::vector<std::thread> workers;
+                workers.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    workers.emplace_back([work, i, execute]() { execute(work, i, uint32_t(i)); });
+                }
+                for (auto& t : workers) t.join();
+            }, 2u);
+            s_dir->set_force_parallel_triggers_for_test(true);
+
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9104;
+            CHECK(s_ref->add(sent));
+
+            // Add 64 dynamic actors: actor 0 is the sweep target at x=4, actor 1 is a trigger overlapping actor 0,
+            // actors 2..63 are distant dynamic bodies.
+            BodyId target_d = no_body, target_r = no_body;
+            for (int i = 0; i < 64; ++i) {
+                Body bd;
+                bd.shape = Box{{0.5f, 0.5f, 0.5f}};
+                bd.pose = {{i < 2 ? 4.0f : (50.0f + float(i) * 3.0f), 0.0f, 0.0f}};
+                bd.motion = Motion::Kinematic;
+                bd.layer = kL;
+                bd.collision_mask = ~0u;
+                bd.collider = uint32_t(300 + i);
+                bd.trigger = (i == 1);
+                BodyId id_d = s_dir->add(bd);
+                BodyId id_r = s_ref->add(bd);
+                CHECK(id_d && id_r);
+                if (i == 0) {
+                    target_d = id_d;
+                    target_r = id_r;
+                }
+            }
+
+            // Alternate direct sweeps and parallel sample_trigger_pairs() at exactly 64 actors.
+            for (int step = 0; step < 3; ++step) {
+                const float x = 4.0f + float(step) * 0.25f;
+                CHECK(s_dir->set_pose(target_d, {{x, 0.0f, 0.0f}}));
+                CHECK(s_ref->set_pose(target_r, {{x, 0.0f, 0.0f}}));
+                const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+                const auto hd = s_dir->sweep(Box{{0.4f, 0.4f, 0.4f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                             10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+                const auto hr = s_ref->sweep(Box{{0.4f, 0.4f, 0.4f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                             10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+                CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+                CHECK(hd.has_value() && hr.has_value() && hd->collider == 300u && hr->collider == 300u);
+                CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+                const auto& pd = s_dir->sample_trigger_pairs();
+                const auto& pr = s_ref->sample_trigger_pairs();
+                CHECK(pd == pr && pd.size() == 1u);
+            }
+            CHECK(s_dir->parallel_trigger_dispatches_for_test() > 0u);
+
+            // Adding the 65th dynamic actor exceeds kDirectDynSweepActorLimit (64) -> clean fallback!
+            Body extra;
+            extra.shape = Box{{0.5f, 0.5f, 0.5f}};
+            extra.pose = {{300.0f, 0.0f, 0.0f}};
+            extra.motion = Motion::Kinematic;
+            extra.layer = kL;
+            extra.collision_mask = ~0u;
+            extra.collider = 364;
+            CHECK(s_dir->add(extra) && s_ref->add(extra));
+            const uint64_t before65 = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd65 = s_dir->sweep(Box{{0.4f, 0.4f, 0.4f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                           10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr65 = s_ref->sweep(Box{{0.4f, 0.4f, 0.4f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                           10.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before65);  // fell back cleanly at 65 actors
+            CHECK(hd65.has_value() && hr65.has_value() && hd65->collider == 300u && hr65->collider == 300u);
+            CHECK(std::abs(hd65->distance - hr65->distance) < 1e-4f);
+        }
+
+        // (F) Exact endpoint regression: he=1.75, start X=65540, target X=65560, +X cast 16.491.
+        //     Exercises PhysX GuBounds 1.01f query inflation + GuIntersectionRayBox 1e-5f slab expansion.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9105;
+            CHECK(s_ref->add(sent));
+
+            Body tgt;
+            tgt.shape = Box{{1.75f, 1.75f, 1.75f}};
+            tgt.pose = {{65560.0f, 0.0f, 0.0f}};
+            tgt.motion = Motion::Kinematic;
+            tgt.layer = kL;
+            tgt.collision_mask = ~0u;
+            tgt.collider = 401;
+            CHECK(s_dir->add(tgt) && s_ref->add(tgt));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{1.75f, 1.75f, 1.75f}}, {{65540.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         16.491f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{1.75f, 1.75f, 1.75f}}, {{65540.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         16.491f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() == hr.has_value());
+            if (hd && hr) {
+                CHECK(hd->collider == 401u && hr->collider == 401u);
+                CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+            }
+        }
+
+        // (G) Nonzero-COM compound regression (CmTransformUtils.h:129-135): identity actor at X=65540,
+        //     solid COM at local X=0.003, trigger at local X=4.006, query/trigger he=0.5, 3-unit trigger sweep.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kSolidL = 11;
+            const unsigned kTrigL = 12;
+            const uint32_t kTrigB = 1u << kTrigL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kTrigL;
+            sent.collision_mask = ~0u;
+            sent.trigger = true;
+            sent.collider = 9106;
+            CHECK(s_ref->add(sent));
+
+            std::vector<Attachment> shapes = {
+                {Box{{0.5f, 0.5f, 0.5f}}, {{0.003f, 0.0f, 0.0f}}, kSolidL, ~0u, 402, false},
+                {Box{{0.5f, 0.5f, 0.5f}}, {{4.006f, 0.0f, 0.0f}}, kTrigL, ~0u, 403, true},
+            };
+            Dynamics d{};
+            d.mass = 1.0f;
+            d.kinematic = false;
+            CHECK(s_dir->add_moving({{65540.0f, 0.0f, 0.0f}}, d, shapes));
+            CHECK(s_ref->add_moving({{65540.0f, 0.0f, 0.0f}}, d, shapes));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{65540.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         3.0f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{65540.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         3.0f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() == hr.has_value());
+            if (hd && hr) {
+                CHECK(hd->collider == 403u && hr->collider == 403u);
+                CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+            }
+        }
+
+        // (H) Zero-gap tie check above 128: adjacent representable float distances
+        //     best_dist = 199.9949951171875f (visited first) vs d = 199.99497985839844f (closer, visited second).
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9107;
+            CHECK(s_ref->add(sent));
+
+            Body far_first, closer_second;
+            far_first.shape = Box{{0.5f, 0.5f, 0.5f}};
+            far_first.pose = {{200.9949951171875f, 0.0f, 0.0f}};
+            far_first.motion = Motion::Kinematic;
+            far_first.layer = kL;
+            far_first.collision_mask = ~0u;
+            far_first.collider = 404;
+
+            closer_second = far_first;
+            closer_second.pose = {{200.99497985839844f, 0.0f, 0.0f}};
+            closer_second.collider = 405;
+
+            CHECK(s_dir->add(far_first) && s_ref->add(far_first));
+            CHECK(s_dir->add(closer_second) && s_ref->add(closer_second));
+
+            const auto hd = s_dir->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         250.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{0.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         250.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(hd.has_value() && hr.has_value());
+            CHECK(hd->collider == hr->collider);
+            CHECK(hd->collider == 405u);
+            CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+        }
+
+        // (I) Query inflation BEFORE world translation (GuBounds.cpp:531-538):
+        //     he=1.356f, start X=65540, target X=65560, +X sweep 17.281f.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9108;
+            CHECK(s_ref->add(sent));
+
+            Body tgt;
+            tgt.shape = Box{{1.356f, 1.356f, 1.356f}};
+            tgt.pose = {{65560.0f, 0.0f, 0.0f}};
+            tgt.motion = Motion::Kinematic;
+            tgt.layer = kL;
+            tgt.collision_mask = ~0u;
+            tgt.collider = 406;
+            CHECK(s_dir->add(tgt) && s_ref->add(tgt));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{1.356f, 1.356f, 1.356f}}, {{65540.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         17.281f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{1.356f, 1.356f, 1.356f}}, {{65540.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         17.281f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() == hr.has_value());
+            if (hd && hr) {
+                CHECK(hd->collider == 406u && hr->collider == 406u);
+                CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+            }
+        }
+
+        // (J) Simulated non-identity-COM body2World round-trip regression:
+        //     actor X=65536, solid COM X=-0.008f, trigger local X=-4.008f, vel X=0.25f, 1/64s step,
+        //     sweep from X=65528 distance 2.995f -> exact_shape_world_pose matches PhysX bit-for-bit on direct path.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kSolidL = 11;
+            const unsigned kTrigL = 12;
+            const uint32_t kTrigB = 1u << kTrigL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kTrigL;
+            sent.collision_mask = ~0u;
+            sent.trigger = true;
+            sent.collider = 9109;
+            CHECK(s_ref->add(sent));
+
+            std::vector<Attachment> shapes = {
+                {Box{{0.5f, 0.5f, 0.5f}}, {{-0.008f, 0.0f, 0.0f}}, kSolidL, ~0u, 407, false},
+                {Box{{0.5f, 0.5f, 0.5f}}, {{-4.008f, 0.0f, 0.0f}}, kTrigL, ~0u, 408, true},
+            };
+            Dynamics d{};
+            d.mass = 1.0f;
+            d.kinematic = false;
+            d.use_gravity = false;
+            BodyId id_d = s_dir->add_moving({{65536.0f, 0.0f, 0.0f}}, d, shapes);
+            BodyId id_r = s_ref->add_moving({{65536.0f, 0.0f, 0.0f}}, d, shapes);
+            CHECK(id_d && id_r);
+            CHECK(s_dir->set_velocity(id_d, {0.25f, 0.0f, 0.0f}));
+            CHECK(s_ref->set_velocity(id_r, {0.25f, 0.0f, 0.0f}));
+            CHECK(s_dir->step(1.0f / 64.0f));
+            CHECK(s_ref->step(1.0f / 64.0f));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{65528.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         2.995f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{65528.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f},
+                                         2.995f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);  // exact mBody2World on direct path!
+            CHECK(hd.has_value() == hr.has_value());
+            if (hd && hr) {
+                CHECK(hd->collider == 408u && hr->collider == 408u);
+                CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+            }
+        }
+
+        // (K) PhysX GuBounds.cpp:479-488 near-identity rotation threshold (|q.w| >= 0.999999f):
+        //     box he=(0.25,0.25,20), yaw=0.0025 rad, +Y sweep vs sphere r=0.25 at (0.524, 3, 17).
+        //     Near-identity query rotation falls back cleanly to PxScene::sweep() and matches PhysX bit-for-bit.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kL = 11;
+            const uint32_t kB = 1u << kL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kL;
+            sent.collision_mask = ~0u;
+            sent.collider = 9110;
+            CHECK(s_ref->add(sent));
+
+            Body sph;
+            sph.shape = Sphere{0.25f};
+            sph.pose = {{0.524f, 3.0f, 17.0f}};
+            sph.motion = Motion::Kinematic;
+            sph.layer = kL;
+            sph.collision_mask = ~0u;
+            sph.collider = 409;
+            CHECK(s_dir->add(sph) && s_ref->add(sph));
+
+            const Quaternion q_near_id{0.f, std::sin(0.0025f * 0.5f), 0.f, std::cos(0.0025f * 0.5f)};
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{0.25f, 0.25f, 20.0f}}, {{0.0f, 0.0f, 0.0f}, q_near_id},
+                                         {0.0f, 1.0f, 0.0f}, 5.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.25f, 0.25f, 20.0f}}, {{0.0f, 0.0f, 0.0f}, q_near_id},
+                                         {0.0f, 1.0f, 0.0f}, 5.0f, QueryMask{kB, 0u}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before);  // near-identity rotation fell back cleanly
+            CHECK(hd.has_value() == hr.has_value());
+            if (hd && hr) {
+                CHECK(hd->collider == 409u && hr->collider == 409u);
+                CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+            }
+        }
+
+        // (L) Early sphere cull coordinate-dependent rounding slack:
+        //     actor X=1048584, solid COM X=0.046875, trigger local X=-1048570, he=0.01, +Y sweep at X=13.9375.
+        //     Must NOT be falsely culled by early actor/shape sphere checks and must hit on the direct path.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kSolidL = 11;
+            const unsigned kTrigL = 12;
+            const uint32_t kTrigB = 1u << kTrigL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kTrigL;
+            sent.collision_mask = ~0u;
+            sent.trigger = true;
+            sent.collider = 9111;
+            CHECK(s_ref->add(sent));
+
+            std::vector<Attachment> shapes = {
+                {Box{{0.5f, 0.5f, 0.5f}}, {{0.046875f, 0.0f, 0.0f}}, kSolidL, ~0u, 410, false},
+                {Box{{0.01f, 0.01f, 0.01f}}, {{-1048570.0f, 3.0f, 0.0f}}, kTrigL, ~0u, 411, true},
+            };
+            Dynamics d{};
+            d.mass = 1.0f;
+            d.kinematic = false;
+            CHECK(s_dir->add_moving({{1048584.0f, 0.0f, 0.0f}}, d, shapes));
+            CHECK(s_ref->add_moving({{1048584.0f, 0.0f, 0.0f}}, d, shapes));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{0.01f, 0.01f, 0.01f}}, {{13.9375f, 0.0f, 0.0f}}, {0.0f, 1.0f, 0.0f},
+                                         5.0f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.01f, 0.01f, 0.01f}}, {{13.9375f, 0.0f, 0.0f}}, {0.0f, 1.0f, 0.0f},
+                                         5.0f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() && hr.has_value());
+            CHECK(hd->collider == 411u && hr->collider == 411u);
+            CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+        }
+
+        // (M) Inverse-coordinate COM magnitude in early actor/shape sphere cull slack:
+        //     actor at origin, solid centered at X=1048584 (huge COM), trigger at (0.0546875, 3, 0)
+        //     with he=0.01, +Y box sweep he=0.01 from origin dist=5 -> must hit collider 413 on direct path.
+        {
+            auto s_dir = Scene::create({0, 0, 0});
+            auto s_ref = Scene::create({0, 0, 0});
+            CHECK(s_dir && s_ref);
+            const unsigned kSolidL = 11;
+            const unsigned kTrigL = 12;
+            const uint32_t kTrigB = 1u << kTrigL;
+            Body sent;
+            sent.shape = Box{{0.5f, 0.5f, 0.5f}};
+            sent.pose = {{-5000.0f, 0.0f, 0.0f}};
+            sent.motion = Motion::Static;
+            sent.layer = kTrigL;
+            sent.collision_mask = ~0u;
+            sent.trigger = true;
+            sent.collider = 9112;
+            CHECK(s_ref->add(sent));
+
+            std::vector<Attachment> shapes = {
+                {Box{{0.5f, 0.5f, 0.5f}}, {{1048584.0f, 0.0f, 0.0f}}, kSolidL, ~0u, 412, false},
+                {Box{{0.01f, 0.01f, 0.01f}}, {{0.0546875f, 3.0f, 0.0f}}, kTrigL, ~0u, 413, true},
+            };
+            Dynamics d{};
+            d.mass = 1.0f;
+            d.kinematic = false;
+            CHECK(s_dir->add_moving({{0.0f, 0.0f, 0.0f}}, d, shapes));
+            CHECK(s_ref->add_moving({{0.0f, 0.0f, 0.0f}}, d, shapes));
+
+            const uint64_t before = s_dir->direct_dynamic_sweeps_for_test();
+            const auto hd = s_dir->sweep(Box{{0.01f, 0.01f, 0.01f}}, {{0.0f, 0.0f, 0.0f}}, {0.0f, 1.0f, 0.0f},
+                                         5.0f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            const auto hr = s_ref->sweep(Box{{0.01f, 0.01f, 0.01f}}, {{0.0f, 0.0f, 0.0f}}, {0.0f, 1.0f, 0.0f},
+                                         5.0f, QueryMask{0u, kTrigB}, InitialOverlap::Exclude);
+            CHECK(s_dir->direct_dynamic_sweeps_for_test() == before + 1u);
+            CHECK(hd.has_value() && hr.has_value());
+            CHECK(hd->collider == 413u && hr->collider == 413u);
+            CHECK(std::abs(hd->distance - hr->distance) < 1e-4f);
+        }
+    }
 
     // Batched compound mass/inertia, cached ShapeMassTerms, trigger-only skip, and dirty_shape_mask:
     {

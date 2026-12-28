@@ -29,6 +29,33 @@ public:
         }
     }
 
+    template<class Table>
+    bool collect_one_table(Table& table, uint32_t serial) {
+        const size_t idx = table.find_index(serial);
+        if (idx == Table::npos) return false;
+        const auto pos = order_.find(serial);
+        const uint64_t order = pos == order_.end() ? (uint64_t{1} << 32) + serial : pos->second;
+        pending_.push_back({order, table.at(idx).id});
+        table.erase_at(idx);
+        return true;
+    }
+
+    template<class Table>
+    void collect_table(Table& table) {
+        for (size_t i = table.size(); i-- > 0;) {
+            auto& entry = table.at(i);
+            if (entry.seen) {
+                entry.seen = false;
+                continue;
+            }
+            const uint32_t serial = table.serial_at(i);
+            const auto pos = order_.find(serial);
+            const uint64_t order = pos == order_.end() ? (uint64_t{1} << 32) + serial : pos->second;
+            pending_.push_back({order, entry.id});
+            table.erase_at(i);
+        }
+    }
+
     template<class Map>
     bool collect_one(Map& entries, uint32_t serial) {
         auto it = entries.find(serial);

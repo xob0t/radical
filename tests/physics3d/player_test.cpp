@@ -135,8 +135,14 @@ void make_scene(const std::filesystem::path& dir) {
     manager.vec("m_Gravity");
     manager.array("m_LayerCollisionMatrix");
     manager.node(3, "unsigned int", "data", 4);
+    manager.node(1, "bool", "m_QueriesHitBackfaces", 1);
     manager.node(1, "bool", "m_QueriesHitTriggers", 1);
+    manager.node(1, "bool", "m_EnableAdaptiveForce", 1);
     manager.node(1, "bool", "m_AutoSyncTransforms", 1);
+    manager.node(1, "int", "m_ContactsGeneration", 4);
+    manager.node(1, "int", "m_FrictionType", 4);
+    manager.node(1, "bool", "m_EnableEnhancedDeterminism", 1, 0x4000);
+    manager.node(1, "int", "m_SolverType", 4);
     manager.reference(1, "m_DefaultMaterial");
     Bytes settings;
     put(settings, 0.0125f);
@@ -149,10 +155,22 @@ void make_scene(const std::filesystem::path& dir) {
     put(settings, Vector3{1, -15, 2});
     put(settings, 32);
     for (int i = 0; i < 32; ++i) put(settings, i == 8 ? ~(1u << 31) : ~0u);
-    settings += char(0);
-    settings += char(1);
+    settings += char(1);  // m_QueriesHitBackfaces
+    settings += char(0);  // m_QueriesHitTriggers
+    settings += char(1);  // m_EnableAdaptiveForce
+    settings += char(1);  // m_AutoSyncTransforms
+    put(settings, 0);     // m_ContactsGeneration = Legacy SAT
+    put(settings, 2);     // m_FrictionType = TwoDirectional
+    settings += Bytes{1, 0, 0, 0};  // m_EnableEnhancedDeterminism + align
+    put(settings, 1);     // m_SolverType = TGS
     settings += ref(2);
     write_file(dir / "globalgamemanagers", {manager, material}, {{0, settings}, {1, project_material}});
+
+    Type legacy_mesh(64, "MeshCollider");
+    legacy_mesh.node(1, "bool", "m_Enabled", 1);
+    Bytes legacy_mesh_data;
+    legacy_mesh_data += char(1);
+    write_file(dir / "level1", {legacy_mesh}, {{0, legacy_mesh_data}});
 
     Type go(1, "GameObject"), transform(4, "Transform"), box(65, "BoxCollider"), cc(143, "CharacterController");
     go.array("m_Component");
@@ -255,11 +273,14 @@ void make_scene(const std::filesystem::path& dir) {
     for (float v : {1.f, 2.f, 3.f, 4.f}) put(f, Vector3{v, -v, 2 * v});
     Type mesh(64, "MeshCollider");
     mesh.reference(1, "m_Material");
+    mesh.node(1, "int", "m_CookingOptions", 4);
+    Bytes mesh_data = ref(20);
+    put(mesh_data, int32_t(30));
     write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere, joint, force, material, mesh},
                {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
                 {0, object(8, 0, 19)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
                 {0, object(14, 3)}, {1, ball_t}, {6, ball},
-                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}, {9, override_material}, {10, ref(20)},
+                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}, {9, override_material}, {10, mesh_data},
                 {9, grip(inf, inf)}, {9, grip(0.2f, inf)}, {9, grip(-inf, std::numeric_limits<float>::quiet_NaN())}});
 }
 
@@ -665,9 +686,16 @@ void creation() {
     expect(clone_box && clone_box->material_id == mat_a->instance_id, "Instantiate copies box material");
     il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "MeshCollider"; };
     auto* mesh = fast_object_cast<MeshCollider>(player::add_component(go, reinterpret_cast<Il2CppClass*>(&mesh_type)));
-    if (mesh) mesh->material_id = mat_a->instance_id;
+    expect(mesh && mesh->cooking_options == MeshCollider::kDefaultCookingOptions && mesh->fast_midphase(),
+           "runtime AddComponent<MeshCollider> defaults to Unity 2020 cooking options (30)");
+    if (mesh) {
+        mesh->material_id = mat_a->instance_id;
+        mesh->cooking_options = 14;
+    }
     auto* clone_mesh = fast_object_cast<MeshCollider>(player::instantiate(mesh));
     expect(clone_mesh && clone_mesh->material_id == mat_a->instance_id, "Instantiate copies mesh material");
+    expect(clone_mesh && clone_mesh->cooking_options == 14 && !clone_mesh->fast_midphase(),
+           "Instantiate copies all mesh cooking flags");
 }
 
 }  // namespace
@@ -690,8 +718,19 @@ int main() {
     const Surface authored{0.9f, 0.2f, 0.75f, Combine::Minimum, Combine::Maximum};
     const Surface fallback{0.3f, 0.1f, 0.5f, Combine::Multiply, Combine::Average};
     auto* mesh = fast_object_cast<MeshCollider>(assets::load(assets::db().find(level, 21)));
+    expect(mesh && mesh->cooking_options == 30 && mesh->fast_midphase(), "MeshCollider reads m_CookingOptions");
     expect(settings().default_material == fallback, "PhysicsManager default PhysicMaterial pointer");
     expect(settings().auto_sync_transforms, "PhysicsManager enables automatic Transform sync");
+    expect(settings().queries_hit_backfaces, "PhysicsManager reads m_QueriesHitBackfaces");
+    expect(settings().scene_options.enable_adaptive_force, "PhysicsManager reads m_EnableAdaptiveForce");
+    expect(!settings().scene_options.enable_pcm, "PhysicsManager reads m_ContactsGeneration");
+    expect(settings().scene_options.friction_type == FrictionType::TwoDirectional, "PhysicsManager reads m_FrictionType");
+    expect(settings().scene_options.enable_enhanced_determinism, "PhysicsManager reads m_EnableEnhancedDeterminism");
+    expect(settings().scene_options.solver_type == SolverType::TGS, "PhysicsManager reads m_SolverType");
+    auto* level1 = assets::db().file("level1");
+    auto* legacy_mc = level1 ? fast_object_cast<MeshCollider>(assets::load(assets::db().find(level1, 1))) : nullptr;
+    expect(legacy_mc && legacy_mc->cooking_options == 0 && !legacy_mc->fast_midphase(),
+           "serialized MeshCollider without m_CookingOptions retains legacy midphase (0)");
     expect(box && physics_material(box->material_id) && physics_material(box->material_id)->surface == authored &&
            mesh && physics_material(mesh->material_id) && physics_material(mesh->material_id)->surface == authored,
            "box and mesh read shared Unity 2020 material properties");

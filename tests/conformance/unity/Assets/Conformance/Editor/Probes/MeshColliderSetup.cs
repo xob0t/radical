@@ -14,7 +14,9 @@ namespace RadicalConformance
             Save(mesh, "HalfFloor.asset");
             var floor = Child(probe.transform, "Floor");
             floor.layer = 8;
-            floor.AddComponent<MeshCollider>().sharedMesh = mesh;
+            var floorCollider = floor.AddComponent<MeshCollider>();
+            floorCollider.cookingOptions |= MeshColliderCookingOptions.UseFastMidphase;
+            floorCollider.sharedMesh = mesh;
 
             // Two disconnected end caps. Only the convex hull has a surface between them.
             var caps = new Mesh { name = "Ramp caps" };

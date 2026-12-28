@@ -756,11 +756,15 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             !near(*known_anc_scale, entry.anc_scale_prod))
             return false;
         visible = *known_uniform_anc_pose;
+        // A top-down pose can round differently from Transform.position.
+        if (t->parent) visible.position = t->position();
         tver = known_tver;
     } else if (known_affine) {
         tver = known_affine->tver;
         if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
         visible = known_affine->pose;
+        // A top-down pose can round differently from Transform.position.
+        if (t->parent) visible.position = t->position();
         if (entry.shear_sensitive) {
             const Quaternion inv = unity_math::inverse(visible.rotation);
             const Vector3 bx = rotate(inv, known_affine->wx);
@@ -792,11 +796,10 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             return false;
         visible = {t->local_position, t->local_rotation};
     } else {
-        // Fused single bottom-up walk: compute pose (and basis if shear_risk) in one pass,
-        // avoiding separate Transform::lossy_scale() / world_basis() multi-walks.
+        // Compute rotation and scale together. Use the Transform cache for
+        // position so both sync paths round each hierarchy step identically.
         tver = chain_transform_version(t);
         if (!shear_risk && !entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
-        Vector3 pos = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
         Quaternion rot = t->local_rotation;
         Vector3 prod{1, 1, 1};
         bool seen_dirty_below = t->physics3d_dirty();
@@ -806,18 +809,11 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             const bool unit_scale = (s.x == 1.f && s.y == 1.f && s.z == 1.f);
             const bool ident_rot = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f && pq.w == 1.f);
             if (!ident_rot) {
-                pos = unit_scale ? rotate(pq, pos) : rotate(pq, {pos.x * s.x, pos.y * s.y, pos.z * s.z});
                 rot = {pq.w * rot.x + pq.x * rot.w + pq.y * rot.z - pq.z * rot.y,
                        pq.w * rot.y - pq.x * rot.z + pq.y * rot.w + pq.z * rot.x,
                        pq.w * rot.z + pq.x * rot.y - pq.y * rot.x + pq.z * rot.w,
                        pq.w * rot.w - pq.x * rot.x - pq.y * rot.y - pq.z * rot.z};
-            } else if (!unit_scale) {
-                pos = {pos.x * s.x, pos.y * s.y, pos.z * s.z};
             }
-            const Vector3 lp = (p->class_id == ClassID::Transform) ? p->local_position : p->effective_local_position();
-            pos.x += lp.x;
-            pos.y += lp.y;
-            pos.z += lp.z;
             if (!unit_scale) {
                 prod.x *= s.x;
                 prod.y *= s.y;
@@ -826,7 +822,7 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             }
             seen_dirty_below |= p->physics3d_dirty();
         }
-        visible = {pos, rot};
+        visible = {t->position(), rot};
         if (shear_risk) {
             Vector3 wpos, wx, wy, wz;
             Quaternion wrot;
@@ -905,16 +901,10 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     if (t_unchanged) {
         visible = entry.transform;
     } else {
-        Vector3 pos = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
         Quaternion rot = t->local_rotation;
         for (const Transform* p = t->parent; p; p = p->parent) {
             const Vector3& s = p->local_scale;
             if ((s.x != s.y || s.y != s.z) && !is_uniform_scale(s)) any_anc_non_uniform = true;
-            pos = rotate(p->local_rotation, {pos.x * s.x, pos.y * s.y, pos.z * s.z});
-            const Vector3 lp = (p->class_id == ClassID::Transform) ? p->local_position : p->effective_local_position();
-            pos.x += lp.x;
-            pos.y += lp.y;
-            pos.z += lp.z;
             const Quaternion& pq = p->local_rotation;
             rot = {pq.w * rot.x + pq.x * rot.w + pq.y * rot.z - pq.z * rot.y,
                    pq.w * rot.y - pq.x * rot.z + pq.y * rot.w + pq.z * rot.x,
@@ -924,7 +914,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             prod.y *= s.y;
             prod.z *= s.z;
         }
-        visible = {pos, rot};
+        visible = {t->position(), rot};
     }
     const bool edited = entry.pose_dirty || (!t_unchanged && !same(visible, entry.transform));
     const bool was_teleport = entry.teleport_dirty;

@@ -69,8 +69,26 @@ elseif(VITA OR RADICAL_SWITCH)
   px_adapt(PhysXFoundation ${unix}/PsUnixFPU.cpp
     "fedisableexcept(FE_ALL_EXCEPT);" ""
     "feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);" "")
-  px_adapt(PhysXFoundation ${unix}/PsUnixMutex.cpp
-    "pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);" "")
+  if(VITA)
+    # Keep the SDK's recursive lock contract and opaque, getSize()-allocated
+    # storage. Vita's pthread mutex pays for a kernel semaphore per lock.
+    # The engine's wait queue only needs a semaphore per contending thread.
+    target_include_directories(PhysXFoundation PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    px_adapt(PhysXFoundation ${unix}/PsUnixMutex.cpp
+      "#include <pthread.h>" "#include \"core/mutex.h\""
+      "pthread_mutex_t lock;" "::radical::platform::RecursiveMutex lock;"
+      "pthread_mutexattr_t attr;" "#if 0"
+      "pthread_mutexattr_destroy(&attr);" "#endif\n\t::new (getMutex(this)) MutexUnixImpl{};"
+      "pthread_mutex_destroy(&getMutex(this)->lock);" "getMutex(this)->~MutexUnixImpl();"
+      "int err = pthread_mutex_lock(&getMutex(this)->lock);" "getMutex(this)->lock.lock();"
+      "int err = pthread_mutex_unlock(&getMutex(this)->lock);" "getMutex(this)->lock.unlock();"
+      "PX_ASSERT(!err);" ""
+      "PX_UNUSED(err);" ""
+      "!pthread_mutex_trylock(&getMutex(this)->lock)" "getMutex(this)->lock.try_lock()")
+  else()
+    px_adapt(PhysXFoundation ${unix}/PsUnixMutex.cpp
+      "pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);" "")
+  endif()
   if(RADICAL_SWITCH)
     set(thread_header "switch.h")
     set(thread_yield "svcSleepThread(0)")

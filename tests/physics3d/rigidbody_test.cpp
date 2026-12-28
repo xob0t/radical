@@ -3139,6 +3139,104 @@ void in_place_review_regressions() {
     }
 }
 
+void hierarchy_pose_sync() {
+    shutdown();
+    auto* parent = player::create_game_object("Parent");
+    auto* go = player::create_game_object("Body");
+    auto* t = go->transform();
+    player::set_parent(t, parent->transform(), false);
+    parent->transform()->set_local_rotation({-.70710683f, 0, 0, .70710683f});
+    t->set_local_position({0, 0, 740});
+    component<BoxCollider>(go);
+    auto* rb = component<Rigidbody>(go);
+    sync_transforms();
+    expect_near(rb->query_pose().position.z, t->position().z, 1e-7,
+                "initial rigidbody position agrees with the rotated hierarchy");
+    t->set_local_position({0, 0, 750});
+    sync_transforms();
+    expect_near(rb->query_pose().position.z, t->position().z, 1e-7,
+                "moving a child preserves the hierarchy position during sync");
+    parent->transform()->set_local_position({0, 0, 1});
+    sync_transforms();
+    expect_near(rb->query_pose().position.z, t->position().z, 1e-7,
+                "moving the parent preserves the hierarchy position during sync");
+    player::destroy_immediate(parent);
+    shutdown();
+}
+
+void compound_collider_hierarchy_attachment_order() {
+    physics3d::shutdown();
+    settings().auto_sync_transforms = true;
+
+    // Create colliders in an order that conflicts with both transform hierarchy and collider type:
+    //   - child_second (BoxCollider) has the lowest Component::creation serial, but is children[1]
+    //   - child_first  (BoxCollider) has a higher creation serial, and is children[0]
+    //   - root_capsule (CapsuleCollider) has the highest creation serial and a type sorted after Box,
+    //     but sits on the root GameObject (visited first in Unity pre-order DFS).
+    constexpr int layer = 19;
+    auto* root = player::create_game_object("HierarchyRoot");
+    root->layer = layer;
+    auto* rb = component<Rigidbody>(root);
+    rb->dynamics.use_gravity = false;
+
+    auto* second_go = player::create_game_object("ChildSecond");
+    second_go->layer = layer;
+    auto* second_box = component<BoxCollider>(second_go);
+    second_box->size = {2.f, 2.f, 2.f};
+
+    auto* first_go = player::create_game_object("ChildFirst");
+    first_go->layer = layer;
+    auto* first_box = component<BoxCollider>(first_go);
+    first_box->size = {2.f, 2.f, 2.f};
+
+    auto* root_cap = component<CapsuleCollider>(root);
+    root_cap->shape.radius = 1.f;
+    root_cap->shape.height = 2.f;
+
+    // Attach in Unity hierarchy order: root -> [first_go, second_go].
+    player::set_parent(first_go->transform(), root->transform(), false);
+    player::set_parent(second_go->transform(), root->transform(), false);
+
+    auto collect_overlap_order = [&]() {
+        std::vector<uint32_t> order;
+        const auto* scene = query_scene();
+        if (scene) {
+            scene->overlap_all(
+                Box{{0.5f, 0.5f, 0.5f}},
+                {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 1.f}},
+                QueryMask{1u << layer, 1u << layer},
+                [](void* ctx, const Hit& h) {
+                    static_cast<std::vector<uint32_t>*>(ctx)->push_back(h.collider);
+                    return true;
+                },
+                &order);
+        }
+        return order;
+    };
+
+    // 1. Full sync_world path must attach shapes in pre-order DFS: root_cap, first_box, second_box.
+    sync_transforms();
+    auto order = collect_overlap_order();
+    expect(order.size() == 3 &&
+               order[0] == root_cap->creation &&
+               order[1] == first_box->creation &&
+               order[2] == second_box->creation,
+           "sync_world attaches compound colliders in Unity pre-order hierarchy order");
+
+    // 2. Incremental sync_body_subtree_shapes path must preserve the exact same hierarchy order
+    //    without triggering a spurious actor rebuild.
+    first_go->transform()->set_local_position({0.1f, 0.f, 0.f});
+    order = collect_overlap_order();
+    expect(order.size() == 3 &&
+               order[0] == root_cap->creation &&
+               order[1] == first_box->creation &&
+               order[2] == second_box->creation,
+           "incremental compound sync preserves Unity pre-order hierarchy order");
+
+    player::destroy_immediate(root);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3151,6 +3249,7 @@ int main(int argc, char** argv) {
         return summary("physics3d_rigidbody_benchmark");
     }
     nested_layer_changes();
+    hierarchy_pose_sync();
     membership_churn(false);
     query_during_membership_change();
     queued_fixed_inputs();
@@ -3213,6 +3312,7 @@ int main(int argc, char** argv) {
     point_velocity_and_simple_move();
     in_place_animated_child_colliders_and_convex_hulls();
     in_place_review_regressions();
+    compound_collider_hierarchy_attachment_order();
 
     // Verify per-item SubtreeCache skipping, dirty_shape_mask partial updates, ancestor uniform &
     // non-uniform scale invalidation, nested Rigidbody guard, and 2-step write_back suppression

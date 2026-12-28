@@ -256,6 +256,25 @@ RADICAL_ICALL("UnityEngine.MeshCollider::set_convex_Injected(System.IntPtr,Syste
 RADICAL_DIRECT_GET("UnityEngine.MeshCollider::get_convex()", bool, mesh_get_convex, mesh_get_convex_native)
 RADICAL_DIRECT_SET("UnityEngine.MeshCollider::set_convex(System.Boolean)", mesh_set_convex, mesh_set_convex_native, bool)
 
+RADICAL_ICALL("UnityEngine.MeshCollider::get_cookingOptions_Injected(System.IntPtr)", int32_t,
+              mesh_get_cooking_native, (intptr_t self)) {
+    auto* c = object_cast<MeshCollider>(self);
+    return c ? c->cooking_options : 0;
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::set_cookingOptions_Injected(System.IntPtr,UnityEngine.MeshColliderCookingOptions)",
+              void, mesh_set_cooking_native, (intptr_t self, int32_t value)) {
+    if (auto* c = object_cast<MeshCollider>(self)) {
+        const bool fast = c->fast_midphase();
+        c->cooking_options = value;
+        if (!c->convex && c->fast_midphase() != fast) note_state_changed(c);
+    }
+}
+
+RADICAL_DIRECT_GET("UnityEngine.MeshCollider::get_cookingOptions()", int32_t, mesh_get_cooking, mesh_get_cooking_native)
+RADICAL_DIRECT_SET("UnityEngine.MeshCollider::set_cookingOptions(UnityEngine.MeshColliderCookingOptions)",
+                   mesh_set_cooking, mesh_set_cooking_native, int32_t)
+
 struct WorldCapsule {
     Vector3 center, axis;
     float radius, half_segment;
@@ -271,7 +290,11 @@ std::optional<WorldCapsule> world_capsule(const Behaviour* c) {
         return WorldCapsule{t->transform_point(sphere->shape.center), {}, scaled_radius(sphere->shape, t->lossy_scale()), 0};
     if (auto* cap = fast_object_cast<CapsuleCollider>(c)) {
         auto g = scaled_capsule(cap->shape, t->lossy_scale());
-        return WorldCapsule{t->transform_point(cap->shape.center), rotate(t->rotation() * g.rotation, {0, 1, 0}),
+        // Rotate the actual capsule axis once. Composing an extra quarter
+        // turn introduces rounding into the world-space endpoints.
+        const auto axis = cap->shape.direction == 0 ? Vector3{1, 0, 0} :
+                          cap->shape.direction == 2 ? Vector3{0, 0, 1} : Vector3{0, 1, 0};
+        return WorldCapsule{t->transform_point(cap->shape.center), rotate(t->rotation(), axis),
                             g.radius, g.half_segment};
     }
     return {};
@@ -289,9 +312,17 @@ RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)", 
             collider_world_bounds(c->game_object->transform(), mesh->center, {2 * e.x, 2 * e.y, 2 * e.z}, ret[0], ret[1]);
         }
     } else if (auto c = world_capsule(collider(self))) {
-        ret[0] = c->center;
-        auto extent = [&](float axis) { return c->radius + c->half_segment * std::abs(axis); };
-        ret[1] = {extent(c->axis.x), extent(c->axis.y), extent(c->axis.z)};
+        // PhysX stores the minimum and maximum. Unity's Bounds converts
+        // those rounded endpoints back to a center and half extents.
+        auto bounds = [&](float position, float axis, float& center, float& extent) {
+            const float span = c->radius + c->half_segment * std::abs(axis);
+            const float lo = position - span, hi = position + span;
+            center = (lo + hi) * 0.5f;
+            extent = (hi - lo) * 0.5f;
+        };
+        bounds(c->center.x, c->axis.x, ret[0].x, ret[1].x);
+        bounds(c->center.y, c->axis.y, ret[0].y, ret[1].y);
+        bounds(c->center.z, c->axis.z, ret[0].z, ret[1].z);
     } else {
         box_collider_bounds(object_cast<BoxCollider>(managed::cached_ptr(self)), ret[0], ret[1]);
     }

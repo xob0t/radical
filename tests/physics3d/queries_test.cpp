@@ -69,6 +69,27 @@ void collider_index_rebuild() {
     expect(!resolve(serial), "shutdown clears collider lookup");
 }
 
+void rotated_capsule_bounds() {
+    auto bounds = test_icall<void (*)(Il2CppObject*, Vector3*)>(
+        "UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)");
+    if (!bounds) return;
+    auto* go = player::create_game_object("Rotated capsule");
+    auto* cap = new physics3d::CapsuleCollider();
+    go->add_component(cap);
+    cap->shape = {{}, 1, 5, 0};
+    // Unity 2020.3: a nearly vertical X-axis capsule, centered away from
+    // the origin so the min/max round trip is visible in its bounds.
+    go->transform()->set_position({0.0800001994f, -0.998293579f, -2.62000036f});
+    go->transform()->set_local_rotation({3.53553405e-5f, 0.707106829f, 3.53553405e-5f, 0.707106829f});
+    Vector3 box[2]{};
+    bounds(reinterpret_cast<Il2CppObject*>(&cap), box);
+    expect(box[0].x == 0.0800001919f && box[0].y == -0.998293638f && box[0].z == -2.62000036f,
+           "capsule bounds center follows the rounded world endpoints");
+    expect(box[1].x == 1.00000048f && box[1].y == 1.0001502f && box[1].z == 2.50000048f,
+           "capsule bounds include the projected root scale and the rotated local axis");
+    retire_object(go);
+}
+
 void mesh_floor() {
     auto set_mesh = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
         "UnityEngine.MeshCollider::set_sharedMesh(UnityEngine.Mesh)");
@@ -1273,6 +1294,48 @@ void triangle_mesh_cache_reuse_transforms_and_invalidation() {
     expect(hit && hit->collider == c_sheared->creation && std::abs(hit->point.y - 4.0f) < 0.01f,
            "sheared instance sees mutated mesh height");
 
+    // Changing just the cooking flags must invalidate both the pose and geometry fast paths.
+    // The two fast colliders share one alternate cook. Shear always needs a per-instance bake.
+    auto set_options = test_icall<void (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.MeshCollider::set_cookingOptions(UnityEngine.MeshColliderCookingOptions)");
+    auto get_options = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.MeshCollider::get_cookingOptions()");
+    auto set_native = test_icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.MeshCollider::set_cookingOptions_Injected(System.IntPtr,UnityEngine.MeshColliderCookingOptions)");
+    auto get_native = test_icall<int32_t (*)(intptr_t)>("UnityEngine.MeshCollider::get_cookingOptions_Injected(System.IntPtr)");
+    if (set_options && get_options && set_native && get_native) {
+        auto* wrapper = reinterpret_cast<Il2CppObject*>(&c_scaled);
+        const auto native = reinterpret_cast<intptr_t>(c_neg_x);
+        // Runtime MeshColliders now default to cooking_options = 30 (BVH34).
+        expect(get_options(wrapper) == 30 && get_native(native) == 30,
+               "runtime MeshCollider defaults to Unity 2020 cooking options (30)");
+        set_options(wrapper, 14);
+        set_native(native, 0);
+        set_native(reinterpret_cast<intptr_t>(c_sheared), 14);
+        sync_transforms();
+        auto fast = [&](float x, float z, const MeshCollider* c) {
+            const auto h = cast_down(x, z);
+            expect(h && h->collider == c->creation, "recooked triangle mesh still collides");
+            return h && query_scene()->triangle_mesh_fast_midphase_for_test(h->body);
+        };
+        expect(get_options(wrapper) == 14 && get_native(native) == 0,
+               "managed and injected cooking options preserve all flag bits");
+        expect(query_scene()->triangle_mesh_cook_count_for_test() == 6,
+               "one extra shared cook per midphase and one per-instance cook for shear");
+        expect(!fast(26, 3, c_scaled) && !fast(54, 1, c_neg_x) && !fast(145.6569f, -1.4142f, c_sheared) &&
+                   fast(-3, 2, c_unit),
+               "BVH33 reaches scaled, mirrored and sheared meshes without changing the original BVH34");
+        set_options(wrapper, 30);
+        set_native(native, 16);
+        sync_transforms();
+        expect(fast(26, 3, c_scaled) && fast(54, 1, c_neg_x) &&
+                   query_scene()->triangle_mesh_cook_count_for_test() == 6,
+               "restoring UseFastMidphase reuses the existing BVH34 mesh");
+        set_options(wrapper, 14);
+        sync_transforms();
+        expect(!fast(26, 3, c_scaled) && query_scene()->triangle_mesh_cook_count_for_test() == 7,
+               "pruning releases the last shared BVH33 even when a sheared mesh remains");
+    }
+
     // Retiring all users prunes the cached PxTriangleMesh entry so a fresh instance cooks again
     // (proving unused cooked meshes do not leak across scene unloads).
     for (auto* mc : {c_unit, c_scaled, c_rot, c_neg_x, c_neg_parent, c_neg_y, c_sheared})
@@ -1557,10 +1620,151 @@ void u2020_query_icalls() {
     physics3d::shutdown();
 }
 
+void mesh_scale_matches_lossy_scale_under_near_unit_rotation() {
+    auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    if (!get || !raycast) return;
+    physics3d::shutdown();
+    int32_t scene = -1;
+    get(&scene);
+
+    // Build a static MeshCollider with a triangle at local X = 10000 and a near-unit rotation
+    // whose squared length is 1 + 1 ULP, scaled by 1.6.
+    // Transform::lossy_scale() uses normalized conjugate (1.60000038 on X/Y, 1.6 on Z), whereas
+    // unity_math::inverse() divides by len2 and shrinks PxMeshScale by 3 ULPs (~3.9 mm at X=10000).
+    auto* mesh = new render::Mesh();
+    const Vector3 verts[] = {
+        {10000.f, -20.f, -20.f},
+        {10000.f,   0.f,  20.f},
+        {10000.f,  20.f, -20.f},
+    };
+    const uint32_t inds[] = {0, 1, 2};
+    mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 3, true);
+    mesh->set_indices(0, 0, inds, 3, true, 0);
+
+    auto* go = player::create_game_object("NearUnitMesh");
+    go->layer = 6;
+    auto* t = go->transform();
+    const Quaternion q{0.f, 0.f, -0.685310066f, -0.728251457f};
+    t->local_rotation = q;
+    t->local_scale = {1.6f, 1.6f, 1.6f};
+    t->mark_transform_changed();
+
+    auto* mc = new physics3d::MeshCollider();
+    mc->mesh_id = mesh->instance_id;
+    go->add_component(mc);
+    physics3d::sync_transforms();
+
+    const Vector3 ls = t->lossy_scale();
+    expect(ls.x > 1.6000003f && ls.y > 1.6000003f && std::abs(ls.z - 1.6f) < 1e-6f,
+           "near-unit rotated transform projects lossy_scale above 1.6 on X/Y");
+
+    const Vector3 raw_x = rotate(q, {1.f, 0.f, 0.f});
+    const float inv_len = 1.f / std::sqrt(raw_x.x * raw_x.x + raw_x.y * raw_x.y + raw_x.z * raw_x.z);
+    const Vector3 axis_x{raw_x.x * inv_len, raw_x.y * inv_len, raw_x.z * inv_len};
+    // Exact world-space position of local (10000, 0, 0) using Transform's world basis / lossy_scale.
+    const Vector3 expected_pt = t->transform_point({10000.f, 0.f, 0.f});
+    const Ray ray{{expected_pt.x - axis_x.x, expected_pt.y - axis_x.y, expected_pt.z - axis_x.z}, axis_x};
+    Hit hit{};
+    expect(raycast(&scene, &ray, 4.f, &hit, 1 << 6, 1) && hit.collider == mc->instance_id,
+           "ray hits near-unit rotated static MeshCollider");
+    expect(std::abs(hit.distance - 1.f) < 5e-4f,
+           "static MeshCollider PxMeshScale matches Transform::lossy_scale() under near-unit rotation");
+
+    retire_object(mc);
+    retire_object(mesh);
+    physics3d::shutdown();
+}
+
+void auto_sync_flushes_dirty_dynamic_compound_on_disjoint_query() {
+    auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    auto set_auto = test_icall<void (*)(bool)>("UnityEngine.Physics::set_autoSyncTransforms(System.Boolean)");
+    auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    if (!get || !set_auto || !raycast) return;
+    physics3d::shutdown();
+    int32_t scene = -1;
+    get(&scene);
+
+    constexpr int layer_env = 8;
+    constexpr int layer_bone = 11;
+    constexpr int layer_char = 17;
+    constexpr int32_t mask_env = 1 << layer_env;
+    constexpr int32_t mask_bone = 1 << layer_bone;
+
+    auto* wall = box(10.f, layer_env);
+
+    auto* root = player::create_game_object("DynamicCompound");
+    root->layer = layer_char;
+    auto* rb = new physics3d::Rigidbody();
+    rb->dynamics.kinematic = false;
+    rb->dynamics.use_gravity = false;
+    rb->dynamics.constraints = physics3d::Dynamics::freeze_rotation;
+    root->add_component(rb);
+    auto* root_cap = new physics3d::CapsuleCollider();
+    root->add_component(root_cap);
+
+    auto* bone = player::create_game_object("AnimatedBone");
+    bone->layer = layer_bone;
+    bone->transform()->set_parent(root->transform(), false);
+    bone->transform()->set_local_position({0.f, 0.f, 0.f});
+    auto* bone_box = new BoxCollider();
+    bone->add_component(bone_box);
+
+    set_auto(true);
+    physics3d::sync_transforms();
+    physics3d::fixed_update(0.02f);
+    physics3d::reset_sync_stats_for_test();
+
+    // Non-fixed frame: animate the child collider, then issue a disjoint-layer raycast (layer_env only).
+    // Unity AutoSyncTransforms flushes the dynamic compound body eagerly on the query boundary.
+    bone->transform()->set_local_position({4.f, 0.f, 0.f});
+    Hit hit{};
+    const Ray env_ray{{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(raycast(&scene, &env_ray, 20.f, &hit, mask_env, 1) && hit.collider == wall->instance_id,
+           "disjoint environment raycast succeeds");
+    auto stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 1,
+           "disjoint query flushes dirty dynamic compound incrementally without a full scan");
+
+    // Verify the child bone was already flushed without needing fixed_update or a bone-layer sync.
+    set_auto(false);
+    const Ray bone_at_4{{4.f, 3.f, 0.f}, {0.f, -1.f, 0.f}};
+    expect(raycast(&scene, &bone_at_4, 10.f, &hit, mask_bone, 1) && hit.collider == bone_box->instance_id,
+           "dirty dynamic compound child collider was flushed on disjoint-layer AutoSync query");
+
+    // Repeated disjoint queries with no further edits must do zero sync work (O(dirty)).
+    set_auto(true);
+    physics3d::reset_sync_stats_for_test();
+    for (int i = 0; i < 8; ++i) {
+        expect(raycast(&scene, &env_ray, 20.f, &hit, mask_env, 1) && hit.collider == wall->instance_id,
+               "repeated clean environment raycast succeeds");
+    }
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 0 && stats.dirty_visits == 0,
+           "repeated queries after flush perform zero sync work");
+
+    // Rigidbody::query_pose() must also flush dirty child colliders on a dynamic compound body.
+    bone->transform()->set_local_position({7.f, 0.f, 0.f});
+    (void)rb->query_pose();
+    set_auto(false);
+    const Ray bone_at_7{{7.f, 3.f, 0.f}, {0.f, -1.f, 0.f}};
+    expect(raycast(&scene, &bone_at_7, 10.f, &hit, mask_bone, 1) && hit.collider == bone_box->instance_id,
+           "Rigidbody::query_pose() flushes dirty child colliders on dynamic compound body");
+
+    retire_object(bone_box);
+    retire_object(root_cap);
+    retire_object(rb);
+    retire_object(wall);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
     collider_index_rebuild();
+    rotated_capsule_bounds();
     mesh_floor();
     convex_mesh();
     exercise();
@@ -1570,6 +1774,8 @@ int main() {
     capsule_cast_icalls();
     triangle_mesh_cache_reuse_transforms_and_invalidation();
     u2020_query_icalls();
+    mesh_scale_matches_lossy_scale_under_near_unit_rotation();
+    auto_sync_flushes_dirty_dynamic_compound_on_disjoint_query();
     physics3d::shutdown();
     return summary("physics3d_queries");
 }
