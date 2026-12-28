@@ -118,8 +118,14 @@ struct GpuSkinVertex {
 static_assert(sizeof(GpuSkinVertex) == 12);
 bool pack_gpu_skin_stream(const Mesh& mesh, std::vector<GpuSkinVertex>& out);
 // Only passes reading NORMAL need restrictions on the linear part of each affine pose.
+// Pass a non-null `needs_scaled` flag to allow different uniform scales between bones in the
+// same influence group (requires a shader that corrects normals per influence).
 bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows,
-                       bool need_normals = true);
+                       bool need_normals = true, bool* needs_scaled = nullptr);
+inline bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows,
+                              bool* needs_scaled) {
+    return pack_skin_palette(mesh, poses, rows, true, needs_scaled);
+}
 bool gpu_skin_enabled();
 bool supports_gpu_skin(const gfx::Program* vs, size_t bones, bool enabled);
 
@@ -161,9 +167,17 @@ struct SkinPoseJob {
     bool can_reuse = false;
     bool unchanged = false;
     bool success = false;
+    // GPU-skinning palette jobs skip CPU normal-matrix inversion and pack 3x4 palette rows on workers.
+    bool skip_normals = false;
+    bool pack_palette = false;
+    bool allow_scaled_palette = false;
+    bool palette_ok = false;
+    bool palette_needs_scaled = false;
+    std::vector<Vector4>* palette_rows = nullptr;
 };
 void prepare_skin_poses(SkinPoseJob** jobs, size_t count, TransformWorldCache* tcache);
 size_t skin_pose_groups_for_test();
+uint64_t packed_skin_worker_lookups_for_test();
 
 struct SkinJob {
     const Mesh* mesh;

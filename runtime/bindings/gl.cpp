@@ -68,7 +68,7 @@ RADICAL_ICALL("UnityEngine.GL::TexCoord3(System.Single,System.Single,System.Sing
 
 RADICAL_ICALL("UnityEngine.GL::MultiTexCoord3(System.Int32,System.Single,System.Single,System.Single)", void,
               gl_multi_texcoord3_icall, (int32_t unit, float x, float y, float z)) {
-    if (unit == 0) gl_texcoord(x, y, z);
+    gl_multi_texcoord(unit, x, y, z);
 }
 
 RADICAL_ICALL("UnityEngine.GL::ImmediateColor(System.Single,System.Single,System.Single,System.Single)", void,

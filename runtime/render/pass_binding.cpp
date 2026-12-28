@@ -67,7 +67,7 @@ namespace {
 // object (render/lighting.h). Outside those passes they are ordinary properties.
 struct LightIds {
     enum Kind : uint8_t {
-        None = 0, LightPos0, LightColor0, WorldToLight, WorldToShadow, ShadowData,
+        None = 0, LightPos0, LightColor0, WorldToLight, WorldToShadow, ShadowData, LightProjection, LightPositionRange,
         OcclusionMaskSelector, PosX, PosY, PosZ, Atten4, VertexColors,
         SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC, AmbientSky, AmbientEquator, AmbientGround, LightModelAmbient,
     };
@@ -85,6 +85,10 @@ struct LightIds {
         reg("unity_WorldToLight", WorldToLight);
         reg("unity_WorldToShadow", WorldToShadow);
         reg("_LightShadowData", ShadowData);
+        reg("_LightProjectionParams", LightProjection);
+#ifndef __vita__
+        reg("_LightPositionRange", LightPositionRange);
+#endif
         shadow_map = property_id("_ShadowMapTexture");
         reg("_LightMatrix0", WorldToLight);
         reg("unity_OcclusionMaskSelector", OcclusionMaskSelector);
@@ -141,14 +145,19 @@ bool is_light_texture(int32_t prop) {
 
 // Cached light assignments are shared by renderers with the same bounds.
 // Shadow reception belongs to the current renderer and camera.
-AddKind forward_kind(const ObjectLights& lights, uint32_t i) {
+AddKind forward_kind(const ObjectLights& lights, uint32_t i, const Material* material) {
 #ifndef __vita__
+    // Unity 2020 ForwardAdd uses local shadow variants only in the opaque
+    // queue range, even for materials with custom depth writes or blending.
     const LightBlock* block = lights.add[i];
-    if (block->spot_depth) {
+    if (block->shadow_depth && material->queue() <= 2500) {
         const LightTarget* target = light_target();
         if (target && (target->renderer ? target->renderer->receive_shadows : target->receive_shadows)) {
             const uint32_t mask = target->renderer ? target->renderer->rendering_layer_mask : 1u;
-            if (mask & block->spot_shadow_mask) return AddKind::SpotShadow;
+            if (mask & block->spot_shadow_mask) {
+                if (lights.add_kind[i] == AddKind::PointCookie) return AddKind::PointCookieShadow;
+                return lights.add_kind[i] == AddKind::Point ? AddKind::PointShadow : AddKind::SpotShadow;
+            }
         }
     }
 #endif
@@ -158,6 +167,7 @@ AddKind forward_kind(const ObjectLights& lights, uint32_t i) {
 void append_add_keywords(std::vector<std::string>& keywords, AddKind kind) {
     keywords.emplace_back(add_kind_keyword(kind));
     if (kind == AddKind::SpotShadow) keywords.emplace_back("SHADOWS_DEPTH");
+    if (kind == AddKind::PointShadow || kind == AddKind::PointCookieShadow) keywords.emplace_back("SHADOWS_CUBE");
 }
 
 // Computes whether one ForwardAdd light pass needs screen-space scissoring; returns false if the light
@@ -206,9 +216,8 @@ bool light_texture(int32_t prop, const LightBlock& b, const gfx::Program* progra
         return true;
     }
 #ifndef __vita__
-    if (prop == ids.shadow_map && b.spot_depth) {
-        RLOG_ONCE("render", "binding forward spot depth to slot %d", slot);
-        tex = b.spot_depth;
+    if (prop == ids.shadow_map && b.shadow_depth) {
+        tex = b.shadow_depth;
         smp = {gfx::Filter::CompareBilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
         return true;
     }
@@ -300,9 +309,14 @@ const CamEnv& current_cam_env() {
         s_cam.camera = g_current;
         s_cam.camera_pos_tgen = tgen;
         Vector3 p{0, 0, 0};
-        if (s_cam.camera && !s_cam.camera->is_destroyed() && s_cam.camera->game_object &&
-            s_cam.camera->game_object->transform()) {
-            p = s_cam.camera->game_object->transform()->position();
+        if (s_cam.camera && !s_cam.camera->is_destroyed()) {
+            // A custom worldToCameraMatrix can place the eye independently of the Transform.
+            if (s_cam.camera->has_custom_world_to_camera) {
+                const Matrix4 inv = s_cam.camera->custom_world_to_camera.inverse();
+                p = {inv.m[12], inv.m[13], inv.m[14]};
+            } else if (s_cam.camera->game_object && s_cam.camera->game_object->transform()) {
+                p = s_cam.camera->game_object->transform()->position();
+            }
         }
         if (s_cam.camera_pos_ver == 0 || std::memcmp(&s_cam.camera_pos, &p, sizeof(p)) != 0) {
             s_cam.camera_pos = p;
@@ -421,27 +435,30 @@ uint8_t classify_lit_pass(const ShaderData& sd, const SubShader& sub, const Shad
     return r;
 }
 
-inline void write_fast_vec(const CBParam& cp, const float v[4], uint8_t* buf, size_t size) {
+inline bool write_bytes_diff(uint8_t* dst, const void* src, size_t n) {
+    if (std::memcmp(dst, src, n) == 0) return false;
+    std::memcpy(dst, src, n);
+    return true;
+}
+
+inline bool write_fast_vec(const CBParam& cp, const float v[4], uint8_t* buf, size_t size) {
     uint8_t* dst = buf + cp.offset;
     switch (cp.fast_pack) {
-        case kPackFloat1: std::memcpy(dst, v, 4); return;
-        case kPackVec2: std::memcpy(dst, v, 8); return;
-        case kPackVec3: std::memcpy(dst, v, 12); return;
-        case kPackVec4: std::memcpy(dst, v, 16); return;
+        case kPackFloat1: return write_bytes_diff(dst, v, 4);
+        case kPackVec2: return write_bytes_diff(dst, v, 8);
+        case kPackVec3: return write_bytes_diff(dst, v, 12);
+        case kPackVec4: return write_bytes_diff(dst, v, 16);
         default: {
             float tmp[16] = {v[0], v[1], v[2], v[3]};
             pack_param(cp, tmp, 1, dst, size - size_t(cp.offset));
-            return;
+            return true;
         }
     }
 }
 
-inline void write_fast_mat(const CBParam& cp, const float m[16], uint8_t* buf, size_t size) {
+inline bool write_fast_mat(const CBParam& cp, const float m[16], uint8_t* buf, size_t size) {
     uint8_t* dst = buf + cp.offset;
-    if (cp.fast_pack == kPackMat4Col) {
-        std::memcpy(dst, m, 64);
-        return;
-    }
+    if (cp.fast_pack == kPackMat4Col) return write_bytes_diff(dst, m, 64);
     if (cp.fast_pack == kPackMat4Row) {
         const float t[16] = {
             m[0], m[4], m[8],  m[12],
@@ -449,10 +466,10 @@ inline void write_fast_mat(const CBParam& cp, const float m[16], uint8_t* buf, s
             m[2], m[6], m[10], m[14],
             m[3], m[7], m[11], m[15],
         };
-        std::memcpy(dst, t, 64);
-        return;
+        return write_bytes_diff(dst, t, 64);
     }
     pack_param(cp, m, 1, dst, size - size_t(cp.offset));
+    return true;
 }
 
 struct DrawMatrixScratch {
@@ -531,178 +548,174 @@ inline const float* eval_cos_time(float t) {
 
 inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& world, const CamEnv& cam,
                                 uint8_t* buf, size_t size, bool world_is_identity = false,
-                                DrawMatrixScratch* scratch = nullptr, const bool* precomputed_neg_det = nullptr) {
+                                DrawMatrixScratch* scratch = nullptr, const bool* precomputed_neg_det = nullptr,
+                                bool* out_changed = nullptr) {
     if (kind == Builtins::None) return false;
     if (cp.offset < 0 || size_t(cp.offset) >= size) return true;
+    auto note = [&](bool c) {
+        if (out_changed && c) *out_changed = true;
+        return true;
+    };
     switch (kind) {
-        case Builtins::ObjectToWorld: write_fast_mat(cp, world.m, buf, size); return true;
+        case Builtins::ObjectToWorld: return note(write_fast_mat(cp, world.m, buf, size));
         case Builtins::WorldToObject: {
             if (world_is_identity) {
-                write_fast_mat(cp, world.m, buf, size);
+                return note(write_fast_mat(cp, world.m, buf, size));
             } else if (scratch) {
                 if (scratch->precomputed_inv) {
-                    write_fast_mat(cp, scratch->precomputed_inv->m, buf, size);
+                    return note(write_fast_mat(cp, scratch->precomputed_inv->m, buf, size));
                 } else if (scratch->tcache && scratch->world_idx != detail::TransformWorldCache::kInvalid) {
                     scratch->precomputed_inv = &scratch->tcache->world_inv_at(scratch->world_idx);
-                    write_fast_mat(cp, scratch->precomputed_inv->m, buf, size);
+                    return note(write_fast_mat(cp, scratch->precomputed_inv->m, buf, size));
                 } else {
                     if (!scratch->has_inv) {
                         scratch->world_inv = world.inverse_affine();
                         scratch->has_inv = true;
                     }
-                    write_fast_mat(cp, scratch->world_inv.m, buf, size);
+                    return note(write_fast_mat(cp, scratch->world_inv.m, buf, size));
                 }
             } else {
                 const Matrix4 inv = world.inverse_affine();
-                write_fast_mat(cp, inv.m, buf, size);
+                return note(write_fast_mat(cp, inv.m, buf, size));
             }
-            return true;
         }
-        case Builtins::MatrixVP: write_fast_mat(cp, cam.vp.m, buf, size); return true;
-        case Builtins::MatrixV: write_fast_mat(cp, cam.view.m, buf, size); return true;
-        case Builtins::MatrixInvV: write_fast_mat(cp, cam.view_inverse().m, buf, size); return true;
-        case Builtins::MatrixP: write_fast_mat(cp, cam.proj_gpu.m, buf, size); return true;
+        case Builtins::MatrixVP: return note(write_fast_mat(cp, cam.vp.m, buf, size));
+        case Builtins::MatrixV: return note(write_fast_mat(cp, cam.view.m, buf, size));
+        case Builtins::MatrixInvV: return note(write_fast_mat(cp, cam.view_inverse().m, buf, size));
+        case Builtins::MatrixP: return note(write_fast_mat(cp, cam.proj_gpu.m, buf, size));
         case Builtins::MatrixMVP: {
             if (world_is_identity) {
-                write_fast_mat(cp, cam.vp.m, buf, size);
+                return note(write_fast_mat(cp, cam.vp.m, buf, size));
             } else if (scratch) {
                 if (!scratch->has_mvp) {
                     scratch->mvp = cam.vp.mul_affine(world);
                     scratch->has_mvp = true;
                 }
-                write_fast_mat(cp, scratch->mvp.m, buf, size);
+                return note(write_fast_mat(cp, scratch->mvp.m, buf, size));
             } else {
                 const Matrix4 mvp = cam.vp.mul_affine(world);
-                write_fast_mat(cp, mvp.m, buf, size);
+                return note(write_fast_mat(cp, mvp.m, buf, size));
             }
-            return true;
         }
         case Builtins::MatrixMV: {
             if (world_is_identity) {
-                write_fast_mat(cp, cam.view.m, buf, size);
+                return note(write_fast_mat(cp, cam.view.m, buf, size));
             } else if (scratch) {
                 if (!scratch->has_mv) {
                     scratch->mv = cam.view.mul_affine(world);
                     scratch->has_mv = true;
                 }
-                write_fast_mat(cp, scratch->mv.m, buf, size);
+                return note(write_fast_mat(cp, scratch->mv.m, buf, size));
             } else {
                 const Matrix4 mv = cam.view.mul_affine(world);
-                write_fast_mat(cp, mv.m, buf, size);
+                return note(write_fast_mat(cp, mv.m, buf, size));
             }
-            return true;
         }
-        case Builtins::CameraProjection: write_fast_mat(cp, cam.proj_gl.m, buf, size); return true;
-        case Builtins::CameraInvProjection: write_fast_mat(cp, cam.proj_gl_inverse().m, buf, size); return true;
+        case Builtins::CameraProjection: return note(write_fast_mat(cp, cam.proj_gl.m, buf, size));
+        case Builtins::CameraInvProjection: return note(write_fast_mat(cp, cam.proj_gl_inverse().m, buf, size));
         case Builtins::WorldTransformParams: {
             const bool neg = world_is_identity ? false
                              : (precomputed_neg_det ? *precomputed_neg_det : world_has_neg_det(world, false, scratch));
             const float v[4] = {0.0f, 0.0f, 0.0f, neg ? -1.0f : 1.0f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::Time: {
             const float t = shader_time();
             const float v[4] = {t / 20.0f, t, t * 2.0f, t * 3.0f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
-        case Builtins::SinTime: {
-            write_fast_vec(cp, eval_sin_time(shader_time()), buf, size);
-            return true;
-        }
-        case Builtins::CosTime: {
-            write_fast_vec(cp, eval_cos_time(shader_time()), buf, size);
-            return true;
-        }
+        case Builtins::SinTime: return note(write_fast_vec(cp, eval_sin_time(shader_time()), buf, size));
+        case Builtins::CosTime: return note(write_fast_vec(cp, eval_cos_time(shader_time()), buf, size));
         case Builtins::DeltaTime: {
             const float dt = player::state.delta_time;
             const float inv = dt > 0.0f ? 1.0f / dt : 0.0f;
             const float v[4] = {dt, inv, dt, inv};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::ProjectionParams: {
             const float n = cam.camera ? cam.camera->near_clip : 0.3f;
             const float f = cam.camera ? cam.camera->far_clip : 1000.0f;
             const float v[4] = {cam.into_texture ? -1.0f : 1.0f, n, f, 1.0f / f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::ScreenParams: {
             const float w = float(cam.target_w), h = float(cam.target_h);
             const float v[4] = {w, h, 1.0f + 1.0f / w, 1.0f + 1.0f / h};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::ZBufferParams: {
             const float n = cam.camera ? cam.camera->near_clip : 0.3f;
             const float f = cam.camera ? cam.camera->far_clip : 1000.0f;
             const float x = -1.0f + f / n;
             const float v[4] = {x, 1.0f, x / f, 1.0f / f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::OrthoParams: {
             const float s = cam.camera ? cam.camera->orthographic_size : 1.0f;
             const float aspect = cam.target_h ? float(cam.target_w) / float(cam.target_h) : 1.0f;
             const float v[4] = {s * aspect, s, 0.0f, cam.camera && cam.camera->orthographic ? 1.0f : 0.0f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::CameraPos: {
             const Vector3& p = cam.camera_pos;
             const float v[4] = {p.x, p.y, p.z, 1.0f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::ColorSpaceDouble: {
             const float v[4] = {2.0f, 2.0f, 2.0f, 2.0f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         case Builtins::ProbesOcclusion: {
             const float v[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-            write_fast_vec(cp, v, buf, size);
-            return true;
+            return note(write_fast_vec(cp, v, buf, size));
         }
         default: return false;
     }
 }
 
 // Writes a light uniform from a lit pass's light block.
-void write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uint8_t* buf, size_t size) {
-    if (cp.offset < 0 || size_t(cp.offset) >= size) return;
+bool write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uint8_t* buf, size_t size) {
+    if (cp.offset < 0 || size_t(cp.offset) >= size) return false;
     switch (kind) {
-        case LightIds::LightPos0: write_fast_vec(cp, b.light_pos, buf, size); return;
-        case LightIds::LightColor0: write_fast_vec(cp, b.light_color, buf, size); return;
+        case LightIds::LightPos0: return write_fast_vec(cp, b.light_pos, buf, size);
+        case LightIds::LightColor0: return write_fast_vec(cp, b.light_color, buf, size);
 #ifndef __vita__
-        case LightIds::WorldToShadow:
-            RLOG_ONCE("render", "binding forward shadow matrix");
-            write_fast_mat(cp, b.world_to_shadow.m, buf, size);
-            return;
-        case LightIds::ShadowData: write_fast_vec(cp, b.shadow_data, buf, size); return;
+        case LightIds::LightPositionRange: {
+            // Cube shadow receivers subtract the light origin before selecting a face and comparing depth.
+            const float v[] = {b.light_pos[0], b.light_pos[1], b.light_pos[2], b.inverse_range};
+            return write_fast_vec(cp, v, buf, size);
+        }
+        case LightIds::WorldToShadow: return write_fast_mat(cp, b.world_to_shadow.m, buf, size);
+        case LightIds::LightProjection: return write_fast_vec(cp, b.light_projection, buf, size);
+        case LightIds::ShadowData: return write_fast_vec(cp, b.shadow_data, buf, size);
 #endif
-        case LightIds::WorldToLight: write_fast_mat(cp, b.world_to_light, buf, size); return;
-        case LightIds::OcclusionMaskSelector: write_fast_vec(cp, b.occlusion_mask_selector, buf, size); return;
-        case LightIds::PosX: write_fast_vec(cp, b.pos_x, buf, size); return;
-        case LightIds::PosY: write_fast_vec(cp, b.pos_y, buf, size); return;
-        case LightIds::PosZ: write_fast_vec(cp, b.pos_z, buf, size); return;
-        case LightIds::Atten4: write_fast_vec(cp, b.atten4, buf, size); return;
+        case LightIds::WorldToLight:
+#ifndef __vita__
+            if (b.tex_b0 && !b.point_cookie) return write_fast_mat(cp, b.spot_projection.m, buf, size);
+#endif
+            return write_fast_mat(cp, b.world_to_light, buf, size);
+        case LightIds::OcclusionMaskSelector: return write_fast_vec(cp, b.occlusion_mask_selector, buf, size);
+        case LightIds::PosX: return write_fast_vec(cp, b.pos_x, buf, size);
+        case LightIds::PosY: return write_fast_vec(cp, b.pos_y, buf, size);
+        case LightIds::PosZ: return write_fast_vec(cp, b.pos_z, buf, size);
+        case LightIds::Atten4: return write_fast_vec(cp, b.atten4, buf, size);
         case LightIds::VertexColors: {
             const size_t n = std::min<size_t>(8, size_t(std::max(1, cp.array_size)));
-            pack_param(cp, &b.vertex_colors[0][0], n, buf + cp.offset, size - size_t(cp.offset));
-            return;
+            const size_t room = size - size_t(cp.offset);
+            if (!cp.matrix && cp.columns == 1 && cp.rows == 4 && room >= n * 16u) {
+                return write_bytes_diff(buf + cp.offset, &b.vertex_colors[0][0], n * 16u);
+            }
+            pack_param(cp, &b.vertex_colors[0][0], n, buf + cp.offset, room);
+            return true;
         }
         case LightIds::SHAr: case LightIds::SHAg: case LightIds::SHAb: case LightIds::SHBr: case LightIds::SHBg:
         case LightIds::SHBb: case LightIds::SHC:
-            write_fast_vec(cp, b.sh[kind - LightIds::SHAr], buf, size);
-            return;
-        case LightIds::AmbientSky: write_fast_vec(cp, b.ambient_sky, buf, size); return;
-        case LightIds::AmbientEquator: write_fast_vec(cp, b.ambient_equator, buf, size); return;
-        case LightIds::AmbientGround: write_fast_vec(cp, b.ambient_ground, buf, size); return;
-        case LightIds::LightModelAmbient: write_fast_vec(cp, b.lightmodel_ambient, buf, size); return;
-        default: return;
+            return write_fast_vec(cp, b.sh[kind - LightIds::SHAr], buf, size);
+        case LightIds::AmbientSky: return write_fast_vec(cp, b.ambient_sky, buf, size);
+        case LightIds::AmbientEquator: return write_fast_vec(cp, b.ambient_equator, buf, size);
+        case LightIds::AmbientGround: return write_fast_vec(cp, b.ambient_ground, buf, size);
+        case LightIds::LightModelAmbient: return write_fast_vec(cp, b.lightmodel_ambient, buf, size);
+        default: return false;
     }
 }
 
@@ -1098,7 +1111,7 @@ void grab(const ShaderPass& pass) {
     }
     g.rt->width = w;
     g.rt->height = h;
-    bump_texture_state_generation();
+    bump_render_texture_state_generation();
     g.rt->color_format = format;
     g.rt->depth_format = 0;
     g.rt->srgb = fmt::is_srgb(format);
@@ -1196,6 +1209,9 @@ bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props,
 
 namespace {
 
+// Sprite meshes have no normals: Unity's SpriteRenderer gives a lit shader the normal (0, 0, -1) and the tangent
+// (1, 0, 0, -1). A lit draw without them reads those from a constant stream (stride 0) rather than the device's zeros,
+// which a lit shader would normalize into NaN. `attribs` has room for 18.
 // Construct the extra draw and its attributes only when a shader needs a missing channel.
 struct NormalFallback {
     explicit NormalFallback(const gfx::DrawCall& in) : call(in) {}
@@ -1374,7 +1390,7 @@ bool draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
         for (uint32_t i = 0; i < ol.add_count; i++) {
             if (!begin_forward_add_scissor(ol, i, cam)) continue;
             kw.assign(keywords.begin(), keywords.end());
-            append_add_keywords(kw, forward_kind(ol, i));
+            append_add_keywords(kw, forward_kind(ol, i, mat));
             g_lit_block = ol.add[i];
             g_lit_spot_cookie = (ol.add_kind[i] == AddKind::SpotCookie);
             drew |= emit_pass(*add, kw, c);
@@ -1691,6 +1707,13 @@ void note_lit_shader(const ShaderData& sd, const ShaderPass& pass, uint8_t reads
 // own lights and is drawn on its own.
 bool lit_batches_now(const Material::PassCache& pc) { return !pc.lit_base || !lighting_matters(pc.light_reads); }
 
+bool pass_cache_matches(const Material::PassCache& pc, const Material* mat, const ShaderData& sd,
+                        const SubShader* sub, const gfx::Device* dev, uint64_t global_gen) {
+    return pc.shader_id == mat->shader->instance_id && pc.sd == &sd && pc.sub == sub && pc.dev == dev &&
+           pc.global_kw_gen == global_gen && pc.mat_kw_ver == mat->keywords_version &&
+           pc.mat_kw_count == mat->keywords.size();
+}
+
 // Resolves (and caches on Material) the single drawable pass's variants, paired programs, and
 // batching eligibility for (mat, extra_keywords, camera_pass_only). Returns nullptr when
 // extra_keywords has >1 entries (caller falls back to uncached lookup).
@@ -1705,9 +1728,8 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
     Material::PassCache& pc = pcs.slots[slot];
     const gfx::Device* dev = device();
     const uint64_t ggen = global_keywords_generation();
-    const bool hit = pc.shader_id == mat->shader->instance_id && pc.sd == &sd && pc.sub == sub && pc.dev == dev &&
-                     pc.global_kw_gen == ggen && pc.mat_kw_ver == mat->keywords_version &&
-                     pc.mat_kw_count == mat->keywords.size() && pc.camera_pass_only == camera_pass_only &&
+    const bool hit = pass_cache_matches(pc, mat, sd, sub, dev, ggen) &&
+                     pc.camera_pass_only == camera_pass_only &&
                      (slot == 0 || pcs.slot1_extra_kw == (*extra_keywords)[0]);
     if (!hit) {
         pc.shader_id = mat->shader->instance_id;
@@ -1729,6 +1751,7 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         pc.allows_cpu_xform = false;
         pc.allows_sprite_cpu_xform = false;
         pc.allows_geom_batch = false;
+        pc.fwdadd_batch_state = 0;
         pc.drawable_pass_checked = false;
         pc.has_drawable_pass = false;
         pc.lit_base = false;
@@ -2175,6 +2198,7 @@ struct Material::PassDrawPlan {
         // DefaultOnly slots, validated against props version, texture_state_generation(), and Texture2D flags.
         uint64_t cached_props_ver = ~uint64_t(0);
         uint64_t cached_tex_gen = ~uint64_t(0);
+        uint64_t cached_graveyard_epoch = ~uint64_t(0);
         Texture* cached_tex = nullptr;
         gfx::Texture* cached_gpu = nullptr;
         gfx::Sampler cached_sampler{};
@@ -2276,7 +2300,19 @@ struct Material::PassDrawPlan {
     gfx::PipelineState base_state{};
     std::shared_ptr<const Layout> layout;
     std::vector<StageCB> cbs;
+    std::vector<gfx::Device::BorrowedCB> borrowed_cbs;
     uint64_t last_light_ver = ~uint64_t(0);
+
+    inline void bump_cb(size_t i, uint64_t v) {
+        cbs[i].version = v;
+        if (i < borrowed_cbs.size()) borrowed_cbs[i].version = v;
+    }
+    inline void refresh_borrowed_cbs() {
+        borrowed_cbs.resize(cbs.size());
+        for (size_t i = 0; i < cbs.size(); ++i) {
+            borrowed_cbs[i] = {cbs[i].bytes.data(), cbs[i].bytes.size(), cbs[i].version, cbs[i].stage, cbs[i].slot};
+        }
+    }
     std::vector<TexelPatch> texel_patches;
     std::vector<TexPlan> textures;
     std::vector<MatStateDep> mat_state_deps;
@@ -2533,13 +2569,13 @@ bool update_plan_globals(Material::PassDrawPlan& plan, const Material* material,
             while (m) {
                 const uint32_t bit = uint32_t(__builtin_ctzll(m));
                 m &= m - 1ull;
-                plan.cbs[bit].version = next_cb_version();
+                plan.bump_cb(bit, next_cb_version());
             }
         } else {
             bool any_cb = false;
             for (size_t ci = 0; ci < n_cbs; ++ci) {
                 if (dirty_cbs_big[ci]) {
-                    plan.cbs[ci].version = next_cb_version();
+                    plan.bump_cb(ci, next_cb_version());
                     any_cb = true;
                 }
             }
@@ -2833,11 +2869,65 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
     lay.global_dep_bloom = gbloom;
 
     plan.layout = std::move(lo);
+    plan.refresh_borrowed_cbs();
     plan.base_state = resolve_state(pass.state, state_props, false);
     plan.mat_layout_ver = mprops.layout_version();
     plan.mat_props_ver = mprops.value_version();
     plan.global_layout_ver = gprops.layout_version();
     plan.global_props_ver = gprops.value_version();
+}
+
+// Updates only `lay.per_draw_env_patches` on an already-validated PassDrawPlan.
+// Skips redundant 64-byte matrix memcmp once `!same_world` is known, while preserving no-op
+// version suppression for `WorldTransformParams` (which depends only on determinant sign).
+inline void update_plan_per_draw_env(Material::PassDrawPlan& plan, const CamEnv& cam, const Matrix4& world,
+                                     bool world_is_identity, DrawPlanKind kind, DrawMatrixScratch* scratch) {
+    const Material::PassDrawPlan::Layout& lay = *plan.layout;
+    if (lay.per_draw_env_patches.empty()) return;
+    const uint32_t cur_tepoch =
+        (scratch && scratch->tcache && scratch->world_idx != detail::TransformWorldCache::kInvalid)
+            ? scratch->tcache->tcache_epoch
+            : 0u;
+    const uint32_t cur_wver = cur_tepoch ? scratch->tcache->world_ver_at(scratch->world_idx) : 0u;
+    const bool direct_world = (kind == DrawPlanKind::Direct || kind == DrawPlanKind::PlainSprite) && !cur_wver &&
+                              !world_is_identity && (lay.draw_reads_camera || lay.draw_reads_inverse);
+    const bool same_world =
+        (!lay.draw_reads_camera || plan.last_draw_cam_ver == cam.gl_ver) &&
+        ((direct_world && plan.has_direct_world &&
+          std::memcmp(plan.last_direct_world.m, world.m, sizeof world.m) == 0) ||
+         (world_is_identity && plan.last_world_identity) ||
+         (cur_wver != 0u && cur_wver == plan.last_world_ver && cur_tepoch == plan.last_world_tcache_epoch));
+    if (same_world) return;
+    uint32_t touched = 0;
+    for (const auto& ep : lay.per_draw_env_patches) {
+        auto& cb = plan.cbs[ep.cb_idx];
+        const uint8_t bk = ep.cp->builtin_kind;
+        if (bk == Builtins::WorldTransformParams) {
+            bool changed = false;
+            write_builtin_param(bk, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(), world_is_identity, scratch,
+                                nullptr, &changed);
+            if (changed) {
+                if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
+                else plan.bump_cb(ep.cb_idx, next_cb_version());
+            }
+        } else {
+            write_builtin_param(bk, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(), world_is_identity, scratch,
+                                nullptr, nullptr);
+            if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
+            else plan.bump_cb(ep.cb_idx, next_cb_version());
+        }
+    }
+    while (touched) {
+        const uint32_t bit = uint32_t(__builtin_ctz(touched));
+        touched &= touched - 1u;
+        plan.bump_cb(bit, next_cb_version());
+    }
+    plan.has_direct_world = direct_world;
+    if (direct_world) plan.last_direct_world = world;
+    plan.last_world_identity = world_is_identity;
+    plan.last_world_tcache_epoch = cur_tepoch;
+    plan.last_world_ver = cur_wver;
+    plan.last_draw_cam_ver = cam.gl_ver;
 }
 
 Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, const ShaderData& sd,
@@ -2853,8 +2943,10 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
                                                                 : pc.plan_direct;
     const uint64_t mat_lver = material->props.layout_version();
     bool need_build = !plan_ptr || !plan_ptr->layout || plan_ptr->mat_layout_ver != mat_lver;
-    if (!need_build && !update_plan_globals(*plan_ptr, material, sd, pass, plain_sprite)) {
-        need_build = true;
+    if (!need_build && plan_ptr->global_props_ver != global_properties().value_version()) {
+        if (!update_plan_globals(*plan_ptr, material, sd, pass, plain_sprite)) {
+            need_build = true;
+        }
     }
     if (need_build) {
         if (!plan_ptr) plan_ptr.reset(new Material::PassDrawPlan());
@@ -2867,7 +2959,7 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
         while (mask) {
             const uint32_t bit = uint32_t(__builtin_ctz(mask));
             mask &= mask - 1u;
-            plan.cbs[bit].version = next_cb_version();
+            plan.bump_cb(bit, next_cb_version());
         }
     };
 
@@ -2879,7 +2971,7 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
             auto& cb = plan.cbs[mp.cb_idx];
             write_prop_value_fast(*mp.cp, mall[mp.prop_idx].second, cb.bytes.data(), cb.bytes.size());
             if (mp.cb_idx < 32) touched |= (1u << mp.cb_idx);
-            else cb.version = next_cb_version();
+            else plan.bump_cb(mp.cb_idx, next_cb_version());
         }
         for (const auto& stp : lay.mat_st_patches) {
             auto& cb = plan.cbs[stp.cb_idx];
@@ -2887,7 +2979,7 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
             mall[stp.prop_idx].second.copy_st(st);
             write_fast_vec(*stp.cp, st, cb.bytes.data(), cb.bytes.size());
             if (stp.cb_idx < 32) touched |= (1u << stp.cb_idx);
-            else cb.version = next_cb_version();
+            else plan.bump_cb(stp.cb_idx, next_cb_version());
         }
         if (touched) bump_touched(touched);
         if (!plan.mat_state_deps.empty()) {
@@ -2929,9 +3021,13 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
             uint32_t touched = 0;
             for (const auto& ep : lay.per_cam_env_patches) {
                 auto& cb = plan.cbs[ep.cb_idx];
-                write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size());
-                if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
-                else cb.version = next_cb_version();
+                bool changed = false;
+                write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(),
+                                    false, nullptr, nullptr, &changed);
+                if (changed) {
+                    if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
+                    else plan.bump_cb(ep.cb_idx, next_cb_version());
+                }
             }
             if (touched) bump_touched(touched);
             plan.last_cam_ver = cam.gl_ver;
@@ -2955,9 +3051,13 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
             uint32_t touched = 0;
             for (const auto& ep : lay.per_time_env_patches) {
                 auto& cb = plan.cbs[ep.cb_idx];
-                write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size());
-                if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
-                else cb.version = next_cb_version();
+                bool changed = false;
+                write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(),
+                                    false, nullptr, nullptr, &changed);
+                if (changed) {
+                    if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
+                    else plan.bump_cb(ep.cb_idx, next_cb_version());
+                }
             }
             if (touched) bump_touched(touched);
             plan.has_time_stamp = true;
@@ -2966,40 +3066,7 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
         }
     }
 
-    if (!lay.per_draw_env_patches.empty()) {
-        const uint32_t cur_tepoch =
-            (scratch && scratch->tcache && scratch->world_idx != detail::TransformWorldCache::kInvalid)
-                ? scratch->tcache->tcache_epoch
-                : 0u;
-        const uint32_t cur_wver =
-            cur_tepoch ? scratch->tcache->world_ver_at(scratch->world_idx) : 0u;
-        // Comparing and saving a matrix only pays for derived matrices.
-        const bool direct_world = kind == DrawPlanKind::Direct && !cur_wver && !world_is_identity &&
-                                  (lay.draw_reads_camera || lay.draw_reads_inverse);
-        const bool same_world =
-            (!lay.draw_reads_camera || plan.last_draw_cam_ver == cam.gl_ver) &&
-            ((direct_world && plan.has_direct_world &&
-              std::memcmp(plan.last_direct_world.m, world.m, sizeof world.m) == 0) ||
-             (world_is_identity && plan.last_world_identity) ||
-             (cur_wver != 0u && cur_wver == plan.last_world_ver && cur_tepoch == plan.last_world_tcache_epoch));
-        if (!same_world) {
-            uint32_t touched = 0;
-            for (const auto& ep : lay.per_draw_env_patches) {
-                auto& cb = plan.cbs[ep.cb_idx];
-                write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(),
-                                    world_is_identity, scratch);
-                if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
-                else cb.version = next_cb_version();
-            }
-            if (touched) bump_touched(touched);
-            plan.has_direct_world = direct_world;
-            if (direct_world) plan.last_direct_world = world;
-            plan.last_world_identity = world_is_identity;
-            plan.last_world_tcache_epoch = cur_tepoch;
-            plan.last_world_ver = cur_wver;
-            plan.last_draw_cam_ver = cam.gl_ver;
-        }
-    }
+    update_plan_per_draw_env(plan, cam, world, world_is_identity, kind, scratch);
 
     if (!lay.per_light_patches.empty()) {
         const LightBlock& lb = g_lit_block ? *g_lit_block : kNoLights;
@@ -3007,9 +3074,10 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
             uint32_t touched = 0;
             for (const auto& ep : lay.per_light_patches) {
                 auto& cb = plan.cbs[ep.cb_idx];
-                write_light_param(ep.cp->light_kind, *ep.cp, lb, cb.bytes.data(), cb.bytes.size());
-                if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
-                else cb.version = next_cb_version();
+                if (write_light_param(ep.cp->light_kind, *ep.cp, lb, cb.bytes.data(), cb.bytes.size())) {
+                    if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
+                    else plan.bump_cb(ep.cb_idx, next_cb_version());
+                }
             }
             if (touched) bump_touched(touched);
             plan.last_light_ver = lb.version;
@@ -3019,8 +3087,9 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
 }
 
 // A lit plan's _LightTexture0 / _LightTextureB0, from the light block being drawn.
-void bind_plan_light_texture(gfx::Device* dev, const ShaderData& sd, Material::PassDrawPlan::TexPlan& tp,
-                             const PairPrograms& programs, gfx::Program* replay_ps = nullptr) {
+inline void resolve_plan_light_texture(const ShaderData& sd, Material::PassDrawPlan::TexPlan& tp,
+                                       const PairPrograms& programs, gfx::Program* replay_ps,
+                                       gfx::Texture*& out_g, gfx::Sampler& out_sampler) {
     const LightBlock& lb = g_lit_block ? *g_lit_block : kNoLights;
     const auto* program = tp.stage == gfx::Stage::Vertex ? programs.vs : (replay_ps ? replay_ps : programs.ps);
     gfx::Texture* g = nullptr;
@@ -3030,8 +3099,16 @@ void bind_plan_light_texture(gfx::Device* dev, const ShaderData& sd, Material::P
         if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
         g = tp.default_gpu;
     }
-    dev->set_texture(tp.stage, tp.slot, g);
-    if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, sampler);
+    out_g = g;
+    out_sampler = sampler;
+}
+
+void bind_plan_light_texture(gfx::Device* dev, const ShaderData& sd, Material::PassDrawPlan::TexPlan& tp,
+                             const PairPrograms& programs, gfx::Program* replay_ps = nullptr) {
+    gfx::Texture* g = nullptr;
+    gfx::Sampler sampler;
+    resolve_plan_light_texture(sd, tp, programs, replay_ps, g, sampler);
+    dev->set_texture_and_sampler(tp.stage, tp.slot, g, tp.sampler_slot, sampler);
 }
 
 inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
@@ -3058,36 +3135,50 @@ inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
 // the material/global PropertySheet texture_version() and texture_state_generation() are unchanged.
 inline void resolve_cached_tex_plan(Material::PassDrawPlan::TexPlan& tp, const ShaderData& sd,
                                     const std::vector<std::pair<int32_t, PropValue>>& mall, uint64_t mat_tex_ver,
-                                    uint64_t cur_tex_gen, uint32_t touch_stamp, Texture* sprite_main_tex,
-                                    gfx::Texture*& out_g, gfx::Sampler& out_smp) {
+                                    uint64_t global_tex_ver, uint64_t cur_tex_gen, uint64_t cur_gy_epoch,
+                                    uint32_t touch_stamp, Texture* sprite_main_tex, gfx::Texture*& out_g,
+                                    gfx::Sampler& out_smp) {
     if (tp.kind == Material::PassDrawPlan::TexPlan::MatProp || tp.kind == Material::PassDrawPlan::TexPlan::Global ||
         tp.kind == Material::PassDrawPlan::TexPlan::DefaultOnly) {
         const uint64_t cur_pver =
             tp.kind == Material::PassDrawPlan::TexPlan::MatProp
                 ? mat_tex_ver
-                : (tp.kind == Material::PassDrawPlan::TexPlan::Global ? global_properties().texture_version() : 0ull);
-        if (tp.cached_valid && tp.cached_tex_gen == cur_tex_gen && tp.cached_props_ver == cur_pver) {
+                : (tp.kind == Material::PassDrawPlan::TexPlan::Global ? global_tex_ver : 0ull);
+        if (tp.cached_valid && tp.cached_props_ver == cur_pver) {
             Texture* ct = tp.cached_tex;
             if (!ct) {
+                // Default/null textures resolve to immutable tp.default_gpu + default Sampler regardless of
+                // unrelated texture_state_generation() bumps (e.g. temporary RenderTexture creation/release).
                 out_g = tp.cached_gpu;
                 out_smp = tp.cached_sampler;
                 return;
             }
-            if (ct->class_id == ClassID::Texture2D) {
-                auto* t2d = static_cast<Texture2D*>(ct);
-                if (!t2d->dirty && !t2d->cold_evicted && t2d->pack_source < 0 && t2d->tex.get() == tp.cached_gpu) {
-                    if (tp.cached_touch_frame != touch_stamp) {
-                        if (t2d->last_used_frame != touch_stamp) t2d->last_used_frame = touch_stamp;
-                        tp.cached_touch_frame = touch_stamp;
+            const bool gen_same = (tp.cached_tex_gen == cur_tex_gen);
+            if (tp.cached_graveyard_epoch == cur_gy_epoch && (gen_same || !ct->is_destroyed())) {
+                if (ct->class_id == ClassID::Texture2D) {
+                    auto* t2d = static_cast<Texture2D*>(ct);
+                    if (!t2d->dirty && !t2d->cold_evicted && t2d->pack_source < 0 && t2d->tex.get() == tp.cached_gpu) {
+                        if (!gen_same) {
+                            tp.cached_sampler = t2d->sampler();
+                            tp.cached_tex_gen = cur_tex_gen;
+                        }
+                        if (tp.cached_touch_frame != touch_stamp) {
+                            if (t2d->last_used_frame != touch_stamp) t2d->last_used_frame = touch_stamp;
+                            tp.cached_touch_frame = touch_stamp;
+                        }
+                        out_g = tp.cached_gpu;
+                        out_smp = tp.cached_sampler;
+                        return;
+                    }
+                } else if (ct->class_id == ClassID::Cubemap && tp.cached_gpu) {
+                    if (!gen_same) {
+                        tp.cached_sampler = ct->sampler();
+                        tp.cached_tex_gen = cur_tex_gen;
                     }
                     out_g = tp.cached_gpu;
                     out_smp = tp.cached_sampler;
                     return;
                 }
-            } else if (ct->class_id == ClassID::Cubemap && tp.cached_gpu) {
-                out_g = tp.cached_gpu;
-                out_smp = tp.cached_sampler;
-                return;
             }
         }
         Texture* t = nullptr;
@@ -3123,7 +3214,8 @@ inline void resolve_cached_tex_plan(Material::PassDrawPlan::TexPlan& tp, const S
             tp.cached_gpu = g;
             tp.cached_sampler = smp;
             tp.cached_props_ver = cur_pver;
-            tp.cached_tex_gen = texture_state_generation();
+            tp.cached_tex_gen = texture_asset_state_generation();
+            tp.cached_graveyard_epoch = texture_asset_retire_epoch();
             tp.cached_touch_frame = touch_stamp;
             tp.cached_valid = true;
         } else {
@@ -3149,62 +3241,93 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
                                 const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr,
                                 gfx::Program* replay_ps = nullptr, gfx::Program* replay_vs = nullptr,
                                 const gfx::DrawIndexRange* ranges = nullptr, size_t range_count = 0) {
-    const auto& mall = material->props.all();
-    const uint64_t mat_tex_ver = material->props.texture_version();
-    const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_state_generation();
-    const uint32_t touch_stamp = plan.textures.empty() ? 0u : (uint32_t(frame_number()) + 1u);
-    auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
-                          size_t smp_lo, size_t smp_hi) {
-        for (size_t i = txl_lo; i < txl_hi; ++i) {
-            auto& tp = plan.texel_patches[i];
-            Texture* t = nullptr;
-            if (tp.is_sprite_main) {
-                t = (sprite_main_tex && !sprite_main_tex->is_destroyed()) ? sprite_main_tex : nullptr;
-            } else if (tp.mat_idx >= 0) {
-                Texture* bt = mall[size_t(tp.mat_idx)].second.texture();
-                t = (bt && !bt->is_destroyed()) ? bt : nullptr;
-            } else if (const PropValue* gv = global_properties().find(tp.base_prop)) {
-                Texture* bt = gv->texture();
-                t = (bt && !bt->is_destroyed()) ? bt : nullptr;
-            }
-            int iw = 4, ih = 4;
-            if (t) t->sampled_size(iw, ih);
-            if (tp.last_w != iw || tp.last_h != ih) {
-                const float w = float(iw), h = float(ih);
-                const float v[4] = {1.0f / w, 1.0f / h, w, h};
-                auto& cb = plan.cbs[tp.cb_idx];
-                write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
-                cb.version = next_cb_version();
-                tp.last_w = iw;
-                tp.last_h = ih;
-            }
-        }
-        for (size_t i = cb_lo; i < cb_hi; ++i) {
-            const auto& cb = plan.cbs[i];
-            dev->set_constants_borrowed(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
-        }
+    const auto& lay = *plan.layout;
+    const bool has_tex = !plan.textures.empty();
+    auto bind_tex_range = [&](size_t tex_lo, size_t tex_hi, const std::vector<std::pair<int32_t, PropValue>>& mall,
+                              uint64_t mat_tex_ver, uint64_t global_tex_ver, uint64_t cur_tex_gen,
+                              uint64_t cur_gy_epoch, uint32_t touch_stamp) {
+        if (tex_lo >= tex_hi) return;
+        gfx::Device::BoundTexture tbatch[16];
+        size_t nb = 0;
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
-            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTexture) {
-                bind_plan_light_texture(dev, sd, tp, pc.programs, replay_ps);
-                continue;
-            }
             gfx::Texture* g = nullptr;
             gfx::Sampler smp{};
-            resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, cur_tex_gen, touch_stamp, sprite_main_tex, g, smp);
-            dev->set_texture(tp.stage, tp.slot, g);
-            if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, smp);
+            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTexture) {
+                resolve_plan_light_texture(sd, tp, pc.programs, replay_ps, g, smp);
+            } else {
+                resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, global_tex_ver, cur_tex_gen, cur_gy_epoch,
+                                        touch_stamp, sprite_main_tex, g, smp);
+            }
+            tbatch[nb++] = {g, smp, tp.stage, int16_t(tp.slot), int16_t(tp.sampler_slot)};
+            if (nb == 16) {
+                dev->set_textures_and_samplers_batch(tbatch, nb);
+                nb = 0;
+            }
         }
-        for (size_t i = smp_lo; i < smp_hi; ++i) {
-            const auto& is = plan.layout->inline_samplers[i];
-            dev->set_sampler(is.stage, is.slot, is.sampler);
-        }
+        if (nb > 0) dev->set_textures_and_samplers_batch(tbatch, nb);
     };
-    const auto& lay = *plan.layout;
-    if (plan.textures.empty() && plan.texel_patches.empty() && lay.inline_samplers.empty()) {
-        for (const auto& cb : plan.cbs)
-            dev->set_constants_borrowed(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
+    if (plan.texel_patches.empty()) {
+        if (!plan.borrowed_cbs.empty()) {
+            dev->set_constants_borrowed_batch(plan.borrowed_cbs.data(), plan.borrowed_cbs.size());
+        }
+        if (has_tex) {
+            const auto& mall = material->props.all();
+            const uint64_t mat_tex_ver = material->props.texture_version();
+            const uint64_t cur_tex_gen = texture_asset_state_generation();
+            const uint64_t global_tex_ver = global_properties().texture_version();
+            const uint64_t cur_gy_epoch = texture_asset_retire_epoch();
+            const uint32_t touch_stamp = uint32_t(frame_number()) + 1u;
+            bind_tex_range(0, plan.textures.size(), mall, mat_tex_ver, global_tex_ver, cur_tex_gen, cur_gy_epoch,
+                           touch_stamp);
+        }
+        if (!lay.inline_samplers.empty()) {
+            for (const auto& is : lay.inline_samplers) {
+                dev->set_sampler(is.stage, is.slot, is.sampler);
+            }
+        }
     } else {
+        const auto& mall = material->props.all();
+        const uint64_t mat_tex_ver = material->props.texture_version();
+        const uint64_t cur_tex_gen = has_tex ? texture_asset_state_generation() : 0ull;
+        const uint64_t global_tex_ver = has_tex ? global_properties().texture_version() : 0ull;
+        const uint64_t cur_gy_epoch = has_tex ? texture_asset_retire_epoch() : 0ull;
+        const uint32_t touch_stamp = has_tex ? (uint32_t(frame_number()) + 1u) : 0u;
+        auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
+                              size_t smp_lo, size_t smp_hi) {
+            for (size_t i = txl_lo; i < txl_hi; ++i) {
+                auto& tp = plan.texel_patches[i];
+                Texture* t = nullptr;
+                if (tp.is_sprite_main) {
+                    t = (sprite_main_tex && !sprite_main_tex->is_destroyed()) ? sprite_main_tex : nullptr;
+                } else if (tp.mat_idx >= 0) {
+                    Texture* bt = mall[size_t(tp.mat_idx)].second.texture();
+                    t = (bt && !bt->is_destroyed()) ? bt : nullptr;
+                } else if (const PropValue* gv = global_properties().find(tp.base_prop)) {
+                    Texture* bt = gv->texture();
+                    t = (bt && !bt->is_destroyed()) ? bt : nullptr;
+                }
+                int iw = 4, ih = 4;
+                if (t) t->sampled_size(iw, ih);
+                if (tp.last_w != iw || tp.last_h != ih) {
+                    const float w = float(iw), h = float(ih);
+                    const float v[4] = {1.0f / w, 1.0f / h, w, h};
+                    auto& cb = plan.cbs[tp.cb_idx];
+                    write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
+                    plan.bump_cb(tp.cb_idx, next_cb_version());
+                    tp.last_w = iw;
+                    tp.last_h = ih;
+                }
+            }
+            if (cb_lo < cb_hi && cb_hi <= plan.borrowed_cbs.size()) {
+                dev->set_constants_borrowed_batch(plan.borrowed_cbs.data() + cb_lo, cb_hi - cb_lo);
+            }
+            bind_tex_range(tex_lo, tex_hi, mall, mat_tex_ver, global_tex_ver, cur_tex_gen, cur_gy_epoch, touch_stamp);
+            for (size_t i = smp_lo; i < smp_hi; ++i) {
+                const auto& is = lay.inline_samplers[i];
+                dev->set_sampler(is.stage, is.slot, is.sampler);
+            }
+        };
         bind_stage(0, lay.vs_cb_count, 0, lay.vs_texel_count, 0, lay.vs_tex_count, 0, lay.vs_smp_count);
         bind_stage(lay.vs_cb_count, plan.cbs.size(), lay.vs_texel_count, plan.texel_patches.size(), lay.vs_tex_count,
                    plan.textures.size(), lay.vs_smp_count, lay.inline_samplers.size());
@@ -3234,8 +3357,7 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
     geometry.uniform_buffers = call.uniform_buffers;
     if (call.vertex_source && !call.vertex_source->resolve(geometry.vs, geometry)) return false;
     if (ranges && range_count > 0) {
-        dev->draw_indexed_ranges(geometry, ranges, range_count);
-        return true;
+        return dev->draw_indexed_ranges(geometry, ranges, range_count);
     }
     return dev->draw_checked(geometry);
 }
@@ -3246,8 +3368,8 @@ bool execute_pass_draw_plan_runs(gfx::Device* dev, Material* material, const Sha
                                  DrawMatrixScratch* scratch = nullptr, const gfx::DrawIndexRange* ranges = nullptr,
                                  size_t range_count = 0, const CamEnv* known_cam = nullptr) {
     const CamEnv* cam_ptr = nullptr;
-    DrawMatrixScratch local_scratch;
-    DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch;
+    std::optional<DrawMatrixScratch> local_scratch;
+    DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch.emplace();
     Material::PassDrawPlan& plan = ensure_and_update_pass_draw_plan(
         material, sd, pass, pc, kind, world, world_is_identity, cam_ptr, use_scratch, known_cam);
     const bool neg_det = world_has_neg_det(world, world_is_identity, use_scratch);
@@ -3395,7 +3517,9 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
     static std::vector<uint8_t> heap_cb;
     const auto& mall = material->props.all();
     const uint64_t mat_tex_ver = material->props.texture_version();
-    const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_state_generation();
+    const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_asset_state_generation();
+    const uint64_t global_tex_ver = plan.textures.empty() ? 0ull : global_properties().texture_version();
+    const uint64_t cur_gy_epoch = plan.textures.empty() ? 0ull : texture_asset_retire_epoch();
     const uint32_t touch_stamp = plan.textures.empty() ? 0u : (uint32_t(frame_number()) + 1u);
 
     auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
@@ -3418,7 +3542,7 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
                 const float v[4] = {1.0f / w, 1.0f / h, w, h};
                 auto& cb = plan.cbs[tp.cb_idx];
                 write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
-                cb.version = next_cb_version();
+                plan.bump_cb(tp.cb_idx, next_cb_version());
                 tp.last_w = iw;
                 tp.last_h = ih;
             }
@@ -3461,7 +3585,7 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
                 }
                 smp = t ? t->sampler() : gfx::Sampler();
             } else {
-                resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, cur_tex_gen, touch_stamp, nullptr, g, smp);
+                resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, global_tex_ver, cur_tex_gen, cur_gy_epoch, touch_stamp, nullptr, g, smp);
             }
             dev->set_texture(tp.stage, tp.slot, g);
             if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, smp);
@@ -3508,8 +3632,7 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
     geometry.uniform_buffers = call.uniform_buffers;
     if (call.vertex_source && !call.vertex_source->resolve(geometry.vs, geometry)) return false;
     if (ranges && range_count > 0) {
-        dev->draw_indexed_ranges(geometry, ranges, range_count);
-        return true;
+        return dev->draw_indexed_ranges(geometry, ranges, range_count);
     }
     return dev->draw_checked(geometry);
 }
@@ -3522,8 +3645,8 @@ bool execute_pass_draw_plan_runs_with_overrides(gfx::Device* dev, Material* mate
                                                 const gfx::DrawIndexRange* ranges = nullptr, size_t range_count = 0,
                                                 const CamEnv* known_cam = nullptr) {
     const CamEnv* cam_ptr = nullptr;
-    DrawMatrixScratch local_scratch;
-    DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch;
+    std::optional<DrawMatrixScratch> local_scratch;
+    DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch.emplace();
     Material::PassDrawPlan& plan = ensure_and_update_pass_draw_plan(
         material, sd, pass, pc, DrawPlanKind::Direct, world, world_is_identity, cam_ptr, use_scratch, known_cam);
     const bool neg_det = world_has_neg_det(world, world_is_identity, use_scratch);
@@ -3556,13 +3679,16 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                                                   const ShaderPass& pass, Material::PassCache& pc, Texture* main_tex,
                                                   Texture* alpha_tex, const SpriteSecondaryTexRef* sec_tex,
                                                   size_t sec_count, const PropertySheet* mpb, const Matrix4& world,
-                                                  const gfx::DrawCall& call, bool world_is_identity) {
+                                                  const gfx::DrawCall& call, bool world_is_identity,
+                                                  DrawMatrixScratch* scratch = nullptr,
+                                                  const CamEnv* known_cam = nullptr) {
     const CamEnv* cam_ptr = nullptr;
     DrawMatrixScratch local_scratch;
+    DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch;
     Material::PassDrawPlan& plan = ensure_and_update_pass_draw_plan(
-        material, sd, pass, pc, DrawPlanKind::PlainSprite, world, world_is_identity, cam_ptr, &local_scratch);
+        material, sd, pass, pc, DrawPlanKind::PlainSprite, world, world_is_identity, cam_ptr, use_scratch, known_cam);
     const CamEnv& cam = *cam_ptr;
-    const bool neg_det = world_has_neg_det(world, world_is_identity, &local_scratch);
+    const bool neg_det = world_has_neg_det(world, world_is_identity, use_scratch);
     const PlainSpriteIds& sids = plain_sprite_ids();
 
     struct ActiveOvr {
@@ -3695,7 +3821,9 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
     static std::vector<uint8_t> heap_cb;
     const auto& mall = material->props.all();
     const uint64_t mat_tex_ver = material->props.texture_version();
-    const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_state_generation();
+    const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_asset_state_generation();
+    const uint64_t global_tex_ver = plan.textures.empty() ? 0ull : global_properties().texture_version();
+    const uint64_t cur_gy_epoch = plan.textures.empty() ? 0ull : texture_asset_retire_epoch();
     const uint32_t touch_stamp = plan.textures.empty() ? 0u : (uint32_t(frame_number()) + 1u);
 
     auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
@@ -3720,7 +3848,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                 const float v[4] = {1.0f / w, 1.0f / h, w, h};
                 auto& cb = plan.cbs[tp.cb_idx];
                 write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
-                cb.version = next_cb_version();
+                plan.bump_cb(tp.cb_idx, next_cb_version());
                 tp.last_w = iw;
                 tp.last_h = ih;
             }
@@ -3792,7 +3920,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                 }
                 smp = t ? t->sampler() : gfx::Sampler();
             } else {
-                resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, cur_tex_gen, touch_stamp, main_tex, g, smp);
+                resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, global_tex_ver, cur_tex_gen, cur_gy_epoch, touch_stamp, main_tex, g, smp);
             }
             dev->set_texture(tp.stage, tp.slot, g);
             if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, smp);
@@ -3864,6 +3992,18 @@ struct Material::LitPasses {
     std::optional<bool> sprite_grid_pair[2][2];  // [base_vl][point]: compatible_sprite_spot_pair(..., wide_grid=true)
     bool sprite_grid_vs_checked[2] = {};
     gfx::Program* sprite_grid_vs[2] = {};
+    // Cached opaque-defer state safety & blend write masks (invalidated on material/global state changes).
+    uint64_t opaque_state_mat_ver = ~uint64_t(0);
+    uint64_t opaque_state_gprops_ver = ~uint64_t(0);
+    uint64_t opaque_state_glayout_ver = ~uint64_t(0);
+    bool opaque_state_has_global_dep = false;
+    uint8_t opaque_base_checked = 0;
+    uint8_t opaque_base_safe = 0;
+    uint8_t opaque_base_wm[2] = {};
+    uint16_t opaque_add_checked[2] = {};
+    uint16_t opaque_add_safe[2] = {};
+    uint16_t opaque_add_occluded[2] = {};
+    uint8_t opaque_add_wm[2][int(AddKind::Count)] = {};
 };
 
 void Material::LitPassesDeleter::operator()(Material::LitPasses* p) const { delete p; }
@@ -3904,6 +4044,11 @@ Material::LitPasses& lit_passes(const Material* mat, const ShaderData& sd, const
         }
         l.onepass_mode = OnePassLightMode::Off;
         l.allows_lit_sprite_batch = false;
+        l.opaque_state_mat_ver = ~uint64_t(0);
+        l.opaque_state_has_global_dep = false;
+        l.opaque_base_checked = 0;
+        l.opaque_add_checked[0] = l.opaque_add_checked[1] = 0;
+        l.opaque_add_occluded[0] = l.opaque_add_occluded[1] = 0;
     }
     return l;
 }
@@ -4039,6 +4184,7 @@ bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material
 struct SpriteSpotDraw {
     const Matrix4& world;
     Texture* main_tex;
+    DrawMatrixScratch* scratch = nullptr;
     SpriteSpotPlane plane{};
     bool checked = false, ready = false;
 
@@ -4060,9 +4206,10 @@ struct SpriteSpotDraw {
 
         const CamEnv* current;
         DrawMatrixScratch local_scratch;
+        DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch;
         auto& plan = ensure_and_update_pass_draw_plan(material, sd, pass, add, DrawPlanKind::PlainSprite, world,
-                                                     false, current, &local_scratch);
-        const bool neg_det = world_has_neg_det(world, false, &local_scratch);
+                                                     false, current, use_scratch, &cam);
+        const bool neg_det = world_has_neg_det(world, false, use_scratch);
         gfx::PipelineState state = plan.base_state;
         const gfx::BlendState blend = gfx::draw_blend(add.programs.ps, state.blend);
         const bool replay_alpha = (blend.write_mask & 1) != 0;
@@ -4686,7 +4833,8 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
 // caller's fast path draws its single pass.
 template <class Exec>
 void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Material::PassCache& base_pc,
-              const gfx::DrawCall& call, Exec&& exec, SpriteSpotDraw* sprite = nullptr) {
+              const gfx::DrawCall& call, Exec&& exec, SpriteSpotDraw* sprite = nullptr,
+              const CamEnv* known_cam = nullptr) {
     const int base_index = base_pc.single_pass_index;
     if (!lighting_matters(base_pc.light_reads)) {
         // No light and no ambient it reads: the unlit draw, as before lights existed.
@@ -4701,15 +4849,19 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     constexpr uint8_t kHaveBothNT = gfx::DrawCall::kSemanticMaskValid | gfx::DrawCall::kSemanticNormal |
                                     gfx::DrawCall::kSemanticTangent;
     uint8_t need_nt_mask = 3u;
+    Material::PassCache* cached_add_pc[int(AddKind::Count)] = {};
+    uint8_t cached_add_mask = 0u;
     if ((call.present_semantics & kHaveBothNT) != kHaveBothNT) {
         need_nt_mask = b ? uint8_t((b->vs_channel_mask >> 1) & 3u) : 0u;
         if (ol.add_count && lp.add_index >= 0 && need_nt_mask != 3u) {
-            uint8_t seen_kinds = 0u;
             for (uint32_t i = 0; i < ol.add_count; ++i) {
-                const uint8_t bit = uint8_t(1u << uint8_t(forward_kind(ol, i)));
-                if (seen_kinds & bit) continue;
-                seen_kinds |= bit;
-                if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(forward_kind(ol, i)))) {
+                const int ak = int(forward_kind(ol, i, material));
+                const uint8_t bit = uint8_t(1u << uint8_t(ak));
+                if (cached_add_mask & bit) continue;
+                cached_add_mask |= bit;
+                Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + ak);
+                cached_add_pc[ak] = a;
+                if (a) {
                     need_nt_mask |= uint8_t((a->vs_channel_mask >> 1) & 3u);
                     if (need_nt_mask == 3u) break;
                 }
@@ -4718,18 +4870,21 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     }
     std::optional<NormalFallback> fallback;
     const gfx::DrawCall& c = with_default_normals(call, fallback, need_nt_mask);
+    const CamEnv* cam_ptr = known_cam;
     if (b) {
-        if (ol.add_count && lp.add_index >= 0 && sprite &&
-            draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, current_cam_env(), c, true)) {
-            g_lit_block = nullptr;
-            return;
+        if (ol.add_count && lp.add_index >= 0 && sprite) {
+            if (!cam_ptr) cam_ptr = &current_cam_env();
+            if (draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, *cam_ptr, c, true)) {
+                g_lit_block = nullptr;
+                return;
+            }
         }
         g_lit_block = ol.base;
         g_light_scissor_active = false;
         exec(sub->passes[size_t(base_index)], *b, c);
     }
     if (ol.add_count && lp.add_index >= 0) {
-        const CamEnv& cam = current_cam_env();
+        const CamEnv& cam = cam_ptr ? *cam_ptr : current_cam_env();
         if (sprite && b && b->plan_sprite && draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, cam, c, false)) {
             g_lit_block = nullptr;
             return;
@@ -4737,8 +4892,18 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
         for (uint32_t i = 0; i < ol.add_count; i++) {
             gfx::Viewport volume;
             if (!begin_forward_add_scissor(ol, i, cam, &volume)) continue;
-            const AddKind kind = forward_kind(ol, i);
-            if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(kind))) {
+            const AddKind kind = forward_kind(ol, i, material);
+            const int ak = int(kind);
+            const uint8_t bit = uint8_t(1u << uint8_t(ak));
+            Material::PassCache* a = nullptr;
+            if (cached_add_mask & bit) {
+                a = cached_add_pc[ak];
+            } else {
+                a = lit_entry(lp, material, sd, sub, 2 + ak);
+                cached_add_pc[ak] = a;
+                cached_add_mask |= bit;
+            }
+            if (a) {
                 g_lit_block = ol.add[i];
                 if (sprite && b && b->plan_sprite && kind == AddKind::Spot &&
                     sprite->submit(material, sd, sub->passes[size_t(lp.add_index)], *b, *a,
@@ -4789,10 +4954,31 @@ bool is_safe_opaque_base_state(const gfx::PipelineState& st, const gfx::Program*
     return (b.write_mask & 14u) == 14u;
 }
 
+// True when ForwardBase unconditionally writes depth (Less/LEqual, zwrite, !may_discard, !writes_depth,
+// no stencil/scissor) on matching rasterizer state and ForwardAdd tests strictly less (reversed-Z 5 =
+// ShaderLab Less) with no depth/stencil writes: under the opaque-ForwardAdd matching-coverage invariant,
+// no fragment can satisfy z < z against the depth ForwardBase just wrote, so the pass is a provable no-op
+// that can be skipped without flushing deferred opaque ForwardAdd draws.
+bool is_strictly_occluded_opaque_add_state(const gfx::PipelineState& add_st, const gfx::Program* add_ps,
+                                           const gfx::PipelineState& base_st, const gfx::Program* base_ps) {
+    if (!add_ps || !base_ps || add_ps->writes_depth || base_ps->writes_depth) return false;
+    if (!base_st.zwrite || base_ps->may_discard || base_st.stencil.enabled || base_st.scissor) return false;
+    // Reversed-Z: 5 = ShaderLab Less, 7 = ShaderLab LEqual (reject Always, where self-overlap could overwrite).
+    if (base_st.ztest != 5 && base_st.ztest != 7) return false;
+    if (add_st.ztest != 5 || add_st.zwrite || add_st.stencil.enabled || add_st.scissor) return false;
+    if (add_st.cull != base_st.cull || add_st.depth_clip != base_st.depth_clip) return false;
+    if (!(add_st.offset_factor == base_st.offset_factor) || !(add_st.offset_units == base_st.offset_units))
+        return false;
+    return true;
+}
+
 bool is_safe_opaque_add_state(const gfx::PipelineState& add_st, const gfx::Program* add_ps,
                               const gfx::PipelineState& base_st, const gfx::Program* base_ps) {
     if (!add_ps || !base_ps || add_ps->writes_depth || base_ps->writes_depth) return false;
-    if (add_st.zwrite || add_st.stencil.enabled || add_st.scissor) return false;
+    // When ForwardBase already wrote depth unconditionally on every covered fragment (!base_ps->may_discard)
+    // with matching rasterizer state and no SV_Depth, a ForwardAdd pass with Equal/LEqual depth test can only
+    // pass where z_add == z_buf, making add_st.zwrite a depth no-op (e.g. Shader Forge ForwardAdd passes).
+    if ((add_st.zwrite && base_ps->may_discard) || add_st.stencil.enabled || add_st.scissor) return false;
     // Reversed-Z: 3 = ShaderLab Equal, 7 = ShaderLab LEqual (matching standard forward lighting).
     if (add_st.ztest != 3 && add_st.ztest != 7) return false;
     // Require matching rasterizer depth/coverage state between ForwardBase and ForwardAdd.
@@ -4814,21 +5000,48 @@ bool is_safe_opaque_add_state(const gfx::PipelineState& add_st, const gfx::Progr
 
 // The world, streams, attributes and index ranges are shared by all lights
 // queued for one mesh. Keep only light-specific state in the sortable list.
+struct OpaqueForwardAddUniformMeta {
+    gfx::Stage stage;
+    uint32_t slot;
+    uint32_t byte_offset;
+    uint32_t byte_size;
+};
+
 struct OpaqueForwardAddGeometry {
     Matrix4 world;
-    detail::TransformWorldCache* tcache;
-    uint32_t world_idx;
-    bool world_is_identity;
+    DrawMatrixScratch scratch;
+    bool world_is_identity = false;
     gfx::DrawCall call;
-    std::unique_ptr<SavedUniformBuffer> uniforms;
     const gfx::Program* resolved_vs = nullptr;
+    Mesh* rigid_mesh = nullptr;
+    int rigid_submesh = -1;
+    uint32_t uniform_first = 0;
+    uint32_t uniform_count = 0;
     uint32_t attrib_first = 0;
     uint32_t range_first = 0;
     uint32_t range_count = 0;
+    // Precomputed once per unique geometry in enqueue_opaque_forward_add() so flush_opaque_forward_add()
+    // never recomputes matrix_det3 / attrib scans / stream hashing inside per-light runs.
+    bool borrowed_attribs = false;
+    bool affine_valid = false;
+    bool affine_neg_det = false;
+    bool can_cpu_item = false;
+    bool can_inst_item = false;
+    uint32_t max_inst = 0;
+    uint64_t inst_key = 0;
 
     OpaqueForwardAddGeometry(const Matrix4& w, detail::TransformWorldCache* tc, uint32_t idx, bool identity,
-                             const gfx::DrawCall& c)
-        : world(w), tcache(tc), world_idx(idx), world_is_identity(identity), call(c) {}
+                             const gfx::DrawCall& c, const DrawMatrixScratch& base_scratch,
+                             Mesh* mesh = nullptr, int submesh = -1)
+        : world(w),
+          scratch(base_scratch),
+          world_is_identity(identity),
+          call(c),
+          rigid_mesh(mesh),
+          rigid_submesh(submesh) {
+        scratch.tcache = tc;
+        scratch.world_idx = idx;
+    }
 };
 
 struct OpaqueForwardAddEntry {
@@ -4851,21 +5064,37 @@ struct OpaqueForwardAddBatch {
     std::vector<OpaqueForwardAddGeometry> geometry;
     std::vector<gfx::VertexAttrib> attribs;
     std::vector<gfx::DrawIndexRange> ranges;
-    std::vector<uint32_t> order;
+    std::vector<uint8_t> uniform_bytes;
+    std::vector<OpaqueForwardAddUniformMeta> uniform_metas;
+    std::vector<gfx::UniformBufferBinding> uniform_bindings;
+    struct SortItem {
+        uint64_t key;
+        uint32_t idx;
+    };
+    std::vector<SortItem> order;
     gfx::Device* dev = nullptr;
     const RenderTexture* target_rt = nullptr;
     uint64_t cam_gl_ver = 0;
     uint8_t pending_write_mask = 0;
+    bool has_transient_geometry = false;
+    bool any_can_cpu = false;
+    bool any_can_inst = false;
 
     void clear() {
         entries.clear();
         geometry.clear();
         attribs.clear();
         ranges.clear();
+        uniform_bytes.clear();
+        uniform_metas.clear();
+        uniform_bindings.clear();
         dev = nullptr;
         target_rt = nullptr;
         cam_gl_ver = 0;
         pending_write_mask = 0;
+        has_transient_geometry = false;
+        any_can_cpu = false;
+        any_can_inst = false;
     }
 };
 
@@ -4877,57 +5106,195 @@ inline bool opaque_forward_add_can_defer() {
     return g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled() && active_target_has_depth();
 }
 
+bool opaque_fwdadd_call_can_instance_parts(const gfx::DrawCall& c, const gfx::VertexAttrib* attrs) {
+    if (c.uniform_buffers || c.instance_count > 1 || c.topology != gfx::Topology::Triangles ||
+        !c.index_count || (c.index_count % 3) != 0 || c.attrib_count > 13 || c.stream_count >= 14)
+        return false;
+    for (int i = 0; i < c.attrib_count; ++i)
+        if (attrs[i].semantic == gfx::Semantic::TexCoord && attrs[i].index >= 4) return false;
+    return true;
+}
+
+uint64_t opaque_fwdadd_inst_key(const OpaqueForwardAddGeometry& g) {
+    auto mix = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v;
+        return h * 1099511628211ull;
+    };
+    uint64_t h = 14695981039346656037ull;
+    h = mix(h, uint64_t(uintptr_t(g.rigid_mesh)));
+    h = mix(h, uint64_t(uint32_t(g.rigid_submesh)));
+    h = mix(h, uint64_t(uintptr_t(g.call.index_buffer)));
+    h = mix(h, (uint64_t(g.call.index32 ? 1u : 0u) << 32) | uint64_t(g.call.index_count));
+    h = mix(h, (uint64_t(g.call.first_index) << 32) | uint64_t(uint32_t(g.call.base_vertex)));
+    h = mix(h, (uint64_t(uint32_t(g.call.stream_count)) << 16) | uint64_t(uint32_t(g.call.attrib_count)));
+    for (int si = 0; si < g.call.stream_count; ++si) {
+        const auto& s = g.call.streams[si];
+        h = mix(h, uint64_t(uintptr_t(s.buffer)));
+        h = mix(h, ((uint64_t(s.stride) << 32) | uint64_t(s.offset)) ^ (s.instanced ? (1ull << 63) : 0ull));
+    }
+    return h;
+}
+
+bool opaque_fwdadd_same_inst_geometry(const OpaqueForwardAddGeometry& a, const OpaqueForwardAddGeometry& b) {
+    if (a.inst_key != b.inst_key || a.rigid_mesh != b.rigid_mesh || a.rigid_submesh != b.rigid_submesh ||
+        a.call.index_buffer != b.call.index_buffer || a.call.index32 != b.call.index32 ||
+        a.call.index_count != b.call.index_count || a.call.first_index != b.call.first_index ||
+        a.call.base_vertex != b.call.base_vertex || a.call.stream_count != b.call.stream_count ||
+        a.call.attrib_count != b.call.attrib_count)
+        return false;
+    for (int si = 0; si < a.call.stream_count; ++si) {
+        if (a.call.streams[si].buffer != b.call.streams[si].buffer ||
+            a.call.streams[si].stride != b.call.streams[si].stride ||
+            a.call.streams[si].offset != b.call.streams[si].offset ||
+            a.call.streams[si].instanced != b.call.streams[si].instanced)
+            return false;
+    }
+    return true;
+}
+
 void enqueue_opaque_forward_add(uint32_t& geometry, gfx::Device* dev, const CamEnv& cam, uint32_t light_index,
                                 const LightBlock* light_block, bool has_scissor, const gfx::Viewport& scissor,
                                 Material* material, const ShaderData& sd, const ShaderPass& add_pass,
                                 Material::PassCache& add_pc, uint8_t add_write_mask, const Matrix4& world,
                                 bool world_is_identity, detail::TransformWorldCache* tcache, uint32_t world_idx,
-                                const gfx::DrawCall& call, const gfx::DrawIndexRange* ranges, size_t range_count) {
+                                const DrawMatrixScratch& base_scratch, const gfx::DrawCall& call,
+                                const gfx::DrawIndexRange* ranges, size_t range_count,
+                                Mesh* rigid_mesh = nullptr, int rigid_submesh = -1) {
     auto& b = g_opaque_fwdadd_batch;
     if (detail::g_opaque_fwdadd_has_pending &&
         (b.dev != dev || b.target_rt != detail::g_target_rt || b.cam_gl_ver != cam.gl_ver ||
          b.entries.size() >= OpaqueForwardAddBatch::kMaxEntries)) {
         detail::flush_opaque_forward_add();
     }
-    if (!detail::g_opaque_fwdadd_has_pending) {
-        b.dev = dev;
-        b.target_rt = detail::g_target_rt;
-        b.cam_gl_ver = cam.gl_ver;
-    }
     // A capacity flush can split a mesh's lights. So can a change between
     // palette and CPU variants. Share the snapshot across compatible lights.
     if (geometry == UINT32_MAX || b.geometry.empty() ||
         (call.vertex_source && b.geometry[geometry].resolved_vs != add_pc.programs.vs)) {
-        geometry = uint32_t(b.geometry.size());
-        auto& g = b.geometry.emplace_back(world, tcache, world_idx, world_is_identity, call);
-        g.resolved_vs = add_pc.programs.vs;
-        if (!g.call.resolve_vertices(add_pc.programs.vs)) {
-            b.geometry.pop_back();
+        // CPU skin fallback can roll the transient ring and flush this batch.
+        // Resolve before taking a geometry index or borrowing vector storage.
+        std::optional<gfx::DrawCall> resolved;
+        if (call.vertex_source && !resolved.emplace(call).resolve_vertices(add_pc.programs.vs)) {
             geometry = UINT32_MAX;
             return;
         }
-        if (g.call.uniform_buffers) {
-            g.uniforms = std::make_unique<SavedUniformBuffer>(*g.call.uniform_buffers);
-            g.call.uniform_buffers = &g.uniforms->binding;
+        Mesh* safe_mesh = (!call.vertex_source && (!ranges || range_count == 0)) ? rigid_mesh : nullptr;
+        const int safe_submesh = safe_mesh ? rigid_submesh : -1;
+        geometry = uint32_t(b.geometry.size());
+        auto& g = b.geometry.emplace_back(world, tcache, world_idx, world_is_identity,
+                                          resolved ? *resolved : call, base_scratch, safe_mesh, safe_submesh);
+        g.resolved_vs = add_pc.programs.vs;
+        if (!safe_mesh) b.has_transient_geometry = true;
+        g.uniform_first = uint32_t(b.uniform_metas.size());
+        g.uniform_count = 0;
+        for (const auto* ub = g.call.uniform_buffers; ub; ub = ub->next) {
+            const uint32_t aligned_off = uint32_t((b.uniform_bytes.size() + 15u) & ~size_t(15u));
+            const uint32_t sz = (ub->data && ub->size) ? uint32_t(ub->size) : 0u;
+            if (sz > 0u) {
+                b.uniform_bytes.resize(size_t(aligned_off) + sz);
+                std::memcpy(b.uniform_bytes.data() + aligned_off, ub->data, sz);
+            }
+            b.uniform_metas.push_back({ub->stage, ub->slot, aligned_off, sz});
+            ++g.uniform_count;
         }
-        g.attrib_first = uint32_t(b.attribs.size());
+        g.call.uniform_buffers = nullptr;
         g.call.attrib_count = std::clamp(g.call.attrib_count, 0, 18);
         if (g.call.attrib_count > 0 && g.call.attribs) {
-            b.attribs.insert(b.attribs.end(), g.call.attribs, g.call.attribs + g.call.attrib_count);
+            if (safe_mesh && safe_mesh->has_stable_geo_attribs(g.call.attribs)) {
+                g.borrowed_attribs = true;
+                g.attrib_first = 0;
+            } else {
+                g.borrowed_attribs = false;
+                g.attrib_first = uint32_t(b.attribs.size());
+                b.attribs.insert(b.attribs.end(), g.call.attribs, g.call.attribs + g.call.attrib_count);
+                g.call.attribs = nullptr;
+            }
         } else {
             g.call.attrib_count = 0;
+            g.call.attribs = nullptr;
         }
-        g.call.attribs = nullptr;
         g.range_first = uint32_t(b.ranges.size());
         g.range_count = (ranges && range_count > 0) ? uint32_t(range_count) : 0u;
         if (g.range_count > 0) {
             b.ranges.insert(b.ranges.end(), ranges, ranges + g.range_count);
         }
+        const bool want_cpu = dynamic_batching_3d_enabled();
+        const bool want_inst = gpu_instancing_enabled(dev);
+        const bool skip_batch_prep = (!want_cpu && !want_inst) || add_pc.fwdadd_batch_state == 1 ||
+                                     (!want_cpu && add_pc.fwdadd_batch_state == 2);
+        if (!skip_batch_prep && safe_mesh && g.range_count == 0 && g.uniform_count == 0 &&
+            !safe_mesh->positions_collapsed()) {
+            bool affine_ok = false;
+            bool neg_det = false;
+            if (world_is_identity) {
+                affine_ok = true;
+                neg_det = false;
+            } else if (cpu_affine_matrix(g.world)) {
+                const float det = matrix_det3(g.world);
+                if (std::fabs(det) > 1e-12f) {
+                    affine_ok = true;
+                    neg_det = det < 0.0f;
+                    if (!g.scratch.has_neg_det) {
+                        g.scratch.neg_det = neg_det;
+                        g.scratch.has_neg_det = true;
+                    }
+                }
+            }
+            if (affine_ok) {
+                g.affine_valid = true;
+                g.affine_neg_det = neg_det;
+                if (want_cpu && g.rigid_submesh == 0 && g.call.instance_count <= 1 &&
+                    safe_mesh->dynamic_batch_index_count()) {
+                    g.can_cpu_item = true;
+                    b.any_can_cpu = true;
+                }
+                if (want_inst && !neg_det) {
+                    const gfx::VertexAttrib* attrs =
+                        g.call.attrib_count ? (g.borrowed_attribs ? g.call.attribs : (b.attribs.data() + g.attrib_first))
+                                            : nullptr;
+                    if (opaque_fwdadd_call_can_instance_parts(g.call, attrs)) {
+                        const uint32_t mi = gfx::max_instances(g.call.index_count);
+                        if (mi >= 2) {
+                            g.can_inst_item = true;
+                            b.any_can_inst = true;
+                            g.max_inst = mi;
+                            g.inst_key = opaque_fwdadd_inst_key(g);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!detail::g_opaque_fwdadd_has_pending) {
+        b.dev = dev;
+        b.target_rt = detail::g_target_rt;
+        b.cam_gl_ver = cam.gl_ver;
     }
     b.entries.push_back({light_index, geometry, light_block, material, &sd, &add_pass, &add_pc,
                          add_pc.programs.vs, add_pc.programs.ps, has_scissor, scissor});
     b.pending_write_mask |= add_write_mask;
     detail::g_opaque_fwdadd_has_pending = true;
+}
+
+bool vs_reads_flip(const ProgramVariant* vs) {
+    if (!vs) return false;
+    const int32_t flip_id = prop_flip();
+    for (const CBLayout& cb : vs->cbs)
+        for (const CBParam& cp : cb.params)
+            if (cp.prop == flip_id) return true;
+    return false;
+}
+bool ps_reads_object_transform(const ProgramVariant& ps, const gfx::Program& prog);
+
+bool opaque_fwdadd_same_mesh_layout(const Mesh* a, const Mesh* b) {
+    if (a == b) return true;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        const MeshBlob *x = a->channel(ch), *y = b->channel(ch);
+        const bool hx = (x && x->size > 0);
+        const bool hy = (y && y->size > 0);
+        if (hx != hy) return false;
+        if (hx && (x->format != y->format || x->dim != y->dim)) return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -4954,51 +5321,405 @@ void flush_opaque_forward_add() {
         b.clear();
         return;
     }
+    static profile::Counter* const c_fwdadd = profile::counter("render: fwdadd_flush");
+    std::optional<profile::Scope> sc_fwdadd;
+    if (profile::enabled()) sc_fwdadd.emplace(c_fwdadd);
     const CamEnv& cur_cam = current_cam_env();
-    auto entry_less = [&](uint32_t ia, uint32_t ib) {
+    auto entry_less_same_light = [&](uint32_t ia, uint32_t ib) {
         const auto& a = b.entries[ia];
         const auto& c = b.entries[ib];
-        if (a.light_index != c.light_index) return a.light_index < c.light_index;
+        if (a.light_block != c.light_block) return a.light_block < c.light_block;
+        if (a.has_scissor != c.has_scissor) return a.has_scissor < c.has_scissor;
+        if (a.has_scissor) {
+            if (a.scissor.x != c.scissor.x) return a.scissor.x < c.scissor.x;
+            if (a.scissor.y != c.scissor.y) return a.scissor.y < c.scissor.y;
+            if (a.scissor.width != c.scissor.width) return a.scissor.width < c.scissor.width;
+            if (a.scissor.height != c.scissor.height) return a.scissor.height < c.scissor.height;
+        }
         if (a.vs != c.vs) return a.vs < c.vs;
         if (a.ps != c.ps) return a.ps < c.ps;
         if (a.material != c.material) return a.material < c.material;
+        if (a.add_pass != c.add_pass) return a.add_pass < c.add_pass;
+        if (a.add_pc != c.add_pc) return a.add_pc < c.add_pc;
         return ia < ib;
+    };
+    auto entry_less = [&](uint32_t ia, uint32_t ib) {
+        const uint32_t la = b.entries[ia].light_index;
+        const uint32_t lb = b.entries[ib].light_index;
+        if (la != lb) return la < lb;
+        return entry_less_same_light(ia, ib);
     };
     bool already_sorted = true;
     for (size_t i = 1; i < n; ++i) {
         if (!entry_less(uint32_t(i), uint32_t(i - 1))) continue;
         already_sorted = false;
         b.order.resize(n);
-        for (size_t j = 0; j < n; ++j) b.order[j] = uint32_t(j);
-        std::sort(b.order.begin(), b.order.end(), entry_less);
+        for (size_t j = 0; j < n; ++j) {
+            const auto& e = b.entries[j];
+            b.order[j] = {(uint64_t(e.light_index) << 1) | uint64_t(e.has_scissor ? 1u : 0u), uint32_t(j)};
+        }
+        std::sort(b.order.begin(), b.order.end(), [&](const OpaqueForwardAddBatch::SortItem& sa,
+                                                      const OpaqueForwardAddBatch::SortItem& sb) {
+            const uint32_t la = uint32_t(sa.key >> 1);
+            const uint32_t lb = uint32_t(sb.key >> 1);
+            if (la != lb) return la < lb;
+            return entry_less_same_light(sa.idx, sb.idx);
+        });
         break;
     }
 
+    // Vector storage is now stable; materialize linked UniformBufferBinding chains once.
+    if (!b.uniform_metas.empty()) {
+        b.uniform_bindings.resize(b.uniform_metas.size());
+        const uint8_t* udata = b.uniform_bytes.data();
+        for (auto& g : b.geometry) {
+            if (!g.uniform_count) continue;
+            for (uint32_t ui = 0; ui < g.uniform_count; ++ui) {
+                const uint32_t idx = g.uniform_first + ui;
+                const auto& m = b.uniform_metas[idx];
+                auto& dst = b.uniform_bindings[idx];
+                dst.stage = m.stage;
+                dst.slot = m.slot;
+                dst.data = m.byte_size ? (udata + m.byte_offset) : nullptr;
+                dst.size = m.byte_size;
+                dst.next = (ui + 1u < g.uniform_count) ? &b.uniform_bindings[idx + 1u] : nullptr;
+            }
+            g.call.uniform_buffers = &b.uniform_bindings[g.uniform_first];
+        }
+    }
+
+    auto entry_at = [&](size_t idx) -> const OpaqueForwardAddEntry& {
+        return b.entries[already_sorted ? idx : b.order[idx].idx];
+    };
+    auto same_run = [](const OpaqueForwardAddEntry& a, const OpaqueForwardAddEntry& c) -> bool {
+        if (a.light_index != c.light_index || a.light_block != c.light_block || a.has_scissor != c.has_scissor ||
+            a.vs != c.vs || a.ps != c.ps || a.material != c.material || a.add_pass != c.add_pass ||
+            a.add_pc != c.add_pc)
+            return false;
+        if (a.has_scissor && (a.scissor.x != c.scissor.x || a.scissor.y != c.scissor.y ||
+                              a.scissor.width != c.scissor.width || a.scissor.height != c.scissor.height))
+            return false;
+        return true;
+    };
+
+    const bool allow_rollover = !b.has_transient_geometry;
+    const bool dev_instancing = b.any_can_inst && gpu_instancing_enabled(dev);
+    const bool dev_dyn_batch = b.any_can_cpu && dynamic_batching_3d_enabled();
+    static std::vector<uint8_t> run_consumed;
+    static std::vector<size_t> cpu_indices;
+    static std::vector<size_t> batch_r;
+    static std::vector<DynamicMeshBatchItem> cpu_items;
+    static std::vector<InstanceRows> inst_rows;
+    static std::vector<size_t> inst_r;
+    struct InstGroup {
+        uint32_t rep_geom = 0;
+        int32_t head = -1;
+        int32_t tail = -1;
+        uint32_t count = 0;
+    };
+    struct InstNode {
+        uint32_t r = 0;
+        int32_t next = -1;
+    };
+    struct InstSlot {
+        uint32_t gen = 0;
+        uint32_t gid = 0;
+    };
+    static std::vector<InstGroup> inst_groups;
+    static std::vector<InstNode> inst_nodes;
+    static std::vector<InstSlot> inst_ht;
+    static uint32_t inst_ht_gen = 0;
+
+    // Emits a single unbatched ForwardAdd entry. Within a `same_run` group, the first draw binds
+    // invariant CBs, textures, samplers, and base state via the full PassDrawPlan path; subsequent
+    // draws in the same run (when `texel_patches` is empty and no unresolved `vertex_source`) skip
+    // all invariant guards and texture/sampler rebinds, updating only `per_draw_env_patches` and
+    // re-passing `plan.borrowed_cbs` (required by backends whose borrowed CB pointers expire after
+    // each draw, such as Vita sceGxm's BorrowedGuard, while still hitting versioned UB/CB skips).
+    struct RunFastState {
+        Material::PassDrawPlan* plan = nullptr;
+        gfx::PipelineState base_state{};
+        bool active = false;
+    };
+    auto draw_single_in_run = [&](const OpaqueForwardAddEntry& e, RunFastState& rf) {
+        auto& g = b.geometry[e.geometry];
+        if (!g.borrowed_attribs && g.call.attrib_count) g.call.attribs = b.attribs.data() + g.attrib_first;
+        const auto* ranges = g.range_count ? b.ranges.data() + g.range_first : nullptr;
+        if (rf.active && !g.call.vertex_source) {
+            Material::PassDrawPlan& plan = *rf.plan;
+            update_plan_per_draw_env(plan, cur_cam, g.world, g.world_is_identity, DrawPlanKind::Direct, &g.scratch);
+            if (!plan.borrowed_cbs.empty()) {
+                dev->set_constants_borrowed_batch(plan.borrowed_cbs.data(), plan.borrowed_cbs.size());
+            }
+            const bool neg_det = world_has_neg_det(g.world, g.world_is_identity, &g.scratch);
+            static gfx::DrawCall geometry;
+            geometry.vs = e.add_pc->programs.vs;
+            geometry.ps = e.add_pc->programs.ps;
+            geometry.state = rf.base_state;
+            geometry.state.front_ccw = cur_cam.into_texture ^ neg_det;
+            geometry.attribs = g.call.attribs;
+            geometry.attrib_count = g.call.attrib_count;
+            const int sc = g.call.stream_count < 0 ? 0 : (g.call.stream_count > 16 ? 16 : g.call.stream_count);
+            geometry.stream_count = sc;
+            for (int i = 0; i < sc; ++i) geometry.streams[i] = g.call.streams[i];
+            geometry.index_buffer = g.call.index_buffer;
+            geometry.index32 = g.call.index32;
+            geometry.topology = g.call.topology;
+            geometry.index_count = g.call.index_count;
+            geometry.instance_count = g.call.instance_count;
+            geometry.first_index = g.call.first_index;
+            geometry.base_vertex = g.call.base_vertex;
+            geometry.uniform_buffers = g.call.uniform_buffers;
+            if (ranges && g.range_count > 0) {
+                dev->draw_indexed_ranges(geometry, ranges, g.range_count);
+            } else {
+                dev->draw_checked(geometry);
+            }
+            return;
+        }
+        const CamEnv* cam_ptr = nullptr;
+        Material::PassDrawPlan& plan = ensure_and_update_pass_draw_plan(
+            e.material, *e.sd, *e.add_pass, *e.add_pc, DrawPlanKind::Direct, g.world, g.world_is_identity, cam_ptr,
+            &g.scratch, &cur_cam);
+        const bool neg_det = world_has_neg_det(g.world, g.world_is_identity, &g.scratch);
+        submit_pass_draw_plan_body(dev, e.material, *e.sd, *e.add_pc, plan, *cam_ptr, neg_det, nullptr, g.call,
+                                   nullptr, nullptr, nullptr, ranges, g.range_count);
+        if (plan.texel_patches.empty() && !g.call.vertex_source) {
+            rf.plan = &plan;
+            rf.base_state = plan.base_state;
+            if (g_light_scissor_active) rf.base_state.scissor = true;
+            if (g_stencil_override || g_reserved_stencil_bits) {
+                apply_engine_stencil(rf.base_state, g_stencil_override, g_reserved_stencil_bits);
+            }
+            rf.active = true;
+        }
+    };
+
     bool prev_scissor_set = false;
     gfx::Viewport prev_scissor{};
-    for (size_t k = 0; k < n; ++k) {
-        const OpaqueForwardAddEntry& e = b.entries[already_sorted ? k : b.order[k]];
-        if (e.has_scissor) {
-            if (!prev_scissor_set || prev_scissor.x != e.scissor.x || prev_scissor.y != e.scissor.y ||
-                prev_scissor.width != e.scissor.width || prev_scissor.height != e.scissor.height) {
-                dev->set_scissor(e.scissor);
-                prev_scissor = e.scissor;
+    for (size_t k = 0; k < n; ) {
+        const OpaqueForwardAddEntry& e0 = entry_at(k);
+        size_t run_end = k + 1;
+        while (run_end < n && same_run(e0, entry_at(run_end))) ++run_end;
+
+        if (e0.has_scissor) {
+            if (!prev_scissor_set || prev_scissor.x != e0.scissor.x || prev_scissor.y != e0.scissor.y ||
+                prev_scissor.width != e0.scissor.width || prev_scissor.height != e0.scissor.height) {
+                dev->set_scissor(e0.scissor);
+                prev_scissor = e0.scissor;
                 prev_scissor_set = true;
             }
             g_light_scissor_active = true;
         } else {
             g_light_scissor_active = false;
         }
-        g_lit_block = e.light_block;
-        auto& g = b.geometry[e.geometry];
-        // No further inserts during flush, so vector storage is now stable.
-        if (g.call.attrib_count) g.call.attribs = b.attribs.data() + g.attrib_first;
-        const auto* ranges = g.range_count ? b.ranges.data() + g.range_first : nullptr;
-        DrawMatrixScratch scratch;
-        scratch.tcache = g.tcache;
-        scratch.world_idx = g.world_idx;
-        execute_pass_draw_plan_runs(dev, e.material, *e.sd, *e.add_pass, *e.add_pc, DrawPlanKind::Direct, nullptr,
-                                    g.world, g.call, g.world_is_identity, &scratch, ranges, g.range_count, &cur_cam);
+        g_lit_block = e0.light_block;
+
+        const size_t run_len = run_end - k;
+        if (run_len < 2 || (!dev_instancing && !dev_dyn_batch)) {
+            RunFastState rf;
+            for (size_t i = k; i < run_end; ++i) draw_single_in_run(entry_at(i), rf);
+            k = run_end;
+            continue;
+        }
+        uint8_t bstate = e0.add_pc->fwdadd_batch_state;
+        if (bstate == 0) {
+            const SubShader* sub0 = e0.sd ? e0.sd->active() : nullptr;
+            const bool ok = sub0 && !subshader_disables_batching(*sub0) && e0.add_pc->vs && e0.add_pc->ps &&
+                            programs_allow_batching(e0.vs, e0.ps) && !vs_reads_flip(e0.add_pc->vs) &&
+                            !ps_reads_object_transform(*e0.add_pc->ps, *e0.ps);
+            if (!ok) {
+                bstate = 1;
+            } else {
+                bstate = ((instance_inputs(*e0.vs) & kInstanceRows) != 0) ? 3 : 2;
+            }
+            e0.add_pc->fwdadd_batch_state = bstate;
+        }
+        const bool can_inst = dev_instancing && (bstate == 3);
+        const bool can_cpu = dev_dyn_batch && (bstate >= 2);
+        if (!can_inst && !can_cpu) {
+            RunFastState rf;
+            for (size_t i = k; i < run_end; ++i) draw_single_in_run(entry_at(i), rf);
+            k = run_end;
+            continue;
+        }
+        // Fast path for run_len == 2 when only GPU instancing is active: avoid run_consumed / inst_ht overhead.
+        if (run_len == 2 && can_inst && !can_cpu) {
+            const auto& e1 = entry_at(k + 1);
+            auto& g0 = b.geometry[e0.geometry];
+            const auto& g1 = b.geometry[e1.geometry];
+            if (!g0.can_inst_item || !g1.can_inst_item || !opaque_fwdadd_same_inst_geometry(g0, g1)) {
+                RunFastState rf;
+                draw_single_in_run(e0, rf);
+                draw_single_in_run(e1, rf);
+                k = run_end;
+                continue;
+            }
+        }
+        run_consumed.assign(run_len, 0);
+
+        // 1. CPU dynamic batching for small rigid meshes (dic > 0): merges mixed meshes (e.g. ShutterA/B/C/D)
+        //    and negative-determinant mirrored meshes into 1 draw per layout. If all CPU-eligible entries share
+        //    a single positive-det mesh and GPU instancing is available, defer them to step 2 (0 CPU transforms).
+        if (can_cpu) {
+            cpu_indices.clear();
+            bool all_same_pos_mesh = true;
+            Mesh* first_cpu_mesh = nullptr;
+            int first_cpu_sub = -1;
+            for (size_t r = 0; r < run_len; ++r) {
+                const auto& g = b.geometry[entry_at(k + r).geometry];
+                if (!g.can_cpu_item) continue;
+                cpu_indices.push_back(r);
+                if (!first_cpu_mesh) {
+                    first_cpu_mesh = g.rigid_mesh;
+                    first_cpu_sub = g.rigid_submesh;
+                } else if (g.rigid_mesh != first_cpu_mesh || g.rigid_submesh != first_cpu_sub) {
+                    all_same_pos_mesh = false;
+                }
+                if (g.affine_neg_det) all_same_pos_mesh = false;
+            }
+            bool prefer_gpu_inst = false;
+            if (can_inst && all_same_pos_mesh && cpu_indices.size() >= 2) {
+                const auto& g0 = b.geometry[entry_at(k + cpu_indices[0]).geometry];
+                prefer_gpu_inst = g0.can_inst_item;
+            }
+            if (!prefer_gpu_inst && cpu_indices.size() >= 2) {
+                constexpr uint32_t kMaxVerts = 8192;
+                constexpr uint32_t kMaxIndices = 65535;
+                const uint8_t need_nt_mask = uint8_t((e0.add_pc->vs_channel_mask >> 1) & 3u);
+                for (size_t ci = 0; ci < cpu_indices.size(); ++ci) {
+                    const size_t r0 = cpu_indices[ci];
+                    if (run_consumed[r0]) continue;
+                    const auto& g0 = b.geometry[entry_at(k + r0).geometry];
+                    Mesh* m0 = g0.rigid_mesh;
+                    const uint32_t vc0 = uint32_t(m0->vertex_count());
+                    const uint32_t ic0 = m0->dynamic_batch_index_count();
+                    cpu_items.clear();
+                    batch_r.clear();
+                    cpu_items.push_back({m0, g0.world, g0.affine_neg_det});
+                    batch_r.push_back(r0);
+                    uint32_t tot_v = vc0, tot_i = ic0;
+                    for (size_t cj = ci + 1; cj < cpu_indices.size(); ++cj) {
+                        const size_t rj = cpu_indices[cj];
+                        if (run_consumed[rj]) continue;
+                        const auto& gj = b.geometry[entry_at(k + rj).geometry];
+                        Mesh* mj = gj.rigid_mesh;
+                        if (!opaque_fwdadd_same_mesh_layout(m0, mj)) continue;
+                        const uint32_t vcj = uint32_t(mj->vertex_count());
+                        const uint32_t icj = mj->dynamic_batch_index_count();
+                        if (tot_v + vcj > kMaxVerts || tot_i + icj > kMaxIndices) continue;
+                        cpu_items.push_back({mj, gj.world, gj.affine_neg_det});
+                        batch_r.push_back(rj);
+                        tot_v += vcj;
+                        tot_i += icj;
+                    }
+                    if (cpu_items.size() < 2) continue;
+                    MeshCall mc;
+                    if (!build_dynamic_mesh_batch_3d(cpu_items.data(), cpu_items.size(), tot_v, tot_i, mc,
+                                                     allow_rollover))
+                        continue;
+                    std::optional<NormalFallback> fallback;
+                    const gfx::DrawCall& c = with_default_normals(mc.call, fallback, need_nt_mask);
+                    execute_pass_draw_plan_runs(dev, e0.material, *e0.sd, *e0.add_pass, *e0.add_pc,
+                                                DrawPlanKind::Direct, nullptr, Matrix4::identity(), c, true, nullptr,
+                                                nullptr, 0, &cur_cam);
+                    render_counters().batches++;
+                    render_counters().batched_draws += cpu_items.size();
+                    for (size_t r : batch_r) run_consumed[r] = 1;
+                }
+            }
+        }
+
+        // 2. O(run_len) GPU instancing for remaining identical-mesh positive-det entries (0 CPU transforms),
+        //    preserving exact first-appearance group order and ascending member order within each group.
+        if (can_inst) {
+            inst_groups.clear();
+            inst_nodes.clear();
+            size_t need_cap = 32;
+            while (need_cap < run_len * 2) need_cap <<= 1;
+            if (inst_ht.size() < need_cap) {
+                inst_ht.assign(need_cap, InstSlot{});
+                inst_ht_gen = 1;
+            } else if (++inst_ht_gen == 0) {
+                std::fill(inst_ht.begin(), inst_ht.end(), InstSlot{});
+                inst_ht_gen = 1;
+            }
+            const size_t ht_mask = inst_ht.size() - 1;
+            bool any_inst_multi = false;
+            for (size_t r = 0; r < run_len; ++r) {
+                if (run_consumed[r]) continue;
+                const uint32_t gidx = entry_at(k + r).geometry;
+                const auto& g = b.geometry[gidx];
+                if (!g.can_inst_item) continue;
+                size_t slot = size_t(g.inst_key ^ (g.inst_key >> 33)) & ht_mask;
+                uint32_t gid = UINT32_MAX;
+                for (;;) {
+                    InstSlot& hs = inst_ht[slot];
+                    if (hs.gen != inst_ht_gen) {
+                        gid = uint32_t(inst_groups.size());
+                        inst_groups.push_back({gidx, -1, -1, 0});
+                        hs = {inst_ht_gen, gid};
+                        break;
+                    }
+                    if (opaque_fwdadd_same_inst_geometry(b.geometry[inst_groups[hs.gid].rep_geom], g)) {
+                        gid = hs.gid;
+                        break;
+                    }
+                    slot = (slot + 1) & ht_mask;
+                }
+                const int32_t ni = int32_t(inst_nodes.size());
+                inst_nodes.push_back({uint32_t(r), -1});
+                InstGroup& grp = inst_groups[gid];
+                if (grp.tail < 0) {
+                    grp.head = grp.tail = ni;
+                } else {
+                    inst_nodes[size_t(grp.tail)].next = ni;
+                    grp.tail = ni;
+                }
+                if (++grp.count >= 2) any_inst_multi = true;
+            }
+            if (any_inst_multi) {
+                for (const InstGroup& grp : inst_groups) {
+                    if (grp.count < 2) continue;
+                    auto& g0 = b.geometry[grp.rep_geom];
+                    if (!g0.borrowed_attribs && g0.call.attrib_count) g0.call.attribs = b.attribs.data() + g0.attrib_first;
+                    const uint32_t max_inst = g0.max_inst;
+                    inst_rows.clear();
+                    inst_r.clear();
+                    for (int32_t ni = grp.head; ni >= 0; ni = inst_nodes[size_t(ni)].next) {
+                        const size_t s = inst_nodes[size_t(ni)].r;
+                        const auto& gs = b.geometry[entry_at(k + s).geometry];
+                        inst_rows.push_back(InstanceRows::from_world(gs.world));
+                        inst_r.push_back(s);
+                    }
+                    for (size_t off_i = 0; off_i + 1 < inst_rows.size(); ) {
+                        const size_t chunk = std::min<size_t>(inst_rows.size() - off_i, max_inst);
+                        if (chunk < 2) break;
+                        const size_t voff = ring_write(gfx::BufferKind::Vertex, inst_rows.data() + off_i,
+                                                       chunk * sizeof(InstanceRows), allow_rollover);
+                        if (voff == SIZE_MAX || !g_ring[int(gfx::BufferKind::Vertex)].buf) break;
+                        gfx::DrawCall ic = g0.call;
+                        gfx::VertexAttrib attrs[16];
+                        bind_instances(ic, attrs, g_ring[int(gfx::BufferKind::Vertex)].buf.get(), uint32_t(voff),
+                                       uint32_t(chunk), false);
+                        execute_pass_draw_plan_runs(dev, e0.material, *e0.sd, *e0.add_pass, *e0.add_pc,
+                                                    DrawPlanKind::Direct, nullptr, Matrix4::identity(), ic, true,
+                                                    nullptr, nullptr, 0, &cur_cam);
+                        render_counters().batches++;
+                        render_counters().batched_draws += chunk;
+                        for (size_t ci = 0; ci < chunk; ++ci) run_consumed[inst_r[off_i + ci]] = 1;
+                        off_i += chunk;
+                    }
+                }
+            }
+        }
+
+        // 3. Emit any remaining unmerged entries directly (reusing run-invariant state after the first).
+        RunFastState rf;
+        for (size_t r = 0; r < run_len; ++r) {
+            if (!run_consumed[r]) draw_single_in_run(entry_at(k + r), rf);
+        }
+        k = run_end;
     }
     g_light_scissor_active = false;
     g_lit_block = nullptr;
@@ -5210,7 +5931,8 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
 }
 
 bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
-                              bool world_is_identity) {
+                              bool world_is_identity, detail::TransformWorldCache* tcache, uint32_t world_idx) {
+    static_assert(detail::TransformWorldCache::kInvalid == 0xffffffffu);
     sync_deferred_blit_for_draw();
     flush_opaque_forward_add_fast();
     gfx::Device* dev = device();
@@ -5224,19 +5946,26 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
         if (Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
+            const CamEnv& cur_cam = current_cam_env();
+            DrawMatrixScratch scratch;
+            scratch.tcache = world_is_identity ? nullptr : tcache;
+            scratch.world_idx = world_is_identity ? detail::TransformWorldCache::kInvalid : world_idx;
             if (pc->lit_base) {
-                SpriteSpotDraw spot{world, main_tex};
+                SpriteSpotDraw spot{world, main_tex, &scratch};
                 const bool narrow = !world_is_identity && sprite_spot_scissor_enabled() && light_scissor_enabled();
                 draw_lit(material, sd, sub, *pc, call,
                          [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
-                             execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::PlainSprite, main_tex,
-                                                    world, c, world_is_identity);
-                         }, narrow ? &spot : nullptr);
+                             execute_pass_draw_plan_runs(dev, material, sd, pass, lpc, DrawPlanKind::PlainSprite,
+                                                         main_tex, world, c, world_is_identity, &scratch, nullptr, 0,
+                                                         &cur_cam);
+                         },
+                         narrow ? &spot : nullptr, &cur_cam);
                 return true;
             }
             if (pc->programs.vs && pc->programs.ps) {
-                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
-                                       DrawPlanKind::PlainSprite, main_tex, world, call, world_is_identity);
+                execute_pass_draw_plan_runs(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
+                                            DrawPlanKind::PlainSprite, main_tex, world, call, world_is_identity,
+                                            &scratch, nullptr, 0, &cur_cam);
             }
             return true;
         }
@@ -5261,7 +5990,8 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
 bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Texture* alpha_tex,
                                        const SpriteSecondaryTexRef* sec_tex, size_t sec_count,
                                        const PropertySheet* mpb, const Matrix4& world, const gfx::DrawCall& call,
-                                       bool world_is_identity) {
+                                       bool world_is_identity, detail::TransformWorldCache* tcache,
+                                       uint32_t world_idx) {
     sync_deferred_blit_for_draw();
     flush_opaque_forward_add_fast();
     gfx::Device* dev = device();
@@ -5275,19 +6005,24 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
         if (Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
+            const CamEnv& cur_cam = current_cam_env();
+            DrawMatrixScratch scratch;
+            scratch.tcache = world_is_identity ? nullptr : tcache;
+            scratch.world_idx = world_is_identity ? detail::TransformWorldCache::kInvalid : world_idx;
             if (pc->lit_base) {
                 draw_lit(material, sd, sub, *pc, call,
                          [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                              execute_pass_draw_plan_with_sprite_overrides(dev, material, sd, pass, lpc, main_tex,
                                                                           alpha_tex, sec_tex, sec_count, mpb, world, c,
-                                                                          world_is_identity);
-                         });
+                                                                          world_is_identity, &scratch, &cur_cam);
+                         },
+                         nullptr, &cur_cam);
                 return true;
             }
             if (pc->programs.vs && pc->programs.ps) {
                 execute_pass_draw_plan_with_sprite_overrides(dev, material, sd, sub->passes[size_t(pc->single_pass_index)],
                                                              *pc, main_tex, alpha_tex, sec_tex, sec_count, mpb, world,
-                                                             call, world_is_identity);
+                                                             call, world_is_identity, &scratch, &cur_cam);
             }
             return true;
         }
@@ -5414,7 +6149,7 @@ bool material_has_drawable_pass(Material* material, bool camera_pass_only,
                 if (const ShaderPass* add = add_pass_of(*sub)) {
                     for (int k = 0; k < int(AddKind::Count); ++k) {
                         lit_kw.assign(kws->begin(), kws->end());
-                        lit_kw.emplace_back(add_kind_keyword(AddKind(k)));
+                        append_add_keywords(lit_kw, AddKind(k));
                         if (pass_has_program(*add, lit_kw, k == int(AddKind::SpotCookie))) return true;
                     }
                 }
@@ -5742,9 +6477,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
             }
         }
         if (!b.cam_pos_params.empty()) {
-            Vector3 cp_pos{0.0f, 0.0f, 0.0f};
-            if (g_current && g_current->game_object && g_current->game_object->transform())
-                cp_pos = g_current->game_object->transform()->position();
+            const Vector3& cp_pos = current_cam_env().camera_pos;
             if (std::memcmp(&b.cam_pos, &cp_pos, sizeof(Vector3)) != 0) {
                 const float v[4] = {cp_pos.x, cp_pos.y, cp_pos.z, 1.0f};
                 for (const auto& ep : b.cam_pos_params) {
@@ -5912,9 +6645,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     b.cam_far = g_current ? g_current->far_clip : 1000.0f;
     b.cam_ortho_size = g_current ? g_current->orthographic_size : 1.0f;
     b.cam_ortho = g_current ? g_current->orthographic : false;
-    b.cam_pos = {0.0f, 0.0f, 0.0f};
-    if (g_current && g_current->game_object && g_current->game_object->transform())
-        b.cam_pos = g_current->game_object->transform()->position();
+    b.cam_pos = env.cam->camera_pos;
     b.last_shader_time = shader_time();
     b.last_delta_time = player::state.delta_time;
     b.valid = true;
@@ -6636,7 +7367,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                     auto& cb = final_plan.cbs[s.cb_idx];
                     write_fast_vec(*s.cp, atlas, cb.bytes.data(), cb.bytes.size());
                     if (s.cb_idx < 32) touched_mask |= (1u << s.cb_idx);
-                    else cb.version = next_cb_version();
+                    else final_plan.bump_cb(s.cb_idx, next_cb_version());
                 }
                 std::memcpy(fe.last_lm_st, atlas, sizeof atlas);
             }
@@ -6645,14 +7376,14 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                     auto& cb = final_plan.cbs[s.cb_idx];
                     write_fast_vec(*s.cp, hdr_params, cb.bytes.data(), cb.bytes.size());
                     if (s.cb_idx < 32) touched_mask |= (1u << s.cb_idx);
-                    else cb.version = next_cb_version();
+                    else final_plan.bump_cb(s.cb_idx, next_cb_version());
                 }
                 std::memcpy(fe.last_lm_hdr, hdr_params, sizeof hdr_params);
             }
             while (touched_mask) {
                 const uint32_t bit = uint32_t(__builtin_ctz(touched_mask));
                 touched_mask &= touched_mask - 1u;
-                final_plan.cbs[bit].version = next_cb_version();
+                final_plan.bump_cb(bit, next_cb_version());
             }
             fe.last_lm_plan_gen = final_plan.build_gen;
             fe.last_lm_mat_ver = final_plan.mat_props_ver;
@@ -6782,7 +7513,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                 const float v[4] = {1.0f / w, 1.0f / h, w, h};
                 auto& cb = final_plan.cbs[tp.cb_idx];
                 write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
-                cb.version = next_cb_version();
+                final_plan.bump_cb(tp.cb_idx, next_cb_version());
                 tp.last_w = iw;
                 tp.last_h = ih;
             }
@@ -6812,7 +7543,9 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
     const size_t n_tex = final_plan.textures.size();
     const size_t n_inline_smp = final_lay.inline_samplers.size();
     const uint64_t final_mat_tex_ver = material->props.texture_version();
-    const uint64_t final_tex_gen = n_tex ? texture_state_generation() : 0ull;
+    const uint64_t final_tex_gen = n_tex ? texture_asset_state_generation() : 0ull;
+    const uint64_t final_global_tex_ver = n_tex ? global_properties().texture_version() : 0ull;
+    const uint64_t final_gy_epoch = n_tex ? texture_asset_retire_epoch() : 0ull;
     const uint32_t final_touch_stamp = n_tex ? (uint32_t(frame_number()) + 1u) : 0u;
     const gfx::Sampler point_clamp{gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
 
@@ -6869,7 +7602,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                             lc.tex = t;
                             lc.gpu = g;
                             lc.smp = smp;
-                            lc.tex_gen = texture_state_generation();
+                            lc.tex_gen = texture_asset_state_generation();
                             lc.touch_frame = final_touch_stamp;
                         } else {
                             lc.tex = nullptr;
@@ -6897,8 +7630,8 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                 }
             }
             if (!resolved && tp.kind != Material::PassDrawPlan::TexPlan::LightTexture) {
-                resolve_cached_tex_plan(tp, sd, mall, final_mat_tex_ver, final_tex_gen, final_touch_stamp, nullptr, g,
-                                        smp);
+                resolve_cached_tex_plan(tp, sd, mall, final_mat_tex_ver, final_global_tex_ver, final_tex_gen,
+                                        final_gy_epoch, final_touch_stamp, nullptr, g, smp);
                 out_g = g;
                 out_smp = smp;
                 return;
@@ -7203,8 +7936,9 @@ static bool subshader_is_cutout(const SubShader& sub) {
 
 // The built-in cutout shadow fallback uses UV0 and the main texture. A material can
 // retain a cutoff when switched back to opaque, so the property alone is insufficient.
-static ShadowCutout shadow_cutout(const SubShader& sub, const Props& props, const std::vector<std::string>& keywords) {
-    bool cutout = subshader_is_cutout(sub);
+static ShadowCutout shadow_cutout(const SubShader& sub, const Props& props, const std::vector<std::string>& keywords,
+                                  bool dither = false) {
+    bool cutout = dither || subshader_is_cutout(sub);
     if (!cutout && !keywords.empty()) {
         for (const std::string& kw : keywords) {
             if (kw == "_ALPHATEST_ON") {
@@ -7218,6 +7952,15 @@ static ShadowCutout shadow_cutout(const SubShader& sub, const Props& props, cons
     static const int32_t main_tex = property_id("_MainTex"), st = property_id("_MainTex_ST");
     static const int32_t color = property_id("_Color"), cutoff = property_id("_Cutoff");
     ShadowCutout result;
+    result.dither = dither;
+    if (dither && std::find(keywords.begin(), keywords.end(), "_ALPHAPREMULTIPLY_ON") != keywords.end()) {
+        // Standard preserves specular reflection as the diffuse surface fades.
+        static const int32_t metallic = property_id("_Metallic");
+        const auto* value = lookup(metallic, props);
+        const float metal = value ? std::clamp(value->as_float(), 0.0f, 1.0f) : 0.0f;
+        const float dielectric = assets::settings().active_color_space == 1 ? 0.04f : 0.2209163f;
+        result.reflectivity = dielectric + (1.0f - dielectric) * metal;
+    }
     Texture* t = texture_of(main_tex, props);
     if (t && t->class_id == ClassID::Cubemap) return {};
     result.texture = t ? t->gpu() : default_for(props.shader, main_tex);
@@ -7268,6 +8011,27 @@ static bool shader_has_opaque_fallback(const ShaderData& sd, const SubShader& su
     return false;
 }
 
+bool detail::material_has_dithered_shadow_caster(const Material* m) {
+#ifdef __vita__
+    // The current GXM cutout fragment only implements hard alpha tests.
+    return false;
+#else
+    if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) return false;
+    const ShaderData& sd = *m->shader->data;
+    if (sd.name != "Standard" || m->queue() <= 2500) return false;
+    const SubShader* sub = sd.active();
+    if (!sub || shadow_caster_pass_index(*sub) < 0) return false;
+    bool blend = false;
+    for (const auto& keyword : m->keywords) {
+        if (keyword == "_ALPHABLEND_ON" || keyword == "_ALPHAPREMULTIPLY_ON") blend = true;
+        // These variants need additional texture inputs or a different alpha source.
+        if (keyword == "_METALLICGLOSSMAP" || keyword == "_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A" ||
+            keyword == "_PARALLAXMAP" || keyword == "_ALPHATEST_ON") return false;
+    }
+    return blend;
+#endif
+}
+
 bool detail::material_has_opaque_shadow_caster(const Material* m) {
     if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) return false;
     const ShaderData& sd = *m->shader->data;
@@ -7282,8 +8046,10 @@ void detail::submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& wor
                                      const PropertySheet* override_props, int casting_mode,
                                      const gfx::VertexStream* skinned) {
     if (!device() || !mesh || mesh->is_destroyed() || !material || material->is_destroyed() || !material->shader ||
-        material->shader->is_destroyed() || !material->shader->data || material->queue() > 2500)
+        material->shader->is_destroyed() || !material->shader->data)
         return;
+    const bool dither = material->queue() > 2500;
+    if (dither && !material_has_dithered_shadow_caster(material)) return;
     const ShaderData& sd = *material->shader->data;
     const SubShader* sub = sd.active();
     if (!sub) return;
@@ -7296,7 +8062,8 @@ void detail::submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& wor
     ShadowCutout cutout;
     if (subshader_is_cutout(*sub) || !material->keywords.empty()) {
         Props props{override_props, &material->props, &sd, nullptr};
-        cutout = shadow_cutout(*sub, props, material->keywords);
+        cutout = shadow_cutout(*sub, props, material->keywords, dither);
+        if (dither && !cutout.texture) return;
     }
     submit_shadow_caster(world, mc.call, casting_mode, cutout, world_inv, precomputed_det3);
 }
@@ -7362,11 +8129,24 @@ namespace {
 
 // Fast PassDrawPlan submission for lightmapped Forward meshes (1..4 camera passes, ForwardBase +
 // ForwardAdd and/or Unlit), supporting both MaterialPropertyBlock overrides and static-batched runs.
+// Strict-Less ForwardAdd suppression requires proof that Base and Add produce identical clip-space
+// positions: either an active VertexSource confirms the same position path, or both passes share the
+// exact same vertex program handle (never assume identical positions for distinct rigid VS programs).
+inline bool same_opaque_add_position_path(const gfx::DrawCall& call, const gfx::Program* base_vs,
+                                          const gfx::Program* add_vs) {
+    if (!base_vs || !add_vs) return false;
+    if (call.vertex_source)
+        return call.vertex_source->same_position_path(const_cast<gfx::Program*>(base_vs),
+                                                      const_cast<gfx::Program*>(add_vs));
+    return base_vs == add_vs;
+}
+
 bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData& sd, const SubShader& sub,
                                            const Matrix4& world, const gfx::DrawCall& call,
                                            const PropertySheet* override_props, const Renderer* renderer,
                                            const BakedLightmap& map, const gfx::DrawIndexRange* ranges,
-                                           size_t range_count, detail::TransformWorldCache* tcache, uint32_t world_idx) {
+                                           size_t range_count, detail::TransformWorldCache* tcache, uint32_t world_idx,
+                                           Mesh* rigid_mesh = nullptr, int rigid_submesh = -1) {
     gfx::Device* dev = device();
     if (!dev || !draw_plan_enabled() || !map.color) return false;
 
@@ -7574,6 +8354,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
     bool defer_lm_add = false;
     Material::PassCache* lm_add_entries[int(AddKind::Count)] = {};
     uint8_t lm_add_write_masks[int(AddKind::Count)] = {};
+    uint16_t lm_add_occluded = 0u;
     const bool want_lm_defer = opaque_forward_add_can_defer();
     const bool check_lm_defer = want_lm_defer || detail::g_opaque_fwdadd_has_pending;
     if (check_lm_defer) {
@@ -7590,11 +8371,11 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                     if (flm.is_forward_base[0] && ol_ptr && ol_ptr->add_count > 0 && flm.add_pass_index >= 0) {
                         const ShaderPass& add_pass = sub.passes[size_t(flm.add_pass_index)];
                         Material::LitPasses& lp = lit_passes(material, sd, &sub, flm.pass_idx[0]);
-                        uint8_t seen_kinds = 0u;
+                        uint16_t seen_kinds = 0u;
                         bool all_adds_safe = true;
                         for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
-                            const int ak = int(forward_kind(*ol_ptr, li));
-                            const uint8_t bit = uint8_t(1u << ak);
+                            const int ak = int(forward_kind(*ol_ptr, li, material));
+                            const uint16_t bit = uint16_t(1u << ak);
                             if (seen_kinds & bit) continue;
                             seen_kinds |= bit;
                             Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + ak);
@@ -7607,7 +8388,18 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                                 !ap || ap->reads_prop(ids.lm_color) || ap->reads_prop(ids.lm_st) ||
                                 ap->reads_prop(ids.lm_hdr) || (dir_lm && ap->reads_prop(ids.lm_dir)) ||
                                 (shadow_mask && ap->reads_prop(ids.lm_mask));
-                            if (add_reads_lm || !is_safe_opaque_add_state(add_st, a->programs.ps, base_st, base_ps)) {
+                            if (add_reads_lm) {
+                                all_adds_safe = false;
+                                break;
+                            }
+                            const bool same_pos_path =
+                                same_opaque_add_position_path(call, mslot.passes[0].pc.programs.vs, a->programs.vs);
+                            if (want_lm_defer && same_pos_path &&
+                                is_strictly_occluded_opaque_add_state(add_st, a->programs.ps, base_st, base_ps)) {
+                                lm_add_occluded |= bit;
+                                continue;
+                            }
+                            if (!is_safe_opaque_add_state(add_st, a->programs.ps, base_st, base_ps)) {
                                 all_adds_safe = false;
                                 break;
                             }
@@ -7671,6 +8463,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
         auto& pslot = mslot.passes[pi];
         const ShaderPass& pass = sub.passes[size_t(flm.pass_idx[pi])];
         const gfx::DrawCall& draw_geom = flm.is_forward_base[pi] ? *lit_call : call;
+        bool base_submitted = false;
         if (pslot.valid) {
             Material::PassDrawPlan& plan = *plans[pi];
             const auto& lm_idx = *pslot.index;
@@ -7699,7 +8492,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                             auto& cb = plan.cbs[s.cb_idx];
                             write_fast_vec(*s.cp, atlas, cb.bytes.data(), cb.bytes.size());
                             if (s.cb_idx < 32) touched_mask |= (1u << s.cb_idx);
-                            else cb.version = next_cb_version();
+                            else plan.bump_cb(s.cb_idx, next_cb_version());
                         }
                         std::memcpy(pslot.last_lm_st, atlas, sizeof atlas);
                     }
@@ -7708,14 +8501,14 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                             auto& cb = plan.cbs[s.cb_idx];
                             write_fast_vec(*s.cp, hdr_params, cb.bytes.data(), cb.bytes.size());
                             if (s.cb_idx < 32) touched_mask |= (1u << s.cb_idx);
-                            else cb.version = next_cb_version();
+                            else plan.bump_cb(s.cb_idx, next_cb_version());
                         }
                         std::memcpy(pslot.last_lm_hdr, hdr_params, sizeof hdr_params);
                     }
                     while (touched_mask) {
                         const uint32_t bit = uint32_t(__builtin_ctz(touched_mask));
                         touched_mask &= touched_mask - 1u;
-                        plan.cbs[bit].version = next_cb_version();
+                        plan.bump_cb(bit, next_cb_version());
                     }
                     pslot.last_lm_plan_gen = plan.build_gen;
                     pslot.last_lm_mat_ver = plan.mat_props_ver;
@@ -7821,7 +8614,9 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
 
             alignas(16) uint8_t stack_cb[4096];
             static std::vector<uint8_t> heap_cb;
-            const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_state_generation();
+            const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_asset_state_generation();
+            const uint64_t global_tex_ver = plan.textures.empty() ? 0ull : global_properties().texture_version();
+            const uint64_t cur_gy_epoch = plan.textures.empty() ? 0ull : texture_asset_retire_epoch();
             const uint32_t touch_stamp = plan.textures.empty() ? 0u : (uint32_t(frame_number()) + 1u);
 
             auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo,
@@ -7845,7 +8640,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                         const float v[4] = {1.0f / w, 1.0f / h, w, h};
                         auto& cb = plan.cbs[tp.cb_idx];
                         write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
-                        cb.version = next_cb_version();
+                        plan.bump_cb(tp.cb_idx, next_cb_version());
                         tp.last_w = iw;
                         tp.last_h = ih;
                     }
@@ -7927,7 +8722,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                                     lc.tex = t;
                                     lc.gpu = g;
                                     lc.smp = smp;
-                                    lc.tex_gen = texture_state_generation();
+                                    lc.tex_gen = texture_asset_state_generation();
                                     lc.touch_frame = touch_stamp;
                                 } else {
                                     lc.tex = nullptr;
@@ -7951,7 +8746,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                             g = tp.default_gpu;
                         }
                     } else {
-                        resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, cur_tex_gen, touch_stamp, nullptr, g, smp);
+                        resolve_cached_tex_plan(tp, sd, mall, mat_tex_ver, global_tex_ver, cur_tex_gen, cur_gy_epoch, touch_stamp, nullptr, g, smp);
                     }
                     dev->set_texture(tp.stage, tp.slot, g);
                     if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, smp);
@@ -7992,14 +8787,10 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
             geometry.first_index = draw_geom.first_index;
             geometry.base_vertex = draw_geom.base_vertex;
             geometry.uniform_buffers = draw_geom.uniform_buffers;
-            if (draw_geom.vertex_source && !draw_geom.vertex_source->resolve(geometry.vs, geometry)) {
-                g_lit_block = nullptr;
-                continue;
-            }
-            if (ranges && range_count > 0) {
-                dev->draw_indexed_ranges(geometry, ranges, range_count);
-            } else {
-                dev->draw(geometry);
+            if (!draw_geom.vertex_source || draw_geom.vertex_source->resolve(geometry.vs, geometry)) {
+                base_submitted = (ranges && range_count > 0)
+                                     ? dev->draw_indexed_ranges(geometry, ranges, range_count)
+                                     : dev->draw_checked(geometry);
             }
             g_lit_block = nullptr;
         }
@@ -8007,27 +8798,34 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
         // Emit realtime ForwardAdd passes for this ForwardBase pass (uses unbaked keywords + light kind).
         if (flm.is_forward_base[pi] && ol_ptr && ol_ptr->add_count > 0 && flm.add_pass_index >= 0) {
             const ShaderPass& add_pass = sub.passes[size_t(flm.add_pass_index)];
-            if (defer_lm_add) {
+            const uint16_t active_lm_occluded = (pi == 0 && want_lm_defer && base_submitted) ? lm_add_occluded : 0u;
+            const bool can_defer_now = defer_lm_add && base_submitted;
+            if (!can_defer_now && defer_lm_add) flush_opaque_forward_add_fast();
+            if (can_defer_now) {
                 uint32_t geometry = UINT32_MAX;
                 for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
                     bool clipped = false;
                     gfx::Viewport sc_rect{};
                     if (!compute_forward_add_scissor(*ol_ptr, li, cur_cam, clipped, sc_rect)) continue;
-                    const int ak = int(forward_kind(*ol_ptr, li));
+                    const int ak = int(forward_kind(*ol_ptr, li, material));
+                    if (active_lm_occluded & uint16_t(1u << ak)) continue;
                     Material::PassCache* a = lm_add_entries[ak];
                     if (!a || !a->programs.vs || !a->programs.ps) continue;
                     const uint32_t light_idx =
                         ol_ptr->add_light_index ? ol_ptr->add_light_index[li] : uint32_t(uintptr_t(ol_ptr->add[li]) >> 4);
                     enqueue_opaque_forward_add(geometry, dev, cur_cam, light_idx, ol_ptr->add[li], clipped, sc_rect, material,
                                                sd, add_pass, *a, lm_add_write_masks[ak], world, world_is_identity,
-                                               tcache, world_idx, draw_geom, ranges, range_count);
+                                               tcache, world_idx, scratch, draw_geom, ranges, range_count,
+                                               rigid_mesh, rigid_submesh);
                 }
                 continue;
             }
             Material::LitPasses& lp = lit_passes(material, sd, &sub, flm.pass_idx[pi]);
             for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
+                const int ak = int(forward_kind(*ol_ptr, li, material));
+                if (active_lm_occluded & uint16_t(1u << ak)) continue;
                 if (!begin_forward_add_scissor(*ol_ptr, li, cur_cam)) continue;
-                Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + int(forward_kind(*ol_ptr, li)));
+                Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + ak);
                 if (!a || !a->programs.vs || !a->programs.ps) continue;
                 g_lit_block = ol_ptr->add[li];
                 const CamEnv* add_cam_ptr = nullptr;
@@ -8052,7 +8850,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                     DrawEnv env = make_env(world);
                     if (ranges && range_count > 0) {
                         std::vector<std::string> add_kw = material->keywords;
-                        append_add_keywords(add_kw, forward_kind(*ol_ptr, li));
+                        append_add_keywords(add_kw, forward_kind(*ol_ptr, li, material));
                         PreparedPass pp;
                         if (prepare_pass(sd, add_pass, add_props, add_kw, env, pp)) {
                             submit_pass_ranges(pp, draw_geom, ranges, range_count);
@@ -8079,7 +8877,8 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                                detail::TransformWorldCache* tcache = nullptr,
                                uint32_t world_idx = detail::TransformWorldCache::kInvalid,
                                const PropertySheet* override_props = nullptr, const Renderer* renderer = nullptr,
-                               const BakedLightmap* map = nullptr) {
+                               const BakedLightmap* map = nullptr, Mesh* rigid_mesh = nullptr,
+                               int rigid_submesh = -1) {
     gfx::Device* dev = device();
     if (!dev || !draw_plan_enabled()) return false;
     const bool has_overrides = (override_props && !override_props->all().empty());
@@ -8087,7 +8886,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
         if (extra_keywords && !extra_keywords->empty()) return false;
         return try_submit_forward_lightmap_pass_plan(material, sd, sub, world, call,
                                                      has_overrides ? override_props : nullptr, renderer, *map, ranges,
-                                                     range_count, tcache, world_idx);
+                                                     range_count, tcache, world_idx, rigid_mesh, rigid_submesh);
     }
     Material::PassCache* pc = resolve_material_pass_cache(material, sd, &sub, extra_keywords, true, false);
     const bool world_is_identity = (tcache != nullptr && world_idx != detail::TransformWorldCache::kInvalid)
@@ -8131,36 +8930,104 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                     sprite_onepass_lights_enabled() ? resolve_lit_onepass(lp, material, sd, &sub)
                                                     : OnePassLightMode::Off;
                 const ObjectLights& ol = object_lights(op_mode);
-                Material::PassCache* b = lit_entry(lp, material, sd, &sub, ol.vertex_lights ? 1 : 0);
+                const int base_slot = ol.vertex_lights ? 1 : 0;
+                Material::PassCache* b = lit_entry(lp, material, sd, &sub, base_slot);
                 if (b && b->programs.vs && b->programs.ps && material->queue() <= 2500 && !g_stencil_override) {
-                    const gfx::PipelineState& base_st =
-                        ensure_pass_draw_plan_state(material, sd, base_pass, *b, DrawPlanKind::Direct);
-                    const bool base_safe = is_safe_opaque_base_state(base_st, b->programs.ps);
-                    const uint8_t base_wm = gfx::draw_blend(b->programs.ps, base_st.blend).write_mask;
+                    static_assert(int(AddKind::Count) <= 16, "AddKind bitmask width");
+                    const uint64_t cur_mver = material->props.version();
+                    const auto& cur_gp = global_properties();
+                    const uint64_t cur_glver = cur_gp.layout_version();
+                    const uint64_t cur_gpver = lp.opaque_state_has_global_dep ? cur_gp.version() : lp.opaque_state_gprops_ver;
+                    if (lp.opaque_state_mat_ver != cur_mver || lp.opaque_state_glayout_ver != cur_glver ||
+                        lp.opaque_state_gprops_ver != cur_gpver) {
+                        lp.opaque_state_mat_ver = cur_mver;
+                        lp.opaque_state_glayout_ver = cur_glver;
+                        lp.opaque_state_gprops_ver = cur_gp.version();
+                        lp.opaque_state_has_global_dep = false;
+                        lp.opaque_base_checked = 0;
+                        lp.opaque_add_checked[0] = lp.opaque_add_checked[1] = 0;
+                        lp.opaque_add_occluded[0] = lp.opaque_add_occluded[1] = 0;
+                    }
+                    const uint8_t bbit = uint8_t(1u << base_slot);
+                    const gfx::PipelineState* base_st_ptr = nullptr;
+                    if (!(lp.opaque_base_checked & bbit)) {
+                        const gfx::PipelineState& st =
+                            ensure_pass_draw_plan_state(material, sd, base_pass, *b, DrawPlanKind::Direct);
+                        base_st_ptr = &st;
+                        if (b->plan_direct && !b->plan_direct->global_state_deps.empty()) {
+                            lp.opaque_state_has_global_dep = true;
+                        }
+                        const bool safe = is_safe_opaque_base_state(st, b->programs.ps);
+                        lp.opaque_base_checked |= bbit;
+                        if (safe) lp.opaque_base_safe |= bbit;
+                        else lp.opaque_base_safe &= ~bbit;
+                        lp.opaque_base_wm[base_slot] = gfx::draw_blend(b->programs.ps, st.blend).write_mask;
+                    }
+                    const bool base_safe = (lp.opaque_base_safe & bbit) != 0;
+                    const uint8_t base_wm = lp.opaque_base_wm[base_slot];
                     bool all_adds_safe = base_safe;
+                    uint16_t draw_occluded_mask = 0u;
                     Material::PassCache* add_entries[int(AddKind::Count)] = {};
                     uint8_t add_write_masks[int(AddKind::Count)] = {};
                     uint8_t need_nt_mask = uint8_t((b->vs_channel_mask >> 1) & 3u);
+                    uint8_t all_add_nt_mask = need_nt_mask;
                     if (ol.add_count && lp.add_index >= 0) {
                         const ShaderPass& add_pass = sub.passes[size_t(lp.add_index)];
-                        uint8_t seen_kinds = 0u;
+                        uint16_t seen_kinds = 0u;
                         for (uint32_t i = 0; i < ol.add_count; ++i) {
-                            const int ak = int(forward_kind(ol, i));
-                            const uint8_t bit = uint8_t(1u << ak);
+                            const int ak = int(forward_kind(ol, i, material));
+                            const uint16_t bit = uint16_t(1u << ak);
                             if (seen_kinds & bit) continue;
                             seen_kinds |= bit;
                             Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + ak);
                             add_entries[ak] = a;
                             if (!a || !a->programs.vs || !a->programs.ps) continue;
-                            need_nt_mask |= uint8_t((a->vs_channel_mask >> 1) & 3u);
-                            if (all_adds_safe) {
-                                const gfx::PipelineState& add_st =
-                                    ensure_pass_draw_plan_state(material, sd, add_pass, *a, DrawPlanKind::Direct);
-                                if (!is_safe_opaque_add_state(add_st, a->programs.ps, base_st, b->programs.ps)) {
-                                    all_adds_safe = false;
-                                } else {
-                                    add_write_masks[ak] = gfx::draw_blend(a->programs.ps, add_st.blend).write_mask;
+                            all_add_nt_mask |= uint8_t((a->vs_channel_mask >> 1) & 3u);
+                            bool kind_occluded = false;
+                            if (base_safe) {
+                                if (!(lp.opaque_add_checked[base_slot] & bit)) {
+                                    if (!base_st_ptr) {
+                                        base_st_ptr = &ensure_pass_draw_plan_state(material, sd, base_pass, *b,
+                                                                                   DrawPlanKind::Direct);
+                                    }
+                                    const gfx::PipelineState& add_st =
+                                        ensure_pass_draw_plan_state(material, sd, add_pass, *a, DrawPlanKind::Direct);
+                                    if (a->plan_direct && !a->plan_direct->global_state_deps.empty()) {
+                                        lp.opaque_state_has_global_dep = true;
+                                    }
+                                    const bool occluded = is_strictly_occluded_opaque_add_state(
+                                        add_st, a->programs.ps, *base_st_ptr, b->programs.ps);
+                                    const bool asafe =
+                                        is_safe_opaque_add_state(add_st, a->programs.ps, *base_st_ptr, b->programs.ps);
+                                    lp.opaque_add_checked[base_slot] |= bit;
+                                    if (occluded) lp.opaque_add_occluded[base_slot] |= bit;
+                                    else lp.opaque_add_occluded[base_slot] &= ~bit;
+                                    if (asafe) {
+                                        lp.opaque_add_safe[base_slot] |= bit;
+                                        lp.opaque_add_wm[base_slot][ak] =
+                                            gfx::draw_blend(a->programs.ps, add_st.blend).write_mask;
+                                    } else {
+                                        lp.opaque_add_safe[base_slot] &= ~bit;
+                                        lp.opaque_add_wm[base_slot][ak] = 0;
+                                    }
                                 }
+                                if (want_defer && (lp.opaque_add_occluded[base_slot] & bit) &&
+                                    same_opaque_add_position_path(call, b->programs.vs, a->programs.vs)) {
+                                    kind_occluded = true;
+                                    draw_occluded_mask |= bit;
+                                }
+                                if (all_adds_safe) {
+                                    if (kind_occluded) {
+                                        add_write_masks[ak] = 0;
+                                    } else if (!(lp.opaque_add_safe[base_slot] & bit)) {
+                                        all_adds_safe = false;
+                                    } else {
+                                        add_write_masks[ak] = lp.opaque_add_wm[base_slot][ak];
+                                    }
+                                }
+                            }
+                            if (!kind_occluded) {
+                                need_nt_mask |= uint8_t((a->vs_channel_mask >> 1) & 3u);
                             }
                         }
                     }
@@ -8173,34 +9040,46 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                     const gfx::DrawCall& c = with_default_normals(call, fallback, need_nt_mask);
                     g_lit_block = ol.base;
                     g_light_scissor_active = false;
-                    execute_pass_draw_plan_runs(dev, material, sd, base_pass, *b, DrawPlanKind::Direct, nullptr, world,
-                                                c, world_is_identity, &scratch, ranges, range_count, &cur_cam);
+                    const bool base_submitted = execute_pass_draw_plan_runs(
+                        dev, material, sd, base_pass, *b, DrawPlanKind::Direct, nullptr, world, c,
+                        world_is_identity, &scratch, ranges, range_count, &cur_cam);
                     if (ol.add_count && lp.add_index >= 0) {
                         const ShaderPass& add_pass = sub.passes[size_t(lp.add_index)];
-                        if (want_defer && all_adds_safe) {
+                        const uint16_t active_occluded_mask = base_submitted ? draw_occluded_mask : 0u;
+                        const bool can_defer_adds = want_defer && all_adds_safe && base_submitted;
+                        if (!can_defer_adds && want_defer && all_adds_safe) flush_opaque_forward_add_fast();
+                        std::optional<NormalFallback> add_fallback;
+                        const gfx::DrawCall& add_c =
+                            (!base_submitted && draw_occluded_mask != 0u)
+                                ? with_default_normals(call, add_fallback, all_add_nt_mask)
+                                : c;
+                        if (can_defer_adds) {
                             uint32_t geometry = UINT32_MAX;
                             for (uint32_t i = 0; i < ol.add_count; ++i) {
                                 bool clipped = false;
                                 gfx::Viewport sc_rect{};
                                 if (!compute_forward_add_scissor(ol, i, cur_cam, clipped, sc_rect)) continue;
-                                const int ak = int(forward_kind(ol, i));
+                                const int ak = int(forward_kind(ol, i, material));
+                                if (active_occluded_mask & uint16_t(1u << ak)) continue;
                                 Material::PassCache* a = add_entries[ak];
                                 if (!a || !a->programs.vs || !a->programs.ps) continue;
                                 const uint32_t light_idx =
                                     ol.add_light_index ? ol.add_light_index[i] : uint32_t(uintptr_t(ol.add[i]) >> 4);
                                 enqueue_opaque_forward_add(geometry, dev, cur_cam, light_idx, ol.add[i], clipped, sc_rect,
                                                            material, sd, add_pass, *a, add_write_masks[ak], world,
-                                                           world_is_identity, tcache, world_idx, c, ranges,
-                                                           range_count);
+                                                           world_is_identity, tcache, world_idx, scratch, add_c, ranges,
+                                                           range_count, rigid_mesh, rigid_submesh);
                             }
                         } else {
                             for (uint32_t i = 0; i < ol.add_count; ++i) {
+                                const int ak = int(forward_kind(ol, i, material));
+                                if (active_occluded_mask & uint16_t(1u << ak)) continue;
                                 if (!begin_forward_add_scissor(ol, i, cur_cam)) continue;
-                                Material::PassCache* a = add_entries[int(forward_kind(ol, i))];
+                                Material::PassCache* a = add_entries[ak];
                                 if (!a || !a->programs.vs || !a->programs.ps) continue;
                                 g_lit_block = ol.add[i];
                                 execute_pass_draw_plan_runs(dev, material, sd, add_pass, *a, DrawPlanKind::Direct,
-                                                            nullptr, world, c, world_is_identity, &scratch, ranges,
+                                                            nullptr, world, add_c, world_is_identity, &scratch, ranges,
                                                             range_count, &cur_cam);
                             }
                         }
@@ -8464,7 +9343,10 @@ bool ps_reads_object_transform(const ProgramVariant& ps, const gfx::Program& pro
 
 }  // namespace
 
-uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
+uint8_t detail::material_dynamic_batch_3d_flags(Material* material) { return material_dynamic_batch_3d_flags(material, nullptr); }
+
+uint8_t detail::material_dynamic_batch_3d_flags(Material* material, OnePassLightMode* out_onepass) {
+    if (out_onepass) *out_onepass = OnePassLightMode::Off;
     if (!material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data)
         return 0;
@@ -8481,10 +9363,12 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     if (!material->pass_cache_) material->pass_cache_ = std::make_unique<Material::PassCaches>();
     auto& pc = *material->pass_cache_;
     const bool hdr = is_deferred && camera_effect_format(g_current) != fmt::R8G8B8A8_UNorm;
+    const bool op_on = sprite_onepass_lights_enabled();
     if (pc.dyn_batch3d_shader_id == material->shader->instance_id && pc.dyn_batch3d_sd == &sd &&
         pc.dyn_batch3d_sub == sub && pc.dyn_batch3d_dev == dev && pc.dyn_batch3d_kw_ver == kw_ver &&
         pc.dyn_batch3d_global_kw_gen == ggen && pc.dyn_batch3d_kw_count == kw_count && pc.dyn_batch3d_queue == q &&
-        pc.dyn_batch3d_deferred == is_deferred && pc.dyn_batch3d_hdr == hdr) {
+        pc.dyn_batch3d_deferred == is_deferred && pc.dyn_batch3d_hdr == hdr && pc.dyn_batch3d_onepass_on == op_on) {
+        if (out_onepass) *out_onepass = static_cast<OnePassLightMode>(pc.dyn_batch3d_onepass);
         return pc.dyn_batch3d_flags;
     }
     pc.dyn_batch3d_shader_id = material->shader->instance_id;
@@ -8497,22 +9381,17 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     pc.dyn_batch3d_queue = q;
     pc.dyn_batch3d_deferred = is_deferred;
     pc.dyn_batch3d_hdr = hdr;
+    pc.dyn_batch3d_onepass_on = op_on;
     pc.dyn_batch3d_flags = 0;
+    pc.dyn_batch3d_onepass = 0;
 
     if (subshader_disables_batching(*sub)) return 0;
 
-    auto vs_reads_flip = [](const ProgramVariant* vs) -> bool {
-        const int32_t flip_id = prop_flip();
-        for (const CBLayout& cb : vs->cbs)
-            for (const CBParam& cp : cb.params)
-                if (cp.prop == flip_id) return true;
-        return false;
-    };
     uint8_t instance_flags = kInstanceRows | kInstanceColor;
     for (const auto& pass : sub->passes)
         if (pass.type == 2) instance_flags = 0;  // Also guard legacy prepass shaders with a GrabPass.
     auto check_pass_kw = [&](const ShaderPass& p, const std::vector<std::string>& kws, bool& out_drew,
-                             bool& out_reads_light, bool spot_cookie = false) -> bool {
+                             bool& out_reads_light, uint8_t& out_inst, bool spot_cookie = false) -> bool {
         const ProgramVariant *vs = nullptr, *ps = nullptr;
         // pair_programs materializes both stages synchronously before we cache the flags.
         PairPrograms pp;
@@ -8522,7 +9401,7 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
         }
         out_drew = true;
         if (!programs_allow_batching(pp.vs, pp.ps)) return false;
-        instance_flags &= instance_inputs(*pp.vs);
+        out_inst &= instance_inputs(*pp.vs);
         if (vs_reads_flip(vs)) return false;
         if (ps_reads_object_transform(*ps, *pp.ps)) return false;
         if (light_reads_of(vs, ps) != 0) out_reads_light = true;
@@ -8535,8 +9414,8 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
         std::vector<std::string> final_kw = material->keywords;
         final_kw.emplace_back("LIGHTPROBE_SH");
         if (hdr) final_kw.emplace_back("UNITY_HDR_ON");
-        if (!check_pass_kw(*base, material->keywords, d0, rl) || !check_pass_kw(*final, final_kw, d1, rl) || !d0 ||
-            !d1)
+        if (!check_pass_kw(*base, material->keywords, d0, rl, instance_flags) ||
+            !check_pass_kw(*final, final_kw, d1, rl, instance_flags) || !d0 || !d1)
             return 0;
         pc.dyn_batch3d_flags = kDynBatch3dAllowed | kDynBatch3dLegacy | instance_flags;
         return pc.dyn_batch3d_flags;
@@ -8545,6 +9424,8 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     int drawable_passes = 0;
     bool has_fwd_base = false;
     bool has_fwd_add = false;
+    bool fwd_add_local_ok = true;
+    bool fwd_add_inst_ok = true;
     bool reads_light = false;
     std::vector<std::string> lit_kw;
     for (const ShaderPass& p : sub->passes) {
@@ -8552,31 +9433,45 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
         const LightMode lm = light_mode_of(p);
         if (lm == LightMode::ForwardAdd) {
             bool drew = false, rl = false;
-            if (!check_pass_kw(p, material->keywords, drew, rl)) return 0;
+            if (!check_pass_kw(p, material->keywords, drew, rl, instance_flags)) return 0;
             if (drew) has_fwd_add = true;
-            // Directional adds can run without local lights. A mesh particle system may
-            // also receive point/spot adds since it keeps its own per-renderer lighting.
-            for (AddKind kind : {AddKind::Directional, AddKind::Point, AddKind::Spot, AddKind::SpotCookie}) {
-                if (kind != AddKind::Directional && !(instance_flags & kInstanceColor)) break;
+            // Directional adds can run without local lights.
+            lit_kw = material->keywords;
+            append_add_keywords(lit_kw, AddKind::Directional);
+            if (!check_pass_kw(p, lit_kw, drew, rl, instance_flags)) return 0;
+            if (drew) has_fwd_add = true;
+            // Check local ForwardAdd variants separately so a failing local add variant only blocks
+            // local-light batching/instancing (and mesh particle color instancing), not 0-local-light draws.
+            static constexpr AddKind kLocalAddKinds[] = {
+                AddKind::Point, AddKind::Spot, AddKind::SpotCookie,
+            };
+            for (AddKind kind : kLocalAddKinds) {
                 lit_kw = material->keywords;
-                lit_kw.emplace_back(add_kind_keyword(kind));
-                if (!check_pass_kw(p, lit_kw, drew, rl, kind == AddKind::SpotCookie)) {
-                    if (kind == AddKind::Directional) return 0;
-                    instance_flags = 0;
+                append_add_keywords(lit_kw, kind);
+                uint8_t local_inst = kInstanceRows | kInstanceColor;
+                bool ldrew = false, lrl = false;
+                if (!check_pass_kw(p, lit_kw, ldrew, lrl, local_inst, kind == AddKind::SpotCookie)) {
+                    fwd_add_local_ok = false;
+                    fwd_add_inst_ok = false;
+                    instance_flags &= ~kInstanceColor;
+                } else if (ldrew) {
+                    has_fwd_add = true;
+                    if (!(local_inst & kInstanceRows)) fwd_add_inst_ok = false;
+                    if (!(local_inst & kInstanceColor)) instance_flags &= ~kInstanceColor;
                 }
             }
             continue;
         }
         if (!pass_drawn_by_camera(p)) continue;
         bool drew = false, rl = false;
-        if (!check_pass_kw(p, material->keywords, drew, rl)) return 0;
+        if (!check_pass_kw(p, material->keywords, drew, rl, instance_flags)) return 0;
         if (lm == LightMode::ForwardBase) {
             bool lit_drew = drew;
             for (bool vl : {false, true}) {
                 lit_kw.assign(material->keywords.begin(), material->keywords.end());
                 add_base_keywords(lit_kw, vl);
                 bool d = false;
-                if (!check_pass_kw(p, lit_kw, d, rl)) return 0;
+                if (!check_pass_kw(p, lit_kw, d, rl, instance_flags)) return 0;
                 lit_drew = lit_drew || d;
             }
             if (!lit_drew) continue;
@@ -8593,9 +9488,34 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     // pass interleaving.
     if (drawable_passes != 1) return 0;
     uint8_t flags = kDynBatch3dAllowed | instance_flags;
-    if (has_fwd_base && (reads_light || has_fwd_add)) flags |= kDynBatch3dForwardLit;
+    if (has_fwd_base && (reads_light || has_fwd_add)) {
+        flags |= kDynBatch3dForwardLit;
+        if (!has_fwd_add || fwd_add_local_ok) flags |= kDynBatch3dForwardAddAllowed;
+        if ((instance_flags & kInstanceRows) && (!has_fwd_add || fwd_add_inst_ok)) flags |= kInstanceForwardAddRows;
+        if (op_on) {
+            if (Material::PassCache* spc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
+                spc && spc->valid_single_pass && spc->lit_base) {
+                Material::LitPasses& lp = lit_passes(material, sd, sub, spc->single_pass_index);
+                pc.dyn_batch3d_onepass = uint8_t(resolve_lit_onepass(lp, material, sd, sub));
+            }
+        }
+    }
     pc.dyn_batch3d_flags = flags;
+    if (out_onepass) *out_onepass = static_cast<OnePassLightMode>(pc.dyn_batch3d_onepass);
     return flags;
+}
+
+OnePassLightMode detail::material_lit_onepass_mode(Material* material) {
+    if (!sprite_onepass_lights_enabled() || !material || material->is_destroyed() || !material->shader ||
+        material->shader->is_destroyed() || !material->shader->data)
+        return OnePassLightMode::Off;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return OnePassLightMode::Off;
+    Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
+    if (!pc || !pc->valid_single_pass || !pc->lit_base) return OnePassLightMode::Off;
+    Material::LitPasses& lp = lit_passes(material, sd, sub, pc->single_pass_index);
+    return resolve_lit_onepass(lp, material, sd, sub);
 }
 
 void detail::submit_mesh_draw_call(const gfx::DrawCall& call, const Matrix4& world, Material* material) {
@@ -8741,6 +9661,14 @@ bool detail::material_may_skin(const Material* mat, size_t bones) {
     const auto* sub = sd.active();
     if (!sub) return false;
     auto matches = [&](const ShaderPass& pass, const std::vector<std::string>& kw) {
+        // Slot zero resolves the material's own keywords without any extra pass keywords.
+        // Reuse that exact pair only. Recheck the palette capacity for each mesh.
+        if (&kw == &mat->keywords && mat->pass_cache_) {
+            const auto& pc = mat->pass_cache_->slots[0];
+            if (pc.valid_single_pass && pc.single_pass_index == &pass - sub->passes.data() &&
+                pass_cache_matches(pc, mat, sd, sub, device(), global_keywords_generation()) && pc.programs.vs)
+                return supports_gpu_skin(pc.programs.vs, bones, true);
+        }
         const auto* vs = select_variant(sd, pass.vs, kw);
         const auto* ps = select_variant(sd, pass.ps, kw);
         return vs && ps && supports_gpu_skin(pair_programs(*vs, *ps).vs, bones, true);
@@ -8780,8 +9708,10 @@ void detail::submit_mesh_draw_cached(MeshCall& mc, Mesh* mesh, int submesh, cons
         if ((topo == 0 || topo == 2) && !material_may_displace_ui_vertices(material, extra_keywords)) return;
     }
     if (!mesh->geometry(submesh, mc.call, mc.attribs, skinned, source != nullptr)) return;
-    mc.call.vertex_source = source;
+    // geometry() replaces every active attribute, stream and index field.
+    // A previous shadow pass may also have resolved a vertex source in place.
     mc.call.uniform_buffers = nullptr;
+    mc.call.vertex_source = source;
 
     const LightTarget* target = light_target();
     if (target && target->casting) {
@@ -8809,7 +9739,8 @@ void detail::submit_mesh_draw_cached(MeshCall& mc, Mesh* mesh, int submesh, cons
     if (!try_legacy_slow) {
         if (try_submit_mesh_pass_plan(material, sd, *sub, world, mc.call, extra_keywords, nullptr, 0, tcache,
                                       world_idx, has_overrides ? override_props : nullptr, renderer,
-                                      map.color ? &map : nullptr))
+                                      map.color ? &map : nullptr, (!skinned && !source) ? mesh : nullptr,
+                                      (!skinned && !source) ? submesh : -1))
             return;
     }
     const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
@@ -8844,7 +9775,7 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
                       const gfx::VertexStream* skinned) {
     sync_deferred_blit_for_draw();
-    MeshCall mc;
+    detail::MeshCall mc;
     detail::submit_mesh_draw_cached(mc, mesh, submesh, world, material, override_props, extra_keywords, skinned, nullptr,
                                     detail::TransformWorldCache::kInvalid);
 }
@@ -8913,9 +9844,13 @@ const CamEnv& blit_cam_env() {
         s_cam.camera = g_current;
         s_cam.camera_pos_tgen = tgen;
         Vector3 p{0, 0, 0};
-        if (s_cam.camera && !s_cam.camera->is_destroyed() && s_cam.camera->game_object &&
-            s_cam.camera->game_object->transform()) {
-            p = s_cam.camera->game_object->transform()->position();
+        if (s_cam.camera && !s_cam.camera->is_destroyed()) {
+            if (s_cam.camera->has_custom_world_to_camera) {
+                const Matrix4 inv = s_cam.camera->custom_world_to_camera.inverse();
+                p = {inv.m[12], inv.m[13], inv.m[14]};
+            } else if (s_cam.camera->game_object && s_cam.camera->game_object->transform()) {
+                p = s_cam.camera->game_object->transform()->position();
+            }
         }
         if (s_cam.camera_pos_ver == 0 || std::memcmp(&s_cam.camera_pos, &p, sizeof(p)) != 0) {
             s_cam.camera_pos = p;
@@ -9023,6 +9958,7 @@ std::unique_ptr<Material::PassDrawPlan, Material::PassDrawPlanDeleter> clone_dra
     const Material::PassDrawPlan* src_plan, const Material& src, const Material& dst) {
     if (!src_plan || src_plan->mat_layout_ver != src.props.layout_version()) return nullptr;
     auto* copy = new Material::PassDrawPlan(*src_plan);
+    copy->refresh_borrowed_cbs();
     copy->mat_layout_ver = dst.props.layout_version();
     copy->mat_props_ver = (src_plan->mat_props_ver == src.props.value_version()) ? dst.props.value_version() : 0;
     const uint64_t src_tex_ver = src.props.texture_version();
@@ -9056,6 +9992,7 @@ void clone_pass_cache(const Material::PassCache& src_pc, Material::PassCache& ds
     dst_pc.allows_cpu_xform = src_pc.allows_cpu_xform;
     dst_pc.allows_sprite_cpu_xform = src_pc.allows_sprite_cpu_xform;
     dst_pc.allows_geom_batch = src_pc.allows_geom_batch;
+    dst_pc.fwdadd_batch_state = src_pc.fwdadd_batch_state;
     dst_pc.drawable_pass_checked = src_pc.drawable_pass_checked;
     dst_pc.has_drawable_pass = src_pc.has_drawable_pass;
     dst_pc.lit_base = src_pc.lit_base;

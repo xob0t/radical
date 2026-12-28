@@ -1,0 +1,6 @@
+{
+  "probe": "forward-shadow",
+  "fps": 60,
+  "build": "mono",
+  "graphics": true
+}

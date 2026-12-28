@@ -1,10 +1,11 @@
-// Independent directional, spot, and point shadow maps for perspective legacy deferred cameras.
+// Shadow casters shared by legacy deferred cameras and forward lighting.
 #include "core/profile.h"
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "assets/settings.h"
 #include "render/renderer_internal.h"
 #include "render/lighting.h"
+#include "render/visibility.h"
 #include "render/camera.h"
 #include "render/scene_internal.h"
 #ifdef __vita__
@@ -91,10 +92,21 @@ float4 main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord 
 constexpr char kCutoutFragment[] = R"(
 Texture2D mainTex : register(t0);
 SamplerState mainSampler : register(s0);
-cbuffer Cutout : register(b0) { float alpha; float cutoff; float2 pad; };
+cbuffer Cutout : register(b0) { float alpha; float cutoff; float dither; float reflectivity; };
 // Keep the vertex signature's first register so TEXCOORD0 reads the second.
 void main(float4 position : SV_Position, float2 uv : TEXCOORD0) {
-    clip(mainTex.Sample(mainSampler, uv).a * alpha - cutoff);
+    float coverage = mainTex.Sample(mainSampler, uv).a * alpha;
+    if (dither > 0.5) {
+        // Approximate Standard's 4x4 dither mask in shadow-map texels.
+        float2 p = floor(position.xy);
+        float2 lo = fmod(p, 2);
+        float2 hi = fmod(floor(p * 0.5), 2);
+        float rank = 4 * (2 * abs(lo.x - lo.y) + lo.y) + 2 * abs(hi.x - hi.y) + hi.y;
+        coverage = lerp(coverage, 1.0, reflectivity);
+        clip(coverage * 16 - rank - 0.5);
+    } else {
+        clip(coverage - cutoff);
+    }
 }
 )";
 #endif
@@ -145,11 +157,13 @@ struct Resources {
     bool tried_cutout = false;
     std::unique_ptr<gfx::Texture> directional_map, spot_map, point_map;
     std::vector<std::unique_ptr<gfx::Texture>> forward_maps;
+    std::unique_ptr<gfx::Texture> forward_cubes[kMaxPointShadows];
     Matrix4 world_to_clip;
     Vector4 light_pos;
     Vector4 light_fwd;
     Vector4 bias;
     bool perspective = false;
+    bool flip_winding = false;
 
     bool ensure_programs(gfx::Device* device) {
         if (dev != device) {
@@ -463,6 +477,7 @@ void draw_caster_fast(Caster& caster, std::vector<std::unique_ptr<gfx::Buffer>>&
         target.casting = r->shadow_casting_mode;
         const gfx::VertexStream* preskinned = nullptr;
         if (r->class_id == ClassID::SkinnedMeshRenderer) {
+            visibility_note_skin_shadow(r);
             const auto* skin = static_cast<const SkinnedMeshRenderer*>(r);
             const Mesh* smesh = skin->active_mesh();
             const bool rigid_single = smesh && !skin->bone_ids.empty() && smesh->is_rigid_single_bone();
@@ -535,7 +550,8 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     }
     for (const Item& item : items) {
         const Queued& q = *item.q;
-        if (q.quad_data || q.material->queue() > 2500 || !(light->rendering_layer_mask & 1) ||
+        if (q.quad_data || !(light->rendering_layer_mask & 1) ||
+            (q.material->queue() > 2500 && !(q.cast_shadows && material_has_dithered_shadow_caster(q.material))) ||
             !(light->culling_mask & cam->culling_mask & (1u << (q.layer & 31)))) continue;
         Vector3 c, e;
         transform_aabb(view * q.matrix, q.mesh->center, q.mesh->extents, c, e);
@@ -591,6 +607,7 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     }
     resources.light_fwd = {fwd.x, fwd.y, fwd.z, 0.0f};
     resources.perspective = spot;
+    resources.flip_winding = false;
     std::vector<std::unique_ptr<gfx::Buffer>> large_buffers;
     for (int i = 0; i < shadow.count; ++i) {
         if (!shadow.tiles[i].bias.z) continue;
@@ -659,7 +676,7 @@ void to_cube_face_aabb(int face, const Vector3& d, const Vector3& e, Vector3& fc
 }
 
 void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, float distance,
-                       LegacyPointShadows& shadows) {
+                       LegacyPointShadows& shadows, bool cubes = false) {
     std::vector<PointShadowCandidate> candidates;
     prepass_point_shadow_lights(cam->culling_mask, candidates);
     if (candidates.empty()) return;
@@ -703,7 +720,8 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
     std::vector<QueuedWorld> queued_items;
     for (const Item& item : items) {
         const Queued& q = *item.q;
-        if (q.quad_data || q.material->queue() > 2500) continue;
+        if (q.quad_data || (q.material->queue() > 2500 &&
+                            !(q.cast_shadows && material_has_dithered_shadow_caster(q.material)))) continue;
         const uint32_t layer_bit = 1u << (uint32_t(q.layer) & 31u);
         if (!(cam->culling_mask & union_mask & layer_bit)) continue;
         Vector3 c, e;
@@ -819,8 +837,17 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
     for (const LightPlan& plan : plans)
         face_size = std::max(face_size, point_face_size_for(*plan.light, shadow_max_side(dev, plan.light)));
     while (face_size > 64 && (6 * face_size > max_side || count * face_size > max_side)) face_size /= 2;
-    gfx::Texture* map = resources.prepare(dev, Resources::MapKind::Point, 6 * face_size, count * face_size);
-    if (!map) return;
+    gfx::Texture* map = nullptr;
+    if (cubes) {
+        if (!resources.ensure_programs(dev)) return;
+        if (!any_custom) {
+            const Rect r = camera_pixel_rect(cam);
+            face_size = next_power_of_two(int(std::max(r.width, r.height) / 4), 128, face_size);
+        }
+    } else {
+        map = resources.prepare(dev, Resources::MapKind::Point, 6 * face_size, count * face_size);
+        if (!map) return;
+    }
 
     shadows.map = map;
     shadows.count = count;
@@ -828,12 +855,20 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
     shadows.distance = distance;
 
     RestoreTarget restore{dev};
-    dev->set_render_target(nullptr, map);
     const float empty[4] = {};
-    dev->clear(false, empty, true, 0, false, 0);
+    if (!cubes) {
+        dev->set_render_target(nullptr, map);
+        dev->clear(false, empty, true, 0, false, 0);
+    }
     LightTarget target;
     ScopedLightTarget scope(&target);
     resources.perspective = true;
+    // D3D depth cubemaps flip clip-space Y relative to the 2D shadow atlas (proj(1,1) = +1 vs -1),
+    // reversing screen-space triangle winding for single-sided casters.
+    resources.flip_winding = cubes;
+    struct ResetWinding {
+        ~ResetWinding() { resources.flip_winding = false; }
+    } reset_winding;
     const float texel = 2.0f / float(face_size);
 
     std::vector<std::unique_ptr<gfx::Buffer>> large_buffers;
@@ -845,28 +880,37 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
         const float proj_b = -plan.near_z * inv_span;              // -n / (f - n)
         const float soft = light.shadows == 2 ? 1.0f : 0.0f;
         const float bias = std::max(light.shadow_bias, 0.0f);
+        if (cubes) {
+            auto& cube = resources.forward_cubes[slot];
+            if (!cube || cube->desc.width != face_size) cube = dev->create_depth_cube(face_size);
+            if (!cube) continue;
+        }
         shadows.lights[slot] = plan.light;
         shadows.params[slot] = {proj_a, proj_b, bias, soft};
         resources.light_pos = {plan.pos.x, plan.pos.y, plan.pos.z, 1.0f};
         // Unity's SHADOWS_CUBE_IN_DEPTH_TEX skips caster depth bias and applies it when sampling.
         resources.bias = {0.0f, std::max(light.shadow_normal_bias, 0.0f) * texel, float(face_size), soft};
         const bool need_normal_inv = resources.bias.y != 0.0f;
-        // Exact 90-degree reversed-Z projection into a texture target (cot = 1, Y flipped).
+        // D3D cube faces use the opposite Y orientation from the prepass atlas.
         Matrix4 proj{};
         proj.at(0, 0) = 1.0f;
-        proj.at(1, 1) = -1.0f;
+        proj.at(1, 1) = cubes ? 1.0f : -1.0f;
         proj.at(2, 2) = proj_b;
         proj.at(2, 3) = proj_a;
         proj.at(3, 2) = 1.0f;
         const float bias_pad = std::max(light.shadow_bias, 0.0f) + 0.1f;
 
         for (int face = 0; face < 6; ++face) {
+            if (cubes) {
+                dev->set_depth_face(resources.forward_cubes[slot].get(), face);
+                dev->clear(false, empty, true, 0, false, 0);
+            }
             if (!plan.faces[face].active) continue;
             const float face_limit = std::min(plan.far_z, plan.faces[face].max_z + bias_pad);
             const CubeFace& cf = kCubeFaces[face];
             resources.light_fwd = {cf.forward.x, cf.forward.y, cf.forward.z, 0.0f};
             resources.world_to_clip = proj * point_face_view(cf, plan.pos);
-            dev->set_viewport({face * face_size, slot * face_size, face_size, face_size});
+            dev->set_viewport({cubes ? 0 : face * face_size, cubes ? 0 : slot * face_size, face_size, face_size});
             for (Caster& caster : plan.casters) {
                 const Vector3 rel{caster.center.x - plan.pos.x, caster.center.y - plan.pos.y,
                                   caster.center.z - plan.pos.z};
@@ -885,32 +929,52 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
 }  // namespace
 
 #ifndef __vita__
-void render_forward_spot_shadows(Camera* cam, const std::vector<Item>& items) {
-    static const bool enabled = env_switch("RADICAL_FORWARD_SPOT_SHADOWS", true);
+void render_forward_shadows(Camera* cam, const std::vector<Item>& items) {
+    static const bool spots = env_switch("RADICAL_FORWARD_SPOT_SHADOWS", true);
+    static const bool points = env_switch("RADICAL_FORWARD_POINT_SHADOWS", true);
     const float distance = std::min(assets::settings().shadow_distance, cam->far_clip);
-    if (!enabled || !(distance > 0) || cam->rendering_path == Camera::DeferredLighting) return;
-    static std::vector<ForwardSpot> spots;
-    forward_spot_lights(cam->culling_mask, spots);
-    if (spots.empty()) return;
-    // Convert D3D clip space to texture coordinates without changing the
-    // reversed Z depth or performing the receiver's perspective divide.
+    if (!(distance > 0) || !device()) return;
+    static std::vector<ForwardShadowLight> lights;
+    forward_shadow_lights(cam->culling_mask, lights);
+    if (lights.empty()) return;
+    LegacyPointShadows cubes{};
+    if (points && std::any_of(lights.begin(), lights.end(), [](const auto& l) { return l.light->type == Light::Point; }))
+        render_point_maps(cam, items, device(), distance, cubes, true);
+
+    // Map the spot's clip coordinates to UVs, keeping reversed Z and homogeneous W.
     Matrix4 clip_to_uv = Matrix4::scale(0.5f, -0.5f, 1.0f);
     clip_to_uv.m[12] = clip_to_uv.m[13] = 0.5f;
     int slot = 0;
-    for (const auto& spot : spots) {
-        LegacyShadow shadow;
-        render_map(cam, items, device(), distance, Light::Spot, shadow, slot, spot.light, spot.view);
-        if (!shadow.map) continue;
-        auto& b = *spot.block;
-        b.spot_depth = shadow.map;
-        b.spot_shadow_mask = spot.light->rendering_layer_mask;
-        b.world_to_shadow = clip_to_uv * shadow.tiles[0].world_to_clip;
-        b.shadow_data[0] = 1.0f - std::clamp(spot.light->shadow_strength, 0.0f, 1.0f);
+    for (const auto& source : lights) {
+        auto& b = *source.block;
+        if (source.light->type == Light::Point) {
+            int i = 0;
+            while (i < cubes.count && cubes.lights[i] != source.light) ++i;
+            if (i == cubes.count) continue;
+            b.shadow_depth = resources.forward_cubes[i].get();
+            b.spot_shadow_mask = source.light->rendering_layer_mask;
+            // The shader applies reversed Z after computing the projected receiver depth.
+            const Vector4& p = cubes.params[i];
+            b.light_projection[0] = p.y - 1.0f;
+            b.light_projection[1] = -p.x;
+            b.light_projection[2] = p.z;
+            b.light_projection[3] = 1.0f;
+        } else {
+            if (!spots) continue;
+            LegacyShadow shadow;
+            render_map(cam, items, device(), distance, Light::Spot, shadow, slot, source.light, source.view);
+            if (!shadow.map) continue;
+            b.shadow_depth = shadow.map;
+            b.spot_shadow_mask = source.light->rendering_layer_mask;
+            b.world_to_shadow = clip_to_uv * shadow.tiles[0].world_to_clip;
+            ++slot;
+        }
+        b.shadow_data[0] = 1.0f - std::clamp(source.light->shadow_strength, 0.0f, 1.0f);
         b.shadow_data[2] = 10.0f / distance;
         b.shadow_data[3] = -9.0f;
-        ++slot;
     }
     if (slot) RLOG_ONCE("render", "forward spot shadows: %d maps on first receiving camera", slot);
+    if (cubes.count) RLOG_ONCE("render", "forward point shadows: %d cubes on first receiving camera", cubes.count);
 }
 #endif
 
@@ -970,10 +1034,11 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
         resources.cutout_ps = gfx::compile_hlsl(resources.dev, gfx::Stage::Fragment, kCutoutFragment);
 #endif
     }
+    if (cutout.dither && (!resources.cutout_vs || !resources.cutout_ps)) return;
     if (cutout.texture && resources.cutout_vs && resources.cutout_ps) {
         geometry.vs = resources.cutout_vs.get();
         geometry.ps = resources.cutout_ps.get();
-        const float params[4] = {cutout.alpha, cutout.cutoff, 0.0f, 0.0f};
+        const float params[4] = {cutout.alpha, cutout.cutoff, cutout.dither ? 1.0f : 0.0f, cutout.reflectivity};
         resources.dev->set_constants(gfx::Stage::Fragment, 0, params, sizeof params);
         resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
         resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);
@@ -981,7 +1046,7 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     }
     geometry.state.ztest = 7;  // GreaterEqual, clear depth 0
     geometry.state.zwrite = true;
-    geometry.state.front_ccw = det3 >= 0.0f;
+    geometry.state.front_ccw = (det3 >= 0.0f) ^ resources.flip_winding;
     geometry.state.cull = mode == 2 ? 0 : 2;  // TwoSided
     geometry.state.offset_factor = resources.bias.w > 0 ? -1.5f : -1.0f;
     resources.dev->draw(geometry);
@@ -1021,10 +1086,11 @@ void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_
         resources.cutout_ps = gfx::compile_hlsl(resources.dev, gfx::Stage::Fragment, kCutoutFragment);
 #endif
     }
+    if (cutout.dither && (!resources.cutout_vs || !resources.cutout_ps)) return;
     if (cutout.texture && resources.cutout_vs && resources.cutout_ps) {
         geometry.vs = resources.cutout_vs.get();
         geometry.ps = resources.cutout_ps.get();
-        const float params[4] = {cutout.alpha, cutout.cutoff, 0.0f, 0.0f};
+        const float params[4] = {cutout.alpha, cutout.cutoff, cutout.dither ? 1.0f : 0.0f, cutout.reflectivity};
         resources.dev->set_constants(gfx::Stage::Fragment, 0, params, sizeof params);
         resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
         resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);
@@ -1065,7 +1131,7 @@ bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Textu
             // Only a clean cache may be extended by skinning during depth submission.
             auto* skin_cache = clean_visible_tcache(cam);
             for (const Drawable& d : *g_cull_visible_list) {
-                if (d.kind != Drawable::MeshR) continue;
+                if (!d.primary_mesh()) continue;
                 const auto* r = static_cast<const Renderer*>(d.obj);
                 if (!r || r->is_destroyed() || r->destroying || !r->enabled || r->force_rendering_off ||
                     r->shadow_casting_mode == 3 || !r->game_object || r->game_object->is_destroyed() ||

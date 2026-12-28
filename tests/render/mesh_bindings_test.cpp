@@ -131,13 +131,22 @@ void test_filter(Obj mesh) {
     Mesh instance;
     managed::bind_wrapper(&filter, self);
     managed::bind_wrapper(&instance, other);
-    expect(!shared(self) && !active(self), "empty filter returns null");
+    expect(!shared(self) && !filter.active_mesh(), "sharedMesh and renderer reads do not allocate");
+    Obj created = active(self);
+    std::unique_ptr<Mesh> owned(filter.active_mesh());
+    expect(created && owned && owned->readable && owned->vertex_count() == 0,
+           "mesh lazily creates a writable empty mesh");
+    expect(active(self) == created && shared(self) == created, "both getters reuse the created mesh");
     set_shared(self, mesh);
     expect(shared(self) == mesh && active(self) == mesh, "both getters return the assigned wrapper");
     set(self, other);
     expect(active(self) == other && filter.active_mesh() == &instance, "set_mesh updates the native filter");
     set_shared(self, nullptr);
-    expect(!shared(self) && !active(self), "clearing sharedMesh also clears the active instance");
+    expect(!shared(self) && !filter.active_mesh(), "clearing sharedMesh also clears the active instance");
+    Obj recreated = active(self);
+    std::unique_ptr<Mesh> replacement(filter.active_mesh());
+    expect(recreated && recreated != created && shared(self) == recreated, "next mesh read creates a new instance");
+    set_shared(self, nullptr);
     set(self, mesh);
     expect(shared(self) == mesh, "set_mesh populates an empty filter's shared slot");
 }

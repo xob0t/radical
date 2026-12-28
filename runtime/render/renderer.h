@@ -151,6 +151,7 @@ void gl_clear(bool depth, bool color, const Color& c, float z);
 void gl_begin(int mode);  // GL.TRIANGLES 4, TRIANGLE_STRIP 5, QUADS 7, LINES 1, LINE_STRIP 2
 void gl_vertex(float x, float y, float z);
 void gl_texcoord(float x, float y, float z);
+void gl_multi_texcoord(int unit, float x, float y, float z);
 void gl_color(const Color& c);
 void gl_end();
 void gl_viewport(const Rect& pixel_rect);
@@ -294,8 +295,12 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
 // Fast path for plain SpriteRenderer draws (no MaterialPropertyBlock, no split alpha texture,
 // no secondary textures): supplies _MainTex = main_tex, _EnableExternalAlpha = 0, _RendererColor = 1,
 // _Flip = 1 without mutating a temporary PropertySheet, using the material's compiled PassDrawPlan.
+namespace detail {
+struct TransformWorldCache;
+}
 bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
-                              bool world_is_identity = false);
+                              bool world_is_identity = false, detail::TransformWorldCache* tcache = nullptr,
+                              uint32_t world_idx = 0xffffffffu);
 struct SpriteSecondaryTexRef {
     int32_t prop_id = 0;
     Texture* texture = nullptr;
@@ -307,7 +312,9 @@ struct SpriteSecondaryTexRef {
 bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Texture* alpha_tex,
                                        const SpriteSecondaryTexRef* sec_tex, size_t sec_count,
                                        const PropertySheet* mpb, const Matrix4& world, const gfx::DrawCall& call,
-                                       bool world_is_identity = false);
+                                       bool world_is_identity = false,
+                                       detail::TransformWorldCache* tcache = nullptr,
+                                       uint32_t world_idx = 0xffffffffu);
 // Fast path for plain ParticleSystemRenderer draws (no MaterialPropertyBlock): uses the material's compiled
 // PassDrawPlan with identity world transform, _RendererColor/_Flip defaulting to (1,1,1,1) when absent from
 // `material`, and optional Sprites-mode texture-sheet `_MainTex` override (`override_tex`).

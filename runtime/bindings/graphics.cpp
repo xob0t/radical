@@ -4,12 +4,14 @@
 #include <atomic>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "bindings/direct.h"
 #include "core/log.h"
 #include "core/native_handle_table.h"
 #include "render/camera.h"
+#include "render/camera_blits.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -592,6 +594,8 @@ struct CommandBufferData {
         RenderTargetIdentifier rt0{};
         RenderTargetIdentifier rt1{};
         std::string text;
+        int filter = 1;
+        bool supported = true;
     };
 
     std::string name;
@@ -753,16 +757,13 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::GetTemporaryRT(System.Int32,
               void, cmdbuf_get_temp_rt,
               (Il2CppObject* self, int32_t name_id, int32_t width, int32_t height, int32_t depth_buffer, int32_t filter,
                int32_t format, int32_t aa, bool enable_random_write, int32_t memoryless, bool use_dynamic_scale)) {
-    (void)depth_buffer;
-    (void)filter;
-    (void)format;
-    (void)aa;
-    (void)enable_random_write;
-    (void)memoryless;
-    (void)use_dynamic_scale;
     if (auto* cb = lookup_cmdbuf(self)) {
         CommandBufferData::Cmd c{};
         c.kind = CommandBufferData::CmdKind::GetTempRT;
+        c.id1 = format;
+        c.filter = filter;
+        c.supported = depth_buffer == 0 && aa == 1 && !enable_random_write && !memoryless && !use_dynamic_scale &&
+                      (width == -1 || width > 0) && (height == -1 || height > 0);
         c.id0 = name_id;
         c.vval = {float(width), float(height), 0.0f, 0.0f};
         cb->commands.push_back(std::move(c));
@@ -804,14 +805,12 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Blit_Identifier_Injected(Uni
               (Il2CppObject* self, const RenderTargetIdentifier* source, const RenderTargetIdentifier* dest,
                Il2CppObject* mat, int32_t pass, const Vector2* scale, const Vector2* offset, int32_t src_depth_slice,
                int32_t dst_depth_slice)) {
-    (void)mat;
-    (void)scale;
-    (void)offset;
-    (void)src_depth_slice;
-    (void)dst_depth_slice;
     if (auto* cb = lookup_cmdbuf(self)) {
         CommandBufferData::Cmd c{};
         c.kind = CommandBufferData::CmdKind::BlitIdentifier;
+        if (auto* m = object_cast<Material>(managed::cached_ptr(mat))) c.id1 = m->instance_id;
+        c.supported = source && dest && (!mat || c.id1) && src_depth_slice <= 0 && dst_depth_slice <= 0 &&
+                      (!scale || (scale->x == 1 && scale->y == 1)) && (!offset || (!offset->x && !offset->y));
         c.id0 = pass;
         if (source) c.rt0 = *source;
         if (dest) c.rt1 = *dest;
@@ -1066,3 +1065,147 @@ RADICAL_ICALL("UnityEngine.Rendering.GraphicsFence::GetVersionNumber(System.IntP
               graphics_fence_get_version, (intptr_t fence_ptr)) {
     return fence_ptr ? 1 : 0;
 }
+
+namespace radical::render {
+
+CameraBlits::~CameraBlits() {
+    for (auto* texture : textures_) {
+        flush_deferred_blit_for(texture);
+        release_temporary(texture);
+    }
+}
+
+void CameraBlits::execute(Camera* camera, RenderTexture* target) {
+    // Simple full-surface blits between a texture camera and temporary 2D targets.
+    // Skip an unsupported buffer as a unit so later commands never read partial results.
+    constexpr int kBeforeForwardAlpha = 16;
+    constexpr int kCurrentActive = 1, kCameraTarget = 2, kPropertyName = -4;
+    using Kind = CommandBufferData::CmdKind;
+    if (!camera || !target || target->is_destroyed()) return;
+    auto* saved = active_target();
+    const Rect viewport = pixel_viewport();
+    std::unordered_map<int, RenderTexture*> temps;
+    // BuiltinRenderTextureType.CurrentActive tracks the active render target as Blit commands
+    // update it (e.g., chained blur pyramids), whereas CameraTarget always refers to `target`.
+    RenderTexture* current = target;
+    auto resolve = [&](const RenderTargetIdentifier& id) -> RenderTexture* {
+        if (id.type == kCameraTarget) return target;
+        if (id.type == kCurrentActive) return current;
+        auto it = temps.find(id.name_id);
+        return it != temps.end() ? it->second : nullptr;
+    };
+    auto supported = [](const RenderTargetIdentifier& id) {
+        return (id.type == kCurrentActive || id.type == kCameraTarget || id.type == kPropertyName) &&
+               id.mip_level == 0 && id.depth_slice <= 0;
+    };
+    auto& gp = global_properties();
+    for (const auto& ref : camera->command_buffers) {
+        if (ref.event != kBeforeForwardAlpha) continue;
+        auto* buffer = cmdbuf_table().lookup(ref.handle);
+        if (!buffer || buffer->execution_flags != 0) continue;
+        // Validate in recording order. Missing, released or aliased targets
+        // must not result in stale pooled pixels being published as a global.
+        std::vector<int> allocated;
+        auto live = [&](int id) { return std::find(allocated.begin(), allocated.end(), id) != allocated.end(); };
+        auto readable = [&](const RenderTargetIdentifier& id) {
+            return supported(id) && (id.type != kPropertyName || live(id.name_id));
+        };
+        auto supported_command = [&](const auto& c) {
+            if (!c.supported) return false;
+            switch (c.kind) {
+                case Kind::BeginSample:
+                case Kind::EndSample:
+                case Kind::SetGlobalVector:
+                case Kind::SetGlobalFloat: return true;
+                case Kind::GetTempRT:
+                    if (live(c.id0) || c.filter < 0 || c.filter > 2) return false;
+                    allocated.push_back(c.id0);
+                    return true;
+                case Kind::ReleaseTempRT: {
+                    auto it = std::find(allocated.begin(), allocated.end(), c.id0);
+                    if (it == allocated.end()) return false;
+                    allocated.erase(it);
+                    return true;
+                }
+                case Kind::SetGlobalTexture: return readable(c.rt0) && (c.id1 == 0 || c.id1 == 3);
+                case Kind::BlitIdentifier:
+                    return readable(c.rt0) && readable(c.rt1) && c.rt1.type == kPropertyName &&
+                           (c.rt0.type != kPropertyName || c.rt0.name_id != c.rt1.name_id) &&
+                           (!c.id1 || fast_object_cast<Material>(find_object(c.id1)));
+                default: return false;
+            }
+        };
+        bool valid = true;
+        for (const auto& c : buffer->commands) {
+            if (!supported_command(c)) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) continue;
+        temps.clear();
+        for (const auto& c : buffer->commands) {
+            switch (c.kind) {
+                case Kind::GetTempRT: {
+                    const int w = c.vval.x > 0 ? int(c.vval.x) : target->width;
+                    const int h = c.vval.y > 0 ? int(c.vval.y) : target->height;
+                    auto* rt = get_temporary(w, h, c.id1, 0, 1, 1, 0, 2, 1);
+                    if (rt) {
+                        rt->filter = c.filter;
+                        temps[c.id0] = rt;
+                        textures_.push_back(rt);
+                        // Unity keeps both the temporary name and any SetGlobalTexture aliases
+                        // bound to this object after release, even as the pool reuses it.
+                        gp.set_texture(c.id0, rt);
+                    }
+                    break;
+                }
+                case Kind::ReleaseTempRT: {
+                    auto it = temps.find(c.id0);
+                    if (it != temps.end()) {
+                        auto* rt = it->second;
+                        flush_deferred_blit_for(rt);
+                        release_temporary(rt);
+                        textures_.erase(std::remove(textures_.begin(), textures_.end(), rt), textures_.end());
+                        if (current == rt) current = target;
+                        temps.erase(it);
+                    }
+                    break;
+                }
+                case Kind::SetGlobalVector: {
+                    const float v[4] = {c.vval.x, c.vval.y, c.vval.z, c.vval.w};
+                    gp.set_vector(c.id0, v);
+                    break;
+                }
+                case Kind::SetGlobalFloat: gp.set_float(c.id0, c.fval); break;
+                case Kind::BlitIdentifier: {
+                    auto* src = resolve(c.rt0);
+                    auto* dst = resolve(c.rt1);
+                    auto* mat = c.id1 ? fast_object_cast<Material>(find_object(c.id1)) : nullptr;
+                    if (!src || !dst || src == dst) break;
+                    const int main_tex = property_id("_MainTex");
+                    const auto* before = mat ? mat->props.find(main_tex) : nullptr;
+                    const bool had_texture = before != nullptr;
+                    const PropValue old = before ? *before : PropValue{};
+                    blit(src, dst, mat, c.id0);
+                    current = dst;
+                    if (mat) {
+                        if (had_texture) mat->props.set_value(main_tex, old);
+                        else mat->props.erase(main_tex);
+                    }
+                    break;
+                }
+                case Kind::SetGlobalTexture:
+                    if (auto* t = resolve(c.rt0)) gp.set_texture(c.id0, t);
+                    break;
+                default: break;
+            }
+        }
+    }
+    if (active_target() != saved) {
+        set_active_target(saved);
+        gl_viewport(viewport);
+    }
+}
+
+}  // namespace radical::render

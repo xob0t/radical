@@ -3268,6 +3268,17 @@ void ready_variant(const ShaderData& s, const ProgramVariant& v, bool only_if_pr
     if (v.materialized) traced.done();
 }
 
+// Each missing or extra keyword changes one feature. The count of enabled
+// keywords is constant across candidates, so minimizing enabled - on + off
+// is equivalent to maximizing on - off. Cross-add to avoid unsigned wrap.
+// At equal distance retain the most requested features, then prefer the
+// default keyword of a multi_compile set and finally serialized order.
+bool closer_variant(size_t on, size_t off, size_t rank, size_t best_on, size_t best_off, size_t best_rank) {
+    if (on + best_off != best_on + off) return on + best_off > best_on + off;
+    if (on != best_on) return on > best_on;
+    return rank < best_rank;
+}
+
 // `exact` (sorted keyword indices): the variant with exactly those keywords, or none; neither the global keywords nor
 // the material choice cache take part (warm_variant).
 const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgram& p,
@@ -3361,8 +3372,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
                     }
                 }
             }
-            if (!found || on > best_on ||
-                (on == best_on && (off < best_off || (off == best_off && rank < best_rank)))) {
+            if (!found || closer_variant(on, off, rank, best_on, best_off, best_rank)) {
                 found = true;
                 best_on = on;
                 best_off = off;
@@ -3410,8 +3420,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
                         std::sort(own.begin(), own.end());
                         if (own != *exact) continue;
                     }
-                    if (!found || on > best_on ||
-                        (on == best_on && (off < best_off || (off == best_off && rank < best_rank)))) {
+                    if (!found || closer_variant(on, off, rank, best_on, best_off, best_rank)) {
                         found = true;
                         best_on = on;
                         best_off = off;
@@ -3563,7 +3572,7 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
                 rank += k;
             }
         }
-        if (!best || on > best_on || (on == best_on && (off < best_off || (off == best_off && rank < best_rank)))) {
+        if (!best || closer_variant(on, off, rank, best_on, best_off, best_rank)) {
             best = &v;
             best_on = on;
             best_off = off;
@@ -3588,11 +3597,8 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
 
 }  // namespace
 
-// The variant for the enabled keywords (the material's and the global ones), as Unity picks it: the one with the most
-// enabled keywords, then the fewest keywords that aren't enabled. A variant often has a keyword nothing enables: the
-// first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which stands for "none of the set" and which no
-// material lists. Among variants as close as each other, the one whose keywords that aren't enabled come earliest
-// among the shader's keywords (a set's first, its default), then the first in the data.
+// Score the enabled material and global keywords against the available variants.
+// A multi_compile set can require a default keyword no material explicitly enables.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
     return select_variant_impl(s, p, keywords, /*only_if_precompiled=*/false);
 }

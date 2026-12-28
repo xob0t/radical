@@ -997,6 +997,7 @@ struct CanvasDrawCache {
     bool building = false;
     bool build_incomplete = false;
     bool has_reordered_draws = false;
+    bool has_non_asset_tex = false;
     std::vector<uint8_t> mask_pushed;
     uint32_t stable_frames = 0;
     uint32_t miss_streak = 0;
@@ -1214,6 +1215,7 @@ void CanvasDrawCache::clear() {
     valid = false;
     build_incomplete = false;
     has_reordered_draws = false;
+    has_non_asset_tex = false;
     mask_pushed.clear();
     stable_frames = 0;
     dev = nullptr;
@@ -1861,8 +1863,16 @@ size_t record_watched_renderer(CanvasDrawCache& cache, CanvasRenderer* cr, float
     wr.data_ptr = d;
     if (d) {
         wr.mesh_version = d->mesh_version;
+        auto note_cache_tex = [&](const Texture* tex) {
+            if (tex && (tex->is_destroyed() ||
+                        (tex->class_id != ClassID::Texture2D && tex->class_id != ClassID::Cubemap))) {
+                cache.has_non_asset_tex = true;
+            }
+        };
         wr.texture = d->texture;
         wr.alpha_texture = d->alpha_texture;
+        note_cache_tex(d->texture);
+        note_cache_tex(d->alpha_texture);
         if (d->texture && !d->texture->is_destroyed() && d->texture->class_id == ClassID::Texture2D) {
             flags |= CanvasDrawCache::WatchedRenderer::kTexIs2D;
             wr.tex_format = static_cast<const Texture2D*>(d->texture)->texture_format;
@@ -1878,7 +1888,10 @@ size_t record_watched_renderer(CanvasDrawCache& cache, CanvasRenderer* cr, float
             cold.clip_softness = d->clipping_softness;
             if (d->materials.size() > 1) cold.extra_mats.assign(d->materials.begin() + 1, d->materials.end());
             if (!d->pop_materials.empty()) cold.pop_mats = d->pop_materials;
-            if (!d->secondary_textures.empty()) cold.sec_textures = d->secondary_textures;
+            if (!d->secondary_textures.empty()) {
+                cold.sec_textures = d->secondary_textures;
+                for (const auto& st : d->secondary_textures) note_cache_tex(st.texture);
+            }
             cache.cold_renderers.push_back(std::move(cold));
         }
     }
@@ -2498,7 +2511,8 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
 
     // Hierarchy changes were checked above. Setter notifications cover visible and skipped
     // renderers alike. Texture lifetime/format changes can happen without a renderer setter.
-    const uint64_t cur_tex_gen = texture_state_generation();
+    const uint64_t cur_tex_gen =
+        cache.has_non_asset_tex ? texture_state_generation() : texture_asset_state_generation();
     const bool check_tex_state = (cache.tex_state_gen != cur_tex_gen);
     const bool check_renderers = !cache.owner || cache.renderer_gen != cache.owner->renderer_gen;
     if (!check_renderers && !check_tex_state) g_canvas_cache_stats.renderer_scan_skips++;
@@ -3961,7 +3975,7 @@ Canvas* Canvas::root_canvas() const {
     if (!t || !t->parent) return const_cast<Canvas*>(best);
     const uint64_t rgen = transform_reparent_generation();
     const uint64_t cgen = class_generation(ClassID::Canvas);
-    const uint64_t gy = graveyard_flush_epoch();
+    const uint64_t gy = cull_retire_epoch();
     const uint64_t egen = g_canvas_enable_gen.load(std::memory_order_relaxed);
     if (cached_root_ && cached_root_reparent_gen_ == rgen && cached_root_canvas_gen_ == cgen &&
         cached_root_gy_epoch_ == gy && cached_root_enable_gen_ == egen && !cached_root_->is_destroyed()) {
@@ -3982,6 +3996,7 @@ Canvas* Canvas::root_canvas() const {
         if (stop) break;
     }
     cached_root_ = const_cast<Canvas*>(best);
+    cached_root_->mark_cull_bound();
     cached_root_reparent_gen_ = rgen;
     cached_root_canvas_gen_ = cgen;
     cached_root_gy_epoch_ = gy;
@@ -5037,7 +5052,8 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
                     canvas->dirty_transform_count = 0;
                     build_cache->ui_transform_gen = ui_transform_change_generation();
                     build_cache->canvas_transform_gen = canvas->transform_gen;
-                    build_cache->tex_state_gen = texture_state_generation();
+                    build_cache->has_non_asset_tex = false;
+                    build_cache->tex_state_gen = texture_asset_state_generation();
                     build_cache->batching_on = draw_batching_enabled();
                     build_cache->is_overlay = is_overlay;
                     build_cache->root_canvas = root;
@@ -5082,6 +5098,7 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
             for (const auto& wt : build_cache->transforms) {
                 if (wt.t && !wt.t->is_destroyed()) wt.t->ui_transform_watched = true;
             }
+            if (build_cache->has_non_asset_tex) build_cache->tex_state_gen = texture_state_generation();
             build_cache->build_serial = ++g_canvas_build_serial;
             build_cache->renderer_gen = canvas->renderer_gen;
             build_cache->valid = true;

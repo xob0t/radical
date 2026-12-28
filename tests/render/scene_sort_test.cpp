@@ -485,14 +485,16 @@ void test_room_cameras() {
     a->aspect = b->aspect = 1;
     b->culling_mask = 1u << 31;
     int64_t frame = 40;
-    auto matches = [&](Camera* cam, std::initializer_list<render::MeshRenderer*> expected) {
+    auto matches = [&](Camera* cam, std::initializer_list<render::Renderer*> expected) {
         bool ok = false;
         const std::function<bool()> inspect = [&] {
             if (g_cull_visible_cam != cam || g_cull_visible_list->size() != expected.size()) return false;
             size_t i = 0;
             for (auto* mr : expected) {
                 const auto& d = (*g_cull_visible_list)[i++];
-                if (d.obj != mr || d.kind != Drawable::MeshR || d.sub != uint32_t(mat.queue()) ||
+                const bool is_sp = mr->class_id == ClassID::SpriteRenderer;
+                if (d.obj != mr || d.kind != (is_sp ? Drawable::SpriteR : Drawable::MeshR) ||
+                    (!is_sp && d.sub != uint32_t(mat.queue())) ||
                     d.transparent != (mat.queue() > 2500) || d.world_idx >= g_cull_visible_tcache->hot.size() ||
                     g_cull_visible_tcache->hot[d.world_idx].key != mr->game_object->transform())
                     return false;
@@ -587,6 +589,41 @@ void test_room_cameras() {
     expect(isolated && matches(b, {back}), "OnPreRender move, room and layer changes isolate nested and later cameras");
     room->transform()->set_local_position({-50, 0, 0});
     expect(matches(a, {front}) && matches(b, {front}), "parent movement refreshes previously rejected mesh bounds");
+
+    // Cross-camera SpriteRenderer validated_pass_stamp fast frustum reject & invalidation.
+    {
+        render::Sprite sp;
+        sp.bounds_center = {0, 0, 0};
+        sp.bounds_extents = {0.5f, 0.5f, 0.1f};
+        auto* sgo = new GameObject(); sgo->name = "ValidatedSprite";
+        sgo->layer = 4;
+        auto* str = new Transform();
+        str->set_local_position({0, 0, 0});
+        sgo->add_component(str);
+        auto* sr = new render::SpriteRenderer();
+        sr->sprite = &sp;
+        sr->set_shared_materials({&mat});
+        sgo->add_component(sr);
+        sgo->set_active_self(true);
+        a->culling_mask = 1u << 4;
+        b->culling_mask = 1u << 4;
+        a->game_object->transform()->set_local_position({0, 0, -10});
+        b->game_object->transform()->set_local_position({50, 0, -10});
+        ++frame;
+        expect(matches(a, {sr}) && sr->cull_cache.validated_pass_stamp != 0,
+               "sprite stamps validated_pass_stamp on first camera cull");
+        expect(matches(b, {}), "second camera rejects offscreen sprite from validated_pass_stamp");
+        str->set_local_position({50, 0, 0});
+        expect(matches(a, {}) && matches(b, {sr}),
+               "sprite transform move invalidates validated_pass_stamp for subsequent cameras");
+        sr->set_custom_bounds({-50, 0, 0}, {0.5f, 0.5f, 0.1f});
+        expect(matches(a, {sr}) && matches(b, {}),
+               "custom bounds override validated sprite bounds");
+        sr->reset_custom_bounds();
+        expect(matches(b, {sr}), "reset restores sprite bounds without transform change");
+        retire_object(sgo);
+        flush_graveyard();
+    }
 }
 
 // Run with --bench-rooms. Stop at the after-cull callback so timing excludes draw submission and GPU work.
@@ -2493,6 +2530,48 @@ int main(int argc, char** argv) {
         }
 
         retire_object(strip_sp);
+        flush_graveyard();
+    }
+
+    // 6. One-submesh renderer with multiple materials in different queues must draw material 0
+    //    exactly once (extra material slots beyond submesh_count must not enqueue duplicate draws).
+    {
+        SceneScope sc;
+        auto* mesh1 = new render::Mesh();
+        const Vector3 pos[4] = {{-2, -2, 0}, {-2, 2, 0}, {2, 2, 0}, {2, -2, 0}};
+        const Vector2 uv[4] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+        const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+        mesh1->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4);
+        mesh1->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4);
+        mesh1->set_submesh_count(1);
+        mesh1->set_indices(0, 0, idx, 6, true, 0);
+        mesh1->center = {0, 0, 0};
+        mesh1->extents = {2, 2, 0.1f};
+
+        auto* go = new GameObject();
+        auto* tr = new Transform();
+        tr->local_position = {0, 0, 5.0f};
+        go->add_component(tr);
+        auto* mf = new render::MeshFilter();
+        mf->shared_mesh = mesh1;
+        go->add_component(mf);
+        auto* mr = new render::MeshRenderer();
+        // Material 0 opaque (queue 2000), extra unused material 1 transparent (queue 3000).
+        mr->set_shared_material(0, mat_opaque);
+        mr->set_shared_material(1, mat_trans);
+        go->add_component(mr);
+        go->set_active_self(true);
+        sc.track(go);
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const uint64_t draws_before = gfx::counters().draws;
+            render::render_camera_scene(cam);
+            const uint64_t draws_delta = gfx::counters().draws - draws_before;
+            expect(draws_delta == 1,
+                   pass == 0 ? "1-submesh renderer with 2 queues (cold cull): material 0 drawn exactly once"
+                             : "1-submesh renderer with 2 queues (warm cull): material 0 drawn exactly once");
+        }
+        retire_object(mesh1);
         flush_graveyard();
     }
 

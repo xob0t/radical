@@ -402,7 +402,11 @@ bool material_is_opaque_coalesceable(Material* material);
 constexpr uint8_t kDynBatch3dAllowed = 1u << 0;
 constexpr uint8_t kDynBatch3dForwardLit = 1u << 1;
 constexpr uint8_t kDynBatch3dLegacy = 1u << 2;
+constexpr uint8_t kDynBatch3dForwardAddAllowed = 1u << 5;
+constexpr uint8_t kInstanceForwardAddRows = 1u << 6;
 uint8_t material_dynamic_batch_3d_flags(Material* material);
+uint8_t material_dynamic_batch_3d_flags(Material* material, OnePassLightMode* out_onepass);
+OnePassLightMode material_lit_onepass_mode(Material* material);
 // Submits a pre-built indexed DrawCall (e.g., dynamically batched world-space 3D meshes) through
 // Legacy Deferred, Forward PassDrawPlan, or generic pass submission with `world`.
 void submit_mesh_draw_call(const gfx::DrawCall& call, const Matrix4& world, Material* material);
@@ -514,7 +518,7 @@ inline void sync_deferred_blit_for_draw() {
 }
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
 #ifndef __vita__
-void render_forward_spot_shadows(Camera* cam, const std::vector<Item>& items);
+void render_forward_shadows(Camera* cam, const std::vector<Item>& items);
 #endif
 bool material_has_opaque_shadow_caster(const Material* material);
 bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Texture* depth_target);
@@ -523,6 +527,8 @@ struct ShadowCutout {
     gfx::Sampler sampler;
     float st[4] = {1, 1, 0, 0};
     float alpha = 1, cutoff = 0.5f;
+    bool dither = false;
+    float reflectivity = 0;
 };
 void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout,
                           const Matrix4* world_inv = nullptr, const float* precomputed_det3 = nullptr);
@@ -572,7 +578,11 @@ void reset_dynamic_batch_3d_stats_for_test();
 struct DynamicMeshBatchItem {
     const Mesh* mesh = nullptr;
     Matrix4 world = Matrix4::identity();
+    bool neg_det = false;
 };
+bool build_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count,
+                                 uint32_t total_verts, uint32_t total_indices,
+                                 MeshCall& out_mc, bool allow_rollover = true);
 bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count, Material* material,
                                 uint32_t total_verts, uint32_t total_indices);
 bool subshader_disables_batching(const SubShader& sub);
@@ -594,7 +604,7 @@ extern Ring g_ring[2];
 
 size_t ring_reserve(gfx::BufferKind kind, size_t bytes, bool allow_rollover);
 // Appends bytes to a ring buffer; returns their offset, or SIZE_MAX if there's no device.
-size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes);
+size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes, bool allow_rollover = true);
 // Makes the rings, at the first frame rendered.
 void make_rings(gfx::Device* dev);
 // After the frame's present: the rings' ranges this frame wrote are fenced, and those the GPU is done with are free.

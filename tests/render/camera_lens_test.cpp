@@ -6,9 +6,13 @@
 #include <vector>
 
 #include "core/object.h"
+#include "gfx/winding.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/camera_blits.h"
+#include "render/objects.h"
 #include "render/renderer.h"
+#include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -296,6 +300,246 @@ int main() {
         expect(got_arr && got_arr->length == 0, "Camera::RemoveCommandBufferImpl removes matching buffer");
         cb_release(reinterpret_cast<Il2CppObject*>(&cb_obj));
 
+        // A command buffer releases its pool checkouts independently of the shader globals.
+        // Exercise the real recording icalls, including a non-default filter.
+        {
+            struct Target {
+                int32_t type, name, instance;
+                intptr_t buffer;
+                int32_t mip, face, slice;
+            };
+            auto get_rt = icall<void (*)(Il2CppObject*, int, int, int, int, int, int, int, bool, int, bool)>(
+                "UnityEngine.Rendering.CommandBuffer::GetTemporaryRT(System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.FilterMode,UnityEngine.Experimental.Rendering.GraphicsFormat,System.Int32,System.Boolean,UnityEngine.RenderTextureMemoryless,System.Boolean)");
+            auto publish = icall<void (*)(Il2CppObject*, int, const Target*, int)>(
+                "UnityEngine.Rendering.CommandBuffer::SetGlobalTexture_Impl(System.Int32,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderTextureSubElement)");
+            auto clear = icall<void (*)(Il2CppObject*)>("UnityEngine.Rendering.CommandBuffer::Clear()");
+            SyntheticManagedPtr raw{nullptr, cb_init()};
+            auto* cb = reinterpret_cast<Il2CppObject*>(&raw);
+            render::RenderTexture source;
+            source.width = 64;
+            source.height = 32;
+            auto& globals = render::global_properties();
+            const int id = render::property_id("_TestBlurOutput");
+            const Target tmp{-4, render::property_id("_TestBlurTemporary"), 0, 0, 0, -1, 0};
+            auto bound = [&](int name) -> render::Texture* {
+                const auto* value = globals.find(name);
+                return value ? value->texture() : nullptr;
+            };
+            globals.set_texture(id, &source);
+            get_rt(cb, tmp.name, -1, 16, 0, 0, 8, 1, false, 0, false);
+            publish(cb, id, &tmp, 3);
+            add_cb(c20_obj, 21, cb);
+            {
+                render::CameraBlits pass;
+                pass.execute(c20, &source);
+                expect(globals.find(id)->texture() == &source, "other camera events leave global textures unchanged");
+            }
+            rem_cb(c20_obj, 21, cb);
+            add_cb(c20_obj, 16, cb);
+            render::RenderTexture* temporary = nullptr;
+            {
+                render::CameraBlits pass;
+                pass.execute(c20, &source);
+                temporary = fast_object_cast<render::RenderTexture>(globals.find(id)->texture());
+                expect(temporary && temporary != &source && temporary->temporary_in_use &&
+                           temporary->width == 64 && temporary->height == 16 && temporary->filter == 0,
+                       "camera blur binds a live temporary at requested dimensions and filter");
+            }
+            expect(temporary && !temporary->temporary_in_use && bound(id) == temporary && bound(tmp.name) == temporary,
+                   "implicit release keeps the temporary name and its global alias");
+            auto* reused = render::get_temporary(64, 16, 8, 0, 1, 1, 0, 2, 1);
+            expect(reused == temporary && bound(id) == reused && bound(tmp.name) == reused,
+                   "an old shader binding follows reuse of the same pooled object");
+            render::release_temporary(reused);
+            globals.set_texture(id, &source);
+            clear(cb);
+            get_rt(cb, tmp.name, 16, 16, 0, 1, 8, 1, false, 0, false);
+            publish(cb, id, &tmp, 3);
+            cb_fence(cb, 0, 1);
+            {
+                render::CameraBlits pass;
+                pass.execute(c20, &source);
+                expect(bound(id) == &source && bound(tmp.name) == temporary,
+                       "unsupported buffer never publishes partial output");
+            }
+            auto release_rt = icall<void (*)(Il2CppObject*, int)>(
+                "UnityEngine.Rendering.CommandBuffer::ReleaseTemporaryRT(System.Int32)");
+            clear(cb);
+            get_rt(cb, tmp.name, 16, 16, 0, 1, 8, 1, false, 0, false);
+            publish(cb, id, &tmp, 3);
+            release_rt(cb, tmp.name);
+            render::RenderTexture* released = nullptr;
+            {
+                render::CameraBlits pass;
+                pass.execute(c20, &source);
+                released = fast_object_cast<render::RenderTexture>(bound(id));
+                expect(released && released != &source && !released->temporary_in_use && bound(tmp.name) == released,
+                       "explicit release returns the temporary to the pool immediately");
+            }
+            expect(released && bound(id) == released && bound(tmp.name) == released,
+                   "explicit release leaves both globals bound after the camera pass");
+            if (released && released != &source) retire_object(released);
+            expect(!bound(id) && !bound(tmp.name), "retiring a pooled texture clears all its global bindings");
+            globals.set_texture(id, &source);
+            publish(cb, id, &tmp, 3);
+            {
+                render::CameraBlits pass;
+                pass.execute(c20, &source);
+                expect(globals.find(id)->texture() == &source, "reading a released name skips the whole buffer");
+            }
+            // BuiltinRenderTextureType.CurrentActive (1) follows Blit destinations across
+            // chained commands, while CameraTarget (2) stays pinned to the camera target.
+            auto blit_id = icall<void (*)(Il2CppObject*, const Target*, const Target*, Il2CppObject*, int,
+                                          const Vector2*, const Vector2*, int, int)>(
+                "UnityEngine.Rendering.CommandBuffer::Blit_Identifier_Injected(UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Material,System.Int32,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Int32,System.Int32)");
+            const Target cur_active{1, 0, 0, 0, 0, -1, 0};
+            const Target cam_target{2, 0, 0, 0, 0, -1, 0};
+            const Target tmp2{-4, render::property_id("_TestBlurTemporary2"), 0, 0, 0, -1, 0};
+            const int id_before = render::property_id("_TestCurBefore");
+            const int id_after1 = render::property_id("_TestCurAfter1");
+            const int id_after2 = render::property_id("_TestCurAfter2");
+            const int id_cam = render::property_id("_TestCamTarget");
+            // Pass a shader-less Material so blit() returns before touching the GPU device (headless).
+            auto* dummy_mat = new render::Material();
+            intptr_t mat_ptr = reinterpret_cast<intptr_t>(dummy_mat);
+            auto* mat_managed = reinterpret_cast<Il2CppObject*>(&mat_ptr);
+            clear(cb);
+            get_rt(cb, tmp.name, 32, 16, 0, 1, 8, 1, false, 0, false);
+            get_rt(cb, tmp2.name, 16, 8, 0, 1, 8, 1, false, 0, false);
+            publish(cb, id_before, &cur_active, 3);
+            blit_id(cb, &cur_active, &tmp, mat_managed, -1, nullptr, nullptr, 0, 0);
+            publish(cb, id_after1, &cur_active, 3);
+            publish(cb, id_cam, &cam_target, 3);
+            blit_id(cb, &cur_active, &tmp2, mat_managed, -1, nullptr, nullptr, 0, 0);
+            publish(cb, id_after2, &cur_active, 3);
+            {
+                render::CameraBlits pass;
+                pass.execute(c20, &source);
+                auto* t1 = fast_object_cast<render::RenderTexture>(bound(tmp.name));
+                auto* t2 = fast_object_cast<render::RenderTexture>(bound(tmp2.name));
+                expect(bound(id_before) == &source, "CurrentActive starts at the camera target");
+                expect(t1 && bound(id_after1) == t1, "CurrentActive tracks the destination of CommandBuffer.Blit");
+                expect(bound(id_cam) == &source, "CameraTarget remains pinned to the camera target after Blit");
+                expect(t2 && t2 != t1 && bound(id_after2) == t2,
+                       "CurrentActive chains across subsequent Blit destinations");
+            }
+            if (auto* t1 = fast_object_cast<render::RenderTexture>(bound(tmp.name))) retire_object(t1);
+            if (auto* t2 = fast_object_cast<render::RenderTexture>(bound(tmp2.name))) retire_object(t2);
+
+            // BeforeForwardAlpha command buffers must also execute during render_camera_scene() on
+            // cameras with an empty visible list or only opaque draws (no transparent items).
+            {
+                struct StubDevice final : gfx::Device {
+                    std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*,
+                                                                 size_t) override {
+                        auto t = std::make_unique<gfx::Texture>();
+                        t->desc = d;
+                        return t;
+                    }
+                    void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+                    void generate_mips(gfx::Texture*) override {}
+                    std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind k, size_t sz, const void*,
+                                                               gfx::BufferUsage u) override {
+                        auto b = std::make_unique<gfx::Buffer>();
+                        b->kind = k;
+                        b->usage = u;
+                        b->size = sz;
+                        return b;
+                    }
+                    bool update_buffer(gfx::Buffer*, const void*, size_t) override { return true; }
+                    bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return true; }
+                    uint64_t insert_fence() override { return 1; }
+                    bool fence_done(uint64_t) override { return true; }
+                    std::unique_ptr<gfx::Program> create_program(gfx::Stage st, const void*, size_t,
+                                                                 const gfx::ProgramLayout*) override {
+                        auto p = std::make_unique<gfx::Program>();
+                        p->stage = st;
+                        return p;
+                    }
+                    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+                    void target_size(int& w, int& h) const override { w = 64; h = 32; }
+                    void set_viewport(const gfx::Viewport&) override {}
+                    void set_scissor(const gfx::Viewport&) override {}
+                    void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+                    void set_constants(gfx::Stage, int, const void*, size_t) override {}
+                    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+                    void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+                    void draw(const gfx::DrawCall&) override {}
+                    void backbuffer_size(int& w, int& h) const override { w = 64; h = 32; }
+                    void resize(int, int) override {}
+                    void present(int) override {}
+                    bool pump_events() override { return true; }
+                    bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override {
+                        return false;
+                    }
+                    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+                } stub_dev;
+                render::set_device_for_test(&stub_dev);
+                clear(cb);
+                get_rt(cb, tmp.name, 32, 16, 0, 1, 8, 1, false, 0, false);
+                blit_id(cb, &cam_target, &tmp, mat_managed, -1, nullptr, nullptr, 0, 0);
+                publish(cb, id, &tmp, 3);
+                c20->target_texture = &source;
+                c20->orthographic = true;
+                c20->orthographic_size = 5.0f;
+                c20->near_clip = 0.1f;
+                c20->far_clip = 50.0f;
+                c20->culling_mask = 1u << 17;  // isolated layer with no other objects
+                // Case 1: Empty visible list.
+                globals.set_texture(id, &source);
+                render::render_camera_scene(c20);
+                auto* empty_tmp = fast_object_cast<render::RenderTexture>(bound(id));
+                expect(empty_tmp && empty_tmp != &source,
+                       "BeforeForwardAlpha executes on camera with empty visible list");
+                // Case 2: Opaque-only visible list (no transparent drawables).
+                auto* opq_go = new GameObject();
+                opq_go->layer = 17;
+                auto* opq_tr = new Transform();
+                opq_tr->local_position = {0, 0, 5.0f};
+                opq_go->add_component(opq_tr);
+                auto* opq_mesh = new render::Mesh();
+                const Vector3 opq_pos[3] = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}};
+                const uint32_t opq_idx[3] = {0, 1, 2};
+                opq_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(opq_pos), 3);
+                opq_mesh->set_indices(-1, 0, opq_idx, 3, true, 0);
+                opq_mesh->center = {0, 0, 0};
+                opq_mesh->extents = {1, 1, 0.1f};
+                auto* opq_mf = new render::MeshFilter();
+                opq_mf->shared_mesh = opq_mesh;
+                opq_go->add_component(opq_mf);
+                auto* opq_mr = new render::MeshRenderer();
+                dummy_mat->render_queue = 2000;
+                opq_mr->set_shared_material(0, dummy_mat);
+                opq_go->add_component(opq_mr);
+                globals.set_texture(id, &source);
+                render::render_camera_scene(c20);
+                auto* opq_tmp = fast_object_cast<render::RenderTexture>(bound(id));
+                expect(opq_tmp && opq_tmp != &source,
+                       "BeforeForwardAlpha executes on camera with opaque-only visible list");
+                retire_object(opq_mr);
+                retire_object(opq_mf);
+                retire_object(opq_tr);
+                retire_object(opq_go);
+                retire_object(opq_mesh);
+                if (empty_tmp) retire_object(empty_tmp);
+                if (opq_tmp && opq_tmp != empty_tmp) retire_object(opq_tmp);
+                c20->target_texture = nullptr;
+                c20->culling_mask = ~0u;
+                render::set_device_for_test(nullptr);
+            }
+
+            retire_object(dummy_mat);
+            globals.erase(id_before);
+            globals.erase(id_after1);
+            globals.erase(id_after2);
+            globals.erase(id_cam);
+            globals.erase(tmp2.name);
+            rem_cb(c20_obj, 16, cb);
+            cb_release(cb);
+            globals.erase(id);
+            globals.erase(tmp.name);
+        }
+
         // ComputeBuffer CPU-backed round-trip
         auto cbuf_init = icall<intptr_t (*)(int32_t, int32_t, int32_t, int32_t)>(
             "UnityEngine.ComputeBuffer::InitBuffer(System.Int32,System.Int32,UnityEngine.ComputeBufferType,UnityEngine.ComputeBufferMode)");
@@ -328,8 +572,12 @@ int main() {
             "UnityEngine.GL::LoadProjectionMatrix_Injected(UnityEngine.Matrix4x4&)");
         gl_set_inv(true);
         expect(gl_get_inv(), "GL.invertCulling sets true");
+        expect(gfx::effective_front_ccw(false) && !gfx::effective_front_ccw(true),
+               "GL.invertCulling reverses both render target windings");
         gl_set_inv(false);
         expect(!gl_get_inv(), "GL.invertCulling resets false");
+        expect(!gfx::effective_front_ccw(false) && gfx::effective_front_ccw(true),
+               "resetting GL.invertCulling preserves the original winding");
         gl_load_proj(&base_proj);
         render::Matrix4 v{}, p{}, w{};
         render::get_render_matrices(v, p, w);

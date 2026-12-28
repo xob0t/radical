@@ -1082,7 +1082,11 @@ void test_cull_cache_object_lights_reuse() {
 
         // First outer cull populates nested_sr->cull_cache at x=0 (outside short_pt range at x=10).
         // In after_cull, move nested_sr to x=10 and invoke a nested render_camera_scene_components().
+        // Nested cameras share TransformWorldCache without resetting outer slots (cull59), so the nested
+        // cull pass refreshes nested_sr's CullCache to x=10 and the nested draw hits the fresh cache
+        // (nested_hits > 0), never reusing stale x=0 bounds.
         bool nested_saw_short_light = false;
+        bool outer_saw_short_light = false;
         uint64_t nested_hits = 0;
         Vector3 ref_c{}, ref_e{};
         const std::function<bool()> nested_cb = [&]() {
@@ -1102,9 +1106,17 @@ void test_cull_cache_object_lights_reuse() {
             return true;
         };
         render_camera_scene_components(cam, -1, &nested_cb);
-        expect(nested_hits == 0 && nested_saw_short_light && nested_sr->cull_cache.wc.x == ref_c.x &&
-                   nested_sr->cull_cache.wc.y == ref_c.y,
-               "CullCache nested camera: moving sprite in after_cull + nested render never reuses stale bounds");
+        {
+            LightTarget lt{nested_sr};
+            ScopedLightTarget slt(&lt);
+            const ObjectLights& ol = object_lights();
+            for (unsigned i = 0; i < ol.add_count; ++i)
+                if (ol.add[i] && ol.add[i]->light_pos[0] > 9.f) outer_saw_short_light = true;
+            if (ol.base && ol.base->light_pos[0] > 9.f) outer_saw_short_light = true;
+        }
+        expect(nested_hits > 0 && nested_saw_short_light && outer_saw_short_light &&
+                   nested_sr->cull_cache.wc.x == ref_c.x && nested_sr->cull_cache.wc.y == ref_c.y,
+               "CullCache nested camera: moving sprite in after_cull + nested render refreshes and reuses fresh bounds");
 
         retire_object(nested_sr);
         retire_object(nested_tr);

@@ -46,7 +46,7 @@ public:
 
     bool hdr_targets() const override { return false; }
     bool texture_supported(const gfx::TextureDesc& d) const override {
-        if (d.format == gfx::Format::RG11B10F) return false;
+        if (d.format == gfx::Format::RG11B10F || d.format == gfx::Format::RGBA16_UNorm) return false;
         if (d.format == gfx::Format::RGBX8) return allow_rgbx8;
         return true;
     }
@@ -105,6 +105,37 @@ int main() {
     }
     int bb_w = 0, bb_h = 0;
     dev->backbuffer_size(bb_w, bb_h);
+
+    // ARGB64 must clamp colour and alpha on every write, including additive lighting.
+    {
+        const auto format = render::fmt::to_device(render::fmt::R16G16B16A16_UNorm);
+        expect(format == gfx::Format::RGBA16_UNorm && gfx::format_bytes(format) == 8,
+               "ARGB64 uses normalized 16-bit channels");
+        expect(render::fmt::to_device(render::fmt::R16G16B16A16_SFloat) == gfx::Format::RGBA16F,
+               "ARGBHalf retains floating-point channels");
+        auto* rt = new render::RenderTexture();
+        rt->width = 4;
+        rt->height = 2;
+        rt->color_format = render::fmt::R16G16B16A16_UNorm;
+        expect(rt->create() && rt->color && rt->color->desc.format == format, "ARGB64 render target created");
+        if (rt->color) {
+            const float color[] = {-1.0f, 0.25f, 0.75f, 7.0f};
+            dev->set_render_target(rt->color.get(), nullptr);
+            dev->clear(true, color, false, 1.0f, false, 0);
+            dev->set_render_target(nullptr, nullptr);
+            std::vector<uint8_t> rgba;
+            expect(dev->read_pixels(rt->color.get(), 1, 1, 1, 1, rgba) &&
+                       rgba == std::vector<uint8_t>{0, 64, 191, 255},
+                   "ARGB64 readback normalizes, rounds and clamps all four channels");
+        }
+        rt->release();
+        FakeNonHdrDevice fake;
+        expect(rt->create_on(&fake) && !fake.requested_formats.empty() &&
+                   fake.requested_formats.front() == gfx::Format::RGBA8,
+               "unsupported ARGB64 falls back to a normalized RGBA8 target");
+        expect(rt->create_on(&fake) && fake.create_count == 1, "ARGB64 fallback target is reused");
+        rt->release();
+    }
 
     // 1. Release() + resize + gpu() must recreate with the new size, not return the old texture.
     {

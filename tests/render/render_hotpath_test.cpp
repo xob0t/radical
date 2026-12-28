@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <new>
@@ -82,6 +83,7 @@ struct SpyDevice final : gfx::Device {
     std::map<std::pair<int, int>, gfx::Texture*> cur_tex;
     std::map<std::pair<int, int>, gfx::Sampler> cur_smp;
     std::vector<RecordedDraw> draws;
+    std::function<void(const gfx::DrawCall&)> inspect;
     std::unique_ptr<gfx::Texture> bb_depth;
 
     SpyDevice() {
@@ -94,12 +96,23 @@ struct SpyDevice final : gfx::Device {
         bb_depth->desc = d;
     }
 
+    uint64_t tex_batch_calls = 0;
+    uint64_t tex_batch_items = 0;
+    uint64_t cb_batch_calls = 0;
+    uint64_t cb_batch_items = 0;
+    uint64_t cb_frag_items = 0;
+
     void reset_recording() {
         cur_cbs.clear();
         cur_cb_vers.clear();
         cur_tex.clear();
         cur_smp.clear();
         draws.clear();
+        tex_batch_calls = 0;
+        tex_batch_items = 0;
+        cb_batch_calls = 0;
+        cb_batch_items = 0;
+        cb_frag_items = 0;
     }
 
     gfx::Texture* backbuffer_depth() override { return bb_depth.get(); }
@@ -161,11 +174,24 @@ struct SpyDevice final : gfx::Device {
                                 uint64_t content_version) override {
         if (!bench) set_constants_versioned(stage, slot, data, size, content_version);
     }
+    void set_constants_borrowed_batch(const BorrowedCB* cbs, size_t count) override {
+        ++cb_batch_calls;
+        cb_batch_items += count;
+        for (size_t i = 0; i < count; ++i) {
+            if (cbs[i].stage == gfx::Stage::Fragment) ++cb_frag_items;
+        }
+        gfx::Device::set_constants_borrowed_batch(cbs, count);
+    }
     void set_texture(gfx::Stage stage, int slot, gfx::Texture* t) override {
         cur_tex[{int(stage), slot}] = t;
     }
     void set_sampler(gfx::Stage stage, int slot, const gfx::Sampler& s) override {
         cur_smp[{int(stage), slot}] = s;
+    }
+    void set_textures_and_samplers_batch(const BoundTexture* items, size_t count) override {
+        ++tex_batch_calls;
+        tex_batch_items += count;
+        gfx::Device::set_textures_and_samplers_batch(items, count);
     }
     void record_draw(const gfx::DrawCall& c, size_t range_count) {
         RecordedDraw rd;
@@ -180,6 +206,7 @@ struct SpyDevice final : gfx::Device {
         draws.push_back(std::move(rd));
     }
     void draw(const gfx::DrawCall& c) override {
+        if (inspect) inspect(c);
         if (bench) ++submitted;
         else record_draw(c, 0);
     }
@@ -233,22 +260,6 @@ bool same_recorded_draw(const RecordedDraw& a, const RecordedDraw& b, const char
     }
     if (a.cbs != b.cbs) {
         std::printf("  [%s] CB bytes mismatch (a=%zu cbs, b=%zu cbs)\n", label, a.cbs.size(), b.cbs.size());
-        for (const auto& [k, va] : a.cbs) {
-            auto it = b.cbs.find(k);
-            if (it == b.cbs.end()) {
-                std::printf("    missing in b: stage=%d slot=%d\n", k.first, k.second);
-            } else if (va != it->second) {
-                std::printf("    stage=%d slot=%d differs (size %zu vs %zu):", k.first, k.second, va.size(), it->second.size());
-                for (size_t i = 0; i + 4 <= std::min(va.size(), it->second.size()); i += 4) {
-                    float fa, fb;
-                    std::memcpy(&fa, va.data() + i, 4);
-                    std::memcpy(&fb, it->second.data() + i, 4);
-                    if (std::memcmp(va.data() + i, it->second.data() + i, 4) != 0)
-                        std::printf(" [%zu: %.6g vs %.6g]", i, fa, fb);
-                }
-                std::printf("\n");
-            }
-        }
         return false;
     }
     if (a.textures != b.textures) {
@@ -473,6 +484,31 @@ void test_draw_matrix_scratch(SpyDevice& spy) {
     submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
     const auto identity = spy.draws.at(0);
 
+    // The camera loop shares one MeshCall across unrelated renderers. Alternate
+    // a warm two-stream mesh with a cold one-stream mesh and a failed submission.
+    {
+        detail::MeshCall scratch;
+        Mesh positions, empty;
+        init_mesh(positions);
+        positions.set_channel(1, gfx::AttribFormat::Float32, 3, nullptr, 0);
+        const gfx::UniformBufferBinding previous{};
+        int seen = 0;
+        spy.inspect = [&](const gfx::DrawCall& c) {
+            const int channels = seen++ == 1 ? 1 : 2;
+            expect(c.attrib_count == channels && c.stream_count == channels && c.index_count == 3 &&
+                       c.attribs[0].semantic == gfx::Semantic::Position && !c.uniform_buffers,
+                   "reused mesh scratch only submits the current streams and bindings");
+        };
+        for (Mesh* m : {&mesh, &empty, &positions, &mesh}) {
+            // Simulate a binding left by a resolved pass before the next draw.
+            scratch.call.uniform_buffers = &previous;
+            detail::submit_mesh_draw_cached(scratch, m, 0, Matrix4::identity(), &mat, nullptr, nullptr, nullptr,
+                                            nullptr, detail::TransformWorldCache::kInvalid);
+        }
+        spy.inspect = {};
+        expect(seen == 3, "empty mesh cannot replay the previous submission");
+    }
+
     // Scratch matrices must be filled on demand even when the previous draw used identity.
     for (float x : {1.f, -2.f, 3.f}) {
         const Matrix4 world = Matrix4::trs({x, 2, 3}, {0, 0, 0, 1}, {x, .5f, 2});
@@ -619,22 +655,6 @@ void test_gxm_constant_reads(SpyDevice& spy) {
             expect(spy.draws[0].cb_versions.at({1, 0}) == spy.draws[1].cb_versions.at({1, 0}) &&
                    spy.draws[0].cb_versions.at({0, 0}) != spy.draws[1].cb_versions.at({0, 0}),
                    "unused inverse no longer invalidates the fragment uniform buffer on every object");
-
-            // Exercise both layout changes and warm geometry hits in the same scene scratch.
-            detail::MeshCall mc;
-            TestBuffer vb;
-            const gfx::VertexStream skinned{&vb, sizeof(SkinnedVertex), 64};
-            const gfx::UniformBufferBinding palette{gfx::Stage::Vertex, 0, color, sizeof color};
-            for (bool skin : {true, true, false, false}) {
-                mc.call.uniform_buffers = &palette;
-                detail::submit_mesh_draw_cached(mc, &mesh, 0, world, &mat, skin ? nullptr : &mpb, nullptr,
-                                                skin ? &skinned : nullptr, nullptr, detail::TransformWorldCache::kInvalid);
-                expect(mc.call.stream_count == (skin ? 1 : 2) && (mc.call.streams[0].buffer == &vb) == skin &&
-                       mc.call.attribs[1].stream == (skin ? 0 : 1) && !mc.call.uniform_buffers,
-                       "scene scratch uses only the current mesh streams, attributes and bindings");
-                if (!skin) expect(same_recorded_draw(spy.draws[1], spy.draws.back(), "scene scratch"),
-                                  "rigid draw restores the material override after a skinned draw");
-            }
         }
         spy.bench = true;
         spy.submitted = 0;
@@ -643,18 +663,6 @@ void test_gxm_constant_reads(SpyDevice& spy) {
             submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
             return spy.submitted;
         });
-        if (reflect) {
-            detail::MeshCall mc;
-            for (bool overrides : {false, true}) {
-                spy.submitted = 0;
-                radical::test::draw_bench(overrides ? "scene reflected MPB" : "scene reflected", 300000, [&](int i) {
-                    world.m[12] = float(i);
-                    detail::submit_mesh_draw_cached(mc, &mesh, 0, world, &mat, overrides ? &mpb : nullptr,
-                                                    nullptr, nullptr, nullptr, detail::TransformWorldCache::kInvalid);
-                    return spy.submitted;
-                });
-            }
-        }
         spy.bench = false;
     }
     spy.reset_recording();
@@ -1820,6 +1828,9 @@ void test_ordinary_mesh_cameras_and_depth() {
     list.push_back({Drawable::MeshR, false, &mr, idx});
     collect_camera_depth_meshes(&first, depth);
     expect(depth.size() == 1 && depth.front().world.m[12] == 0, "depth collector reads the visible slot");
+    list.emplace_back(Drawable::MeshR, true, &mr, idx, 3000, true);
+    collect_camera_depth_meshes(&first, depth);
+    expect(depth.size() == 1, "a secondary material queue does not duplicate the visible depth mesh");
     tf.set_local_position({2, 0, 5});
     for (bool invalidate : {false, true}) {
         if (invalidate) tc.invalidate_checked_stamp();
@@ -1830,6 +1841,65 @@ void test_ordinary_mesh_cameras_and_depth() {
     g_cull_visible_cam = nullptr;
     g_cull_visible_tcache = nullptr;
     g_cull_visible_list = nullptr;
+
+    // A camera snap in OnPreRender must leave its child geometry camera-relative.
+    // Check the actual visible slots before depth, and restore the camera after drawing.
+    tf.set_parent(&eye, false);
+    mesh.set_submesh_count(2);
+    Material overlay;
+    overlay.shader = &shader;
+    overlay.render_queue = 3000;
+    mr.set_shared_material(1, &overlay);
+    Sprite sprite;
+    sprite.rect = {0, 0, 1, 1};
+    sprite.pixels_per_unit = 1;
+    sprite.build_fallback_quad();
+    GameObject sprite_go;
+    sprite_go.layer = go.layer;
+    Transform sprite_tf;
+    SpriteRenderer sr;
+    sprite_go.add_component(&sprite_tf);
+    sprite_tf.set_parent(&eye, false);
+    sprite_tf.set_local_position({-2, 0, 5});
+    sr.sprite = &sprite;
+    sr.set_shared_material(0, &mat);
+    sprite_go.add_component(&sr);
+    GameObject fixed_go;
+    fixed_go.layer = go.layer;
+    Transform fixed_tf;
+    SpriteRenderer fixed_sr;
+    fixed_go.add_component(&fixed_tf);
+    fixed_tf.set_local_position({1, 0, 5});
+    fixed_sr.sprite = &sprite;
+    fixed_sr.set_shared_material(0, &mat);
+    fixed_go.add_component(&fixed_sr);
+
+    CameraHooks hooks;
+    hooks.pre_render = [&](Camera*) { eye.set_local_position({.125f, 0, 0}); };
+    hooks.post_render = [&](Camera*) { eye.set_local_position({0, 0, 0}); };
+    int matching_queues = 0, depth_entries = 0;
+    bool sprite_ok = false, fixed_ok = false;
+    hooks.image_effect_count = [&](Camera* c) {
+        if (g_cull_visible_cam != c || !g_cull_visible_list || !g_cull_visible_tcache) return 0;
+        collect_camera_depth_meshes(c, depth);
+        for (const auto& d : *g_cull_visible_list) {
+            const float x = g_cull_visible_tcache->mesh_world_at(d.world_idx).m[12];
+            if (d.obj == &mr && d.primary_mesh()) ++depth_entries;
+            if (d.obj == &mr && x == 2.125f && depth.size() == 1 && depth.front().world.m[12] == x)
+                ++matching_queues;
+            if (d.obj == &sr) sprite_ok = x == -1.875f;
+            if (d.obj == &fixed_sr) fixed_ok = x == 1;
+        }
+        return 0;
+    };
+    render_frame({&first}, hooks, "prerender-camera-snap");
+    expect(depth_entries == 1, "mixed material queues submit a single renderer to camera depth");
+    expect(matching_queues == 2, "OnPreRender updates both child mesh queues to match camera depth");
+    expect(fixed_ok, "OnPreRender camera movement leaves a world-space sprite in place");
+    expect(sprite_ok, "OnPreRender camera movement updates a sprite sharing the camera parent");
+    mr.set_shared_material(1, nullptr);
+    sprite_tf.set_parent(nullptr, false);
+    tf.set_parent(nullptr, false);
 }
 
 // 8. Mid-pass invalidate_checked_stamp() must not prevent TransformWorldCache::begin_pass() from
@@ -1870,6 +1940,527 @@ void test_transform_world_cache_sweep_with_mid_pass_invalidation() {
         }
     }
 }
+
+void test_pass_draw_plan_noop_cb_version_suppression(SpyDevice& spy) {
+    const int32_t p_o2w = property_id("unity_ObjectToWorld");
+    const int32_t p_shar = property_id("unity_SHAr");
+    const int32_t p_lpos = property_id("_WorldSpaceLightPos0");
+    const int32_t p_lcol = property_id("_LightColor0");
+
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    sh.data->keyword_names = {"DIRECTIONAL"};
+    sh.data->subshaders.resize(1);
+    auto vs = std::make_shared<SlotProg>();
+    vs->stage = gfx::Stage::Vertex;
+    auto ps = std::make_shared<SlotProg>();
+    ps->stage = gfx::Stage::Fragment;
+
+    auto& base = sh.data->subshaders[0].passes.emplace_back();
+    base.tags["LightMode"] = "ForwardBase";
+    base.state.cull.value = 0.0f;
+    {
+        auto& vv = base.vs.variants.emplace_back();
+        vv.program = vs;
+        vv.keywords = {0};
+        vv.cbs.push_back({-1, "", 0, 80, {{p_o2w, "unity_ObjectToWorld", 0, 4, 4}, {p_shar, "unity_SHAr", 64, 0, 4}}});
+        auto& pv = base.ps.variants.emplace_back();
+        pv.program = ps;
+        pv.keywords = {0};
+        pv.cbs.push_back(
+            {-1, "", 0, 32, {{p_lpos, "_WorldSpaceLightPos0", 0, 0, 4}, {p_lcol, "_LightColor0", 16, 0, 4}}});
+    }
+
+    Material mat;
+    mat.shader = &sh;
+    Mesh mesh;
+    init_mesh(mesh);
+
+    RenderTexture rt;
+    rt.width = 64;
+    rt.height = 64;
+    rt.color_format = fmt::R8G8B8A8_UNorm;
+    rt.depth_format = fmt::D24_UNorm_S8_UInt;
+    expect(rt.create(), "noop cb suppress: RT created");
+
+    GameObject cam_go;
+    Transform cam_tr;
+    Camera cam;
+    cam.target_texture = &rt;
+    cam.rendering_path = 1;  // Forward
+    cam.orthographic = true;
+    cam.orthographic_size = 10.0f;
+    cam.near_clip = -20.0f;
+    cam.far_clip = 20.0f;
+    cam_go.add_component(&cam_tr);
+    cam_go.add_component(&cam);
+
+    GameObject dir_go;
+    Transform dir_tr;
+    Light dir_light;
+    dir_go.add_component(&dir_tr);
+    dir_go.add_component(&dir_light);
+    dir_light.type = Light::Directional;
+    dir_light.color = {1.0f, 0.8f, 0.6f, 1.0f};
+    dir_light.intensity = 1.0f;
+
+    GameObject pt_go;
+    Transform pt_tr;
+    pt_tr.local_position = {0.0f, 0.0f, 2.0f};
+    Light pt_light;
+    pt_go.add_component(&pt_tr);
+    pt_go.add_component(&pt_light);
+    pt_light.type = Light::Point;
+    pt_light.range = 10.0f;
+    pt_light.color = {0.2f, 0.4f, 0.9f, 1.0f};
+    pt_light.intensity = 2.0f;
+
+    GameObject go_a, go_b;
+    Transform tr_a, tr_b;
+    tr_a.local_position = {-2.0f, 0.0f, 2.0f};
+    tr_b.local_position = {3.0f, 0.0f, 2.0f};
+    MeshFilter mf_a, mf_b;
+    mf_a.shared_mesh = &mesh;
+    mf_b.shared_mesh = &mesh;
+    MeshRenderer mr_a, mr_b;
+    mr_a.push_shared_material(&mat);
+    mr_b.push_shared_material(&mat);
+    go_a.add_component(&tr_a);
+    go_a.add_component(&mf_a);
+    go_a.add_component(&mr_a);
+    go_b.add_component(&tr_b);
+    go_b.add_component(&mf_b);
+    go_b.add_component(&mr_b);
+
+    const int32_t saved_plc = pixel_light_count();
+    set_pixel_light_count(1);  // Directional = main pixel light; Point light folds into per-object SH.
+    detail::set_dynamic_batching_3d_for_test(0);
+
+    note_light_changed();
+    spy.reset_recording();
+    render_camera_scene(&cam);
+    expect_eq(spy.draws.size(), size_t(2), "noop cb suppress: emitted 2 separate ForwardBase draws");
+    if (spy.draws.size() == 2) {
+        const uint64_t vs_v0 = spy.draws[0].cb_versions.at({int(gfx::Stage::Vertex), 0});
+        const uint64_t vs_v1 = spy.draws[1].cb_versions.at({int(gfx::Stage::Vertex), 0});
+        const uint64_t ps_v0 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+        const uint64_t ps_v1 = spy.draws[1].cb_versions.at({int(gfx::Stage::Fragment), 0});
+        expect(vs_v0 != 0 && vs_v1 != 0 && vs_v0 != vs_v1,
+               "noop cb suppress: distinct object world/SH changes VS CB version");
+        expect(ps_v0 != 0 && ps_v0 == ps_v1,
+               "noop cb suppress: unchanged main light keeps PS CB version identical across distinct SH blocks");
+
+        // Now change the directional light color -> PS CB version MUST advance with the new bytes.
+        dir_light.color = {0.25f, 0.5f, 0.75f, 1.0f};
+        note_light_changed();
+        spy.reset_recording();
+            render_camera_scene(&cam);
+        expect_eq(spy.draws.size(), size_t(2), "noop cb suppress: emitted 2 draws after light color change");
+        if (spy.draws.size() == 2) {
+            const uint64_t ps_v2 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+            const uint64_t ps_v3 = spy.draws[1].cb_versions.at({int(gfx::Stage::Fragment), 0});
+            expect(ps_v2 != ps_v0 && ps_v2 == ps_v3,
+                   "noop cb suppress: directional light color update bumps PS CB version once and reuses it");
+            const auto& ps_cb = spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 0});
+            expect(std::fabs(read_f32(ps_cb, 16) - 0.25f) < 1e-5f &&
+                       std::fabs(read_f32(ps_cb, 20) - 0.5f) < 1e-5f &&
+                       std::fabs(read_f32(ps_cb, 24) - 0.75f) < 1e-5f,
+                   "noop cb suppress: updated PS CB bytes carry new _LightColor0");
+        }
+    }
+
+    detail::set_dynamic_batching_3d_for_test(-1);
+    set_pixel_light_count(saved_plc);
+    note_light_changed();
+}
+
+void test_cross_material_cb_version_interning_and_tex_cache(SpyDevice& spy) {
+    const int32_t p_o2w = property_id("unity_ObjectToWorld");
+    const int32_t p_col = property_id("_Color");
+    const int32_t p_proj = property_id("_ProjectionParams");
+    const int32_t p_scr = property_id("_ScreenParams");
+    const int32_t p_tex = property_id("_MainTex");
+    const int32_t p_bump = property_id("_BumpMap");
+
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    sh.data->keyword_names = {"DIRECTIONAL"};
+    sh.data->subshaders.resize(1);
+    auto vs = std::make_shared<SlotProg>();
+    vs->stage = gfx::Stage::Vertex;
+    auto ps = std::make_shared<SlotProg>();
+    ps->stage = gfx::Stage::Fragment;
+
+    auto& base = sh.data->subshaders[0].passes.emplace_back();
+    base.tags["LightMode"] = "ForwardBase";
+    base.state.cull.value = 0.0f;
+    {
+        auto& vv = base.vs.variants.emplace_back();
+        vv.program = vs;
+        vv.keywords = {0};
+        vv.cbs.push_back({-1, "", 0, 64, {{p_o2w, "unity_ObjectToWorld", 0, 4, 4}}});
+        auto& pv = base.ps.variants.emplace_back();
+        pv.program = ps;
+        pv.keywords = {0};
+        pv.cbs.push_back({-1, "", 0, 16, {{p_col, "_Color", 0, 0, 4}}});
+        pv.cbs.push_back(
+            {-1, "", 1, 32, {{p_proj, "_ProjectionParams", 0, 0, 4}, {p_scr, "_ScreenParams", 16, 0, 4}}});
+        pv.textures.push_back({p_tex, "_MainTex", 0, 0});
+        pv.textures.push_back({p_bump, "_BumpMap", 1, 1});
+    }
+
+    auto* t2d = new Texture2D();
+    t2d->width = 4;
+    t2d->height = 4;
+    t2d->filter = 0;  // Point
+    t2d->pixels.assign(4 * 4 * 4, 255);
+    t2d->apply(false, false);
+
+    Material mat_a, mat_b;
+    mat_a.shader = &sh;
+    mat_b.shader = &sh;
+    const float col_a[4] = {1.0f, 0.1f, 0.2f, 1.0f};
+    const float col_b[4] = {0.1f, 0.2f, 1.0f, 1.0f};
+    mat_a.props.set_vector(p_col, col_a);
+    mat_b.props.set_vector(p_col, col_b);
+    mat_a.props.set_texture(p_tex, t2d);
+    mat_b.props.set_texture(p_tex, t2d);
+
+    Mesh mesh;
+    init_mesh(mesh);
+
+    RenderTexture rt;
+    rt.width = 64;
+    rt.height = 64;
+    rt.color_format = fmt::R8G8B8A8_UNorm;
+    rt.depth_format = fmt::D24_UNorm_S8_UInt;
+    expect(rt.create(), "shared cb intern: RT created");
+
+    GameObject cam_go;
+    Transform cam_tr;
+    Camera cam;
+    cam.target_texture = &rt;
+    cam.rendering_path = 1;
+    cam.orthographic = true;
+    cam.orthographic_size = 10.0f;
+    cam.near_clip = -20.0f;
+    cam.far_clip = 20.0f;
+    cam_go.add_component(&cam_tr);
+    cam_go.add_component(&cam);
+
+    GameObject dir_go;
+    Transform dir_tr;
+    Light dir_light;
+    dir_go.add_component(&dir_tr);
+    dir_go.add_component(&dir_light);
+    dir_light.type = Light::Directional;
+    dir_light.color = {0.9f, 0.7f, 0.5f, 1.0f};
+    dir_light.intensity = 1.0f;
+
+    GameObject go_a, go_b;
+    Transform tr_a, tr_b;
+    tr_a.local_position = {-2.0f, 0.0f, 2.0f};
+    tr_b.local_position = {2.0f, 0.0f, 2.0f};
+    MeshFilter mf_a, mf_b;
+    mf_a.shared_mesh = &mesh;
+    mf_b.shared_mesh = &mesh;
+    MeshRenderer mr_a, mr_b;
+    mr_a.push_shared_material(&mat_a);
+    mr_b.push_shared_material(&mat_b);
+    go_a.add_component(&tr_a);
+    go_a.add_component(&mf_a);
+    go_a.add_component(&mr_a);
+    go_b.add_component(&tr_b);
+    go_b.add_component(&mf_b);
+    go_b.add_component(&mr_b);
+
+    detail::set_dynamic_batching_3d_for_test(0);
+    note_light_changed();
+    spy.reset_recording();
+    render_camera_scene(&cam);
+    expect_eq(spy.draws.size(), size_t(2), "shared cb intern: emitted 2 draws for distinct materials");
+    if (spy.draws.size() == 2) {
+        const uint64_t ps0_a = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+        const uint64_t ps0_b = spy.draws[1].cb_versions.at({int(gfx::Stage::Fragment), 0});
+        const uint64_t ps1_a = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 1});
+        const uint64_t ps1_b = spy.draws[1].cb_versions.at({int(gfx::Stage::Fragment), 1});
+        expect(ps0_a != 0 && ps0_b != 0 && ps0_a != ps0_b,
+               "shared cb intern: distinct _Color CBs receive distinct versions");
+        expect(ps1_a != 0 && ps1_b != 0,
+               "batch cb bind: multi-CB fragment slots receive non-zero versions via set_constants_borrowed_batch");
+
+        // Mutate camera clip plane -> both materials must advance their PS CB 1 versions with updated bytes.
+        cam.far_clip = 50.0f;
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect_eq(spy.draws.size(), size_t(2), "batch cb bind: emitted 2 draws after camera clip update");
+        if (spy.draws.size() == 2) {
+            const uint64_t ps1_a2 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 1});
+            const uint64_t ps1_b2 = spy.draws[1].cb_versions.at({int(gfx::Stage::Fragment), 1});
+            expect(ps1_a2 != ps1_a && ps1_b2 != ps1_b,
+                   "batch cb bind: updated camera CB advances both materials' PS CB 1 versions");
+            expect(std::fabs(read_f32(spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 1}), 8) - 50.0f) < 1e-4f,
+                   "batch cb bind: updated _ProjectionParams.z carries far=50");
+        }
+
+        // Unrelated texture_state_generation() bump preserves Texture2D & null DefaultOnly bindings,
+        // and sampler mutation refreshes sampler on the next draw.
+        gfx::Texture* orig_gpu = t2d->tex.get();
+        bump_texture_state_generation();
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect_eq(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}), orig_gpu,
+                  "tex cache: Texture2D survives unrelated texture_state_generation bump");
+        expect(spy.draws[0].samplers.at({int(gfx::Stage::Fragment), 0}).filter == gfx::Filter::Point,
+               "tex cache: Texture2D keeps Point sampler after unrelated tex_gen bump");
+
+        t2d->filter = 1;  // Bilinear
+        bump_texture_state_generation();
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect_eq(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}), orig_gpu,
+                  "tex cache: Texture2D GPU pointer preserved after sampler change");
+        expect(spy.draws[0].samplers.at({int(gfx::Stage::Fragment), 0}).filter == gfx::Filter::Bilinear,
+               "tex cache: Texture2D refreshes sampler to Bilinear after filter change + tex_gen bump");
+
+        // Retiring the Texture2D invalidates the cached texture cleanly on next draw.
+        retire_object(t2d);
+        flush_graveyard();
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}) != orig_gpu,
+               "tex cache: retired Texture2D falls back to default texture cleanly");
+    } else {
+        retire_object(t2d);
+        flush_graveyard();
+    }
+
+    detail::set_dynamic_batching_3d_for_test(-1);
+    note_light_changed();
+}
+
+void test_gl_multitexcoord(SpyDevice& spy) {
+    using MultiTexCoord = void (*)(int32_t, float, float, float);
+    auto multi = reinterpret_cast<MultiTexCoord>(
+        icalls::registered_for_test("UnityEngine.GL::MultiTexCoord3(System.Int32,System.Single,System.Single,System.Single)"));
+    expect(multi != nullptr, "GL.MultiTexCoord3 binding");
+    if (!multi) return;
+
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    auto& pass = sh.data->subshaders.emplace_back().passes.emplace_back();
+    pass.vs.variants.emplace_back().program = spy.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+    pass.ps.variants.emplace_back().program = spy.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+    Material mat;
+    mat.shader = &sh;
+    expect(set_pass(&mat, 0), "GL test pass");
+    int seen = 0;
+    spy.inspect = [&](const gfx::DrawCall& c) {
+        expect(c.index_count == 6, "GL quad emitted as two triangles");
+        if (c.index_count != 6) return;
+        for (int i = 0; i < c.attrib_count; ++i) {
+            const auto& attr = c.attribs[i];
+            if (attr.semantic != gfx::Semantic::TexCoord || attr.index > 7) continue;
+            seen |= 1 << attr.index;
+            const auto& stream = c.streams[attr.stream];
+            const auto& bytes = static_cast<TestBuffer*>(stream.buffer)->data;
+            int v = 0;
+            for (int corner : {0, 1, 2, 0, 2, 3}) {
+                float uv[3];
+                const auto offset = stream.offset + v++ * stream.stride + attr.offset;
+                if (offset + sizeof(uv) > bytes.size()) {
+                    expect(false, "GL UV stream in bounds");
+                    return;
+                }
+                std::memcpy(uv, bytes.data() + offset, sizeof(uv));
+                const float x = attr.index == 0 ? float(corner) : attr.index == 1 ? 10.0f + corner : 20.0f;
+                expect(uv[0] == x && uv[1] == x + 1 && uv[2] == x + 2, "GL latches each UV at Vertex");
+            }
+        }
+    };
+    gl_begin(7);
+    gl_texcoord(20, 21, 22);
+    for (int i = 0; i < 4; ++i) {
+        multi(0, float(i), i + 1.0f, i + 2.0f);
+        multi(1, i + 10.0f, i + 11.0f, i + 12.0f);
+        multi(-1, 99, 99, 99);
+        multi(8, 99, 99, 99);
+        gl_vertex(float(i & 1), float(i >> 1), 0);
+    }
+    gl_end();
+    spy.inspect = {};
+    expect(seen == 255, "GL.TexCoord initializes all eight coordinates");
+    gl_texcoord(0, 0, 0);
+    set_pass(nullptr, 0);
+}
+
+
+void test_cull_nested_camera_and_scoped_graveyard_epoch() {
+    using namespace radical::render::detail;
+    Shader shader;
+    shader.data = std::make_shared<ShaderData>();
+    shader.data->ok = true;
+    shader.data->render_queue = 2000;
+    auto& pass = shader.data->subshaders.emplace_back().passes.emplace_back();
+    pass.tags["LightMode"] = "ForwardBase";
+    pass.vs.variants.emplace_back().program = std::make_shared<SlotProg>();
+    pass.ps.variants.emplace_back().program = std::make_shared<SlotProg>();
+    Material mat;
+    mat.shader = &shader;
+
+    auto* mesh = new Mesh();
+    init_mesh(*mesh);
+    mesh->center = {};
+    mesh->extents = {0.5f, 0.5f, 0.5f};
+
+    auto* sp = new Sprite();
+    sp->bounds_center = {};
+    sp->bounds_extents = {0.5f, 0.5f, 0.1f};
+
+    GameObject go;
+    go.layer = 27;
+    Transform tf;
+    MeshFilter mf;
+    MeshRenderer mr;
+    go.add_component(&tf);
+    go.add_component(&mf);
+    go.add_component(&mr);
+    mf.shared_mesh = mesh;
+    mr.set_shared_material(0, &mat);
+    tf.set_local_position({0.0f, 0.0f, 5.0f});
+
+    GameObject sp_go;
+    sp_go.layer = 27;
+    Transform sp_tf;
+    SpriteRenderer sr;
+    sp_go.add_component(&sp_tf);
+    sp_go.add_component(&sr);
+    sr.sprite = sp;
+    sr.set_shared_material(0, &mat);
+    sp_tf.set_local_position({1.0f, 0.0f, 5.0f});
+
+    GameObject cam_go;
+    Transform cam_tf;
+    Camera outer_cam, mirror_cam;
+    cam_go.add_component(&cam_tf);
+    cam_go.add_component(&outer_cam);
+    cam_go.add_component(&mirror_cam);
+    for (Camera* c : {&outer_cam, &mirror_cam}) {
+        c->culling_mask = 1u << 27;
+        c->orthographic = true;
+        c->orthographic_size = 10.0f;
+        c->aspect = 1.0f;
+    }
+
+    // 1. Prime CullCaches via outer camera on frame stamp 100.
+    bool outer_saw_both = false;
+    const std::function<bool()> prime_cb = [&] {
+        bool saw_mr = false, saw_sr = false;
+        if (g_cull_visible_list) {
+            for (const auto& d : *g_cull_visible_list) {
+                saw_mr |= (d.obj == &mr);
+                saw_sr |= (d.obj == &sr);
+            }
+        }
+        outer_saw_both = saw_mr && saw_sr;
+        return false;
+    };
+    render_camera_scene_components(&outer_cam, 100, &prime_cb);
+    expect(outer_saw_both, "cull59: outer camera primes mesh + sprite CullCaches");
+    const uint64_t stamp0 = mr.cull_cache.validated_pass_stamp;
+    const uint32_t mver0 = mr.cull_cache.world_ver;
+    const uint64_t sp_stamp0 = sr.cull_cache.validated_pass_stamp;
+    const uint32_t sp_ver0 = sr.cull_cache.world_ver;
+    const uint64_t gy0 = cull_graveyard_epoch();
+    const uint64_t ggy0 = graveyard_flush_epoch();
+    expect(stamp0 != 0 && sp_stamp0 != 0, "cull59: initial validated_pass_stamp non-zero");
+
+    // 2. Retiring unrelated objects (RenderTexture, Material) bumps global graveyard_flush_epoch
+    //    but MUST NOT bump cull_graveyard_epoch(), keeping CullCaches warm.
+    auto* temp_rt = new RenderTexture();
+    auto* temp_mat = new Material();
+    retire_object(temp_rt);
+    retire_object(temp_mat);
+    flush_graveyard();
+    expect(graveyard_flush_epoch() > ggy0, "cull59: global graveyard_flush_epoch bumped for RenderTexture/Material");
+    expect(cull_graveyard_epoch() == gy0, "cull59: cull_graveyard_epoch unchanged for unrelated RenderTexture/Material");
+    expect(mr.cull_cache.graveyard_epoch == cull_graveyard_epoch() &&
+               sr.cull_cache.graveyard_epoch == cull_graveyard_epoch(),
+           "cull59: mesh & sprite CullCaches stay on fast_epoch after RenderTexture/Material flush");
+
+    // 3. Nested camera (MirrorCamera pattern) shares shared_tcache without zeroing validated_pass_stamp
+    //    or clobbering world_ver when no Transform moved.
+    bool nested_saw_both = false;
+    bool nested_kept_stamps = false;
+    const std::function<bool()> nested_same_cb = [&] {
+        const std::function<bool()> mirror_inspect = [&] {
+            bool saw_mr = false, saw_sr = false;
+            if (g_cull_visible_list) {
+                for (const auto& d : *g_cull_visible_list) {
+                    saw_mr |= (d.obj == &mr);
+                    saw_sr |= (d.obj == &sr);
+                }
+            }
+            nested_saw_both = saw_mr && saw_sr;
+            return false;
+        };
+        render_camera_scene_components(&mirror_cam, 100, &mirror_inspect);
+        nested_kept_stamps = (mr.cull_cache.validated_pass_stamp == stamp0 && mr.cull_cache.world_ver == mver0 &&
+                              sr.cull_cache.validated_pass_stamp == sp_stamp0 && sr.cull_cache.world_ver == sp_ver0);
+        return false;
+    };
+    render_camera_scene_components(&outer_cam, 100, &nested_same_cb);
+    expect(nested_saw_both, "cull59: nested camera sees mesh + sprite");
+    expect(nested_kept_stamps, "cull59: nested camera preserves validated_pass_stamp and world_ver (no val0 thrash)");
+
+    // 4. Nested camera after a Transform move recomputes moved bounds, preserves non-zero token,
+    //    and preserves outer camera's tcache->invalidated_in_pass = true.
+    bool nested_moved_ok = false;
+    bool outer_kept_invalidated = false;
+    const std::function<bool()> nested_move_cb = [&] {
+        tf.set_local_position({2.5f, -1.0f, 5.0f});
+        const std::function<bool()> mirror_inspect = [&] {
+            nested_moved_ok = (std::fabs(mr.cull_cache.wc.x - 2.5f) < 1e-4f &&
+                               std::fabs(mr.cull_cache.wc.y + 1.0f) < 1e-4f &&
+                               mr.cull_cache.validated_pass_stamp != 0 &&
+                               mr.cull_cache.validated_pass_stamp != stamp0 &&
+                               sr.cull_cache.world_ver == sp_ver0 &&
+                               sr.cull_cache.validated_pass_stamp != 0);
+            return false;
+        };
+        render_camera_scene_components(&mirror_cam, 100, &mirror_inspect);
+        outer_kept_invalidated = (g_cull_visible_tcache != nullptr && g_cull_visible_tcache->invalidated_in_pass);
+        return false;
+    };
+    render_camera_scene_components(&outer_cam, 100, &nested_move_cb);
+    expect(nested_moved_ok, "cull59: nested camera recomputes moved mesh bounds & preserves static sprite world_ver");
+    expect(outer_kept_invalidated, "cull59: nested camera preserves outer invalidated_in_pass after Transform move");
+
+    // 5. Retiring a Transform or Mesh MUST bump cull_graveyard_epoch().
+    const uint64_t gy_before_tf = cull_graveyard_epoch();
+    auto* temp_tf = new Transform();
+    retire_object(temp_tf);
+    flush_graveyard();
+    expect(cull_graveyard_epoch() > gy_before_tf, "cull59: retiring Transform bumps cull_graveyard_epoch");
+
+    const uint64_t gy_before_mesh = cull_graveyard_epoch();
+    const uint64_t mce_before = mesh_cull_epoch();
+    mf.shared_mesh = nullptr;
+    retire_object(mesh);
+    flush_graveyard();
+    expect(cull_graveyard_epoch() > gy_before_mesh && mesh_cull_epoch() > mce_before,
+           "cull59: retiring Mesh bumps both cull_graveyard_epoch and mesh_cull_epoch");
+
+    const uint64_t gy_before_sp = cull_graveyard_epoch();
+    sr.sprite = nullptr;
+    retire_object(sp);
+    flush_graveyard();
+    expect(cull_graveyard_epoch() > gy_before_sp, "cull59: retiring Sprite bumps cull_graveyard_epoch");
+}
+
 
 // 9. PropertySheet::value_version() split & global_properties() 64-entry GlobalChangeTracker:
 //    - PropertySheet stays compact (<= 40 bytes) so Material stays <= 192 bytes.
@@ -2380,9 +2971,9 @@ void test_rooted_static_batch_cull_cache() {
     Mesh mesh;
     init_mesh(mesh);
 
-    GameObject root_go;
-    Transform root_tf;
-    root_go.add_component(&root_tf);
+    auto* root_go = new GameObject();
+    auto* root_tf = new Transform();
+    root_go->add_component(root_tf);
 
     GameObject go;
     go.layer = 25;
@@ -2396,7 +2987,7 @@ void test_rooted_static_batch_cull_cache() {
     mr.set_shared_material(0, &mat);
     mr.first_submesh = 0;
     mr.batch_count = 1;
-    mr.batch_root_id = root_tf.instance_id;
+    mr.batch_root_id = root_tf->instance_id;
 
     GameObject cam_go;
     Transform eye;
@@ -2421,25 +3012,27 @@ void test_rooted_static_batch_cull_cache() {
         return found;
     };
 
-    root_tf.set_local_position({100, 0, 5});
+    root_tf->set_local_position({100, 0, 5});
     expect(!visible(&cam1), "rooted static batch: culled outside cam1 frustum");
     const uint64_t stamp = mr.cull_cache.validated_pass_stamp;
     expect(stamp != 0 && !visible(&cam2) && mr.cull_cache.validated_pass_stamp == stamp,
            "rooted static batch: shares validated_pass_stamp across cameras");
     cam2.orthographic_size = 150;
     expect(visible(&cam2), "rooted static batch: wider cam2 frustum sees cached AABB");
-    root_tf.set_local_position({0, 0, 5});
+    root_tf->set_local_position({0, 0, 5});
     expect(visible(&cam1) && mr.cull_cache.validated_pass_stamp != stamp,
            "rooted static batch: moving batch_root transform updates AABB and stamp");
 
     // Destroying a standalone batch_root between two cameras in the same frame must not cull
     // using the dead root's stale bounds; cam1 looking at origin should see the batch at identity.
     cam2.orthographic_size = 5;
-    root_tf.set_local_position({100, 0, 5});
+    root_tf->set_local_position({100, 0, 5});
     expect(!visible(&cam2), "rooted static batch: culled outside cam2 before root destroy");
-    root_tf.begin_destroy();
+    retire_object(root_tf);
     expect(visible(&cam1),
            "rooted static batch: destroying batch_root mid-frame falls back to identity instead of stale AABB");
+    retire_object(root_go);
+    flush_graveyard();
 }
 
 // Optional microbenchmark (RADICAL_HOTPATH_BENCH=1) measuring CPU ns/call for key hot paths.
@@ -2643,6 +3236,7 @@ int main() {
     test_shared_world_hints();
     test_ordinary_mesh_cameras_and_depth();
     test_transform_world_cache_sweep_with_mid_pass_invalidation();
+    test_cull_nested_camera_and_scoped_graveyard_epoch();
     test_property_sheet_value_version_and_global_tracker();
     test_material_draw_equiv_single_rep_eviction();
     test_legacy_prepass_split_lm_patching_and_global_churn(spy);
@@ -2650,6 +3244,385 @@ int main() {
     test_rooted_static_batch_cull_cache();
     maybe_run_hotpath_bench(spy);
 
+    test_pass_draw_plan_noop_cb_version_suppression(spy);
+    test_cross_material_cb_version_interning_and_tex_cache(spy);
+    test_gl_multitexcoord(spy);
+    // Verify batched texture+sampler binding, clone borrowed_cbs isolation, and LitPasses opaque state cache.
+    {
+        const int32_t p_col = property_id("_Color");
+        const int32_t p_main = property_id("_MainTex");
+        const int32_t p_bump = property_id("_BumpMap");
+        const int32_t p_zw = property_id("_TestOpaqueStateZW");
+        const int32_t p_unrel = property_id("_TestUnrelatedGlobalFloat");
+
+        Shader sh;
+        sh.data = std::make_shared<ShaderData>();
+        sh.data->ok = true;
+        sh.data->keyword_names = {"DIRECTIONAL", "POINT"};
+        sh.data->subshaders.resize(1);
+        auto& passes = sh.data->subshaders[0].passes;
+        passes.resize(2);
+
+        auto vs_base = std::make_shared<SlotProg>();
+        vs_base->stage = gfx::Stage::Vertex;
+        auto ps_base = std::make_shared<SlotProg>();
+        ps_base->stage = gfx::Stage::Fragment;
+        auto vs_add = std::make_shared<SlotProg>();
+        vs_add->stage = gfx::Stage::Vertex;
+        auto ps_add = std::make_shared<SlotProg>();
+        ps_add->stage = gfx::Stage::Fragment;
+
+        passes[0].tags["LightMode"] = "ForwardBase";
+        passes[0].state.cull.value = 0.0f;
+        passes[0].state.zwrite.value = 1.0f;
+        passes[0].state.zwrite.prop = p_zw;
+        passes[0].state.ztest.value = 4.0f;  // LEqual
+        passes[0].vs.variants.emplace_back().program = vs_base;
+        {
+            auto& pv = passes[0].ps.variants.emplace_back();
+            pv.program = ps_base;
+            pv.cbs.push_back({-1, "", 0, 16, {{p_col, "_Color", 0, 0, 4}}});
+            pv.textures.push_back({p_main, "_MainTex", 0, 0});
+            pv.textures.push_back({p_bump, "_BumpMap", 1, 1});
+        }
+
+        passes[1].tags["LightMode"] = "ForwardAdd";
+        passes[1].state.cull.value = 0.0f;
+        passes[1].state.zwrite.value = 0.0f;
+        passes[1].state.ztest.value = 4.0f;
+        passes[1].state.src.value = 1.0f;  // One
+        passes[1].state.dst.value = 1.0f;  // One
+        passes[1].state.src_alpha.value = 1.0f;  // One
+        passes[1].state.dst_alpha.value = 1.0f;  // One
+        {
+            auto& vv = passes[1].vs.variants.emplace_back();
+            vv.program = vs_add;
+            vv.keywords = {1};
+            auto& pv = passes[1].ps.variants.emplace_back();
+            pv.program = ps_add;
+            pv.keywords = {1};
+            pv.cbs.push_back({-1, "", 0, 16, {{p_col, "_Color", 0, 0, 4}}});
+            pv.textures.push_back({p_main, "_MainTex", 0, 0});
+            pv.textures.push_back({property_id("_LightTexture0"), "_LightTexture0", 1, 1});
+        }
+
+        Texture2D t_main, t_bump;
+        init_tex2d(t_main, 4, 4);
+        init_tex2d(t_bump, 4, 4);
+        t_bump.filter = 0;  // Point
+
+        Mesh mesh;
+        init_mesh(mesh);
+
+        // (a) + (b): clone_material_pass_caches() keeps borrowed_cbs isolated from source material.
+        Material src;
+        src.shader = &sh;
+        const float col_src[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        src.props.set_vector(p_col, col_src);
+        src.props.set_texture(p_main, &t_main);
+        src.props.set_texture(p_bump, &t_bump);
+        src.props.set_float(p_zw, 1.0f);
+
+        spy.reset_recording();
+        submit_mesh_draw(&mesh, 0, Matrix4::identity(), &src, nullptr);
+        expect_eq(spy.tex_batch_calls, uint64_t(1), "tex batch: single batched call binds all textures");
+        expect_eq(spy.tex_batch_items, uint64_t(2), "tex batch: batch includes both _MainTex and _BumpMap");
+        expect(spy.draws.size() == 1 && spy.draws[0].textures[{int(gfx::Stage::Fragment), 0}] == t_main.tex.get() &&
+                   spy.draws[0].textures[{int(gfx::Stage::Fragment), 1}] == t_bump.tex.get() &&
+                   spy.draws[0].samplers[{int(gfx::Stage::Fragment), 1}].filter == gfx::Filter::Point,
+               "tex batch: textures and samplers arrive at expected slots");
+
+        Material dst;
+        dst.shader = src.shader;
+        dst.props = src.props;
+        dst.keywords = src.keywords;
+        clone_material_pass_caches(src, dst);
+
+        // Mutate src after cloning; dst's borrowed_cbs must still read dst's own CB bytes!
+        const float col_src2[4] = {0.99f, 0.11f, 0.22f, 1.0f};
+        src.props.set_vector(p_col, col_src2);
+        spy.reset_recording();
+        submit_mesh_draw(&mesh, 0, Matrix4::identity(), &src, nullptr);
+        submit_mesh_draw(&mesh, 0, Matrix4::identity(), &dst, nullptr);
+        expect_eq(spy.draws.size(), size_t(2), "clone borrowed_cbs: emitted src and dst draws");
+        if (spy.draws.size() == 2) {
+            const float dst_r = read_f32(spy.draws[1].cbs.at({int(gfx::Stage::Fragment), 0}), 0);
+            expect(std::fabs(dst_r - 0.25f) < 1e-6f,
+                   "clone borrowed_cbs: dst reads its own CB bytes after src mutation");
+            const uint64_t dst_v1 = spy.draws[1].cb_versions.at({int(gfx::Stage::Fragment), 0});
+            const float col_dst2[4] = {0.42f, 0.5f, 0.75f, 1.0f};
+            dst.props.set_vector(p_col, col_dst2);
+            spy.reset_recording();
+            submit_mesh_draw(&mesh, 0, Matrix4::identity(), &dst, nullptr);
+            const float dst_r2 = read_f32(spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 0}), 0);
+            const uint64_t dst_v2 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+            expect(std::fabs(dst_r2 - 0.42f) < 1e-6f && dst_v2 != dst_v1,
+                   "clone borrowed_cbs: mutating dst updates borrowed_cbs bytes and version");
+        }
+
+        // (c) LitPasses opaque state cache invalidation on material & global state property changes.
+        RenderTexture rt;
+        rt.width = 64;
+        rt.height = 64;
+        rt.color_format = fmt::R8G8B8A8_UNorm;
+        rt.depth_format = fmt::D24_UNorm_S8_UInt;
+        expect(rt.create(), "lit state cache: RT created");
+
+        Camera cam;
+        cam.target_texture = &rt;
+        cam.rendering_path = 1;  // Forward
+        GameObject cam_go;
+        Transform cam_tr;
+        cam_go.add_component(&cam_tr);
+        cam_go.add_component(&cam);
+
+        GameObject go1, go2, lgo;
+        Transform tr1, tr2, ltr;
+        MeshFilter mf1, mf2;
+        MeshRenderer mr1, mr2;
+        Light pt;
+        mf1.shared_mesh = &mesh;
+        mf2.shared_mesh = &mesh;
+        mr1.push_shared_material(&src);
+        mr2.push_shared_material(&src);
+        tr1.local_position = {-0.5f, 0.0f, 2.0f};
+        tr2.local_position = {0.5f, 0.0f, 2.0f};
+        go1.add_component(&tr1);
+        go1.add_component(&mf1);
+        go1.add_component(&mr1);
+        go2.add_component(&tr2);
+        go2.add_component(&mf2);
+        go2.add_component(&mr2);
+        ltr.local_position = {0.0f, 0.0f, 1.5f};
+        pt.type = Light::Point;
+        pt.range = 10.0f;
+        pt.intensity = 1.0f;
+        pt.culling_mask = ~0u;
+        lgo.add_component(&ltr);
+        lgo.add_component(&pt);
+
+        detail::set_opaque_forward_add_batch_for_test(1);
+        detail::set_dynamic_batching_3d_for_test(0);
+        note_light_changed();
+
+        // ZWrite = 1 -> safe opaque defer: Base, Base, Add, Add (and each draw emits 1 tex batch call).
+        src.props.set_float(p_zw, 1.0f);
+        global_properties().set_float(p_unrel, 1.0f);
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 4 && spy.draws[0].ps == ps_base.get() && spy.draws[1].ps == ps_base.get() &&
+                   spy.draws[2].ps == ps_add.get() && spy.draws[3].ps == ps_add.get(),
+               "lit state cache: ZWrite=1 defers ForwardAdd after both ForwardBase draws");
+        expect_eq(spy.tex_batch_calls, uint64_t(3),
+                  "tex batch + fwdadd run continuation: 2 Base + 2 grouped Add draws emit 3 batched texture calls");
+
+        // Unrelated global float mutation keeps opaque defer active.
+        global_properties().set_float(p_unrel, 2.0f);
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 4 && spy.draws[1].ps == ps_base.get() && spy.draws[2].ps == ps_add.get(),
+               "lit state cache: unrelated global property write preserves opaque deferral");
+
+        // Material toggles _TestOpaqueStateZW -> 0 -> must invalidate immediately to interleaved Base, Add, Base, Add!
+        src.props.set_float(p_zw, 0.0f);
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 4 && spy.draws[0].ps == ps_base.get() && spy.draws[1].ps == ps_add.get() &&
+                   spy.draws[2].ps == ps_base.get() && spy.draws[3].ps == ps_add.get() &&
+                   !spy.draws[0].state.zwrite,
+               "lit state cache: material ZWrite=0 immediately disables opaque deferral");
+
+        // Material toggles back -> 1 -> deferral resumes.
+        src.props.set_float(p_zw, 1.0f);
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 4 && spy.draws[1].ps == ps_base.get() && spy.draws[2].ps == ps_add.get() &&
+                   spy.draws[0].state.zwrite,
+               "lit state cache: material ZWrite=1 resumes opaque deferral");
+
+        // Global property overrides _TestOpaqueStateZW when material removes it -> invalidates cleanly!
+        src.props.erase(p_zw);
+        global_properties().set_float(p_zw, 1.0f);
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 4 && spy.draws[1].ps == ps_base.get() && spy.draws[2].ps == ps_add.get(),
+               "lit state cache: global ZWrite=1 defers ForwardAdd");
+        global_properties().set_float(p_zw, 0.0f);
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 4 && spy.draws[0].ps == ps_base.get() && spy.draws[1].ps == ps_add.get() &&
+                   spy.draws[2].ps == ps_base.get() && spy.draws[3].ps == ps_add.get(),
+               "lit state cache: global ZWrite=0 immediately invalidates opaque state cache");
+
+        // Verify ForwardAdd run-continuation CB/tex skipping + neg_det winding + compact sort tie-breaking:
+        // 4 meshes (including mirrored mesh #2 with scale.x = -1) across 2 lights and 2 materials.
+        {
+            const int32_t p_o2w = property_id("unity_ObjectToWorld");
+            auto vs_run = std::make_shared<SlotProg>();
+            vs_run->stage = gfx::Stage::Vertex;
+            auto ps_run_base = std::make_shared<SlotProg>();
+            ps_run_base->stage = gfx::Stage::Fragment;
+            auto ps_run_add = std::make_shared<SlotProg>();
+            ps_run_add->stage = gfx::Stage::Fragment;
+
+            Shader sh2;
+            sh2.data = std::make_shared<ShaderData>();
+            sh2.data->ok = true;
+            sh2.data->keyword_names = {"DIRECTIONAL", "POINT"};
+            sh2.data->subshaders.resize(1);
+            auto& p2 = sh2.data->subshaders[0].passes;
+            p2.resize(2);
+            p2[0].tags["LightMode"] = "ForwardBase";
+            p2[0].state.cull.value = 2.0f;
+            p2[0].state.zwrite.value = 1.0f;
+            p2[0].state.ztest.value = 4.0f;
+            {
+                auto& vv = p2[0].vs.variants.emplace_back();
+                vv.program = vs_run;
+                vv.cbs.push_back({-1, "", 0, 64, {{p_o2w, "unity_ObjectToWorld", 0, 0, 4, 4, true}}});
+                auto& pv = p2[0].ps.variants.emplace_back();
+                pv.program = ps_run_base;
+                pv.cbs.push_back({-1, "", 0, 16, {{p_col, "_Color", 0, 0, 4}}});
+                pv.textures.push_back({p_main, "_MainTex", 0, 0});
+            }
+            p2[1].tags["LightMode"] = "ForwardAdd";
+            p2[1].state.cull.value = 2.0f;
+            p2[1].state.zwrite.value = 0.0f;
+            p2[1].state.ztest.value = 4.0f;
+            p2[1].state.src.value = 1.0f;
+            p2[1].state.dst.value = 1.0f;
+            p2[1].state.src_alpha.value = 1.0f;
+            p2[1].state.dst_alpha.value = 1.0f;
+            {
+                auto& vv = p2[1].vs.variants.emplace_back();
+                vv.program = vs_run;
+                vv.keywords = {1};
+                vv.cbs.push_back({-1, "", 0, 64, {{p_o2w, "unity_ObjectToWorld", 0, 0, 4, 4, true}}});
+                auto& pv = p2[1].ps.variants.emplace_back();
+                pv.program = ps_run_add;
+                pv.keywords = {1};
+                pv.cbs.push_back({-1, "", 0, 16, {{p_col, "_Color", 0, 0, 4}}});
+                pv.textures.push_back({p_main, "_MainTex", 0, 0});
+                pv.textures.push_back({property_id("_LightTexture0"), "_LightTexture0", 1, 1});
+            }
+
+            Material m_a, m_b;
+            m_a.shader = &sh2;
+            m_b.shader = &sh2;
+            const float ca[4] = {0.2f, 0.3f, 0.4f, 1.0f};
+            const float cb[4] = {0.8f, 0.7f, 0.6f, 1.0f};
+            m_a.props.set_vector(p_col, ca);
+            m_a.props.set_texture(p_main, &t_main);
+            m_b.props.set_vector(p_col, cb);
+            m_b.props.set_texture(p_main, &t_bump);
+
+            // Disable go1/go2 from previous subtest so only our 4 meshes render.
+            mr1.enabled = false;
+            mr2.enabled = false;
+
+            GameObject rgo[4], lgo2;
+            Transform rtr[4], ltr2;
+            MeshFilter rmf[4];
+            MeshRenderer rmr[4];
+            Light pt2;
+            const float xs[4] = {-1.5f, -0.5f, 0.5f, 1.5f};
+            for (int i = 0; i < 4; ++i) {
+                rmf[i].shared_mesh = &mesh;
+                rmr[i].push_shared_material((i == 3) ? &m_b : &m_a);
+                rtr[i].local_position = {xs[i], 0.0f, 2.0f};
+                if (i == 1) rtr[i].local_scale = {-1.0f, 1.0f, 1.0f};  // mirrored neg_det mid-run!
+                rgo[i].add_component(&rtr[i]);
+                rgo[i].add_component(&rmf[i]);
+                rgo[i].add_component(&rmr[i]);
+            }
+            ltr2.local_position = {0.25f, 0.0f, 1.5f};
+            pt2.type = Light::Point;
+            pt2.range = 10.0f;
+            pt2.intensity = 1.0f;
+            pt2.culling_mask = ~0u;
+            lgo2.add_component(&ltr2);
+            lgo2.add_component(&pt2);
+            note_light_changed();
+
+            spy.reset_recording();
+            render_camera_scene(&cam);
+            // 4 ForwardBase + 4*2 ForwardAdd = 12 draws total.
+            // ForwardBase: 4 tex batches, 4 frag CB binds.
+            // ForwardAdd: 2 lights * 2 material runs (m_a has 3 meshes -> 1 tex batch; m_b has 1 mesh -> 1 tex batch)
+            // = 4 tex batches (8 total), while continuation draws re-pass plan.borrowed_cbs (12 frag CB items)
+            // so backends whose borrowed CB pointers expire after draw() (Vita GXM BorrowedGuard) keep valid CBs.
+            expect_eq(spy.draws.size(), size_t(12), "fwdadd run fast: 4 Base + 8 Add draws across 2 lights");
+            expect_eq(spy.tex_batch_calls, uint64_t(8),
+                      "fwdadd run fast: 3-mesh m_a runs skip 4/6 ForwardAdd texture rebinds (4 Base + 4 Add runs = 8)");
+            expect_eq(spy.cb_frag_items, uint64_t(12),
+                      "fwdadd run fast: continuation draws re-pass borrowed Fragment CBs for GXM BorrowedGuard safety");
+            if (spy.draws.size() == 12) {
+                // Verify every ForwardAdd draw carries the right material texture, _Color, object X translation, and front_ccw!
+                int seen_neg_det_add = 0;
+                int seen_pos_det_add = 0;
+                int ma_add_order_ok = 0;
+                for (size_t di = 4; di < 12; ++di) {
+                    const auto& d = spy.draws[di];
+                    expect(d.ps == ps_run_add.get(), "fwdadd run fast: deferred draw is ForwardAdd");
+                    const float cr = read_f32(d.cbs.at({int(gfx::Stage::Fragment), 0}), 0);
+                    const float tx = read_f32(d.cbs.at({int(gfx::Stage::Vertex), 0}), 48);  // col 3, row 0 = m[12]
+                    if (std::fabs(cr - 0.2f) < 1e-5f) {
+                        expect(d.textures.at({int(gfx::Stage::Fragment), 0}) == t_main.tex.get(),
+                               "fwdadd run fast: m_a continuation retains _MainTex");
+                        if (std::fabs(tx - (-0.5f)) < 1e-4f) {
+                            ++seen_neg_det_add;
+                            // Camera into_texture=true XOR neg_det=true => front_ccw == false!
+                            expect(!d.state.front_ccw, "fwdadd run fast: neg_det mesh mid-run flips front_ccw");
+                        } else {
+                            ++seen_pos_det_add;
+                            expect(d.state.front_ccw, "fwdadd run fast: pos_det mesh keeps front_ccw=true");
+                        }
+                        ++ma_add_order_ok;
+                    } else {
+                        expect(std::fabs(cr - 0.8f) < 1e-5f && std::fabs(tx - 1.5f) < 1e-4f &&
+                                   d.textures.at({int(gfx::Stage::Fragment), 0}) == t_bump.tex.get(),
+                               "fwdadd run fast: m_b run binds its own _Color, translation, and _MainTex");
+                    }
+                }
+                expect_eq(seen_neg_det_add, 2, "fwdadd run fast: mirrored mesh drawn in both light runs");
+                expect_eq(seen_pos_det_add, 4, "fwdadd run fast: 2 pos_det m_a meshes drawn in both light runs");
+                expect_eq(ma_add_order_ok, 6, "fwdadd run fast: all 6 m_a ForwardAdd draws verified");
+            }
+            mr1.enabled = true;
+            mr2.enabled = true;
+        }
+
+        global_properties().erase(p_zw);
+        global_properties().erase(p_unrel);
+        detail::set_opaque_forward_add_batch_for_test(-1);
+        detail::set_dynamic_batching_3d_for_test(-1);
+        note_light_changed();
+        rt.release();
+    }
     set_device_for_test(nullptr);
+    // Verify GXM SecondaryUpload direct-stream path (zero shadow copy for large palettes).
+    {
+        gfx::gxm::SecondaryUpload up;
+        std::vector<uint8_t> pal(768, 0x5Au);
+        up.assign_direct(pal.data(), pal.size());
+        expect(up.bytes.empty(), "gxm secondary direct: skips CPU shadow copy");
+        expect(up.payload_data() == pal.data() && up.payload_size() == pal.size(),
+               "gxm secondary direct: exposes caller payload directly");
+        expect(up.address == nullptr, "gxm secondary direct: invalidates prior ring address");
+
+        gfx::gxm::SecondaryUpload peer;
+        peer.assign_direct(pal.data(), pal.size());
+        expect(up.same_payload(peer), "gxm secondary direct: matches identical stage payload");
+        std::vector<uint8_t> pal2(768, 0xA5u);
+        peer.assign_direct(pal2.data(), pal2.size());
+        expect(!up.same_payload(peer), "gxm secondary direct: detects differing payload");
+
+        const uint8_t small[48] = {1, 2, 3, 4};
+        expect(up.assign(small, sizeof small), "gxm secondary direct->assign: switches cleanly to shadow copy");
+        expect(up.payload_data() == up.bytes.data() && up.payload_size() == sizeof small,
+               "gxm secondary assign: uses shadow buffer");
+        expect(!up.assign(small, sizeof small), "gxm secondary assign: deduplicates unchanged small payload");
+    }
+
     return radical::test::summary("render_hotpath");
 }

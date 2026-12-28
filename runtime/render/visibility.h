@@ -54,6 +54,11 @@ void visibility_track_will_render();
 // Renderer.isVisible (the first call turns the stamps on).
 bool renderer_is_visible(const Renderer* r);
 
+// A shadow pass can require a skinned pose outside every camera frustum.
+// Track that demand separately from camera visibility and its script callbacks.
+void visibility_note_skin_shadow(const Renderer* r);
+bool skin_shadow_visible(const Renderer* r);
+
 // The render side (renderer.cpp): a camera is drawing (a frame's camera or Camera.Render); its cull is done, before
 // OnPreRender and the draw: visibility transitions and per-camera callbacks. Returns true if a message was sent (the caller
 // rechecks what it is about to draw).

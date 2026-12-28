@@ -645,7 +645,11 @@ const Mesh::SubMesh* Mesh::sub(int i) const { return const_cast<Mesh*>(this)->su
 
 serialize::ObjectRef Mesh::source() const { return extra_ ? extra_->source : serialize::ObjectRef(); }
 
-void Mesh::set_source(serialize::ObjectRef r) { extra().source = r; }
+void Mesh::set_source(serialize::ObjectRef r) {
+    auto& e = extra();
+    e.source = r;
+    e.source_info = {};
+}
 
 const std::vector<Matrix4>& Mesh::bind_poses() const {
     ensure_loaded();
@@ -1259,6 +1263,7 @@ void Mesh::clear(bool keep_layout) {
     suppress_auto_drop_ = false;
     if (extra_) {
         extra_->source = {};
+        extra_->source_info = {};
         extra_->gpu_skin = {};
         extra_->submesh_bounds.clear();
         extra_->bind_poses.clear();
@@ -1722,19 +1727,6 @@ namespace ser = serialize;
 static_assert(offsetof(Vector3, x) == 0 && offsetof(Vector3, y) == 4 && offsetof(Vector3, z) == 8,
               "Vector3 layout for serialized SubMesh.localAABB");
 
-struct ScopedObjectTable {
-    ser::AssetDatabase& db;
-    ser::SerializedFile* file = nullptr;
-    bool release_on_exit = false;
-
-    ScopedObjectTable(ser::AssetDatabase& d, ser::SerializedFile* f) : db(d), file(f) {
-        if (file && file->object_table_released() && file->ensure_object_table()) release_on_exit = true;
-    }
-    ~ScopedObjectTable() {
-        if (release_on_exit) db.release_object_table(file);
-    }
-};
-
 struct MeshHeaderRead {
     std::string name;
     int32_t compression = 0;
@@ -1916,8 +1908,8 @@ bool Mesh::reload_from_source() {
     }
 
     serialize::AssetDatabase& db = assets::db();
-    ScopedObjectTable table(db, src.file);
-    serialize::ObjectHandle h = db.find(src.file, src.path_id);
+    serialize::ScopedSourceRead lookup(db, src, extra_->source_info);
+    const serialize::ObjectHandle h = lookup.handle;
     if (!h) {
         reset_empty_header();
         return false;
@@ -2107,6 +2099,7 @@ struct MeshLoader {
     static Object* load(serialize::ObjectHandle h) {
         auto* m = new Mesh();
         m->set_source(serialize::ObjectRef::from(h));
+        m->extra_->source_info.remember(h);
         m->managed_class = render_classes().mesh;
 
         MeshHeaderRead hdr;

@@ -305,7 +305,7 @@ void run_draw_list(Camera* cam, const std::vector<MeshObj>& objs, detail::Transf
         const uint32_t widx = tcache.resolve_idx(o.tr);
         Material* m0 = o.mr->active_material_0();
         const uint32_t q = uint32_t(m0 ? m0->queue() : 2000);
-        list.push_back({detail::Drawable::MeshR, false, o.mr, widx, q});
+        list.push_back({detail::Drawable::MeshR, q > 2500, o.mr, widx, q});
     }
     detail::draw_scene_list(cam, 0xffffffffu, list, tcache, {0, 0, 1}, true, true, false, false);
 }
@@ -492,7 +492,11 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
     detail::TransformWorldCache tcache(false);
     detail::set_dynamic_batching_3d_for_test(1);
 
-    // A) Negative-scale exclusion: [pos, pos, neg, pos, pos] -> 3 draws (batch 2, neg 1, batch 2).
+    // A) Negative-scale separation and grouping:
+    //    - Opaque [pos, pos, neg, pos, pos] groups all 4 pos together and keeps single neg unbatched (2 draws).
+    //    - Transparent [pos, pos, neg, pos, pos] never reorders across neg (3 draws).
+    //    - Two negative-scale meshes [neg, neg] batch together on CPU with flipped winding, exact inverse-transpose
+    //      normals under non-uniform negative scale, and negated tangent.w (while GPU instancing leaves neg unbatched).
     {
         std::vector<MeshObj> objs;
         objs.push_back(spawn_mesh_obj(small_mesh, mat, {0, 0, 0}));
@@ -502,16 +506,68 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         objs.push_back(spawn_mesh_obj(small_mesh, mat, {4, 0, 0}));
         dev.reset();
         run_draw_list(cam, objs, tcache, 10);
-        expect_eq(dev.draws.size(), size_t(3), "negative-scale mesh excluded and splits run into 3 draws");
-        expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 2u : 1u, "first pair uses expected path");
-        expect_eq(dev.draws[0].index_count, dev.instanced_shader ? 3u : 6u, "first pair batched");
-        expect_eq(dev.draws[1].index_count, uint32_t(3), "negative-scale mesh drawn alone");
-        expect(dev.draws[1].vs_world.m[0] < 0.0f, "negative-scale mesh retains its own transform matrix");
-        expect_eq(dev.draws[2].index_count, dev.instanced_shader ? 3u : 6u, "trailing pair batched");
+        expect_eq(dev.draws.size(), size_t(2), "opaque grouping merges 4 pos meshes and keeps single neg separate");
+        expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 4u : 1u, "grouped pos run uses expected path");
+        expect_eq(dev.draws[0].index_count, dev.instanced_shader ? 3u : 12u, "all 4 pos meshes merged");
+        expect_eq(dev.draws[1].index_count, uint32_t(3), "single negative-scale mesh drawn alone");
+        expect(dev.draws[1].vs_world.m[0] < 0.0f, "single negative-scale mesh retains its own transform matrix");
+
+        mat->render_queue = 3000;
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 101);
+        expect_eq(dev.draws.size(), size_t(3), "transparent run never reorders across negative-scale mesh");
+        expect_eq(dev.draws[0].index_count, uint32_t(6), "transparent first pair batched");
+        expect_eq(dev.draws[1].index_count, uint32_t(3), "transparent negative-scale mesh drawn alone");
+        expect_eq(dev.draws[2].index_count, uint32_t(6), "transparent trailing pair batched");
+        mat->render_queue = 2000;
         for (auto& o : objs) destroy_mesh_obj(o);
     }
+    if (!dev.instanced_shader) {
+        Mesh* tan_mesh = make_box_tri_mesh(/*normals=*/true, /*tangents=*/true, /*uv=*/true);
+        const Matrix4 wn0 = Matrix4::trs({1, 2, 3}, axis_angle({0, 1, 0}, 0.4f), {-2.0f, 0.5f, 3.0f});
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(tan_mesh, mat, {1, 2, 3}, axis_angle({0, 1, 0}, 0.4f), {-2.0f, 0.5f, 3.0f}));
+        objs.push_back(spawn_mesh_obj(tan_mesh, mat, {-2, 0, 1}, {0, 0, 0, 1}, {-1.0f, 1.0f, 1.0f}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 102);
+        expect_eq(dev.draws.size(), size_t(1), "two negative-scale meshes CPU-batch into 1 draw");
+        if (dev.draws.size() == 1) {
+            const RecordedDraw& rd = dev.draws[0];
+            expect_eq(rd.index_count, uint32_t(6), "neg-det batch has 6 indices");
+            const uint16_t* ib = reinterpret_cast<const uint16_t*>(rd.index_buf->data.data()) + rd.first_index;
+            expect(ib[0] == 0 && ib[1] == 2 && ib[2] == 1 && ib[3] == 3 && ib[4] == 5 && ib[5] == 4,
+                   "neg-det CPU batch reverses triangle winding (0,2,1)");
+            int s_nrm = -1, s_tan = -1;
+            for (int i = 0; i < rd.attrib_count; ++i) {
+                if (rd.attribs[size_t(i)].semantic == gfx::Semantic::Normal) s_nrm = rd.attribs[size_t(i)].stream;
+                else if (rd.attribs[size_t(i)].semantic == gfx::Semantic::Tangent) s_tan = rd.attribs[size_t(i)].stream;
+            }
+            expect(s_nrm >= 0 && s_tan >= 0, "neg-det batch preserves normal and tangent streams");
+            const Matrix4 inv = wn0.inverse();
+            Matrix4 inv_t{};
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) inv_t.m[c * 4 + r] = inv.m[r * 4 + c];
+            const Vector3 en = unit3(inv_t.vector({0.6f, 0.8f, 0.0f}));
+            Vector3 gn{};
+            Vector4 gt{};
+            std::memcpy(&gn, static_cast<const TestBuffer*>(rd.streams[size_t(s_nrm)].buffer)->data.data() +
+                                 rd.streams[size_t(s_nrm)].offset,
+                        12);
+            std::memcpy(&gt, static_cast<const TestBuffer*>(rd.streams[size_t(s_tan)].buffer)->data.data() +
+                                 rd.streams[size_t(s_tan)].offset,
+                        16);
+            expect_near(gn.x, en.x, 1e-4f, "neg-det inverse-transpose world normal X");
+            expect_near(gn.y, en.y, 1e-4f, "neg-det inverse-transpose world normal Y");
+            expect_near(gn.z, en.z, 1e-4f, "neg-det inverse-transpose world normal Z");
+            expect_near(gt.w, 1.0f, 1e-6f, "neg-det flips tangent handedness w (-1 -> +1)");
+        }
+        for (auto& o : objs) destroy_mesh_obj(o);
+        retire_object(tan_mesh);
+    }
 
-    // B) MaterialPropertyBlock exclusion: [plain, mpb, plain] -> 3 draws.
+    // B) MaterialPropertyBlock exclusion:
+    //    - Opaque [plain, mpb, plain] merges plain pair and leaves MPB alone (2 draws).
+    //    - Transparent [plain, mpb, plain] keeps original order and emits 3 draws.
     {
         std::vector<MeshObj> objs;
         objs.push_back(spawn_mesh_obj(small_mesh, mat, {0, 0, 0}));
@@ -520,7 +576,12 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         objs[1].mr->edit_property_block().set_float(property_id("_Custom"), 42.0f);
         dev.reset();
         run_draw_list(cam, objs, tcache, 11);
-        expect_eq(dev.draws.size(), size_t(3), "MPB renderer excluded from dynamic batching");
+        expect_eq(dev.draws.size(), size_t(2), "opaque MPB renderer excluded while plain neighbours group");
+        mat->render_queue = 3000;
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 111);
+        expect_eq(dev.draws.size(), size_t(3), "transparent MPB renderer splits run into 3 draws");
+        mat->render_queue = 2000;
         for (auto& o : objs) destroy_mesh_obj(o);
     }
 
@@ -588,8 +649,8 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         note_light_changed(pt);
         begin_camera_lighting();
 
-        // Two meshes far from the point light (at x=50, x=52) batch together;
-        // two meshes inside the point light (at x=0, x=0.5) draw unbatched.
+        // Two meshes far from the point light (x=50, x=52, add=0) batch together;
+        // two opaque meshes inside the SAME point light (x=0, x=0.5, identical ObjectLights tuple) also batch!
         std::vector<MeshObj> objs;
         objs.push_back(spawn_mesh_obj(small_mesh, mat_lit, {50.0f, 0.0f, 0.0f}));
         objs.push_back(spawn_mesh_obj(small_mesh, mat_lit, {52.0f, 0.0f, 0.0f}));
@@ -597,14 +658,52 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         objs.push_back(spawn_mesh_obj(small_mesh, mat_lit, {0.5f, 0.0f, 0.0f}));
         dev.reset();
         run_draw_list(cam, objs, tcache, 16);
-        expect_eq(dev.draws.size(), size_t(3),
-                  "Forward-lit meshes outside point light batch (1 draw), inside point light stay unbatched (2 draws)");
+        expect_eq(dev.draws.size(), size_t(2),
+                  "Forward-lit opaque meshes sharing identical ObjectLights merge (2 batches: outside + inside)");
         expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 2u : 1u, "far pair uses expected path");
+        expect_eq(dev.draws[1].instance_count, dev.instanced_shader ? 2u : 1u, "inside pair uses expected path");
+
+        // Second point light at x=20 splits meshes touching different local lights.
+        auto* lgo2 = new GameObject();
+        auto* ltr2 = new Transform();
+        ltr2->set_local_position({20.0f, 0.0f, 0.0f});
+        lgo2->add_component(ltr2);
+        auto* pt2 = new Light();
+        pt2->type = Light::Point;
+        pt2->range = 2.0f;
+        pt2->intensity = 1.0f;
+        lgo2->add_component(pt2);
+        note_light_changed(pt2);
+        begin_camera_lighting();
+        objs[3].tr->set_local_position({20.0f, 0.0f, 0.0f});
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 160);
+        expect_eq(dev.draws.size(), size_t(3),
+                  "Forward-lit meshes touching different point lights do not merge (outside pair + pt1 + pt2)");
+        objs[3].tr->set_local_position({0.5f, 0.0f, 0.0f});
+        retire_object(lgo2);
+        note_light_changed(pt);
+        begin_camera_lighting();
+
+        // Custom bounds reaching pt moves objs[0] from the outside group into the inside group (still 2 draws: 1+3).
         objs[0].mr->set_custom_bounds({-50, 0, 0}, {1, 1, 1});
         dev.reset();
         run_draw_list(cam, objs, tcache, 161);
-        expect_eq(dev.draws.size(), size_t(4), "custom bounds reaching the light exclude the far renderer");
+        expect_eq(dev.draws.size(), size_t(2),
+                  "custom bounds reaching the light splits objs[0] from objs[1] and matches the inside group");
+        expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 3u : 1u, "inside group now has 3 meshes");
+        expect_eq(dev.draws[0].index_count, dev.instanced_shader ? 3u : 9u, "inside group index count");
+        expect_eq(dev.draws[1].index_count, uint32_t(3), "remaining outside mesh draws alone");
         objs[0].mr->reset_custom_bounds();
+
+        // Transparent ForwardLit meshes with local ForwardAdd (add_count > 0) MUST NOT batch (alpha + additive).
+        mat_lit->render_queue = 3000;
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 162);
+        expect_eq(dev.draws.size(), size_t(3),
+                  "transparent ForwardLit meshes outside light batch (1 draw), inside light stay unbatched (2 draws)");
+        mat_lit->render_queue = 2000;
+
         ltr->set_local_position({100, 0, 0});
         note_light_changed(pt);
         begin_camera_lighting();

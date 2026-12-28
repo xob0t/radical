@@ -286,6 +286,8 @@ public:
         const Sprite* sprite = nullptr;
         uint64_t graveyard_epoch = 0;
         uint64_t sprite_bounds_epoch = 0;
+        uint64_t validated_pass_stamp = 0;  // shared cache epoch and camera pass
+        uint32_t quiet_tgen = 0;            // quiet_transform_generation() when stationary
         uint32_t world_ver = 0;
         uint32_t transform_creation = 0;
         uint32_t sprite_creation = 0;
@@ -299,6 +301,8 @@ public:
         int32_t sl_order = 0;
         bool has_extents = false;
         uint8_t flip_bits = 0;
+        uint8_t quiet_streak = 0;
+        uint16_t quiet_last_frame = 0;
         // Cold fields touched only on cache miss or Sliced/Tiled mode.
         Vector2 cached_size{0, 0};
         Vector3 lc{0, 0, 0};
@@ -368,6 +372,7 @@ public:
         uint64_t validated_pass_stamp = 0;  // shared cache epoch and camera pass
         Vector3 wc{0, 0, 0};
         Vector3 we{0, 0, 0};
+        uint32_t quiet_tgen = 0;            // quiet_transform_generation() when stationary
         uint16_t cached_first_submesh = 0;
         uint16_t cached_batch_count = 0;
         bool valid = false;
@@ -375,6 +380,8 @@ public:
         bool has_extents = false;
         bool tf_is_null = false;
         bool mesh_is_dynamic = false;
+        uint8_t quiet_streak = 0;
+        uint16_t quiet_last_frame = 0;
         // Cold fields: only touched on dynamic transforms, cache misses, or visible renderers.
         const Transform* render_tf = nullptr;
         const Mesh* mesh = nullptr;
@@ -538,6 +545,18 @@ public:
         int persistent_last_frame = -1;
         uint8_t consecutive_changes = 0;
         int32_t cache_slot = -1;
+
+        // Cached GPU-skinning 3x4 bone palette populated in parallel by preskin_visible_skinned_meshes.
+        const Mesh* gpu_palette_mesh = nullptr;
+        uint64_t gpu_palette_mesh_rev = 0;
+        size_t gpu_palette_bone_count = 0;
+        uint64_t gpu_palette_bone_hash = 0;
+        uint64_t gpu_palette_tgen = 0;
+        Matrix4 gpu_palette_world = Matrix4::identity();
+        SkinBoneWorldStamp gpu_palette_stamp;
+        std::vector<Vector4> gpu_palette_rows;
+        bool gpu_palette_needs_scaled = false;
+        bool gpu_palette_valid = false;
     };
     mutable SkinStreamCache skin_cache_;
 

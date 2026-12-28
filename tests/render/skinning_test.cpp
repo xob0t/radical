@@ -319,7 +319,28 @@ void test_gpu_skin() {
     }
     std::vector<Vector4> rows;
     expect(pack_skin_palette(mesh, poses, rows) && rows.size() == 12, "three rows per pose");
-    check_gpu_skin_parity(mesh, poses, stream, rows);
+    std::vector<uint8_t> cpu;
+    uint32_t stride = 0;
+    expect(skin_vertices_packed(mesh, poses, cpu, stride), "CPU reference skin");
+    for (size_t v = 0; v < 4; ++v) {
+        float p[4], n[4];
+        mesh.channel(0)->read_floats(v, p);
+        mesh.channel(1)->read_floats(v, n);
+        float w[4], sum = 0, pos[3]{}, normal[3]{};
+        for (int j = 0; j < 4; ++j) sum += (w[j] = unity_math::half_to_float(stream[v].weights[j]));
+        expect(near_f(sum, 1, 0.0005f), "normalized within half precision");
+        for (int j = 0; j < 4; ++j) {
+            for (int r = 0; r < 3; ++r) {
+                const Vector4 row = rows[3 * stream[v].indices[j] + r];
+                pos[r] += w[j] / sum * (row.x*p[0] + row.y*p[1] + row.z*p[2] + row.w);
+                normal[r] += w[j] / sum * (row.x*n[0] + row.y*n[1] + row.z*n[2]);
+            }
+        }
+        SkinnedPosNormal expected;
+        std::memcpy(&expected, cpu.data() + stride * v, sizeof expected);
+        expect(near_v3({pos[0],pos[1],pos[2]}, expected.position, 0.001f), "GPU position parity");
+        expect(near_v3(ref_unit({normal[0],normal[1],normal[2]}), expected.normal, 0.001f), "GPU normal parity");
+    }
     mesh.set_bind_poses(std::vector<Matrix4>(5, Matrix4::identity()));
     poses.sparse = true;
     poses.valid.push_back(0);
@@ -333,8 +354,34 @@ void test_gpu_skin() {
     expect(pack_skin_palette(mesh, poses, rows), "small rotation drift stays within the shared-scale tolerance");
     poses.poses[1] = Matrix4::scale(2,2,2);
     expect(!pack_skin_palette(mesh, poses, rows), "different uniform bone scales fall back");
+    bool scaled = false;
+    expect(pack_skin_palette(mesh, poses, rows, &scaled) && scaled, "scaled shader accepts per-bone uniform scales");
+    expect(skin_vertices_packed(mesh, poses, cpu, stride), "scaled CPU reference");
+    // Vertex 1 mixes bones 1 and 2, with different scales and rotations.
+    float source[4];
+    mesh.channel(1)->read_floats(1, source);
+    Vector3 blended{};
+    for (int j = 0; j < 2; ++j) {
+        const auto* b = rows.data() + 3 * stream[1].indices[j];
+        const float s2 = b[0].x*b[0].x + b[1].x*b[1].x + b[2].x*b[2].x;
+        const float nw = unity_math::half_to_float(stream[1].weights[j]) / s2;
+        auto component = [&](Vector4 r) { return nw * (r.x*source[0] + r.y*source[1] + r.z*source[2]); };
+        blended.x += component(b[0]);
+        blended.y += component(b[1]);
+        blended.z += component(b[2]);
+    }
+    SkinnedPosNormal expected;
+    std::memcpy(&expected, cpu.data() + stride, sizeof expected);
+    expect(near_v3(ref_unit(blended), expected.normal, 0.001f), "per-influence inverse transpose matches CPU");
+    poses.poses[1].m[4] = .2f;
+    expect(!pack_skin_palette(mesh, poses, rows, &scaled), "scaled shader rejects shear");
+    poses.poses[1] = Matrix4::scale(0,0,0);
+    expect(!pack_skin_palette(mesh, poses, rows, &scaled), "scaled shader rejects singular transforms");
+    poses.poses[1] = Matrix4::scale(1.5f,1.5f,1.5f);
+    expect(pack_skin_palette(mesh, poses, rows, &scaled) && !scaled, "shared scale clears the shader requirement");
     poses.poses[1] = Matrix4::scale(1,2,3);
     expect(!pack_skin_palette(mesh, poses, rows), "nonuniform bone falls back");
+    expect(!pack_skin_palette(mesh, poses, rows, &scaled), "scaled shader rejects anisotropic bones");
     weights[0] = 0;
     update();
     expect(!pack_gpu_skin_stream(mesh, stream), "unbound vertex keeps CPU rest pose");
@@ -492,7 +539,6 @@ void test_secondary_buffers() {
     expect(!supports_gpu_skin(&vs, 64, true), "absence is opt-out");
     expect(add_secondary_buffer(vs, 0, 3072, "") &&
            add_secondary_member(vs, 0, "u_SkinBones", 0, 4, 192, true), "anonymous palette reflection");
-    vs.inputs.insert(vs.inputs.begin(), {{gfx::Semantic::Position}, {gfx::Semantic::Normal}});
     expect(supports_gpu_skin(&vs, 64, true) && !supports_gpu_skin(&vs, 65, true) &&
            !supports_gpu_skin(&vs, 64, false), "shader capacity and switch");
     vs.inputs.pop_back();
@@ -2603,6 +2649,637 @@ void test_shared_skeleton_frame_pose_cache() {
     flush_graveyard();
 }
 
+// Regression test for PackedSkinCache multi-core race: concurrent independent sparse rigs in
+// detail::prepare_skin_poses(..., pack_palette=true) must resolve PackedSkin on the main thread
+// before FrameWorkers::dispatch and perform ZERO global packed_skin_cache() lookups on workers.
+void test_parallel_sparse_palette_packing_no_cache_race() {
+    constexpr int kRigs = 6;
+    struct SparseRig {
+        GameObject* root_go = nullptr;
+        Transform* root = nullptr;
+        Transform* bones[4] = {};
+        Mesh* mesh = nullptr;
+        SkinnedMeshRenderer* smr = nullptr;
+        std::vector<Vector4> palette;
+        detail::SkinPoseJob job;
+    };
+    std::vector<SparseRig> rigs(kRigs);
+    for (int r = 0; r < kRigs; ++r) {
+        auto& rig = rigs[r];
+        rig.root_go = new GameObject();
+        rig.root = new Transform();
+        rig.root_go->add_component(rig.root);
+        rig.root->set_local_position({float(r) * 5.0f, 0.0f, 0.0f});
+        for (int b = 0; b < 4; ++b) {
+            auto* bgo = new GameObject();
+            rig.bones[b] = new Transform();
+            bgo->add_component(rig.bones[b]);
+            rig.bones[b]->set_parent(b == 0 ? rig.root : rig.bones[b - 1], false);
+            rig.bones[b]->set_local_position({0.5f * float(b + 1), 0.1f * float(r + 1), 0.0f});
+            rig.bones[b]->set_local_rotation(quat_axis_angle({0, 1, 0}, 0.2f * float(b + r + 1)));
+        }
+        rig.mesh = new Mesh();
+        // 2 vertices weighted ONLY to bones 0 and 2 (bones 1 and 3 unused -> sparse!).
+        const Vector3 pos[2] = {{0, 0, 0}, {1, 0, 0}};
+        const Vector3 nrm[2] = {{0, 0, 1}, {0, 0, 1}};
+        const Vector4 wt[2] = {{1, 0, 0, 0}, {0.4f, 0.6f, 0, 0}};
+        const uint32_t bi[8] = {0, 0, 0, 0, 0, 2, 0, 0};
+        rig.mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 2, true);
+        rig.mesh->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 2, false);
+        rig.mesh->set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(wt), 2, false);
+        rig.mesh->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(bi), 2, false);
+        rig.mesh->set_submesh_count(1);
+        const uint32_t idx[3] = {0, 1, 0};
+        rig.mesh->set_indices(0, 0, idx, 3, true, 0);
+        std::vector<Matrix4> binds(4, Matrix4::identity());
+        rig.mesh->set_bind_poses(std::move(binds));
+
+        rig.smr = new SkinnedMeshRenderer();
+        rig.smr->mesh_id = rig.mesh->instance_id;
+        rig.smr->root_bone_id = rig.root->instance_id;
+        rig.smr->bone_ids = {rig.bones[0]->instance_id, rig.bones[1]->instance_id,
+                             rig.bones[2]->instance_id, rig.bones[3]->instance_id};
+        rig.root_go->add_component(rig.smr);
+    }
+
+    detail::set_parallel_skin_for_test(1);
+    const uint64_t worker_lookups_before = detail::packed_skin_worker_lookups_for_test();
+    detail::TransformWorldCache tcache;
+
+    for (int iter = 0; iter < 4; ++iter) {
+        tcache.begin_pass(true, uint32_t(200 + iter));
+        std::vector<detail::SkinPoseJob*> ptrs;
+        for (int r = 0; r < kRigs; ++r) {
+            auto& rig = rigs[r];
+            rig.bones[2]->set_local_position({1.0f + 0.25f * float(iter), float(r), 0.0f});
+            const uint32_t rslot = tcache.resolve_idx(rig.root);
+            rig.job = {};
+            rig.job.skin = rig.smr;
+            rig.job.mesh = rig.mesh;
+            rig.job.world = tcache.world_at(rslot);
+            rig.job.root_world_ver = tcache.world_ver_at(rslot);
+            rig.job.skip_normals = true;
+            rig.job.pack_palette = true;
+            rig.job.allow_scaled_palette = true;
+            rig.job.palette_rows = &rig.palette;
+            ptrs.push_back(&rig.job);
+        }
+        detail::prepare_skin_poses(ptrs.data(), ptrs.size(), &tcache);
+        expect_eq(detail::skin_pose_groups_for_test(), size_t(kRigs),
+                  "parallel sparse palette: all independent rigs dispatched as separate groups");
+        for (int r = 0; r < kRigs; ++r) {
+            auto& rig = rigs[r];
+            expect(rig.job.success && rig.job.poses.sparse && rig.job.palette_ok,
+                   "parallel sparse palette: sparse rig packed successfully");
+            expect_eq(rig.palette.size(), size_t(12), "parallel sparse palette: 4 bones x 3 rows");
+            // Reference serial pack must match bit-for-bit, and unused bones 1 & 3 must be zero.
+            std::vector<Vector4> ref_rows;
+            bool ref_scaled = false;
+            expect(pack_skin_palette(*rig.mesh, rig.job.poses, ref_rows, &ref_scaled),
+                   "parallel sparse palette: serial reference pack succeeds");
+            expect(ref_scaled == rig.job.palette_needs_scaled && ref_rows.size() == rig.palette.size() &&
+                       std::memcmp(ref_rows.data(), rig.palette.data(), ref_rows.size() * sizeof(Vector4)) == 0,
+                   "parallel sparse palette: worker palette matches serial reference bit-for-bit");
+            for (int u : {1, 3}) {
+                for (int row = 0; row < 3; ++row) {
+                    const Vector4& v = rig.palette[size_t(u * 3 + row)];
+                    expect(v.x == 0.0f && v.y == 0.0f && v.z == 0.0f && v.w == 0.0f,
+                           "parallel sparse palette: unused bone slot zeroed");
+                }
+            }
+        }
+    }
+    expect_eq(detail::packed_skin_worker_lookups_for_test(), worker_lookups_before,
+              "parallel sparse palette: ZERO global PackedSkinCache lookups from worker threads");
+    detail::set_parallel_skin_for_test(-1);
+
+    for (auto& rig : rigs) {
+        retire_object(rig.smr);
+        retire_object(rig.mesh);
+        for (int b = 0; b < 4; ++b) {
+            retire_object(rig.bones[b]->game_object);
+            retire_object(rig.bones[b]);
+        }
+        retire_object(rig.root_go);
+        retire_object(rig.root);
+    }
+    flush_graveyard();
+}
+
+void test_incremental_local_rig_and_palette_pack() {
+    // Verify incremental LocalRig/LocalPlan dirty-node caching, multi-part LPT dispatch, and
+    // single-pass pack_skin_palette() across:
+    //  1) Partial rig motion (moving only leaf bone 3 leaves bones 0..2 cached and bit-exact),
+    //  2) Ancestor motion (moving bone 1 propagates dirty local_rev to bones 2..3),
+    //  3) Multi-part shared rig (2 meshes on same root) + a second smaller rig dispatched together,
+    //  4) Single-pass pack_skin_palette() with uniform scale, mixed uniform scales (needs_scaled),
+    //     non-uniform scale rejection, and NaN rejection.
+    auto* go_a = new GameObject();
+    auto* root_a = new Transform();
+    go_a->add_component(root_a);
+    root_a->set_local_position({2.0f, -1.0f, 3.0f});
+    root_a->set_local_rotation(quat_axis_angle({0, 1, 0}, 0.5f));
+
+    Transform* ba[4];
+    for (int i = 0; i < 4; ++i) {
+        ba[i] = new Transform();
+        ba[i]->set_parent(i == 0 ? root_a : ba[i - 1], false);
+        ba[i]->set_local_position({0.4f * float(i + 1), 0.1f, -0.2f});
+        ba[i]->set_local_rotation(quat_axis_angle({0, 0, 1}, 0.2f * float(i + 1)));
+    }
+
+    auto* go_b = new GameObject();
+    auto* root_b = new Transform();
+    go_b->add_component(root_b);
+    auto* bb0 = new Transform();
+    bb0->set_parent(root_b, false);
+    bb0->set_local_position({0.0f, 1.0f, 0.0f});
+
+    auto make_mesh_n = [](size_t nb, float scale_bind) {
+        auto* m = new Mesh();
+        std::vector<Vector3> pos(nb), nrm(nb, {0, 1, 0});
+        std::vector<Vector4> wt(nb, {1, 0, 0, 0});
+        std::vector<uint32_t> bi(nb * 4, 0);
+        std::vector<Matrix4> binds(nb);
+        for (size_t i = 0; i < nb; ++i) {
+            pos[i] = {float(i), 0, 0};
+            bi[i * 4] = uint32_t(i);
+            if (nb >= 3 && i == 2) {
+                // Blend bones 1 and 2 on vertex 2 so scaling bone 2 spans a shared influence group.
+                wt[i] = {0.5f, 0.5f, 0, 0};
+                bi[i * 4 + 0] = 1;
+                bi[i * 4 + 1] = 2;
+            }
+            binds[i] = Matrix4::trs({-0.1f * float(i), 0, 0}, Quaternion{0, 0, 0, 1},
+                                    {scale_bind, scale_bind, scale_bind});
+        }
+        m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos.data()), nb, true);
+        m->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm.data()), nb, false);
+        m->set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(wt.data()), nb, false);
+        m->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(bi.data()), nb, false);
+        m->set_bind_poses(binds);
+        const uint32_t idx[3] = {0, nb > 1 ? 1u : 0u, nb > 2 ? 2u : 0u};
+        m->set_indices(0, 0, idx, 3, true, 0);
+        return m;
+    };
+
+    Mesh* ma0 = make_mesh_n(4, 1.0f);
+    Mesh* ma1 = make_mesh_n(4, 1.0f);
+    Mesh* mb0 = make_mesh_n(1, 1.0f);
+
+    auto* sa0 = new SkinnedMeshRenderer();
+    go_a->add_component(sa0);
+    sa0->mesh_id = ma0->instance_id;
+    sa0->bone_ids = {ba[0]->instance_id, ba[1]->instance_id, ba[2]->instance_id, ba[3]->instance_id};
+
+    auto* sa1 = new SkinnedMeshRenderer();
+    go_a->add_component(sa1);
+    sa1->mesh_id = ma1->instance_id;
+    sa1->bone_ids = sa0->bone_ids;
+
+    auto* sb0 = new SkinnedMeshRenderer();
+    go_b->add_component(sb0);
+    sb0->mesh_id = mb0->instance_id;
+    sb0->bone_ids = {bb0->instance_id};
+
+    auto* ref_go_a = new GameObject();
+    auto* ref_root_a = new Transform();
+    ref_go_a->add_component(ref_root_a);
+    Transform* ref_ba[4];
+    for (int i = 0; i < 4; ++i) {
+        ref_ba[i] = new Transform();
+        ref_ba[i]->set_parent(i == 0 ? ref_root_a : ref_ba[i - 1], false);
+    }
+    auto* ref_go_b = new GameObject();
+    auto* ref_root_b = new Transform();
+    ref_go_b->add_component(ref_root_b);
+    auto* ref_bb0 = new Transform();
+    ref_bb0->set_parent(ref_root_b, false);
+    auto sync_ref_rig = [&]() {
+        auto copy_trs = [](const Transform* src, Transform* dst) {
+            dst->local_position = src->local_position;
+            dst->local_rotation = src->local_rotation;
+            dst->local_scale = src->local_scale;
+            dst->mark_transform_changed();
+        };
+        copy_trs(root_a, ref_root_a);
+        for (int i = 0; i < 4; ++i) copy_trs(ba[i], ref_ba[i]);
+        copy_trs(root_b, ref_root_b);
+        copy_trs(bb0, ref_bb0);
+    };
+
+    detail::TransformWorldCache tcache(false);
+    auto verify_batch = [&](uint32_t pass, const char* label) {
+        sync_ref_rig();
+        tcache.begin_pass(true, pass);
+        const uint32_t slot_a = tcache.resolve_idx(root_a);
+        const uint32_t slot_b = tcache.resolve_idx(root_b);
+        const uint32_t rslot_a = tcache.resolve_idx(ref_root_a);
+        const uint32_t rslot_b = tcache.resolve_idx(ref_root_b);
+        detail::SkinPoseJob jobs[3];
+        std::vector<Vector4> rows[3];
+        const SkinnedMeshRenderer* skins[3] = {sb0, sa0, sa1};
+        const Mesh* meshes[3] = {mb0, ma0, ma1};
+        const uint32_t slots[3] = {slot_b, slot_a, slot_a};
+        GameObject* ref_gos[3] = {ref_go_b, ref_go_a, ref_go_a};
+        const uint32_t rslots[3] = {rslot_b, rslot_a, rslot_a};
+        detail::SkinPoseJob* ptrs[3] = {&jobs[0], &jobs[1], &jobs[2]};
+        for (int k = 0; k < 3; ++k) {
+            jobs[k].skin = skins[k];
+            jobs[k].mesh = meshes[k];
+            jobs[k].world = tcache.world_at(slots[k]);
+            jobs[k].root_world_ver = tcache.world_ver_at(slots[k]);
+            jobs[k].skip_normals = true;
+            jobs[k].pack_palette = true;
+            jobs[k].allow_scaled_palette = true;
+            jobs[k].palette_rows = &rows[k];
+        }
+        detail::prepare_skin_poses(ptrs, 3, &tcache);
+        expect_eq(detail::skin_pose_groups_for_test(), size_t(2), label);
+        for (int k = 0; k < 3; ++k) {
+            expect(jobs[k].success && jobs[k].palette_ok, label);
+            expect(jobs[k].poses.all_affine_row3, label);
+            // Evaluate a truly independent, freshly built LocalRig/LocalPlan on the twin hierarchy
+            // (zero rig sharing) and verify BYTE-FOR-BYTE equality of poses, valid flags, and all_affine_row3.
+            SkinnedMeshRenderer fresh_skin;
+            fresh_skin.game_object = ref_gos[k];
+            fresh_skin.mesh_id = meshes[k]->instance_id;
+            if (k == 0) fresh_skin.bone_ids = {ref_bb0->instance_id};
+            else fresh_skin.bone_ids = {ref_ba[0]->instance_id, ref_ba[1]->instance_id,
+                                        ref_ba[2]->instance_id, ref_ba[3]->instance_id};
+            forget_skinned_renderer_cache(&fresh_skin);
+            SkinBonePoses fresh_poses;
+            expect(compute_skin_bone_poses(*meshes[k], fresh_skin, tcache.world_at(rslots[k]), fresh_poses, &tcache, 0,
+                                           tcache.world_ver_at(rslots[k]), nullptr),
+                   label);
+            forget_skinned_renderer_cache(&fresh_skin);
+            expect(jobs[k].poses.all_affine_row3 == fresh_poses.all_affine_row3, label);
+            expect(jobs[k].poses.valid == fresh_poses.valid, label);
+            expect(jobs[k].poses.poses.size() == fresh_poses.poses.size() &&
+                       std::memcmp(jobs[k].poses.poses.data(), fresh_poses.poses.data(),
+                                   jobs[k].poses.poses.size() * sizeof(Matrix4)) == 0,
+                   label);
+        }
+    };
+
+    verify_batch(200, "incremental local rig: initial batch");
+    // Move ONLY leaf bone ba[3]: ba[0..2] reuse cached local & output poses; ba[3] updates.
+    ba[3]->set_local_rotation(quat_axis_angle({1, 0, 0}, 0.9f));
+    verify_batch(201, "incremental local rig: leaf bone move");
+    // Move mid-chain bone ba[1]: must propagate local_rev invalidation to ba[2] and ba[3].
+    ba[1]->set_local_position({0.9f, -0.3f, 0.5f});
+    verify_batch(202, "incremental local rig: ancestor bone move propagates");
+    // Distinct uniform scale on bone 2 triggers palette_needs_scaled = true cleanly.
+    ba[2]->local_scale = {2.0f, 2.0f, 2.0f};
+    ba[2]->mark_transform_changed();
+    {
+        tcache.begin_pass(true, 203);
+        const uint32_t slot_a = tcache.resolve_idx(root_a);
+        detail::SkinPoseJob job;
+        std::vector<Vector4> rows;
+        job.skin = sa0;
+        job.mesh = ma0;
+        job.world = tcache.world_at(slot_a);
+        job.root_world_ver = tcache.world_ver_at(slot_a);
+        job.skip_normals = true;
+        job.pack_palette = true;
+        job.allow_scaled_palette = true;
+        job.palette_rows = &rows;
+        detail::SkinPoseJob* ptr = &job;
+        detail::prepare_skin_poses(&ptr, 1, &tcache);
+        expect(job.success && job.palette_ok && job.palette_needs_scaled && job.poses.all_affine_row3,
+               "single-pass pack_skin_palette: distinct uniform scale sets needs_scaled");
+        // Disallowing scaled palette must reject mixed uniform scales cleanly.
+        std::vector<Vector4> rows_strict;
+        expect(!pack_skin_palette(*ma0, job.poses, rows_strict, nullptr),
+               "single-pass pack_skin_palette: strict mode rejects mixed uniform scales");
+    }
+    // Mirrored (negative uniform scale) bone must be accepted with needs_scaled = true.
+    ba[2]->local_scale = {-1.5f, -1.5f, -1.5f};
+    ba[2]->mark_transform_changed();
+    {
+        tcache.begin_pass(true, 204);
+        const uint32_t slot_a = tcache.resolve_idx(root_a);
+        SkinBonePoses poses;
+        expect(compute_skin_bone_poses(*ma0, *sa0, tcache.world_at(slot_a), poses, &tcache, 0,
+                                       tcache.world_ver_at(slot_a), nullptr),
+               "incremental local rig: mirrored bone pose computes");
+        expect(poses.all_affine_row3, "incremental local rig: mirrored bone preserves all_affine_row3");
+        std::vector<Vector4> rows;
+        bool scaled = false;
+        expect(pack_skin_palette(*ma0, poses, rows, &scaled) && scaled,
+               "single-pass pack_skin_palette: accepts mirrored uniform negative scale with needs_scaled");
+        expect(!pack_skin_palette(*ma0, poses, rows, nullptr),
+               "single-pass pack_skin_palette: strict mode rejects mirrored distinct scale");
+    }
+    // Non-uniform scale must be rejected even with allow_scaled_palette = true.
+    ba[2]->local_scale = {2.0f, 1.0f, 1.0f};
+    ba[2]->mark_transform_changed();
+    {
+        tcache.begin_pass(true, 205);
+        const uint32_t slot_a = tcache.resolve_idx(root_a);
+        SkinBonePoses poses;
+        expect(compute_skin_bone_poses(*ma0, *sa0, tcache.world_at(slot_a), poses, &tcache, 0,
+                                       tcache.world_ver_at(slot_a), nullptr),
+               "incremental local rig: non-uniform scale pose computes");
+        std::vector<Vector4> rows;
+        bool scaled = false;
+        expect(!pack_skin_palette(*ma0, poses, rows, &scaled),
+               "single-pass pack_skin_palette: rejects non-uniform scale");
+
+        // NaN, +Inf, and non-affine row-3 rejection (testing both all_affine_row3=true and false).
+        ba[2]->local_scale = {1.0f, 1.0f, 1.0f};
+        ba[2]->mark_transform_changed();
+        tcache.begin_pass(true, 206);
+        const uint32_t slot_ok = tcache.resolve_idx(root_a);
+        SkinBonePoses base_poses;
+        expect(compute_skin_bone_poses(*ma0, *sa0, tcache.world_at(slot_ok), base_poses, &tcache, 0,
+                                       tcache.world_ver_at(slot_ok), nullptr) &&
+                   base_poses.all_affine_row3,
+               "incremental local rig: clean pose has all_affine_row3=true");
+        for (bool affine_flag : {true, false}) {
+            SkinBonePoses p_nan = base_poses;
+            p_nan.all_affine_row3 = affine_flag;
+            p_nan.poses[1].m[12] = std::numeric_limits<float>::quiet_NaN();
+            expect(!pack_skin_palette(*ma0, p_nan, rows, &scaled),
+                   "single-pass pack_skin_palette: rejects NaN translation");
+
+            SkinBonePoses p_inf = base_poses;
+            p_inf.all_affine_row3 = affine_flag;
+            p_inf.poses[1].m[0] = std::numeric_limits<float>::infinity();
+            expect(!pack_skin_palette(*ma0, p_inf, rows, &scaled),
+                   "single-pass pack_skin_palette: rejects +Inf matrix element");
+        }
+        SkinBonePoses p_bad_row3 = base_poses;
+        p_bad_row3.all_affine_row3 = false;
+        p_bad_row3.poses[0].m[3] = 0.25f;
+        expect(!pack_skin_palette(*ma0, p_bad_row3, rows, &scaled),
+               "single-pass pack_skin_palette: rejects non-affine row 3 when all_affine_row3=false");
+    }
+    // Sparse multi-rig palette: mesh referencing only bones {0, 2} (bone 1 unused) dispatched
+    // alongside rig B -> verify palette_ok, zeroed unused slot 1, and byte-for-byte fresh parity.
+    {
+        auto* m_sparse = new Mesh();
+        const Vector3 pos[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+        const Vector3 nrm[3] = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+        const Vector4 wt[3] = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
+        const uint32_t bi[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 0, 0, 0}};
+        m_sparse->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 3, true);
+        m_sparse->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 3, false);
+        m_sparse->set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(wt), 3, false);
+        m_sparse->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(bi), 3, false);
+        m_sparse->set_bind_poses({Matrix4::identity(), Matrix4::identity(), Matrix4::identity(), Matrix4::identity()});
+        const uint32_t idx[3] = {0, 1, 2};
+        m_sparse->set_indices(0, 0, idx, 3, true, 0);
+
+        auto* s_sparse = new SkinnedMeshRenderer();
+        go_a->add_component(s_sparse);
+        s_sparse->mesh_id = m_sparse->instance_id;
+        s_sparse->bone_ids = sa0->bone_ids;
+
+        tcache.begin_pass(true, 207);
+        const uint32_t slot_a = tcache.resolve_idx(root_a);
+        const uint32_t slot_b = tcache.resolve_idx(root_b);
+        detail::SkinPoseJob sjobs[2];
+        std::vector<Vector4> srows[2];
+        sjobs[0].skin = sb0; sjobs[0].mesh = mb0; sjobs[0].world = tcache.world_at(slot_b);
+        sjobs[0].root_world_ver = tcache.world_ver_at(slot_b); sjobs[0].skip_normals = true;
+        sjobs[0].pack_palette = true; sjobs[0].allow_scaled_palette = true; sjobs[0].palette_rows = &srows[0];
+        sjobs[1].skin = s_sparse; sjobs[1].mesh = m_sparse; sjobs[1].world = tcache.world_at(slot_a);
+        sjobs[1].root_world_ver = tcache.world_ver_at(slot_a); sjobs[1].skip_normals = true;
+        sjobs[1].pack_palette = true; sjobs[1].allow_scaled_palette = true; sjobs[1].palette_rows = &srows[1];
+        detail::SkinPoseJob* sptrs[2] = {&sjobs[0], &sjobs[1]};
+        detail::prepare_skin_poses(sptrs, 2, &tcache);
+        expect(sjobs[0].success && sjobs[0].palette_ok && sjobs[1].success && sjobs[1].palette_ok,
+               "sparse multi-rig palette: batch prepare_skin_poses succeeds");
+        expect(sjobs[1].poses.sparse && sjobs[1].poses.all_affine_row3 &&
+                   sjobs[1].poses.valid[0] == 1 && sjobs[1].poses.valid[1] == 0 && sjobs[1].poses.valid[2] == 1 &&
+                   sjobs[1].poses.valid[3] == 0,
+               "sparse multi-rig palette: sparse valid mask preserves bone indices");
+        expect(srows[1].size() == 12 &&
+                   srows[1][3].x == 0.f && srows[1][3].y == 0.f && srows[1][3].z == 0.f && srows[1][3].w == 0.f &&
+                   srows[1][4].x == 0.f && srows[1][5].x == 0.f,
+               "sparse multi-rig palette: unused bone slot 1 palette rows zeroed");
+        // Verify byte-for-byte against fresh rebuild on twin hierarchy after moving bone 2.
+        ba[2]->set_local_position({0.75f, 0.2f, -0.4f});
+        sync_ref_rig();
+        tcache.begin_pass(true, 208);
+        const uint32_t slot_a2 = tcache.resolve_idx(root_a);
+        const uint32_t rslot_a2 = tcache.resolve_idx(ref_root_a);
+        sjobs[1].world = tcache.world_at(slot_a2);
+        sjobs[1].root_world_ver = tcache.world_ver_at(slot_a2);
+        detail::SkinPoseJob* one = &sjobs[1];
+        detail::prepare_skin_poses(&one, 1, &tcache);
+        SkinnedMeshRenderer fresh_sparse;
+        fresh_sparse.game_object = ref_go_a;
+        fresh_sparse.mesh_id = m_sparse->instance_id;
+        fresh_sparse.bone_ids = {ref_ba[0]->instance_id, ref_ba[1]->instance_id,
+                                 ref_ba[2]->instance_id, ref_ba[3]->instance_id};
+        forget_skinned_renderer_cache(&fresh_sparse);
+        SkinBonePoses fresh_sp_poses;
+        expect(compute_skin_bone_poses(*m_sparse, fresh_sparse, tcache.world_at(rslot_a2), fresh_sp_poses, &tcache, 0,
+                                       tcache.world_ver_at(rslot_a2), nullptr),
+               "sparse multi-rig palette: fresh rebuild succeeds");
+        forget_skinned_renderer_cache(&fresh_sparse);
+        expect(sjobs[1].poses.valid == fresh_sp_poses.valid &&
+                   sjobs[1].poses.all_affine_row3 == fresh_sp_poses.all_affine_row3 &&
+                   std::memcmp(&sjobs[1].poses.poses[0], &fresh_sp_poses.poses[0], sizeof(Matrix4)) == 0 &&
+                   std::memcmp(&sjobs[1].poses.poses[2], &fresh_sp_poses.poses[2], sizeof(Matrix4)) == 0,
+               "sparse multi-rig palette: cached poses match freshly rebuilt poses byte-for-byte");
+
+        retire_object(m_sparse);
+    }
+
+    retire_object(ma0);
+    retire_object(ma1);
+    retire_object(mb0);
+    for (int i = 0; i < 4; ++i) {
+        retire_object(ba[i]);
+        retire_object(ref_ba[i]);
+    }
+    retire_object(bb0);
+    retire_object(ref_bb0);
+    retire_object(go_a);
+    retire_object(go_b);
+    retire_object(ref_go_a);
+    retire_object(ref_go_b);
+    flush_graveyard();
+}
+
+void test_palette_min_max_range_and_worker_skin_groups() {
+    // 1) Connected group with bone scales whose squared lengths are {1.0, 0.99992, 1.00008}:
+    //    each bone is within 1e-4 of bone 0, yet max - min = 1.6e-4 > 1e-4 * min, so unscaled
+    //    palette packing MUST reject it (and scaled packing MUST set needs_scaled = true) in
+    //    BOTH pack_skin_palette() and worker prepare_skin_poses().
+    {
+        auto* mesh = new Mesh();
+        const Vector3 pos[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+        const Vector3 nrm[3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+        const uint32_t idx[12] = {0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0};
+        const float wt[12] = {0.4f, 0.3f, 0.3f, 0.0f, 0.4f, 0.3f, 0.3f, 0.0f, 0.4f, 0.3f, 0.3f, 0.0f};
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 3);
+        mesh->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 3);
+        mesh->set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(wt), 3);
+        mesh->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(idx), 3);
+        mesh->set_bind_poses({Matrix4::identity(), Matrix4::identity(), Matrix4::identity()});
+
+        const float s0 = 1.0f;
+        const float s1 = std::sqrt(0.99992f);
+        const float s2 = std::sqrt(1.00008f);
+
+        SkinBonePoses poses;
+        poses.poses = {Matrix4::scale(s0, s0, s0), Matrix4::scale(s1, s1, s1), Matrix4::scale(s2, s2, s2)};
+        poses.valid = {1, 1, 1};
+        poses.all_affine_row3 = true;
+
+        std::vector<Vector4> rows;
+        expect(!pack_skin_palette(*mesh, poses, rows, true, nullptr),
+               "palette min..max range: connected {1.0, 0.99992, 1.00008} rejected without scaled shader");
+        bool needs_scaled = false;
+        expect(pack_skin_palette(*mesh, poses, rows, true, &needs_scaled) && needs_scaled,
+               "palette min..max range: connected {1.0, 0.99992, 1.00008} requires needs_scaled=true");
+
+        // Same test through worker prepare_skin_poses() with two rigs so FrameWorkers runs in parallel.
+        auto make_rig = [&](float sx0, float sx1, float sx2, GameObject*& out_go, std::vector<Transform*>& out_bones,
+                            SkinnedMeshRenderer& out_skin) {
+            out_go = new GameObject();
+            auto* root = new Transform();
+            out_go->add_component(root);
+            out_bones.clear();
+            const float sc[3] = {sx0, sx1, sx2};
+            for (int b = 0; b < 3; ++b) {
+                auto* bt = new Transform();
+                bt->set_parent(root, false);
+                bt->local_scale = {sc[b], sc[b], sc[b]};
+                out_bones.push_back(bt);
+            }
+            out_skin.game_object = out_go;
+            out_skin.mesh_id = mesh->instance_id;
+            out_skin.root_bone_id = root->instance_id;
+            out_skin.bone_ids = {out_bones[0]->instance_id, out_bones[1]->instance_id, out_bones[2]->instance_id};
+        };
+        GameObject *go0 = nullptr, *go1 = nullptr;
+        std::vector<Transform*> b0, b1;
+        SkinnedMeshRenderer sk0, sk1;
+        make_rig(s0, s1, s2, go0, b0, sk0);
+        make_rig(s0, s1, s2, go1, b1, sk1);
+
+        detail::set_parallel_skin_for_test(1);
+        detail::TransformWorldCache tcache(false);
+        tcache.begin_pass(false, 401);
+        const uint32_t sl0 = tcache.resolve_idx(go0->transform());
+        const uint32_t sl1 = tcache.resolve_idx(go1->transform());
+
+        std::vector<Vector4> r0, r1;
+        detail::SkinPoseJob j0{}, j1{};
+        j0.mesh = j1.mesh = mesh;
+        j0.skin = &sk0;
+        j1.skin = &sk1;
+        j0.world = tcache.world_at(sl0);
+        j1.world = tcache.world_at(sl1);
+        j0.root_world_ver = tcache.world_ver_at(sl0);
+        j1.root_world_ver = tcache.world_ver_at(sl1);
+        j0.pack_palette = j1.pack_palette = true;
+        j0.allow_scaled_palette = false;
+        j1.allow_scaled_palette = true;
+        j0.palette_rows = &r0;
+        j1.palette_rows = &r1;
+        detail::SkinPoseJob* list[2] = {&j0, &j1};
+        detail::prepare_skin_poses(list, 2, &tcache);
+        expect(j0.success && !j0.palette_ok,
+               "worker palette min..max range: connected {1.0, 0.99992, 1.00008} rejected when allow_scaled=false");
+        expect(j1.success && j1.palette_ok && j1.palette_needs_scaled,
+               "worker palette min..max range: connected {1.0, 0.99992, 1.00008} sets palette_needs_scaled=true");
+
+        detail::set_parallel_skin_for_test(-1);
+        forget_skinned_renderer_cache(&sk0);
+        forget_skinned_renderer_cache(&sk1);
+        for (Transform* t : b0) retire_object(t);
+        for (Transform* t : b1) retire_object(t);
+        retire_object(go0);
+        retire_object(go1);
+        retire_object(mesh);
+        flush_graveyard();
+    }
+
+    // 2) Disjoint SkinGroups in worker prepare_skin_poses(): bone 0 (scale 1.0) and bone 1 (scale 2.0)
+    //    never share a vertex, so worker packing MUST succeed with palette_needs_scaled == false even when
+    //    allow_scaled_palette is false (and must NOT unnecessarily set palette_needs_scaled when true).
+    {
+        auto* mesh = new Mesh();
+        const Vector3 pos[2] = {{0, 0, 0}, {1, 0, 0}};
+        const Vector3 nrm[2] = {{0, 0, 1}, {0, 0, 1}};
+        const uint32_t idx[4] = {0, 0, 1, 0};
+        const float wt[4] = {1.0f, 0.0f, 1.0f, 0.0f};
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 2);
+        mesh->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 2);
+        mesh->set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt), 2);
+        mesh->set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(idx), 2);
+        mesh->set_bind_poses({Matrix4::identity(), Matrix4::identity()});
+
+        auto make_disjoint_rig = [&](GameObject*& out_go, Transform*& b0, Transform*& b1,
+                                     SkinnedMeshRenderer& out_skin) {
+            out_go = new GameObject();
+            auto* root = new Transform();
+            out_go->add_component(root);
+            b0 = new Transform();
+            b0->set_parent(root, false);
+            b0->local_scale = {1.0f, 1.0f, 1.0f};
+            b1 = new Transform();
+            b1->set_parent(root, false);
+            b1->local_scale = {2.0f, 2.0f, 2.0f};
+            out_skin.game_object = out_go;
+            out_skin.mesh_id = mesh->instance_id;
+            out_skin.root_bone_id = root->instance_id;
+            out_skin.bone_ids = {b0->instance_id, b1->instance_id};
+        };
+        GameObject *go0 = nullptr, *go1 = nullptr;
+        Transform *b00 = nullptr, *b01 = nullptr, *b10 = nullptr, *b11 = nullptr;
+        SkinnedMeshRenderer sk0, sk1;
+        make_disjoint_rig(go0, b00, b01, sk0);
+        make_disjoint_rig(go1, b10, b11, sk1);
+
+        detail::set_parallel_skin_for_test(1);
+        detail::TransformWorldCache tcache(false);
+        tcache.begin_pass(false, 402);
+        const uint32_t sl0 = tcache.resolve_idx(go0->transform());
+        const uint32_t sl1 = tcache.resolve_idx(go1->transform());
+
+        std::vector<Vector4> r0, r1;
+        detail::SkinPoseJob j0{}, j1{};
+        j0.mesh = j1.mesh = mesh;
+        j0.skin = &sk0;
+        j1.skin = &sk1;
+        j0.world = tcache.world_at(sl0);
+        j1.world = tcache.world_at(sl1);
+        j0.root_world_ver = tcache.world_ver_at(sl0);
+        j1.root_world_ver = tcache.world_ver_at(sl1);
+        j0.pack_palette = j1.pack_palette = true;
+        j0.allow_scaled_palette = false;
+        j1.allow_scaled_palette = true;
+        j0.palette_rows = &r0;
+        j1.palette_rows = &r1;
+        detail::SkinPoseJob* list[2] = {&j0, &j1};
+        detail::prepare_skin_poses(list, 2, &tcache);
+        expect(j0.success && j0.palette_ok && !j0.palette_needs_scaled,
+               "worker SkinGroups: disjoint uniform scales (1.0 vs 2.0) pass when allow_scaled=false");
+        expect(j1.success && j1.palette_ok && !j1.palette_needs_scaled,
+               "worker SkinGroups: disjoint uniform scales keep palette_needs_scaled=false when allow_scaled=true");
+
+        detail::set_parallel_skin_for_test(-1);
+        forget_skinned_renderer_cache(&sk0);
+        forget_skinned_renderer_cache(&sk1);
+        retire_object(b00);
+        retire_object(b01);
+        retire_object(b10);
+        retire_object(b11);
+        retire_object(go0);
+        retire_object(go1);
+        retire_object(mesh);
+        flush_graveyard();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2626,5 +3303,8 @@ int main(int argc, char** argv) {
     test_pose_epsilon_tolerance();
     test_bake_skinned_mesh();
     test_shared_skeleton_frame_pose_cache();
+    test_parallel_sparse_palette_packing_no_cache_race();
+    test_incremental_local_rig_and_palette_pack();
+    test_palette_min_max_range_and_worker_skin_groups();
     return radical::test::summary("skinning");
 }

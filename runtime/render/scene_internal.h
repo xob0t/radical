@@ -415,6 +415,7 @@ struct TransformWorldCache {
 
     void sweep_stale() {
         const uint32_t n = uint32_t(hot.size());
+        bool freed = false;
         for (uint32_t i = 0; i < n; ++i) {
             HotEntry& e = hot[i];
             if (e.key && (pass_stamp - e.checked_stamp > 256u)) {
@@ -430,8 +431,10 @@ struct TransformWorldCache {
                 e.parent_slot = kInvalid;
                 e.local_ver = 0;
                 free_slots.push_back(i);
+                freed = true;
             }
         }
+        if (freed && use_inline_slots) tcache_epoch = new_inline_epoch();
     }
 
     // Bumps `pass_stamp` in place without clearing `hot`/`worlds` (preserving existing
@@ -454,12 +457,18 @@ struct TransformWorldCache {
         }
     }
 
-    void begin_pass(bool persistent, int64_t frame_stamp) {
+    void begin_pass(bool persistent, int64_t frame_stamp, bool allow_reset_or_sweep = true) {
         const uint64_t tgen = transform_change_generation();
         const uint64_t ui_tgen = ui_transform_change_generation();
         invalidated_in_pass = false;
         if (!persistent) {
-            reset_all();
+            if (allow_reset_or_sweep) {
+                reset_all();
+            } else if (++pass_stamp == 0) {
+                if (use_inline_slots) tcache_epoch = new_inline_epoch();
+                for (HotEntry& e : hot) e.checked_stamp = 0;
+                pass_stamp = 1;
+            }
             last_transform_gen = tgen;
             last_ui_transform_gen = ui_tgen;
             return;
@@ -472,15 +481,22 @@ struct TransformWorldCache {
         last_transform_gen = tgen;
         last_ui_transform_gen = ui_tgen;
         if (++pass_stamp == 0) {
-            reset_all();
-            last_transform_gen = tgen;
-            last_ui_transform_gen = ui_tgen;
-            return;
+            if (allow_reset_or_sweep) {
+                reset_all();
+                last_transform_gen = tgen;
+                last_ui_transform_gen = ui_tgen;
+                return;
+            }
+            if (use_inline_slots) tcache_epoch = new_inline_epoch();
+            for (HotEntry& e : hot) e.checked_stamp = 0;
+            pass_stamp = 1;
         }
-        if (passes_since_sweep < 256u) ++passes_since_sweep;
-        if (passes_since_sweep >= 256u && hot.size() > 4096u) {
-            passes_since_sweep = 0;
-            sweep_stale();
+        if (allow_reset_or_sweep) {
+            if (passes_since_sweep < 256u) ++passes_since_sweep;
+            if (passes_since_sweep >= 256u && hot.size() > 4096u) {
+                passes_since_sweep = 0;
+                sweep_stale();
+            }
         }
     }
 
@@ -500,7 +516,7 @@ struct TransformWorldCache {
 
     // Read-only check that `t` and every ancestor still match their cull-time transform_version,
     // parent link, and world_ver snapshot without mutating `hot`/`worlds` or allocating slots during draw_scene_list().
-    bool chain_unchanged_since_cull(const Transform* t, uint32_t cull_stamp = 0u) const {
+    bool chain_unchanged_since_cull(const Transform* t, uint32_t cull_stamp = 0u, bool check_leaf_stamp = true) const {
         if (!t) return false;
         const uint32_t expected_stamp = cull_stamp ? cull_stamp : pass_stamp;
         int depth = 0;
@@ -511,7 +527,8 @@ struct TransformWorldCache {
             const HotEntry& e = hot[s];
             // Cross-frame hits stamp just the leaf. The local and parent snapshots
             // below still validate the whole chain, including unstamped ancestors.
-            if (cur == t && e.checked_stamp != expected_stamp && e.checked_stamp != pass_stamp) return false;
+            if (check_leaf_stamp && cur == t && e.checked_stamp != expected_stamp && e.checked_stamp != pass_stamp)
+                return false;
             if (e.parent != cur->parent) return false;
             if (e.local_ver != cur->transform_version) return false;
             if (cur->parent) {
@@ -672,6 +689,25 @@ struct TransformWorldCache {
         return resolve_idx_walk(t, hit, p, ps);
     }
 
+    // Read-only inline validation for stationary transforms across passes/frames.
+    // Returns the live slot index if `t` and every ancestor are guaranteed unchanged in this
+    // inline cache epoch without dirtying HotEntry::checked_stamp (so culled objects stay read-only).
+    uint32_t inline_valid_slot(const Transform* t) const {
+        if (!use_inline_slots || !t) return kInvalid;
+        if (t->render_world_epoch != tcache_epoch ||
+            !(t->world_cache_flags_ & Transform::kTcacheWorldValid))
+            return kInvalid;
+        const uint32_t s = t->render_world_slot;
+        if (s >= hot.size()) return kInvalid;
+        const HotEntry& e = hot[s];
+        if (e.key != t || e.creation != t->creation ||
+            e.local_ver != t->transform_version || e.parent != t->parent)
+            return kInvalid;
+        return s;
+    }
+
+    void stamp_slot(uint32_t idx) { hot[idx].checked_stamp = pass_stamp; }
+
     uint32_t resolve_idx(const Transform* t) {
         // Fast path 1: already validated in this camera pass (or earlier camera in same frame).
         const uint32_t hit = lookup_slot(t);
@@ -753,11 +789,25 @@ struct TransformWorldCache {
 struct Drawable {
     enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR, LineR, TrailR } kind = SpriteR;
     bool transparent = false;
+    // A mixed-queue mesh still has exactly one primary entry for visibility and depth.
+    bool extra_queue = false;
+    bool split_queue = false;
     Object* obj = nullptr;
     uint32_t world_idx = 0;  // index into `tcache.worlds` / `tcache.hot` for SpriteR / MeshR / ShapeR
-    uint32_t sub = 0;        // TilemapR: tile index or Tilemap::kNone; MeshR: int32_t primary render queue
+    uint32_t sub = 0;        // TilemapR: tile index or Tilemap::kNone; MeshR: render queue for this entry
+
+    // Depth submission walks every submesh, including opaque submeshes
+    // when the renderer's first material is transparent.
+    bool primary_mesh() const { return kind == MeshR && !extra_queue; }
+
+    Drawable() = default;
+    Drawable(Kind k, bool trans, Object* object, uint32_t world = 0, uint32_t index = 0, bool extra = false)
+        : kind(k), transparent(trans), extra_queue(extra), split_queue(extra), obj(object), world_idx(world), sub(index) {}
 };
 
+// Shared submission for the camera and its directional shadow map.
+void draw_mesh_renderer(const Renderer* renderer, const Matrix4& world, TransformWorldCache* tcache = nullptr,
+                        uint32_t world_idx = TransformWorldCache::kInvalid);
 // Fast shadow-caster submission (reuses precomputed world/inverse/det3 and optional skinned stream).
 void draw_mesh_renderer_shadow(const Renderer* renderer, const Matrix4& world, const Matrix4* world_inv,
                                const float* precomputed_det3, int casting_mode,
@@ -786,6 +836,8 @@ struct CameraDepthMesh {
     Matrix4 world;
 };
 bool material_has_opaque_shadow_caster(const Material* material);
+// Standard transparency has a dithered shadow pass even above the opaque queue.
+bool material_has_dithered_shadow_caster(const Material* material);
 void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>& out);
 
 // Culled visible drawable list for the camera currently inside render_camera_scene_components()'s
@@ -802,7 +854,7 @@ TransformWorldCache* clean_visible_tcache(const Camera* cam);
 // `has_opaque_static_batch` may be false only when no opaque MeshRenderer in `list` has `batch_count > 0`.
 void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
                      const Vector3& cam_forward, bool use_fast, bool use_shared, bool need_prepass = true,
-                     bool has_opaque_static_batch = true);
+                     bool has_opaque_static_batch = true, uint8_t kind_mask = 0xffu);
 
 // Active sprite cull-bounds cache during draw_scene_list(): lets object_lights() reuse
 // SpriteRenderer::cull_cache.(wc, we) validated by cull_sprites() without recomputing transforms.

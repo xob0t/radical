@@ -200,7 +200,10 @@ namespace RadicalConformance
             Conf.End();
 
             // 5. Submeshes, SetIndices, GetIndices, GetTriangles, GetTopology, GetIndexStart, GetIndexCount, GetBaseVertex.
-            var sm = new Mesh();
+            // The first mesh read on an empty filter supplies writable geometry.
+            var owner = new GameObject("Empty mesh filter");
+            var filter = owner.AddComponent<MeshFilter>();
+            var sm = filter.mesh;
             sm.vertices = new[] {
                 new Vector3(0, 0, 0), new Vector3(1, 0, 0), new Vector3(0, 1, 0),
                 new Vector3(10, 0, 0), new Vector3(11, 0, 0), new Vector3(11, 1, 0), new Vector3(10, 1, 0),
@@ -212,7 +215,7 @@ namespace RadicalConformance
             sm.SetIndices(new[] { 0, 1 }, MeshTopology.Lines, 2, false, 7);
 
             Conf.Begin("mesh-submeshes");
-            Conf.Add("subs", sm.subMeshCount);
+            Conf.Add("subs", filter.sharedMesh.subMeshCount);
             for (int i = 0; i < 3; i++)
             {
                 Conf.Add("topo" + i, (int)sm.GetTopology(i));
@@ -292,6 +295,7 @@ namespace RadicalConformance
             Conf.End();
 
             Destroy(mesh);
+            Destroy(owner);
             Destroy(sm);
             Destroy(bm);
             Destroy(nm);

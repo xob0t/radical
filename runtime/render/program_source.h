@@ -154,4 +154,14 @@ std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram&
                                               const gfx::ProgramLayout& layout,
                                               const std::vector<std::string>& extra = {});
 
+// Loads and attaches an optional precompiled RADICAL_RIGID_VS companion vertex program at most once.
+// Never falls back to runtime compilation or retries if the precompiled entry is missing, damaged, or
+// rejected by the device.
+using PrecompiledCgLoader = bool (*)(void* ctx, const std::string& label, const std::string& source,
+                                     const std::vector<std::string>& defines, std::vector<uint8_t>& out_gxp);
+bool try_attach_precompiled_rigid_vertex_program(gfx::Device* dev, gfx::Program* base_vs, const CgProgram& program,
+                                                 const ProgramKey& key, const gfx::ProgramLayout& layout,
+                                                 const std::vector<std::string>& extra, PrecompiledCgLoader loader,
+                                                 void* loader_ctx = nullptr);
+
 }  // namespace radical::render

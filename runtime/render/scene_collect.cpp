@@ -23,6 +23,7 @@
 #include "core/profile.h"
 #include "particles/particles.h"
 #include "render/camera.h"
+#include "render/camera_blits.h"
 #include "render/line.h"
 #include "render/material.h"
 #include "render/renderer.h"
@@ -300,10 +301,11 @@ struct SceneCull {
     TransformWorldCache& tcache;
     std::vector<Renderer*>& active_buf;
     const uint32_t sl_gen = assets::sorting_layers_generation();
-    const uint64_t gy_epoch = graveyard_flush_epoch();
+    const uint64_t gy_epoch = cull_graveyard_epoch();
     const uint64_t sb_epoch = g_sprite_bounds_epoch.load(std::memory_order_relaxed);
     bool all_keys_packed = use_fast;
     bool has_opaque_static_batch = false;
+    uint8_t kind_mask = 0;
     uint32_t last_sl_id = 0;
     int32_t last_sl_order = assets::sorting_layer_order(0);
 
@@ -312,7 +314,7 @@ struct SceneCull {
     void unpack_keys_to_full();
     void push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
                        int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie,
-                       const Material* mat = nullptr, uint32_t mesh_id = 0);
+                       const Material* mat = nullptr, uint32_t mesh_id = 0, bool extra_queue = false);
 
     void cull_sprites();
     void cull_meshes();
@@ -350,11 +352,12 @@ void SceneCull::unpack_keys_to_full() {
 
 void SceneCull::push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
                               int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie,
-                              const Material* mat, uint32_t mesh_id) {
-    if (kind != Drawable::CanvasC) note_culled_in(static_cast<Renderer*>(obj));
+                              const Material* mat, uint32_t mesh_id, bool extra_queue) {
+    if (!extra_queue && kind != Drawable::CanvasC) note_culled_in(static_cast<Renderer*>(obj));
     if (std::isnan(dist)) dist = std::numeric_limits<float>::infinity();
+    kind_mask |= uint8_t(1u << int(kind));
     const uint32_t idx = uint32_t(raw_items.size());
-    raw_items.push_back({kind, transparent, obj, world_idx, sub});
+    raw_items.emplace_back(kind, transparent, obj, world_idx, sub, extra_queue);
     const bool use_tbdr = tbdr_opaque_sort && !transparent && queue <= kTbdrOpaqueMaxQueue;
     const uint32_t shader_id = use_tbdr ? material_shader_sort_id(mat) : 0u;
     const uint32_t material_id = use_tbdr ? material_sort_id(mat) : 0u;
@@ -383,6 +386,9 @@ void SceneCull::cull_sprites() {
     // loaded, and a transform is dereferenced only under the graveyard-epoch guard the loop itself uses.
     constexpr size_t kAheadObj = 8, kAheadRef = 4;
     const bool prefetch = use_fast && scan_prefetch_enabled();
+    const uint32_t cur_qtgen = quiet_transform_generation();
+    const uint16_t cur_qframe = uint16_t(detail::g_visibility.frame & 0xffff);
+    const uint64_t validation = use_fast ? tcache.validation_token() : 0;
     auto prefetch_renderer = [](const SpriteRenderer* r) {
         const char* b = reinterpret_cast<const char*>(r);
         const char* e = reinterpret_cast<const char*>(&r->cull_cache.flip_bits);
@@ -396,10 +402,16 @@ void SceneCull::cull_sprites() {
             if (si + kAheadObj < n_sp) prefetch_renderer(static_cast<const SpriteRenderer*>(sp_data[si + kAheadObj]));
             if (si + kAheadRef < n_sp) {
                 const auto* r = static_cast<const SpriteRenderer*>(sp_data[si + kAheadRef]);
-                if (const Transform* pt = r->cull_cache.transform) {  // the address only: a prefetch never faults
-                    __builtin_prefetch(pt, 0, 0);
-                    __builtin_prefetch(reinterpret_cast<const char*>(pt) + 32, 0, 0);
-                    __builtin_prefetch(reinterpret_cast<const char*>(pt) + 64, 0, 0);
+                const bool need_tf = !validation ||
+                                     (r->cull_cache.validated_pass_stamp != validation &&
+                                      !(r->cull_cache.quiet_tgen == cur_qtgen &&
+                                        (r->cull_cache.validated_pass_stamp >> 32) == tcache.tcache_epoch));
+                if (need_tf) {
+                    if (const Transform* pt = r->cull_cache.transform) {  // the address only: a prefetch never faults
+                        __builtin_prefetch(pt, 0, 0);
+                        __builtin_prefetch(&pt->render_world_slot, 0, 0);
+                        __builtin_prefetch(&pt->world_cache_flags_, 0, 0);
+                    }
                 }
                 if (const Material* pm = r->primary_shared_material_) {
                     __builtin_prefetch(pm, 0, 0);
@@ -408,8 +420,14 @@ void SceneCull::cull_sprites() {
             }
             if (si + 1 < n_sp) {
                 const auto* r = static_cast<const SpriteRenderer*>(sp_data[si + 1]);
-                const Transform* pt = r->cull_cache.transform;
-                if (pt && r->cull_cache.graveyard_epoch == gy_epoch) tcache.prefetch_entry(pt);
+                const bool need_tf = !validation ||
+                                     (r->cull_cache.validated_pass_stamp != validation &&
+                                      !(r->cull_cache.quiet_tgen == cur_qtgen &&
+                                        (r->cull_cache.validated_pass_stamp >> 32) == tcache.tcache_epoch));
+                if (need_tf) {
+                    const Transform* pt = r->cull_cache.transform;
+                    if (pt && r->cull_cache.graveyard_epoch == gy_epoch) tcache.prefetch_entry(pt);
+                }
             }
         } else if (si + 2 < n_sp) {
             __builtin_prefetch(sp_data[si + 2], 0, 0);
@@ -422,6 +440,43 @@ void SceneCull::cull_sprites() {
         if (!go) continue;
         SpriteRenderer::CullCache& cc = sr->cull_cache;
         const bool fast_epoch = use_fast && cc.graveyard_epoch == gy_epoch;
+        const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
+        // Later cameras in the same pass, or later frames while no quiet transform moved, reject
+        // stationary sprites directly from the hot AABB without touching Transform or TransformWorldCache.
+        const bool meta_ok =
+            fast_epoch && validation && !sr->has_custom_bounds &&
+            cc.sprite == sp && cc.sprite_bounds_epoch == sb_epoch && cc.draw_mode == sr->draw_mode &&
+            cc.flip_bits == flip_bits && cc.transform && cc.transform->game_object == go &&
+            (sr->draw_mode == 0 || (cc.cached_size.x == sr->size.x && cc.cached_size.y == sr->size.y));
+        bool validated = meta_ok && cc.validated_pass_stamp == validation;
+        uint32_t inline_slot = TransformWorldCache::kInvalid;
+        if (validated) {
+            if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
+        } else if (meta_ok && (cc.validated_pass_stamp >> 32) == tcache.tcache_epoch) {
+            if (cc.quiet_tgen == cur_qtgen) {
+                if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
+                const uint32_t islot = cc.transform->render_world_slot;
+                tcache.stamp_slot(islot);
+                cc.validated_pass_stamp = validation;
+                validated = true;
+                inline_slot = islot;
+            } else {
+                const uint32_t islot = tcache.inline_valid_slot(cc.transform);
+                if (islot != TransformWorldCache::kInvalid && tcache.world_ver_at(islot) == cc.world_ver) {
+                    if (cc.quiet_last_frame != cur_qframe) {
+                        cc.quiet_last_frame = cur_qframe;
+                        if (cc.quiet_streak < 4u) ++cc.quiet_streak;
+                    }
+                    if (cc.quiet_streak >= 4u && cc.transform->mark_quiet_transform()) cc.quiet_tgen = cur_qtgen;
+                    if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
+                    tcache.stamp_slot(islot);
+                    cc.validated_pass_stamp = validation;
+                    validated = true;
+                    inline_slot = islot;
+                }
+            }
+        }
+
         Transform* t = nullptr;
         if (fast_epoch && cc.transform && cc.transform->game_object == go) {
             // ActiveRendererTable keeps sr out when sr/go is destroyed, inactive, or persistent,
@@ -435,12 +490,20 @@ void SceneCull::cull_sprites() {
             if (!t) continue;
         }
 
-        const uint32_t tslot = tcache.resolve_idx(t);
-        const uint32_t wver = tcache.world_ver_at(tslot);
+        const uint32_t tslot =
+            (inline_slot != TransformWorldCache::kInvalid)
+                ? inline_slot
+                : ((validated && t->render_world_epoch == tcache.tcache_epoch) ? t->render_world_slot
+                                                                               : tcache.resolve_idx(t));
         Vector3 wc, we, pivot_wp;
         bool has_extents = false;
-        if (use_fast) {
-            const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
+        if (validated) {
+            wc = cc.wc;
+            we = cc.we;
+            pivot_wp = cc.pivot_wp;
+            has_extents = cc.has_extents;
+        } else if (use_fast) {
+            const uint32_t wver = tcache.world_ver_at(tslot);
             const bool sprite_unchanged =
                 (cc.sprite == sp) &&
                 ((fast_epoch && cc.sprite_bounds_epoch == sb_epoch) ||
@@ -459,6 +522,18 @@ void SceneCull::cull_sprites() {
                 // frames of a fight) every sprite whose bounds held still re-ran the slow checks on every pass.
                 cc.graveyard_epoch = gy_epoch;
                 cc.sprite_bounds_epoch = sb_epoch;
+                cc.validated_pass_stamp = validation;
+                if (validation && (t->world_cache_flags_ & Transform::kTcacheWorldValid)) {
+                    if (cc.quiet_last_frame != cur_qframe) {
+                        cc.quiet_last_frame = cur_qframe;
+                        if (cc.quiet_streak < 4u) ++cc.quiet_streak;
+                    }
+                    if (cc.quiet_streak >= 4u && t->mark_quiet_transform()) cc.quiet_tgen = cur_qtgen;
+                    else cc.quiet_tgen = 0;
+                } else {
+                    cc.quiet_tgen = 0;
+                    cc.quiet_streak = 0;
+                }
             } else {
                 if (sp->is_destroyed()) continue;
                 Vector3 lc, le;
@@ -492,6 +567,8 @@ void SceneCull::cull_sprites() {
                     cc.transform = t;
                     cc.transform_creation = t->creation;
                     cc.world_ver = wver;
+                    cc.quiet_tgen = 0;
+                    cc.quiet_streak = 0;
                     cc.lc = lc;
                     cc.le = le;
                     cc.wc = wc;
@@ -508,8 +585,10 @@ void SceneCull::cull_sprites() {
                     cc.draw_mode = sr->draw_mode;
                     cc.flip_bits = flip_bits;
                     cc.cached_size = sr->size;
+                    cc.validated_pass_stamp = validation;
                 } else {
                     cc.sprite = nullptr;
+                    cc.validated_pass_stamp = 0;
                 }
             }
         } else {
@@ -520,7 +599,7 @@ void SceneCull::cull_sprites() {
             pivot_wp = {wm.m[12], wm.m[13], wm.m[14]};
             has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
         }
-        if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
+        if (!validated && has_extents && !frustum.intersects_aabb(wc, we)) continue;
         Material* mat = sr->active_material_0();
         if (!mat) mat = default_sprite_material();
         const int q = mat ? mat->queue() : 3000;
@@ -545,6 +624,30 @@ void SceneCull::cull_sprites() {
 CachedLayerList g_cache_skinned_meshes;
 
 void SceneCull::cull_meshes() {
+    // Sort distinct material queues separately. Keep one entry for each queue,
+    // preserving submesh order within that entry and visibility once per renderer.
+    auto add_queues = [&](Renderer* r, uint32_t slot, int q, int32_t layer, const Vector3& center,
+                          uint32_t mesh_id, size_t submesh_count) {
+        const size_t primary = raw_items.size() - 1;
+        const size_t count = std::min(r->material_count(), submesh_count);
+        for (size_t i = 1; i < count; ++i) {
+            Material* m = r->active_material(i);
+            if (!m || m->queue() == q) continue;
+            const int queue = m->queue();
+            bool seen = false;
+            for (size_t j = 1; j < i; ++j) {
+                Material* prev = r->active_material(j);
+                if (prev && prev->queue() == queue) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            raw_items[primary].split_queue = true;
+            push_drawable(Drawable::MeshR, r, slot, uint32_t(queue), queue > 2500, layer, r->sorting_order,
+                          queue, distance_of(center, queue > 2500), r->creation, m, mesh_id, true);
+        }
+    };
     auto visit_mesh_slow = [&](Component* comp) {
         auto* mr = static_cast<Renderer*>(comp);
         if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
@@ -579,6 +682,11 @@ void SceneCull::cull_meshes() {
         push_drawable(Drawable::MeshR, mr, tslot, uint32_t(q), q > 2500,
                       sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)), mr->sorting_order, q,
                       distance_of(wc, q > 2500), mr->creation, mat, mesh ? mesh->creation : 0u);
+        const size_t sub_count = (rigid && rigid->batch_count)
+                                     ? size_t(rigid->batch_count)
+                                     : (mesh ? size_t(std::max(0, mesh->submesh_count())) : 0u);
+        add_queues(mr, tslot, q, sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)), wc,
+                   mesh ? mesh->creation : 0u, sub_count);
     };
     if (!use_fast) {
         g_cache_meshes.for_each_in_mask(mask, visit_mesh_slow);
@@ -592,6 +700,8 @@ void SceneCull::cull_meshes() {
     const bool deferred_persp = cam->rendering_path == Camera::DeferredLighting && !cam->orthographic;
     const bool prefetch = scan_prefetch_enabled();
     const uint64_t mc_epoch = mesh_cull_epoch();
+    const uint32_t cur_qtgen = quiet_transform_generation();
+    const uint16_t cur_qframe = uint16_t(detail::g_visibility.frame & 0xffff);
     const uint64_t validation = tcache.validation_token();
     bool skin_meta_loaded = false;
     uint64_t skin_cur_tgen = 0;
@@ -607,18 +717,27 @@ void SceneCull::cull_meshes() {
         const bool transparent = q > 2500;
         // Opaque keys ignore both sorting-layer fields, including in the unpacked comparator.
         int32_t sl_order = 0;
-        if (transparent) {
+        if (transparent || rigid->material_count() > 1) {
             if (cc.sl_gen != sl_gen || cc.sl_id != rigid->sorting_layer_id) {
                 cc.sl_order = sorting_layer_order_cached(uint32_t(rigid->sorting_layer_id));
                 cc.sl_id = rigid->sorting_layer_id;
                 cc.sl_gen = sl_gen;
             }
             sl_order = cc.sl_order;
-        } else if (rigid->batch_count) {
+        }
+        if (!transparent && rigid->batch_count) {
             has_opaque_static_batch = true;
         }
         push_drawable(Drawable::MeshR, rigid, slot, uint32_t(q), transparent, sl_order, rigid->sorting_order, q,
                       distance_of(cc.wc, transparent), rigid->creation, mat, cc.mesh_creation);
+        if (rigid->material_count() > 1) {
+            size_t sub_count = size_t(rigid->batch_count);
+            if (sub_count == 0) {
+                const Mesh* m = (cc.valid && cc.mesh && cc.mesh_cull_epoch == mc_epoch) ? cc.mesh : rigid->active_mesh();
+                sub_count = m ? size_t(std::max(0, m->submesh_count())) : 0u;
+            }
+            add_queues(rigid, slot, q, sl_order, cc.wc, cc.mesh_creation, sub_count);
+        }
     };
     // Fetch the type before branching on it to locate the renderer-specific bounds cache.
     constexpr size_t kAheadType = 9, kAheadObj = 6, kAheadRef = 3;
@@ -648,17 +767,25 @@ void SceneCull::cull_meshes() {
                     if (const MeshFilter* mf = rigid->cull_cache.mesh_filter) __builtin_prefetch(mf, 0, 0);
                 }
                 if (!rigid->cull_cache.tf_is_null &&
-                    (!validation || rigid->cull_cache.validated_pass_stamp != validation)) {
+                    (!validation ||
+                     (rigid->cull_cache.validated_pass_stamp != validation &&
+                      !(rigid->cull_cache.quiet_tgen == cur_qtgen &&
+                        (rigid->cull_cache.validated_pass_stamp >> 32) == tcache.tcache_epoch)))) {
                     if (const Transform* pt = rigid->cull_cache.render_tf;
-                        pt && rigid->cull_cache.graveyard_epoch == gy_epoch)
+                        pt && rigid->cull_cache.graveyard_epoch == gy_epoch) {
                         __builtin_prefetch(&pt->render_world_slot, 0, 0);
+                        __builtin_prefetch(&pt->world_cache_flags_, 0, 0);
+                    }
                 }
                 if (const Material* pm = rigid->primary_shared_material_) __builtin_prefetch(pm, 0, 0);
             }
             if (mi + 1 < n_mr && mr_data[mi + 1]->class_id == ClassID::MeshRenderer) {
                 const auto* rigid = static_cast<const MeshRenderer*>(mr_data[mi + 1]);
                 if (!rigid->cull_cache.tf_is_null &&
-                    (!validation || rigid->cull_cache.validated_pass_stamp != validation)) {
+                    (!validation ||
+                     (rigid->cull_cache.validated_pass_stamp != validation &&
+                      !(rigid->cull_cache.quiet_tgen == cur_qtgen &&
+                        (rigid->cull_cache.validated_pass_stamp >> 32) == tcache.tcache_epoch)))) {
                     if (const Transform* pt = rigid->cull_cache.render_tf;
                         pt && rigid->cull_cache.graveyard_epoch == gy_epoch) {
                         tcache.prefetch_entry(pt);
@@ -729,7 +856,7 @@ void SceneCull::cull_meshes() {
             if (skin->update_when_offscreen) {
                 if (!skin_meta_loaded) {
                     skin_meta_loaded = true;
-                    skin_cur_tgen = transform_change_generation();
+                    skin_cur_tgen = bone_transform_generation();
                     skin_cur_ui_tgen = ui_transform_change_generation();
                     skin_tf_cgen = class_generation(ClassID::Transform);
                     skin_rt_cgen = class_generation(ClassID::RectTransform);
@@ -754,6 +881,7 @@ void SceneCull::cull_meshes() {
                     we = scc.we;
                     has_extents = scc.has_extents;
                 } else {
+                    st->watch_skin_bone();
                     skin->compute_world_bounds(wc, we, &tcache);
                     has_extents = (we.x > 0.0f || we.y > 0.0f || we.z > 0.0f);
                     scc.valid = true;
@@ -782,41 +910,53 @@ void SceneCull::cull_meshes() {
                 if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
                 tslot = tcache.resolve_idx(st);
             } else {
-                tslot = tcache.resolve_idx(st);
-                const uint32_t wver = tcache.world_ver_at(tslot);
-                if (scc.valid && !scc.was_offscreen && scc.render_tf == st && scc.tf_creation == st->creation &&
-                    scc.world_ver == wver && scc.has_custom_bounds == has_cb &&
-                    (!has_cb || (scc.lc.x == lc.x && scc.lc.y == lc.y && scc.lc.z == lc.z &&
-                                 scc.le.x == le.x && scc.le.y == le.y && scc.le.z == le.z))) {
+                const bool skin_meta_ok = scc.valid && !scc.was_offscreen && scc.render_tf == st &&
+                                          scc.tf_creation == st->creation && scc.has_custom_bounds == has_cb &&
+                                          (!has_cb || (scc.lc.x == lc.x && scc.lc.y == lc.y && scc.lc.z == lc.z &&
+                                                       scc.le.x == le.x && scc.le.y == le.y && scc.le.z == le.z));
+                const uint32_t islot = skin_meta_ok ? tcache.inline_valid_slot(st) : TransformWorldCache::kInvalid;
+                if (islot != TransformWorldCache::kInvalid && tcache.world_ver_at(islot) == scc.world_ver) {
+                    if (scc.has_extents && !frustum.intersects_aabb(scc.wc, scc.we)) continue;
+                    tcache.stamp_slot(islot);
+                    tslot = islot;
                     if (!fast_ep) scc.graveyard_epoch = gy_epoch;
                     wc = scc.wc;
                     we = scc.we;
                     has_extents = scc.has_extents;
                 } else {
-                    const Matrix4& wm = tcache.world_at(tslot);
-                    if (has_cb) {
-                        transform_aabb(wm, lc, le, wc, we);
-                        has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
+                    tslot = tcache.resolve_idx(st);
+                    const uint32_t wver = tcache.world_ver_at(tslot);
+                    if (skin_meta_ok && scc.world_ver == wver) {
+                        if (!fast_ep) scc.graveyard_epoch = gy_epoch;
+                        wc = scc.wc;
+                        we = scc.we;
+                        has_extents = scc.has_extents;
                     } else {
-                        wc = {wm.m[12], wm.m[13], wm.m[14]};
-                        we = {0.0f, 0.0f, 0.0f};
-                        has_extents = false;
+                        const Matrix4& wm = tcache.world_at(tslot);
+                        if (has_cb) {
+                            transform_aabb(wm, lc, le, wc, we);
+                            has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
+                        } else {
+                            wc = {wm.m[12], wm.m[13], wm.m[14]};
+                            we = {0.0f, 0.0f, 0.0f};
+                            has_extents = false;
+                        }
+                        scc.valid = true;
+                        scc.was_offscreen = false;
+                        scc.graveyard_epoch = gy_epoch;
+                        scc.render_tf = st;
+                        scc.tf_creation = st->creation;
+                        scc.world_ver = wver;
+                        scc.mesh_creation = sm->creation;
+                        scc.has_custom_bounds = has_cb;
+                        scc.lc = lc;
+                        scc.le = le;
+                        scc.wc = wc;
+                        scc.we = we;
+                        scc.has_extents = has_extents;
                     }
-                    scc.valid = true;
-                    scc.was_offscreen = false;
-                    scc.graveyard_epoch = gy_epoch;
-                    scc.render_tf = st;
-                    scc.tf_creation = st->creation;
-                    scc.world_ver = wver;
-                    scc.mesh_creation = sm->creation;
-                    scc.has_custom_bounds = has_cb;
-                    scc.lc = lc;
-                    scc.le = le;
-                    scc.wc = wc;
-                    scc.we = we;
-                    scc.has_extents = has_extents;
+                    if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
                 }
-                if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
             }
             Material* mat = skin->active_material_0();
             const int q = mat ? mat->queue() : 2000;
@@ -831,6 +971,7 @@ void SceneCull::cull_meshes() {
             }
             push_drawable(Drawable::MeshR, skin, tslot, uint32_t(q), q > 2500, sl_order, skin->sorting_order, q,
                           distance_of(wc, q > 2500), skin->creation, mat, sm->creation);
+            add_queues(skin, tslot, q, sl_order, wc, sm->creation, size_t(std::max(0, sm->submesh_count())));
             continue;
         }
         auto* rigid = static_cast<MeshRenderer*>(mr);
@@ -851,8 +992,8 @@ void SceneCull::cull_meshes() {
         }
         const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
         // Ordinary meshes and rooted static batches (without custom bounds) publish a nonzero shared token.
-        // A matching token still owns its slot (sweeps advance the stamp), so reject
-        // before touching the transform and skip the hot-entry lookup on a visible hit.
+        // A matching token or quiet generation (ordinary meshes) still owns its slot (sweeps advance tcache_epoch),
+        // so reject before touching Transform or TransformWorldCache and stamp only on a visible hit.
         if (mesh_epoch_ok && fast_epoch && validation && cc.validated_pass_stamp &&
             (!bcount || (broot != 0 && !cc.tf_is_null && cc.cached_batch_root_id == broot && cc.render_tf))) {
             if (cc.validated_pass_stamp == validation &&
@@ -863,15 +1004,46 @@ void SceneCull::cull_meshes() {
                     emit_rigid(rigid, cc.render_tf->render_world_slot);
                     continue;
                 }
+            } else if (!bcount && cc.quiet_tgen == cur_qtgen && (cc.validated_pass_stamp >> 32) == tcache.tcache_epoch) {
+                if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
+                if (cc.render_tf->render_world_epoch == tcache.tcache_epoch) {
+                    const uint32_t islot = cc.render_tf->render_world_slot;
+                    tcache.stamp_slot(islot);
+                    cc.validated_pass_stamp = validation;
+                    emit_rigid(rigid, islot);
+                    continue;
+                }
             } else if (!bcount ? (cc.render_tf->game_object == rigid->game_object)
                                : (!cc.render_tf->is_destroyed() && cc.render_tf->instance_id == broot)) {
-                // Validate even rejected meshes once per pass. This keeps live slots
-                // stamped and handles parent motion and slots recycled while inactive.
+                if (!bcount && (cc.validated_pass_stamp >> 32) == tcache.tcache_epoch) {
+                    const uint32_t islot = tcache.inline_valid_slot(cc.render_tf);
+                    if (islot != TransformWorldCache::kInvalid && tcache.world_ver_at(islot) == cc.world_ver) {
+                        if (cc.quiet_last_frame != cur_qframe) {
+                            cc.quiet_last_frame = cur_qframe;
+                            if (cc.quiet_streak < 4u) ++cc.quiet_streak;
+                        }
+                        if (cc.quiet_streak >= 4u && cc.render_tf->mark_quiet_transform()) cc.quiet_tgen = cur_qtgen;
+                        if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
+                        tcache.stamp_slot(islot);
+                        cc.validated_pass_stamp = validation;
+                        emit_rigid(rigid, islot);
+                        continue;
+                    }
+                }
+                // Validate even rejected meshes once per pass when transform moved or slot was reset.
                 const uint32_t slot = tcache.resolve_idx(cc.render_tf);
                 const uint32_t ver = tcache.world_ver_at(slot);
                 if (cc.world_ver != ver) {
                     if (!bcount || cc.has_bounds) transform_aabb(tcache.world_at(slot), cc.lc, cc.le, cc.wc, cc.we);
                     cc.world_ver = ver;
+                    cc.quiet_tgen = 0;
+                    cc.quiet_streak = 0;
+                } else if (!bcount && (cc.render_tf->world_cache_flags_ & Transform::kTcacheWorldValid)) {
+                    if (cc.quiet_last_frame != cur_qframe) {
+                        cc.quiet_last_frame = cur_qframe;
+                        if (cc.quiet_streak < 4u) ++cc.quiet_streak;
+                    }
+                    if (cc.quiet_streak >= 4u && cc.render_tf->mark_quiet_transform()) cc.quiet_tgen = cur_qtgen;
                 }
                 cc.validated_pass_stamp = validation;
                 if ((!bcount || cc.has_bounds) && (!cc.has_extents || frustum.intersects_aabb(cc.wc, cc.we)))
@@ -925,6 +1097,8 @@ void SceneCull::cull_meshes() {
 
         cc.validated_pass_stamp =
             (bcount == 0 || (broot != 0 && t != nullptr)) && !rigid->has_custom_bounds ? validation : 0;
+        cc.quiet_tgen = 0;
+        cc.quiet_streak = 0;
         Vector3 wc, we;
         bool has_extents = false;
         // After ResetLocalBounds the last world box can still describe the custom bounds.
@@ -1237,21 +1411,21 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     if (!visible) {
         shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
     }
-    const uint64_t gy_epoch = graveyard_flush_epoch();
+    const uint64_t gy_epoch = cull_graveyard_epoch();
     for (const Renderer* r : meshes) {
         if (!r->enabled || r->force_rendering_off || r->is_destroyed() || !(r->rendering_layer_mask & rendering_mask))
             continue;
         if (!r->receive_shadows && !r->shadow_casting_mode) continue;
-        bool opaque = false;
+        bool eligible = false;
         const size_t nmat = r->shared_material_count();
         for (size_t i = 0; i < nmat; ++i) {
             Material* m = r->active_material(i);
-            if (m && m->queue() <= 2500) {
-                opaque = true;
+            if (m && (m->queue() <= 2500 || (r->shadow_casting_mode && material_has_dithered_shadow_caster(m)))) {
+                eligible = true;
                 break;
             }
         }
-        if (!opaque) continue;
+        if (!eligible) continue;
         const auto* rigid = fast_object_cast<MeshRenderer>(r);
         Transform* t = nullptr;
         if (rigid && use_fast) {
@@ -1343,7 +1517,7 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
     };
     if (auto* visible = clean_visible_tcache(cam); visible && g_cull_visible_list) {
         for (const Drawable& d : *g_cull_visible_list) {
-            if (d.kind != Drawable::MeshR) continue;
+            if (!d.primary_mesh()) continue;
             const auto* r = static_cast<const Renderer*>(d.obj);
             if (casts_depth(r)) out.push_back({r, visible->mesh_world_at(d.world_idx)});
         }
@@ -1438,14 +1612,20 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
     };
     struct AfterCull {
-        const Camera* cam;
+        Camera* cam;
         const std::function<bool()>* fn;
         bool done = false;
+        bool blits_ran = false;
+        bool ok = true;
         ~AfterCull() {
             if (!done && fn) {
                 static const std::vector<Drawable> kEmptyVisible;
                 ScopedVisibleList vis(cam, &kEmptyVisible);
-                (*fn)();
+                ok = (*fn)();
+            }
+            if (ok && !blits_ran && cam && !cam->is_destroyed() && !cam->command_buffers.empty()) {
+                CameraBlits camera_blits;
+                camera_blits.execute(cam, active_target());
             }
         }
     } after{cam, after_cull};
@@ -1548,23 +1728,49 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     std::vector<uint32_t> own_perm;
     TransformWorldCache own_tcache(false);
     const bool use_shared = !shared_busy;
+    const bool share_tcache = use_fast;
     std::vector<Drawable>& raw_items = use_shared ? shared_raw_items : own_raw_items;
     std::vector<Drawable>& list = use_shared ? shared_list : own_list;
     std::vector<SortKey>& sort_keys = use_shared ? shared_sort_keys : own_sort_keys;
     std::vector<FullSortItem>& full_sort = use_shared ? shared_full_sort : own_full_sort;
-    TransformWorldCache& tcache = use_shared ? shared_tcache : own_tcache;
+    TransformWorldCache& tcache = share_tcache ? shared_tcache : own_tcache;
+    const bool nested_shared_tcache = !use_shared && share_tcache;
+    const bool outer_invalidated = nested_shared_tcache && tcache.invalidated_in_pass;
+    const uint64_t outer_tgen = nested_shared_tcache ? tcache.last_transform_gen : 0;
+    const uint64_t outer_ui_tgen = nested_shared_tcache ? tcache.last_ui_transform_gen : 0;
+    const int64_t outer_frame_stamp = nested_shared_tcache ? tcache.last_frame_stamp : 0;
     struct Release {
         bool active;
+        bool nested_shared;
+        TransformWorldCache* tc;
+        bool outer_inv;
+        uint64_t outer_tg;
+        uint64_t outer_uitg;
+        int64_t outer_fs;
         ~Release() {
+            if (nested_shared) {
+                // Preserve the outer camera's mid-pass invalidation signal so refresh_visible_worlds()
+                // and clean_visible_tcache() still observe any transform change before or during the
+                // nested camera pass.
+                if (outer_inv || tc->invalidated_in_pass || tc->last_transform_gen != outer_tg ||
+                    tc->last_ui_transform_gen != outer_uitg || transform_change_generation() != outer_tg ||
+                    ui_transform_change_generation() != outer_uitg) {
+                    tc->invalidated_in_pass = true;
+                }
+                if (outer_fs > 0 && tc->last_frame_stamp <= 0) tc->last_frame_stamp = outer_fs;
+            }
             if (active) shared_busy = false;
         }
-    } release{use_shared};
+    } release{use_shared, nested_shared_tcache, &tcache, outer_invalidated, outer_tgen, outer_ui_tgen,
+              outer_frame_stamp};
     shared_busy = true;
     raw_items.clear();
     list.clear();
     sort_keys.clear();
     full_sort.clear();
-    tcache.begin_pass(use_fast && use_shared, particle_bounds_stamp);
+    // Nested cameras share shared_tcache without sweeping/resetting outer world_idx slots so
+    // they retain inline validation_token() and never clobber CullCache validated_pass_stamp / world_ver.
+    tcache.begin_pass(share_tcache, particle_bounds_stamp, /*allow_reset_or_sweep=*/use_shared);
 
     static std::vector<Renderer*> scratch_renderers;
     std::vector<Renderer*> own_renderers;
@@ -1625,7 +1831,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         after.done = true;
         if (after_cull) {
             ScopedVisibleList vis(cam, &list, &tcache);
-            if (!(*after_cull)()) return;
+            after.ok = (*after_cull)();
+            if (!after.ok) return;
         }
         if (cam->is_destroyed()) return;
         tcache.invalidate_checked_stamp();
@@ -1648,11 +1855,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     }
 
     const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen, cull_pass_stamp};
-    detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
+    detail::ScopedSpriteBoundsCache scoped_bounds(use_fast ? &bounds_ctx : nullptr);
     const bool has_opaque_static_batch =
         cull.has_opaque_static_batch || (static_batch_change_generation() != sb_before);
+    after.blits_ran = true;
     draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared,
-                    need_prepass_ptr ? *need_prepass_ptr : true, has_opaque_static_batch);
+                    need_prepass_ptr ? *need_prepass_ptr : true, has_opaque_static_batch, cull.kind_mask);
 }
 
 }  // namespace radical::render

@@ -28,6 +28,7 @@
 #include "render/program_source.h"
 #include "render/renderer.h"
 #include "render/renderer_internal.h"
+#include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
@@ -56,6 +57,34 @@ Vector3 norm(Vector3 v) {
 }  // namespace
 
 int main() {
+#ifndef __vita__
+    {
+        Shader shader;
+        shader.data = std::make_shared<ShaderData>();
+        shader.data->ok = true;
+        shader.data->name = "Standard";
+        auto& sub = shader.data->subshaders.emplace_back();
+        auto& base = sub.passes.emplace_back();
+        base.vs.variants.emplace_back();
+        base.ps.variants.emplace_back();
+        Material mat;
+        mat.shader = &shader;
+        mat.render_queue = 3001;
+        mat.keywords = {"_ALPHAPREMULTIPLY_ON"};
+        expect(!render::detail::material_has_dithered_shadow_caster(&mat), "transparent material needs a caster pass");
+        sub.passes.emplace_back().tags["LightMode"] = "ShadowCaster";
+        expect(render::detail::material_has_dithered_shadow_caster(&mat) &&
+                   !render::detail::material_has_opaque_shadow_caster(&mat),
+               "transparent Standard casts a dithered shadow without joining opaque camera depth");
+        mat.keywords = {"_ALPHABLEND_ON"};
+        expect(render::detail::material_has_dithered_shadow_caster(&mat), "Standard Fade casts a dithered shadow");
+        shader.data->name = "Custom";
+        expect(!render::detail::material_has_dithered_shadow_caster(&mat), "custom transparency is unchanged");
+        shader.data->name = "Standard";
+        mat.keywords.clear();
+        expect(!render::detail::material_has_dithered_shadow_caster(&mat), "queue alone does not opt into dithering");
+    }
+#endif
     // Falloff: 1 at the light, 1 / (1 + 25 d2) on the way, faded to 0 at the range.
     expect(near(light_attenuation(0.0f), 1.0f), "attenuation 1 at the light");
     expect(near(light_attenuation(0.25f), 1.0f / (1.0f + 25.0f * 0.25f)), "attenuation 1/(1+25 d2) before the fade");
@@ -124,9 +153,38 @@ int main() {
         expect(near(c[0] / c[3] + 0.5f, 0.5f) && near(c[1] / c[3] + 0.5f, 0.5f), "spot axis at the cookie centre");
         expect(near(c[0] * c[0] + c[1] * c[1] + c[2] * c[2], 0.25f), "spot: squared distance over range squared");
         coord({5, 0, 5}, c);  // 45 degrees: the edge of a 90-degree cone
-        expect(near(std::fabs(c[0] / c[3]), 0.5f), "spot cone edge at the cookie edge");
+        expect(near(c[0] / c[3] + 0.5f, 1.0f), "spot positive X maps to the right cookie edge");
+        coord({0, -5, 5}, c);
+        expect(near(c[1] / c[3] + 0.5f, 0.0f), "spot negative Y maps to the bottom cookie edge");
         coord({0, 0, -5}, c);
         expect(c[2] < 0.0f, "behind the spot: lightCoord.z < 0");
+    }
+
+    // The full projection uses XYZ for squared distance and XY/W for the
+    // cookie. A lateral offset must count equally for narrow and wide cones.
+    {
+        const Matrix4 light = Matrix4::trs({1, 3, 7}, {0, 0, 0, 1}, {1, 1, 1});
+        for (float angle : {24.0f, 90.0f, 140.0f}) {
+            Matrix4 shader{};
+            const Matrix4 packed = spot_world_to_light(light.inverse(), 10.0f, angle, &shader);
+            const Vector3 world = light.point({3, -4, 6});
+            const Vector3 p = shader.point(world);
+            const Vector3 q = packed.point(world);
+            const float w = shader.at(3, 2) * world.z + shader.at(3, 3);
+            expect(near(p.x * p.x + p.y * p.y + p.z * p.z, 0.61f),
+                   "spot shader: off-axis squared distance does not depend on cone angle");
+            expect(p.x / w > 0.0f && p.y / w < 0.0f,
+                   "spot shader: cookie orientation follows light-local axes");
+            expect(near(p.x / w, q.x / q.z) && near(p.y / w, q.y / q.z),
+                   "spot shader: cookie matches the packed projection");
+        }
+#ifndef __vita__
+        // Inside the sphere (9.6^2 + 2^2 < 100) and just inside the cone
+        // (9.6*tan(12 degrees) > 2). The packed hull alone clips this point.
+        expect(spot_cone_intersects_aabb({0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1},
+                                         10.0f, 24.0f, true, {2, 0, 9.6f}, {0.001f, 0.001f, 0.001f}),
+               "spot shader: retain narrow-cone receivers near the range limit");
+#endif
     }
 
     // Assignment: the brightest directional light is the base pass's; Important lights are always per pixel; Auto
@@ -438,6 +496,57 @@ int main() {
             clear_created();
         }
 
+#ifndef __vita__
+        {
+            auto* point = make_light(Light::Point, {31, -70, 8}, 12, 1);
+            begin_camera_lighting();
+            BoxCtx box{{31, -70, 6}, {1, 1, 0}};
+            LightTarget lt{nullptr, 0, box_bounds, &box};
+            ScopedLightTarget slt(&lt);
+            const auto ol = object_lights(OnePassLightMode::Off);
+            const auto* l = ol.add_count == 1 ? ol.add[0] : nullptr;
+            expect(l && near(l->light_pos[0], 31) && near(l->light_pos[1], -70) && near(l->light_pos[2], 8) &&
+                       near(l->light_pos[3], 1) && near(l->inverse_range, 1.0f / 12.0f),
+                   "point shadow origin follows the light and inverse range is separate from homogeneous W");
+            auto* cube = new Cubemap();
+            created.push_back(cube);
+            point->cookie_id = cube->instance_id;
+            note_light_changed();
+            begin_camera_lighting();
+            const auto with = object_lights(OnePassLightMode::Enabled);
+            expect(with.add_count == 1 && with.add_kind[0] == AddKind::PointCookie &&
+                       with.add[0]->cookie_id == cube->instance_id && with.add[0]->point_cookie &&
+                       std::string(add_kind_keyword(AddKind::PointCookieShadow)) == "POINT_COOKIE",
+                   "a cube cookie keeps a point light in ForwardAdd with the cookie keyword");
+            point->cookie_id = 0;
+            note_light_changed();
+            begin_camera_lighting();
+            const auto plain = object_lights(OnePassLightMode::Off);
+            expect(plain.add_count == 1 && plain.add_kind[0] == AddKind::Point && !plain.add[0]->point_cookie,
+                   "removing the cookie restores regular point attenuation");
+            clear_created();
+        }
+#endif
+
+        // A short-range light can touch a large receiver without reaching its centre.
+        // The pixel pass has a range cutoff, while a demoted vertex light would bleed.
+        {
+            set_pixel_light_count(1);
+            make_light(Light::Point, {0, 0, -1}, 16.0f, 0.25f);
+            make_light(Light::Point, {8, 0, -1}, 4.0f, 50.0f);
+            make_light(Light::Point, {16, 0, -1}, 4.0f, 1000.0f);  // Outside the receiver.
+            begin_camera_lighting();
+            BoxCtx floor{{0, 0, 0}, {10, 10, 0}};
+            LightTarget lt{nullptr, 0, box_bounds, &floor};
+            ScopedLightTarget slt(&lt);
+            const auto ol = object_lights(OnePassLightMode::Off);
+            expect(ol.add_count == 1 && ol.add[0]->light_pos[0] == 8.0f && ol.vertex_lights &&
+                       ol.base->pos_x[0] == 0.0f && ol.base->vertex_colors[1][0] == 0.0f,
+                   "a bright edge light wins the pixel pass while an out-of-range light stays culled");
+            clear_created();
+            set_pixel_light_count(8);
+        }
+
         // 1. 6 point lights on a small sprite -> 4 packed in vertex lights + 2 folded into SH, 0 ForwardAdd.
         {
             for (int k = 0; k < 6; k++) {
@@ -631,31 +740,46 @@ int main() {
             clear_created();
         }
 
-        // 6. intern_base 32-slot FIFO eviction bumps LightBlock::version even when slot pointer aliases.
+        // 6. intern_base 512-slot table holds >64 distinct blocks in one epoch without evicting, and 512-slot FIFO
+        //    eviction bumps LightBlock::version even when slot pointer aliases.
         {
-            Light* pt = make_light(Light::Point, {0, 0, -2}, 10.0f, 1.0f);
+            Light* sp = make_light(Light::Spot, {0, 0, -4}, 12.0f, 1.0f, Light::ForcePixel, 1u, 90.0f);
             begin_camera_lighting();
-            BoxCtx small{{0, 0, 0}, {0.5f, 0.5f, 0.0f}};
+            BoxCtx small{{0, 0, 0}, {0.1f, 0.1f, 0.0f}};
             LightTarget lt{nullptr, 0, box_bounds, &small};
             ScopedLightTarget slt(&lt);
 
             const ObjectLights ol0 = object_lights(OnePassLightMode::Enabled);
             const LightBlock* ptr0 = ol0.base;
             const uint64_t ver0 = ptr0->version;
-            const LightBlock* ptr32 = nullptr;
-            uint64_t ver32 = 0;
-            for (int k = 1; k <= 32; k++) {
-                pt->intensity = 1.0f + float(k) * 0.25f;
+            // Insert 80 genuinely distinct blocks in the same lighting epoch: slot 0 must survive with exact ptr & version.
+            int inserted = 0;
+            for (int k = 1; k <= 80; k++) {
+                small.c.x = 2.01f + float(k) * 0.02f;  // Inside spot smoothstep falloff band -> distinct vertex_colors.
+                const ObjectLights olk = object_lights(OnePassLightMode::Enabled);
+                if (olk.base != ptr0) inserted++;
+            }
+            expect(inserted == 80, "intern_base: 80 distinct spot falloff positions allocate 80 distinct slots");
+            small.c.x = 0.0f;
+            const ObjectLights ol0_again = object_lights(OnePassLightMode::Enabled);
+            expect(ol0_again.base == ptr0 && ol0_again.base->version == ver0,
+                   "intern_base: 80 distinct blocks in one epoch do not evict slot 0");
+
+            // Now wrap the remaining 512 - 80 = 432 FIFO slots across epochs and verify pointer reuse gets a distinct version.
+            const LightBlock* ptr_wrap = nullptr;
+            uint64_t ver_wrap = 0;
+            for (int k = 81; k <= 512; k++) {
+                sp->intensity = 1.0f + float(k) * 0.25f;
                 note_light_changed();
                 begin_camera_lighting();
                 const ObjectLights olk = object_lights(OnePassLightMode::Enabled);
-                if (k == 32) {
-                    ptr32 = olk.base;
-                    ver32 = olk.base->version;
+                if (k == 512) {
+                    ptr_wrap = olk.base;
+                    ver_wrap = olk.base->version;
                 }
             }
-            expect(ptr32 == ptr0 && ver32 != ver0,
-                   "intern_base: 32-slot FIFO wrap reuses slot pointer with a distinct version");
+            expect(ptr_wrap == ptr0 && ver_wrap != ver0,
+                   "intern_base: 512-slot FIFO wrap reuses slot pointer with a distinct version");
             clear_created();
         }
 
@@ -2551,8 +2675,13 @@ int main() {
             struct DrawRec {
                 gfx::Program* ps = nullptr;
                 gfx::Texture* shadow_tex = nullptr;
+                uint32_t index_count = 0;
+                bool front_ccw = false;
+                uint8_t cull = 0;
+                bool depth_cube_face = false;
             };
             gfx::Texture* bound_shadow_tex = nullptr;
+            bool in_cube_face = false;
             std::vector<DrawRec> draws;
 
             std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
@@ -2580,7 +2709,13 @@ int main() {
                 p->stage = st;
                 return p;
             }
-            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void set_render_target(gfx::Texture*, gfx::Texture*) override { in_cube_face = false; }
+            std::unique_ptr<gfx::Texture> create_depth_cube(int size) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = {size, size, 1, gfx::Format::D32F, true};
+                return t;
+            }
+            void set_depth_face(gfx::Texture*, int) override { in_cube_face = true; }
             void target_size(int& w, int& h) const override { w = 128; h = 128; }
             void set_viewport(const gfx::Viewport&) override {}
             void set_scissor(const gfx::Viewport&) override {}
@@ -2591,7 +2726,7 @@ int main() {
             }
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
             void draw(const gfx::DrawCall& c) override {
-                draws.push_back({c.ps, bound_shadow_tex});
+                draws.push_back({c.ps, bound_shadow_tex, c.index_count, c.state.front_ccw, c.state.cull, in_cube_face});
             }
             void backbuffer_size(int& w, int& h) const override { w = 128; h = 128; }
             void resize(int, int) override {}
@@ -2786,13 +2921,13 @@ int main() {
         detail::g_gl.view = camera_world_to_camera(cam);
         detail::g_gl.proj = camera_projection(cam);
         ++detail::g_gl_ver;
-        std::vector<ForwardSpot> spots;
-        forward_spot_lights(cam->culling_mask, spots);
+        std::vector<ForwardShadowLight> spots;
+        forward_shadow_lights(cam->culling_mask, spots);
         gfx::Texture fake_shadow;
         expect(spots.size() == 1 && spots[0].block->spot_shadow_mask == (1u << 1),
-               "forward spot shadow mask: forward_spot_lights records Light::rendering_layer_mask");
+               "forward spot shadow mask: forward_shadow_lights records Light::rendering_layer_mask");
         if (spots.size() == 1) {
-            spots[0].block->spot_depth = &fake_shadow;
+            spots[0].block->shadow_depth = &fake_shadow;
             LightTarget t_match;
             t_match.renderer = matched;
             draw_target(t_match);
@@ -2843,14 +2978,73 @@ int main() {
         dev.draws.clear();
         dev.bound_shadow_tex = nullptr;
         render_camera_scene(cam);
-        int base_draws = 0, spot_shadow_draws = 0, spot_plain_draws = 0;
+        uint32_t base_indices = 0, spot_shadow_indices = 0, spot_plain_indices = 0;
+        int spot_shadow_draws = 0;
         for (const auto& d : dev.draws) {
-            if (d.ps == ps_base) ++base_draws;
-            if (d.ps == ps_spot_shadow && d.shadow_tex != nullptr) ++spot_shadow_draws;
-            if (d.ps == ps_spot) ++spot_plain_draws;
+            if (d.ps == ps_base) base_indices += d.index_count;
+            if (d.ps == ps_spot_shadow && d.shadow_tex != nullptr) {
+                ++spot_shadow_draws;
+                spot_shadow_indices += d.index_count;
+            }
+            if (d.ps == ps_spot) spot_plain_indices += d.index_count;
         }
-        expect(base_draws == 4 && spot_shadow_draws == 1 && spot_plain_draws == 3,
+        // Each quad has 6 indices; DynamicBatching3D may merge identical unshadowed receivers (caster + no_recv),
+        // so check total drawn indices per variant and that only `matched` (1 quad) takes SpotShadow.
+        expect(base_indices == 24 && spot_shadow_draws == 1 && spot_shadow_indices == 6 && spot_plain_indices == 18,
                "forward spot shadow mask: render_camera_scene shadows only the matching rendering_layer_mask receiver");
+
+        // 3) Point-cube shadow Y-reversed projection must flip front_ccw relative to 2D spot shadows
+        //    for single-sided casters (both positive and negative world determinant), and reset afterwards.
+        {
+            spot->type = Light::Point;
+            MeshRenderer* neg_caster = make_receiver(1u << 1, false, 1, 1.5f);
+            neg_caster->game_object->transform()->local_scale = {-1.0f, 1.0f, 1.0f};
+            auto count_cube_winding = [&](int& ccw_false, int& ccw_true) {
+                ccw_false = 0;
+                ccw_true = 0;
+                dev.draws.clear();
+                render_camera_scene(cam);
+                for (const auto& d : dev.draws) {
+                    if (d.depth_cube_face && d.cull == 2) {
+                        if (d.front_ccw) ++ccw_true;
+                        else ++ccw_false;
+                    }
+                }
+            };
+            // Positive-determinant single-sided caster alone: must flip to front_ccw=false on cube faces.
+            caster->enabled = true;
+            neg_caster->enabled = false;
+            note_light_changed();
+            int pos_false = 0, pos_true = 0;
+            count_cube_winding(pos_false, pos_true);
+            expect(pos_false > 0 && pos_true == 0,
+                   "forward point-cube shadow: positive-det single-sided caster uses front_ccw=false");
+
+            // Negative-determinant single-sided caster alone: must flip to front_ccw=true on cube faces.
+            caster->enabled = false;
+            neg_caster->enabled = true;
+            int neg_false = 0, neg_true = 0;
+            count_cube_winding(neg_false, neg_true);
+            expect(neg_true > 0 && neg_false == 0,
+                   "forward point-cube shadow: negative-det single-sided caster uses front_ccw=true");
+
+            // Restore to Spot + positive-det caster and verify 2D spot shadow winding is not left inverted.
+            caster->enabled = true;
+            neg_caster->enabled = false;
+            spot->type = Light::Spot;
+            note_light_changed();
+            dev.draws.clear();
+            render_camera_scene(cam);
+            int spot_caster_ccw_true = 0, spot_caster_ccw_false = 0;
+            for (const auto& d : dev.draws) {
+                if (!d.depth_cube_face && d.ps == nullptr && d.cull == 2) {
+                    if (d.front_ccw) ++spot_caster_ccw_true;
+                    else ++spot_caster_ccw_false;
+                }
+            }
+            expect(spot_caster_ccw_true > 0 && spot_caster_ccw_false == 0,
+                   "forward point-cube shadow: subsequent 2D spot shadow preserves normal front_ccw=true");
+        }
         assets::set_shadow_distance(saved_shadow_dist);
 #endif
 

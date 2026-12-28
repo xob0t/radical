@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -216,7 +217,7 @@ bool try_handoff_deferred_blit(bool allow_retiring_src = false) {
     d->released = false;
     d->buffer_token = 0;
     s->buffer_token = 0;
-    bump_texture_state_generation();
+    bump_render_texture_state_generation();
     g_deferred_blit = {};
     g_blit_elision_stats.handoffs++;
     if (g_target_rt == s) {
@@ -545,9 +546,17 @@ struct ImmVertex {
     float uv[3];
     float color[4];
 };
-std::vector<ImmVertex> g_imm;
+// GL.MultiTexCoord sets independent current values, latched by GL.Vertex.
+// Keep the larger layout separate from blits and screen quads.
+constexpr int kGLTexCoords = 8;
+struct GLVertex {
+    float pos[3]{};
+    float color[4]{1, 1, 1, 1};
+    float uv[kGLTexCoords][3]{};
+};
+std::vector<GLVertex> g_imm;
 int g_imm_mode = -1;
-ImmVertex g_imm_current = {{0, 0, 0}, {0, 0, 0}, {1, 1, 1, 1}};
+GLVertex g_imm_current;
 struct ImmVbState {
     std::unique_ptr<gfx::Buffer> imm_vb;
     gfx::Device* imm_vb_dev = nullptr;
@@ -1225,7 +1234,7 @@ bool camera_has_opaque_shadow_casters(Camera* cam, const std::vector<Item>& item
     };
     if (detail::g_cull_visible_list && detail::g_cull_visible_cam == cam) {
         for (const Drawable& d : *detail::g_cull_visible_list) {
-            if (d.kind == Drawable::MeshR && check_renderer(static_cast<const Renderer*>(d.obj))) return true;
+            if (d.primary_mesh() && check_renderer(static_cast<const Renderer*>(d.obj))) return true;
         }
         return false;
     }
@@ -1577,7 +1586,7 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
     // Fast path (render_frame_cameras): inspect only renderers that survived frustum culling for `cam`.
     if (allow_visible_list && detail::g_cull_visible_list && detail::g_cull_visible_cam == cam) {
         for (const Drawable& d : *detail::g_cull_visible_list) {
-            if (d.kind == Drawable::MeshR) {
+            if (d.primary_mesh()) {
                 const auto* r = static_cast<const Renderer*>(d.obj);
                 if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->shadow_casting_mode == 3)
                     continue;
@@ -1741,7 +1750,7 @@ void render_camera_scene(Camera* cam) {
         render_legacy_shadow(cam, items);
     } else {
 #ifndef __vita__
-        render_forward_spot_shadows(cam, items);
+        render_forward_shadows(cam, items);
 #endif
         g_legacy_shadow = {};
         g_legacy_spot_shadow = {};
@@ -1768,6 +1777,27 @@ void render_camera_scene(Camera* cam) {
 Rect pixel_viewport() { return g_pixel_viewport; }
 
 void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
+
+// Visibility and sort order belong to culling, but the camera view is built after
+// OnPreRender. Bring its visible geometry to the same point in time before the
+// first depth or shadow submission. Never refresh a slot between draw passes.
+static void refresh_visible_worlds(const Camera* cam) {
+    using detail::Drawable;
+    auto* tc = detail::g_cull_visible_tcache;
+    if (!tc || detail::g_cull_visible_cam != cam) return;
+    tc->invalidate_checked_stamp();
+    if (!tc->invalidated_in_pass || !detail::g_cull_visible_list) return;
+    for (const auto& d : *detail::g_cull_visible_list) {
+        if (d.kind != Drawable::MeshR && d.kind != Drawable::SpriteR && d.kind != Drawable::ShapeR) continue;
+        // Static geometry may use the identity sentinel. Split queues share their primary slot.
+        if (d.world_idx == detail::TransformWorldCache::kInvalid || d.extra_queue) continue;
+        const auto* r = static_cast<const Renderer*>(d.obj);
+        if (r->is_destroyed() || r->destroying || !r->game_object || r->game_object->is_destroyed()) continue;
+        // Reacquire the live transform, since callbacks may have destroyed or replaced it.
+        const auto* t = r->render_transform();
+        if (t && tc->lookup_slot(t) == d.world_idx) tc->resolve_idx(t);
+    }
+}
 
 void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
     static int64_t g_render_frame_stamp = 0;
@@ -1921,7 +1951,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                 camera_gone = true;
                 return false;
             }
-            if (detail::g_cull_visible_tcache) detail::g_cull_visible_tcache->invalidate_checked_stamp();
+            refresh_visible_worlds(cam);
             static profile::Counter* const c_cam_setup = profile::counter("render: camera_setup");
             std::optional<profile::Scope> sc_setup;
             if (profile::enabled()) sc_setup.emplace(c_cam_setup);
@@ -2056,7 +2086,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                 if (profile::enabled()) sc_setup.emplace(c_cam_setup);
             } else {
 #ifndef __vita__
-                if (dev) render_forward_spot_shadows(cam, items);
+                if (dev) render_forward_shadows(cam, items);
 #endif
                 g_legacy_shadow = {};
                 g_legacy_spot_shadow = {};
@@ -2855,7 +2885,7 @@ void gl_begin(int mode) {
 }
 
 void gl_vertex(float x, float y, float z) {
-    ImmVertex v = g_imm_current;
+    GLVertex v = g_imm_current;
     v.pos[0] = x;
     v.pos[1] = y;
     v.pos[2] = z;
@@ -2863,9 +2893,15 @@ void gl_vertex(float x, float y, float z) {
 }
 
 void gl_texcoord(float x, float y, float z) {
-    g_imm_current.uv[0] = x;
-    g_imm_current.uv[1] = y;
-    g_imm_current.uv[2] = z;
+    for (int unit = 0; unit < kGLTexCoords; ++unit) gl_multi_texcoord(unit, x, y, z);
+}
+
+void gl_multi_texcoord(int unit, float x, float y, float z) {
+    if (unit < 0 || unit >= kGLTexCoords) return;
+    float* uv = g_imm_current.uv[unit];
+    uv[0] = x;
+    uv[1] = y;
+    uv[2] = z;
 }
 
 void gl_color(const Color& c) {
@@ -2882,16 +2918,18 @@ void gl_end() {
         return;
     }
     // Lists draw straight from g_imm; quads and strips are expanded into `out` first.
-    std::vector<ImmVertex> out;
-    const std::vector<ImmVertex>* tris = &g_imm;
+    std::vector<GLVertex> out;
+    const std::vector<GLVertex>* tris = &g_imm;
     gfx::Topology topo = gfx::Topology::Triangles;
     switch (g_imm_mode) {
         case 7:  // QUADS
+            out.reserve((g_imm.size() / 4) * 6);
             for (size_t i = 0; i + 3 < g_imm.size(); i += 4)
                 for (size_t k : {0, 1, 2, 0, 2, 3}) out.push_back(g_imm[i + k]);
             tris = &out;
             break;
         case 5:  // TRIANGLE_STRIP
+            if (g_imm.size() >= 3) out.reserve((g_imm.size() - 2) * 3);
             for (size_t i = 0; i + 2 < g_imm.size(); i++) {
                 if (i & 1) {
                     out.push_back(g_imm[i + 1]);
@@ -2911,7 +2949,16 @@ void gl_end() {
     sync_deferred_blit_for_draw();
     bind_device_target(g_active);
     Props p{nullptr, &g_pass.props, g_pass.shader.get()};
-    draw_immediate(*tris, topo, *g_pass.shader, g_pass.pass, p, g_pass.keywords, g_gl.world);
+    gfx::VertexAttrib attrs[2 + kGLTexCoords] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, offsetof(GLVertex, pos)},
+        {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, offsetof(GLVertex, color)},
+    };
+    for (uint8_t unit = 0; unit < kGLTexCoords; ++unit) {
+        const auto offset = offsetof(GLVertex, uv) + unit * sizeof(GLVertex::uv[0]);
+        attrs[2 + unit] = {gfx::Semantic::TexCoord, unit, gfx::AttribFormat::Float32, 3, 0, uint16_t(offset)};
+    }
+    draw_immediate_raw(tris->data(), uint32_t(tris->size()), sizeof(GLVertex), attrs, 2 + kGLTexCoords, topo,
+                       *g_pass.shader, g_pass.pass, p, g_pass.keywords, g_gl.world);
     g_imm.clear();
     g_imm_mode = -1;
 }
@@ -2956,7 +3003,7 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
             rt->filter = 1;
             rt->aniso = 0;
             rt->mip_bias = 0;
-            bump_texture_state_generation();
+            bump_render_texture_state_generation();
         }
         rt->temporary_in_use = true;
         rt->temporary_last_used = g_frame;
@@ -2966,7 +3013,7 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
     rt->name = "TempBuffer " + std::to_string(g_temporaries.size() + 1) + " " + std::to_string(w) + "x" + std::to_string(h);
     rt->width = w;
     rt->height = h;
-    bump_texture_state_generation();
+    bump_render_texture_state_generation();
     rt->color_format = color_format;
     rt->depth_format = depth_format;
     rt->msaa = msaa;

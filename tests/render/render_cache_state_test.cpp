@@ -26,12 +26,14 @@
 #endif
 
 #include "core/object.h"
+#include "render/ui.h"
 #include "gfx/device.h"
 #include "render/camera.h"
 #include "render/formats.h"
 #include "render/geometry_pool.h"
 #include "render/lighting.h"
 #include "render/material.h"
+#include "render/scene_internal.h"
 #include "render/matrix.h"
 #include "render/objects.h"
 #include "render/properties.h"
@@ -781,6 +783,206 @@ void test_visibility_batch_hook() {
     s = nullptr;
 }
 
+void test_scoped_retire_epochs_and_asset_tex_gen() {
+    // 1. Retiring and flushing an unrelated RenderTexture must advance graveyard_flush_epoch()
+    //    and texture_state_generation(), WITHOUT advancing any scoped asset/cull/physics3d epochs.
+    const uint64_t gy0 = graveyard_flush_epoch();
+    const uint64_t cull0 = cull_retire_epoch();
+    const uint64_t tex_ret0 = texture_asset_retire_epoch();
+    const uint64_t tex_gen0 = texture_state_generation();
+    const uint64_t tex_asset_gen0 = texture_asset_state_generation();
+    const uint64_t p3d0 = physics3d_retire_epoch();
+    const uint64_t anim_asset0 = anim_asset_retire_epoch();
+
+    auto* rt = new RenderTexture();
+    rt->width = 32;
+    rt->height = 32;
+    retire_object(rt);
+    flush_graveyard();
+
+    expect(graveyard_flush_epoch() > gy0, "scoped retire: RenderTexture flush bumps graveyard_flush_epoch");
+    expect(texture_state_generation() > tex_gen0, "scoped retire: RenderTexture retire bumps texture_state_generation");
+    expect_eq(cull_retire_epoch(), cull0, "scoped retire: RenderTexture flush leaves cull_retire_epoch unchanged");
+    expect_eq(texture_asset_retire_epoch(), tex_ret0,
+              "scoped retire: RenderTexture flush leaves texture_asset_retire_epoch unchanged");
+    expect_eq(texture_asset_state_generation(), tex_asset_gen0,
+              "scoped retire: RenderTexture retire leaves texture_asset_state_generation unchanged");
+    expect_eq(physics3d_retire_epoch(), p3d0, "scoped retire: RenderTexture flush leaves physics3d_retire_epoch unchanged");
+    expect_eq(anim_asset_retire_epoch(), anim_asset0,
+              "scoped retire: RenderTexture flush leaves anim_asset_retire_epoch unchanged");
+
+    // 2. MeshRenderer::cached_mesh_filter() survives unrelated RenderTexture flushes and invalidates
+    //    immediately with zero dangling dereference when its cached MeshFilter is retired & flushed.
+    GameObject go;
+    auto* mf = new MeshFilter();
+    MeshRenderer mr;
+    go.add_component(mf);
+    go.add_component(&mr);
+    expect(mr.cached_mesh_filter() == mf, "scoped retire: cached_mesh_filter resolves initial MeshFilter");
+    const uint64_t mf_ep_before = mr.cull_cache.mf_gy_epoch;
+
+    auto* rt2 = new RenderTexture();
+    retire_object(rt2);
+    flush_graveyard();
+    expect_eq(cull_retire_epoch(), mf_ep_before,
+              "scoped retire: RenderTexture flush preserves MeshRenderer::cached_mesh_filter epoch");
+    expect(mr.cached_mesh_filter() == mf, "scoped retire: cached_mesh_filter hits after RenderTexture flush");
+
+    retire_object(mf);
+    flush_graveyard();
+    expect(cull_retire_epoch() > mf_ep_before,
+           "scoped retire: retiring cached MeshFilter bumps cull_retire_epoch");
+    expect(mr.cached_mesh_filter() == nullptr,
+           "scoped retire: cached_mesh_filter returns nullptr after MeshFilter retire+flush");
+
+    // 3. Canvas::root_canvas() survives unrelated RenderTexture flushes and invalidates when root Canvas retires.
+    GameObject root_go, child_go;
+    auto* root_t = new Transform();
+    auto* child_t = new Transform();
+    root_go.add_component(root_t);
+    child_go.add_component(child_t);
+    child_t->set_parent(root_t);
+    auto* root_canvas = new Canvas();
+    Canvas child_canvas;
+    root_go.add_component(root_canvas);
+    child_go.add_component(&child_canvas);
+    root_go.set_active_self(true);
+    child_go.set_active_self(true);
+    expect(child_canvas.root_canvas() == root_canvas, "scoped retire: child Canvas resolves root_canvas");
+    const uint64_t cull_before_rt3 = cull_retire_epoch();
+
+    auto* rt3 = new RenderTexture();
+    retire_object(rt3);
+    flush_graveyard();
+    expect_eq(cull_retire_epoch(), cull_before_rt3,
+              "scoped retire: RenderTexture flush leaves Canvas cull_retire_epoch unchanged");
+    expect(child_canvas.root_canvas() == root_canvas, "scoped retire: root_canvas hits after RenderTexture flush");
+
+    retire_object(root_canvas);
+    flush_graveyard();
+    expect(cull_retire_epoch() > cull_before_rt3, "scoped retire: retiring root Canvas bumps cull_retire_epoch");
+    expect(child_canvas.root_canvas() == &child_canvas,
+           "scoped retire: child Canvas falls back to self after root Canvas retire+flush");
+
+    retire_object(child_t);
+    retire_object(root_t);
+    flush_graveyard();
+
+    // 4. Texture2D retire (and direct delete) and generic bump_texture_state_generation() MUST bump
+    //    both texture_asset_retire_epoch / texture_asset_state_generation.
+    const uint64_t ta_ret1 = texture_asset_retire_epoch();
+    const uint64_t ta_gen1 = texture_asset_state_generation();
+    auto* t2d = new Texture2D();
+    t2d->width = 4;
+    t2d->height = 4;
+    retire_object(t2d);
+    flush_graveyard();
+    expect(texture_asset_retire_epoch() > ta_ret1, "scoped retire: Texture2D retire bumps texture_asset_retire_epoch");
+    expect(texture_asset_state_generation() > ta_gen1,
+           "scoped retire: Texture2D retire bumps texture_asset_state_generation");
+
+    const uint64_t ta_ret2 = texture_asset_retire_epoch();
+    const uint64_t ta_gen2 = texture_asset_state_generation();
+    {
+        Texture2D direct_t2d;
+    }
+    expect(texture_asset_retire_epoch() > ta_ret2,
+           "scoped retire: direct Texture2D destruction bumps texture_asset_retire_epoch");
+    expect(texture_asset_state_generation() > ta_gen2,
+           "scoped retire: direct Texture2D destruction bumps texture_asset_state_generation");
+
+    const uint64_t ta_gen3 = texture_asset_state_generation();
+    bump_texture_state_generation();
+    expect(texture_asset_state_generation() > ta_gen3,
+           "scoped retire: generic bump_texture_state_generation also bumps texture_asset_state_generation");
+}
+
+void test_quiet_and_bone_transform_epochs() {
+    // 1. Quiet transform generation stays stable when unrelated transforms move, bumps when a
+    //    quiet transform or its ancestor moves, and bans re-marking that moving subtree quiet.
+    GameObject parent_go, child_go, unrelated_go;
+    auto* parent_t = new Transform();
+    auto* child_t = new Transform();
+    auto* unrelated_t = new Transform();
+    parent_go.add_component(parent_t);
+    child_go.add_component(child_t);
+    unrelated_go.add_component(unrelated_t);
+    child_t->set_parent(parent_t, false);
+
+    detail::TransformWorldCache tcache(/*inline_slots=*/true);
+    tcache.begin_pass(true, 1);
+    const uint32_t cslot = tcache.resolve_idx(child_t);
+    expect(tcache.inline_valid_slot(child_t) == cslot,
+           "quiet/inline: inline_valid_slot returns live slot for resolved transform");
+    expect(child_t->mark_quiet_transform(), "quiet: stationary transform marks quiet");
+
+    const uint32_t qt0 = quiet_transform_generation();
+    unrelated_t->set_local_position({1.0f, 2.0f, 3.0f});
+    expect_eq(quiet_transform_generation(), qt0,
+              "quiet: moving unrelated transform does not bump quiet_transform_generation");
+
+    // Moving ancestor bumps quiet_transform_generation, clears kTcacheWorldValid, and bans subtree.
+    parent_t->set_local_position({5.0f, 0.0f, 0.0f});
+    expect(quiet_transform_generation() != qt0,
+           "quiet: moving ancestor of quiet transform bumps quiet_transform_generation");
+    expect(tcache.inline_valid_slot(child_t) == detail::TransformWorldCache::kInvalid,
+           "quiet/inline: moving ancestor invalidates inline_valid_slot");
+    tcache.begin_pass(true, 2);
+    tcache.resolve_idx(child_t);
+    expect(!child_t->mark_quiet_transform(),
+           "quiet: child under previously-moved quiet ancestor is banned from re-marking quiet");
+
+    // 2. sweep_stale() bumps tcache_epoch so stale inline slots cannot alias recycled slots.
+    GameObject stale_go;
+    auto* stale_t = new Transform();
+    stale_go.add_component(stale_t);
+    tcache.begin_pass(true, 3);
+    const uint32_t sslot = tcache.resolve_idx(stale_t);
+    expect(tcache.inline_valid_slot(stale_t) == sslot, "sweep_stale: initial inline_valid_slot hits");
+    const uint32_t ep_before = tcache.tcache_epoch;
+    tcache.pass_stamp += 300u;
+    tcache.sweep_stale();
+    expect(tcache.tcache_epoch != ep_before, "sweep_stale: freeing a slot bumps tcache_epoch");
+    expect(tcache.inline_valid_slot(stale_t) == detail::TransformWorldCache::kInvalid,
+           "sweep_stale: swept transform no longer passes inline_valid_slot");
+
+    // 3. bone_transform_generation() ignores unrelated transforms and tracks bones + ancestors + reparent.
+    GameObject rig_root_go, bone_go, new_root_go;
+    auto* rig_root_t = new Transform();
+    auto* bone_t = new Transform();
+    auto* new_root_t = new Transform();
+    rig_root_go.add_component(rig_root_t);
+    bone_go.add_component(bone_t);
+    new_root_go.add_component(new_root_t);
+    bone_t->set_parent(rig_root_t, false);
+    bone_t->watch_skin_bone();
+
+    const uint64_t bt0 = bone_transform_generation();
+    unrelated_t->set_local_position({9.0f, 8.0f, 7.0f});
+    expect_eq(bone_transform_generation(), bt0,
+              "bone_tgen: moving unrelated transform does not bump bone_transform_generation");
+    rig_root_t->set_local_position({1.0f, 0.0f, 0.0f});
+    expect(bone_transform_generation() > bt0,
+           "bone_tgen: moving bone ancestor bumps bone_transform_generation");
+    const uint64_t bt1 = bone_transform_generation();
+    bone_t->set_parent(new_root_t, false);
+    expect(bone_transform_generation() > bt1,
+           "bone_tgen: reparenting watched bone bumps bone_transform_generation");
+    const uint64_t bt2 = bone_transform_generation();
+    new_root_t->set_local_position({2.0f, 0.0f, 0.0f});
+    expect(bone_transform_generation() > bt2,
+           "bone_tgen: new parent inherits kBoneWatched after reparent");
+
+    retire_object(bone_t);
+    retire_object(rig_root_t);
+    retire_object(new_root_t);
+    retire_object(stale_t);
+    retire_object(child_t);
+    retire_object(parent_t);
+    retire_object(unrelated_t);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
@@ -795,6 +997,8 @@ int main() {
     test_prepass_cam_capture_screen_resolve(spy);
     test_dynamic_mesh_cull_epoch_isolation(spy);
     test_visibility_batch_hook();
+    test_scoped_retire_epochs_and_asset_tex_gen();
+    test_quiet_and_bone_transform_epochs();
 
     detail::flush_legacy_prepass();
     set_device_for_test(nullptr);

@@ -24,6 +24,7 @@
 #include "player/active.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/camera_blits.h"
 #include "render/draw_log.h"
 #include "render/instancing.h"
 #include "render/lighting.h"
@@ -78,6 +79,13 @@ struct SpritePosUv {
     Vector2 uv;
 };
 static_assert(sizeof(SpritePosUv) == 20, "SpritePosUv must be tightly packed");
+
+// Unity keeps SpriteRenderer.color as floats but sends normalized bytes to
+// the shader. Half-byte values round up, including alpha before blending.
+Color sprite_vertex_color(const Color& c) {
+    auto channel = [](float v) { return std::round(std::clamp(v, 0.0f, 1.0f) * 255.0f) / 255.0f; };
+    return {channel(c.r), channel(c.g), channel(c.b), channel(c.a)};
+}
 
 struct SpriteBatchVert {
     SpriteBatchVert() noexcept {}
@@ -1181,7 +1189,7 @@ Mesh* MeshFilter::active_mesh() const {
 
 const MeshFilter* MeshRenderer::cached_mesh_filter() const {
     if (!game_object) return nullptr;
-    const uint64_t gy = graveyard_flush_epoch();
+    const uint64_t gy = cull_retire_epoch();
     const uint32_t ncomp = uint32_t(game_object->components.size());
     if (cull_cache.mf_gy_epoch == gy) {
         if (const MeshFilter* mf = cull_cache.mesh_filter) {
@@ -1198,6 +1206,7 @@ const MeshFilter* MeshRenderer::cached_mesh_filter() const {
         found = static_cast<const MeshFilter*>(c);
         break;
     }
+    if (found) const_cast<MeshFilter*>(found)->mark_cull_bound();
     cull_cache.mesh_filter = found;
     cull_cache.mf_creation = found ? found->creation : 0;
     cull_cache.mf_comp_count = ncomp;
@@ -2291,17 +2300,380 @@ inline bool sprite_is_zero_alpha_noop(const SpriteRenderer* sr, const Material* 
     return material_allows_zero_alpha_sprite_cull(mat);
 }
 
+
+// Bounded persistent GPU geometry cache for static Sliced/Tiled SpriteRenderers (draw_mode == 1 or 2).
+// Avoids rebuilding dense tiled meshes (e.g. map backgrounds with thousands of vertices) and uploading
+// transient VB/IB ring copies every frame while keying strictly on every input read by build_sliced_mesh /
+// build_tiled_mesh. Promotes on the second distinct frame seen unchanged so animated-size sprites never
+// churn pooled geometry pages.
+struct TiledSlicedSpriteGpuCache {
+    static constexpr size_t kMaxTotalBytes = 512u << 10;
+    static constexpr size_t kMaxSingleBytes = 240u << 10;  // below geometry_pool::kDedicated (256 KiB)
+    static constexpr size_t kMaxEntries = 64;
+    static constexpr size_t kHashSlots = 128;
+    static constexpr uint16_t kEmptySlot = 0xffffu;
+    static constexpr int kIdleFrames = 15;
+
+    struct Key {
+        const Sprite* sp = nullptr;
+        uint32_t sp_creation = 0;
+        uint32_t sp_geo_ver = 0;
+        int32_t draw_mode = 0;
+        bool adaptive = false;
+        Vector2 size{0, 0};
+        float adaptive_threshold = 0.0f;
+        float ppu = 0.0f;
+        Vector2 pivot_norm{0, 0};
+        Vector4 border{0, 0, 0, 0};
+        float rect_w = 0.0f;
+        float rect_h = 0.0f;
+        Vector4 outer_uv{0, 0, 0, 0};
+        Vector4 inner_uv{0, 0, 0, 0};
+
+        static uint32_t fbits(float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, sizeof(b));
+            return b;
+        }
+        static bool feq(float a, float b) { return fbits(a) == fbits(b); }
+        static uint64_t hmix(uint64_t h, uint64_t v) { return (h ^ v) * 1099511628211ull; }
+
+        static Key make(const Sprite* sp, const SpriteRenderer* sr) {
+            Key k;
+            k.sp = sp;
+            k.sp_creation = sp->creation;
+            k.sp_geo_ver = sp->gpu_geo_.geo_ver;
+            k.draw_mode = sr->draw_mode;
+            k.adaptive = (sr->draw_mode == 2 && sr->tile_mode == 1);
+            k.size = sr->size;
+            k.adaptive_threshold = k.adaptive ? sr->adaptive_mode_threshold : 0.0f;
+            k.ppu = sp->pixels_per_unit;
+            k.pivot_norm = sp->pivot_norm;
+            k.border = sp->border;
+            k.rect_w = sp->rect.width;
+            k.rect_h = sp->rect.height;
+            k.outer_uv = sp->outer_uvs();
+            k.inner_uv = sp->inner_uvs();
+            return k;
+        }
+
+        uint64_t hash() const {
+            uint64_t h = 14695981039346656037ull;
+            h = hmix(h, uintptr_t(sp));
+            h = hmix(h, sp_creation);
+            h = hmix(h, sp_geo_ver);
+            h = hmix(h, uint64_t(uint32_t(draw_mode)) | (uint64_t(adaptive ? 1u : 0u) << 32));
+            h = hmix(h, uint64_t(fbits(size.x)) | (uint64_t(fbits(size.y)) << 32));
+            h = hmix(h, uint64_t(fbits(adaptive_threshold)) | (uint64_t(fbits(ppu)) << 32));
+            h = hmix(h, uint64_t(fbits(outer_uv.x)) | (uint64_t(fbits(outer_uv.z)) << 32));
+            h = hmix(h, uint64_t(fbits(inner_uv.x)) | (uint64_t(fbits(inner_uv.z)) << 32));
+            return h;
+        }
+
+        bool operator==(const Key& o) const {
+            return sp == o.sp && sp_creation == o.sp_creation && sp_geo_ver == o.sp_geo_ver &&
+                   draw_mode == o.draw_mode && adaptive == o.adaptive && feq(size.x, o.size.x) &&
+                   feq(size.y, o.size.y) && feq(adaptive_threshold, o.adaptive_threshold) && feq(ppu, o.ppu) &&
+                   feq(pivot_norm.x, o.pivot_norm.x) && feq(pivot_norm.y, o.pivot_norm.y) &&
+                   feq(border.x, o.border.x) && feq(border.y, o.border.y) && feq(border.z, o.border.z) &&
+                   feq(border.w, o.border.w) && feq(rect_w, o.rect_w) && feq(rect_h, o.rect_h) &&
+                   feq(outer_uv.x, o.outer_uv.x) && feq(outer_uv.y, o.outer_uv.y) && feq(outer_uv.z, o.outer_uv.z) &&
+                   feq(outer_uv.w, o.outer_uv.w) && feq(inner_uv.x, o.inner_uv.x) && feq(inner_uv.y, o.inner_uv.y) &&
+                   feq(inner_uv.z, o.inner_uv.z) && feq(inner_uv.w, o.inner_uv.w);
+        }
+    };
+
+    struct Entry {
+        uint64_t hash = 0;
+        Key key;
+        const Texture* tex = nullptr;
+        int last_seen_frame = -1;
+        uint32_t stable_frames = 0;
+        geometry::Span vb;
+        geometry::Span ib;
+        uint32_t vb_bytes = 0;
+        uint32_t ib_bytes = 0;
+        uint32_t index_count = 0;
+        bool promoted = false;
+        bool promote_failed = false;
+    };
+
+    const gfx::Device* dev = nullptr;
+    size_t total_gpu_bytes = 0;
+    int last_prune_frame = -1;
+    std::vector<Entry> entries;
+    uint16_t hash_table[kHashSlots];
+
+    TiledSlicedSpriteGpuCache() { std::fill_n(hash_table, kHashSlots, kEmptySlot); }
+
+    void rebuild_hash() {
+        std::fill_n(hash_table, kHashSlots, kEmptySlot);
+        for (uint16_t idx = 0; idx < uint16_t(entries.size()); ++idx) {
+            size_t s = size_t(entries[idx].hash) & (kHashSlots - 1);
+            while (hash_table[s] != kEmptySlot) s = (s + 1) & (kHashSlots - 1);
+            hash_table[s] = idx;
+        }
+    }
+
+    void release_entry_gpu(Entry& e) {
+        if (e.vb.valid()) {
+            geometry::release(gfx::BufferKind::Vertex, e.vb, e.vb_bytes);
+            e.vb = {};
+        }
+        if (e.ib.valid()) {
+            geometry::release(gfx::BufferKind::Index, e.ib, e.ib_bytes);
+            e.ib = {};
+        }
+        const size_t freed = size_t(e.vb_bytes) + size_t(e.ib_bytes);
+        total_gpu_bytes = (freed <= total_gpu_bytes) ? (total_gpu_bytes - freed) : 0;
+        e.vb_bytes = 0;
+        e.ib_bytes = 0;
+        e.index_count = 0;
+        e.promoted = false;
+    }
+
+    void clear() {
+        for (Entry& e : entries) release_entry_gpu(e);
+        entries.clear();
+        std::fill_n(hash_table, kHashSlots, kEmptySlot);
+        total_gpu_bytes = 0;
+        dev = nullptr;
+        last_prune_frame = -1;
+    }
+
+    void sync_context(const gfx::Device* cur_dev, int cur_frame) {
+        if (dev != cur_dev) {
+            clear();
+            dev = cur_dev;
+        }
+        if (!entries.empty() && cur_frame != last_prune_frame &&
+            (cur_frame < last_prune_frame || cur_frame - last_prune_frame >= 10)) {
+            last_prune_frame = cur_frame;
+            bool removed = false;
+            for (size_t i = 0; i < entries.size();) {
+                if (cur_frame - entries[i].last_seen_frame > kIdleFrames) {
+                    release_entry_gpu(entries[i]);
+                    entries[i] = std::move(entries.back());
+                    entries.pop_back();
+                    removed = true;
+                } else {
+                    ++i;
+                }
+            }
+            if (removed) rebuild_hash();
+        }
+    }
+
+    void evict_matching_texture(const Texture* t) {
+        if (!t || entries.empty()) return;
+        bool removed = false;
+        for (size_t i = 0; i < entries.size();) {
+            if (entries[i].tex == t) {
+                release_entry_gpu(entries[i]);
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+                removed = true;
+            } else {
+                ++i;
+            }
+        }
+        if (removed) rebuild_hash();
+    }
+
+    template <typename Gone>
+    void evict_matching_sprites(const Gone& gone) {
+        if (entries.empty()) return;
+        bool removed = false;
+        for (size_t i = 0; i < entries.size();) {
+            if (gone(entries[i].key.sp)) {
+                release_entry_gpu(entries[i]);
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+                removed = true;
+            } else {
+                ++i;
+            }
+        }
+        if (removed) rebuild_hash();
+    }
+
+    template <typename TexGone, typename SpriteGone>
+    void evict_matching_assets(bool check_tex, const TexGone& tex_gone, bool check_sp, const SpriteGone& sp_gone) {
+        if (entries.empty()) return;
+        bool removed = false;
+        for (size_t i = 0; i < entries.size();) {
+            if ((check_tex && tex_gone(entries[i].tex)) || (check_sp && sp_gone(entries[i].key.sp))) {
+                release_entry_gpu(entries[i]);
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+                removed = true;
+            } else {
+                ++i;
+            }
+        }
+        if (removed) rebuild_hash();
+    }
+
+    bool make_room_for(size_t need_bytes, int cur_frame, const Entry* keep) {
+        if (need_bytes > kMaxSingleBytes || need_bytes > kMaxTotalBytes) return false;
+        while (total_gpu_bytes + need_bytes > kMaxTotalBytes) {
+            Entry* victim = nullptr;
+            for (Entry& e : entries) {
+                if (&e == keep || !e.promoted || e.last_seen_frame == cur_frame) continue;
+                if (!victim || e.last_seen_frame < victim->last_seen_frame) victim = &e;
+            }
+            if (!victim) return false;
+            release_entry_gpu(*victim);
+            victim->stable_frames = 0;
+        }
+        return true;
+    }
+
+    // Attempts to fetch (or promote on 2nd distinct frame) pooled SpritePosUv VB + uint16 IB for a
+    // draw_mode == 1/2 SpriteRenderer. When returning false, `out_built` indicates whether scratch_pos/uv/idx
+    // were already populated so the caller does not rebuild the mesh twice.
+    bool acquire(const Sprite* sp, const SpriteRenderer* sr, int cur_frame, gfx::Buffer*& out_vb, uint32_t& out_vb_off,
+                 gfx::Buffer*& out_ib, uint32_t& out_ib_off, uint32_t& out_icount, std::vector<Vector3>& scratch_pos,
+                 std::vector<Vector2>& scratch_uv, std::vector<uint16_t>& scratch_idx, bool& out_built) {
+        out_built = false;
+        gfx::Device* cur_dev = device();
+        if (!cur_dev || !sp || !sr || sr->size.x <= 0.0f || sr->size.y <= 0.0f) return false;
+        sync_context(cur_dev, cur_frame);
+        const Key key = Key::make(sp, sr);
+        const uint64_t h = key.hash();
+        Entry* entry = nullptr;
+        size_t slot = size_t(h) & (kHashSlots - 1);
+        while (hash_table[slot] != kEmptySlot) {
+            Entry& e = entries[hash_table[slot]];
+            if (e.hash == h && e.key == key) {
+                entry = &e;
+                break;
+            }
+            slot = (slot + 1) & (kHashSlots - 1);
+        }
+        if (entry) {
+            if (entry->last_seen_frame != cur_frame) {
+                entry->last_seen_frame = cur_frame;
+                if (entry->stable_frames < 0xffffffffu) ++entry->stable_frames;
+            }
+            if (entry->promoted) {
+                gfx::Buffer* vb = geometry::buffer(gfx::BufferKind::Vertex, entry->vb.page);
+                gfx::Buffer* ib = geometry::buffer(gfx::BufferKind::Index, entry->ib.page);
+                if (vb && ib) {
+                    out_vb = vb;
+                    out_vb_off = entry->vb.offset;
+                    out_ib = ib;
+                    out_ib_off = entry->ib.offset;
+                    out_icount = entry->index_count;
+                    return true;
+                }
+                release_entry_gpu(*entry);
+            }
+            if (entry->stable_frames >= 2u && !entry->promote_failed) {
+                if (sr->draw_mode == 2) {
+                    build_tiled_mesh(sp, sr->size, sr->tile_mode == 1, sr->adaptive_mode_threshold, scratch_pos,
+                                     scratch_uv, scratch_idx);
+                } else {
+                    build_sliced_mesh(sp, sr->size, scratch_pos, scratch_uv, scratch_idx);
+                }
+                out_built = true;
+                const size_t vc = scratch_pos.size();
+                const size_t ic = scratch_idx.size();
+                if (vc == 0 || ic == 0) return false;
+                const size_t vbytes = vc * sizeof(SpritePosUv);
+                const size_t ibytes = ic * sizeof(uint16_t);
+                if (make_room_for(vbytes + ibytes, cur_frame, entry)) {
+                    static std::vector<SpritePosUv> pack_v;
+                    pack_v.resize(vc);
+                    for (size_t k = 0; k < vc; ++k) {
+                        pack_v[k].pos = scratch_pos[k];
+                        pack_v[k].uv = scratch_uv[k];
+                    }
+                    geometry::Span vbs, ibs;
+                    if (geometry::alloc(gfx::BufferKind::Vertex, pack_v.data(), vbytes, vbs)) {
+                        if (geometry::alloc(gfx::BufferKind::Index, scratch_idx.data(), ibytes, ibs)) {
+                            entry->vb = vbs;
+                            entry->ib = ibs;
+                            entry->vb_bytes = uint32_t(vbytes);
+                            entry->ib_bytes = uint32_t(ibytes);
+                            entry->index_count = uint32_t(ic);
+                            entry->promoted = true;
+                            total_gpu_bytes += vbytes + ibytes;
+                            gfx::Buffer* vb = geometry::buffer(gfx::BufferKind::Vertex, vbs.page);
+                            gfx::Buffer* ib = geometry::buffer(gfx::BufferKind::Index, ibs.page);
+                            if (vb && ib) {
+                                out_vb = vb;
+                                out_vb_off = vbs.offset;
+                                out_ib = ib;
+                                out_ib_off = ibs.offset;
+                                out_icount = entry->index_count;
+                                return true;
+                            }
+                            release_entry_gpu(*entry);
+                        } else {
+                            geometry::release(gfx::BufferKind::Vertex, vbs, vbytes);
+                            entry->promote_failed = true;
+                        }
+                    } else {
+                        entry->promote_failed = true;
+                    }
+                } else {
+                    entry->promote_failed = true;
+                }
+            }
+            return false;
+        }
+        // Track new candidate (evicting oldest idle entry if full).
+        if (entries.size() >= kMaxEntries) {
+            size_t oldest_idx = SIZE_MAX;
+            int oldest_f = cur_frame;
+            for (size_t ei = 0; ei < entries.size(); ++ei) {
+                if (entries[ei].last_seen_frame < oldest_f) {
+                    oldest_f = entries[ei].last_seen_frame;
+                    oldest_idx = ei;
+                }
+            }
+            if (oldest_idx != SIZE_MAX) {
+                release_entry_gpu(entries[oldest_idx]);
+                entries[oldest_idx] = std::move(entries.back());
+                entries.pop_back();
+                rebuild_hash();
+            }
+        }
+        if (entries.size() < kMaxEntries) {
+            Entry ne;
+            ne.hash = h;
+            ne.key = key;
+            ne.tex = sp->texture;
+            ne.last_seen_frame = cur_frame;
+            ne.stable_frames = 1;
+            const uint16_t idx = uint16_t(entries.size());
+            size_t s = size_t(h) & (kHashSlots - 1);
+            while (hash_table[s] != kEmptySlot) s = (s + 1) & (kHashSlots - 1);
+            hash_table[s] = idx;
+            entries.push_back(std::move(ne));
+        }
+        return false;
+    }
+};
+
+TiledSlicedSpriteGpuCache g_tiled_sliced_sprites;
+
 void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Material* resolved_mat = nullptr,
                           const StencilOverride* pretested_stencil = nullptr,
-                          const MaskPlan* preplanned_mask = nullptr) {
+                          const MaskPlan* preplanned_mask = nullptr,
+                          TransformWorldCache* tcache = nullptr,
+                          uint32_t world_idx = TransformWorldCache::kInvalid, bool prechecked = false) {
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;
     if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object) return;
 
     Material* mat = resolved_mat ? resolved_mat : sr->active_material_0();
     if (!mat) mat = default_sprite_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
-    if (sprite_is_zero_alpha_noop(sr, mat, pretested_stencil)) return;
-    if (!material_has_drawable_pass(mat, true)) return;
+    if (!prechecked) {
+        if (sprite_is_zero_alpha_noop(sr, mat, pretested_stencil)) return;
+        if (!material_has_drawable_pass(mat, true)) return;
+    }
 
     // Early mask visibility check before any sliced/tiled mesh build, flip copy, or transient buffer upload.
     StencilOverride local_stencil;
@@ -2317,42 +2689,6 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     }
 
     const Sprite* sp = sr->sprite;
-    static std::vector<Vector3> scratch_pos;
-    static std::vector<Vector2> scratch_uv;
-    static std::vector<uint16_t> scratch_idx;
-
-    const Vector3* src_pos = nullptr;
-    const Vector2* src_uv = nullptr;
-    const uint16_t* src_idx = nullptr;
-    size_t vcount = 0;
-    size_t icount = 0;
-
-    if (sr->draw_mode == 2) {
-        build_tiled_mesh(sp, sr->size, sr->tile_mode == 1, sr->adaptive_mode_threshold, scratch_pos, scratch_uv,
-                         scratch_idx);
-        src_pos = scratch_pos.data();
-        src_uv = scratch_uv.data();
-        src_idx = scratch_idx.data();
-        vcount = scratch_pos.size();
-        icount = scratch_idx.size();
-    } else if (sr->draw_mode != 0) {
-        build_sliced_mesh(sp, sr->size, scratch_pos, scratch_uv, scratch_idx);
-        src_pos = scratch_pos.data();
-        src_uv = scratch_uv.data();
-        src_idx = scratch_idx.data();
-        vcount = scratch_pos.size();
-        icount = scratch_idx.size();
-    } else {
-        const Sprite::MeshView dm = sp->draw_mesh();
-        if (dm.vertex_count == 0 || dm.index_count == 0) return;
-        src_pos = dm.positions;
-        src_uv = dm.uvs;
-        src_idx = dm.indices;
-        vcount = dm.vertex_count;
-        icount = dm.index_count;
-    }
-    if (vcount == 0 || icount == 0) return;
-
     const bool fx = sr->flip_x;
     const bool fy = sr->flip_y;
 
@@ -2389,78 +2725,140 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     }
     const bool use_plain = !has_pb && !alpha_tex && sec_count == 0;
 
-    auto emit_draw = [&](const gfx::DrawCall& call, const Matrix4& draw_world) {
+    auto emit_draw = [&](const gfx::DrawCall& call, const Matrix4& draw_world, bool world_matches_tcache) {
+        TransformWorldCache* use_tcache = world_matches_tcache ? tcache : nullptr;
+        const uint32_t use_widx = world_matches_tcache ? world_idx : TransformWorldCache::kInvalid;
         if (active_stencil) set_stencil_override(active_stencil);
         if (use_plain) {
-            submit_plain_sprite_draw(mat, main_tex, draw_world, call);
+            submit_plain_sprite_draw(mat, main_tex, draw_world, call, false, use_tcache, use_widx);
         } else {
             submit_sprite_draw_with_overrides(mat, main_tex, alpha_tex, sec_ptr, sec_count, has_pb ? pb : nullptr,
-                                              draw_world, call);
+                                              draw_world, call, false, use_tcache, use_widx);
         }
         if (active_stencil) set_stencil_override(nullptr);
     };
 
-    // Fast path for static draw_mode == 0 sprites: bind cached geometry_pool VB (interleaved pos+uv)
+    static std::vector<Vector3> scratch_pos;
+    static std::vector<Vector2> scratch_uv;
+    static std::vector<uint16_t> scratch_idx;
+
+    // Fast path for static GPU geometry (draw_mode == 0 via Sprite::ensure_gpu_geometry, or static
+    // draw_mode == 1/2 via TiledSlicedSpriteGpuCache): bind cached geometry_pool VB (interleaved pos+uv)
     // + IB directly. Unflipped sprites always take this path; flipped sprites (flipX || flipY) also
     // take it by negating columns 0/1 of `world` whenever the material's shader is proven canonical
     // (no Normal/Tangent/WorldToObject/WorldTransformParams reads, vertex only used through
     // ObjectToWorld/MVP), so mirrored winding cancels identically with front_ccw = into_texture ^ neg_det
     // and white-tinted flipped sprites perform zero transient ring writes.
-    const bool static_gpu_eligible =
-        (sr->draw_mode == 0) && ((!fx && !fy) || material_allows_cpu_transform_batching(mat, true, true));
-    if (static_gpu_eligible) {
+    const bool can_use_static_gpu = (!fx && !fy) || material_allows_cpu_transform_batching(mat, true, true);
+    auto emit_static_gpu = [&](gfx::Buffer* vb, uint32_t vb_off, gfx::Buffer* ib, uint32_t ib_off,
+                               uint32_t idx_count) -> bool {
+        Matrix4 draw_world = world;
+        if (fx) {
+            draw_world.m[0] = -draw_world.m[0];
+            draw_world.m[1] = -draw_world.m[1];
+            draw_world.m[2] = -draw_world.m[2];
+            draw_world.m[3] = -draw_world.m[3];
+        }
+        if (fy) {
+            draw_world.m[4] = -draw_world.m[4];
+            draw_world.m[5] = -draw_world.m[5];
+            draw_world.m[6] = -draw_world.m[6];
+            draw_world.m[7] = -draw_world.m[7];
+        }
+        static const gfx::VertexAttrib kWhiteAttribs[2] = {
+            {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+            {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+        };
+        static const gfx::VertexAttrib kTintedAttribs[3] = {
+            {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+            {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+            {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 1, 0},
+        };
+        gfx::DrawCall call;
+        call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
+        call.index_buffer = ib;
+        call.index32 = false;
+        call.first_index = ib_off / 2;
+        call.index_count = idx_count;
+        call.topology = gfx::Topology::Triangles;
+        const bool same_world = !fx && !fy;
+        if (white_tint) {
+            call.stream_count = 1;
+            call.attribs = kWhiteAttribs;
+            call.attrib_count = 2;
+            call.present_semantics = gfx::DrawCall::kSemanticMaskValid;
+            emit_draw(call, draw_world, same_world);
+            return true;
+        }
+        gfx::Buffer* col_buf = nullptr;
+        uint32_t col_off = 0;
+        if (upload_transient_constant_color(sprite_vertex_color(sr->color), col_buf, col_off)) {
+            call.streams[1] = {col_buf, 0, col_off};
+            call.stream_count = 2;
+            call.attribs = kTintedAttribs;
+            call.attrib_count = 3;
+            call.present_semantics = gfx::DrawCall::kSemanticMaskValid;
+            emit_draw(call, draw_world, same_world);
+            return true;
+        }
+        return false;
+    };
+
+    bool scratch_built = false;
+    if (sr->draw_mode != 0 && can_use_static_gpu) {
         gfx::Buffer* vb = nullptr;
         gfx::Buffer* ib = nullptr;
-        uint32_t vb_off = 0, ib_off = 0;
-        if (sp->ensure_gpu_geometry(vb, vb_off, ib, ib_off)) {
-            Matrix4 draw_world = world;
-            if (fx) {
-                draw_world.m[0] = -draw_world.m[0];
-                draw_world.m[1] = -draw_world.m[1];
-                draw_world.m[2] = -draw_world.m[2];
-                draw_world.m[3] = -draw_world.m[3];
-            }
-            if (fy) {
-                draw_world.m[4] = -draw_world.m[4];
-                draw_world.m[5] = -draw_world.m[5];
-                draw_world.m[6] = -draw_world.m[6];
-                draw_world.m[7] = -draw_world.m[7];
-            }
-            static const gfx::VertexAttrib kWhiteAttribs[2] = {
-                {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
-                {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
-            };
-            static const gfx::VertexAttrib kTintedAttribs[3] = {
-                {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
-                {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
-                {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 1, 0},
-            };
-            gfx::DrawCall call;
-            call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
-            call.index_buffer = ib;
-            call.index32 = false;
-            call.first_index = ib_off / 2;
-            call.index_count = uint32_t(icount);
-            call.topology = gfx::Topology::Triangles;
-            if (white_tint) {
-                call.stream_count = 1;
-                call.attribs = kWhiteAttribs;
-                call.attrib_count = 2;
-                emit_draw(call, draw_world);
-                return;
-            }
-            gfx::Buffer* col_buf = nullptr;
-            uint32_t col_off = 0;
-            if (upload_transient_constant_color(sr->color, col_buf, col_off)) {
-                call.streams[1] = {col_buf, 0, col_off};
-                call.stream_count = 2;
-                call.attribs = kTintedAttribs;
-                call.attrib_count = 3;
-                emit_draw(call, draw_world);
+        uint32_t vb_off = 0, ib_off = 0, cached_icount = 0;
+        if (g_tiled_sliced_sprites.acquire(sp, sr, player::state.frame_count, vb, vb_off, ib, ib_off, cached_icount,
+                                           scratch_pos, scratch_uv, scratch_idx, scratch_built)) {
+            if (emit_static_gpu(vb, vb_off, ib, ib_off, cached_icount)) return;
+        }
+    }
+
+    const Vector3* src_pos = nullptr;
+    const Vector2* src_uv = nullptr;
+    const uint16_t* src_idx = nullptr;
+    size_t vcount = 0;
+    size_t icount = 0;
+
+    if (sr->draw_mode == 2) {
+        if (!scratch_built) {
+            build_tiled_mesh(sp, sr->size, sr->tile_mode == 1, sr->adaptive_mode_threshold, scratch_pos, scratch_uv,
+                             scratch_idx);
+        }
+        src_pos = scratch_pos.data();
+        src_uv = scratch_uv.data();
+        src_idx = scratch_idx.data();
+        vcount = scratch_pos.size();
+        icount = scratch_idx.size();
+    } else if (sr->draw_mode != 0) {
+        if (!scratch_built) {
+            build_sliced_mesh(sp, sr->size, scratch_pos, scratch_uv, scratch_idx);
+        }
+        src_pos = scratch_pos.data();
+        src_uv = scratch_uv.data();
+        src_idx = scratch_idx.data();
+        vcount = scratch_pos.size();
+        icount = scratch_idx.size();
+    } else {
+        const Sprite::MeshView dm = sp->draw_mesh();
+        if (dm.vertex_count == 0 || dm.index_count == 0) return;
+        if (can_use_static_gpu) {
+            gfx::Buffer* vb = nullptr;
+            gfx::Buffer* ib = nullptr;
+            uint32_t vb_off = 0, ib_off = 0;
+            if (sp->ensure_gpu_geometry(vb, vb_off, ib, ib_off) &&
+                emit_static_gpu(vb, vb_off, ib, ib_off, uint32_t(dm.index_count))) {
                 return;
             }
         }
+        src_pos = dm.positions;
+        src_uv = dm.uvs;
+        src_idx = dm.indices;
+        vcount = dm.vertex_count;
+        icount = dm.index_count;
     }
+    if (vcount == 0 || icount == 0) return;
 
     // Apply flipX / flipY on CPU for sliced/tiled sprites or custom shaders that may inspect object-space
     // positions, normals, tangents, or unity_WorldTransformParams.
@@ -2524,10 +2922,11 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
             heap_v.resize(vcount);
             vdst = heap_v.data();
         }
+        const Color tint = sprite_vertex_color(sr->color);
         for (size_t k = 0; k < vcount; ++k) {
             vdst[k].pos = src_pos[k];
             vdst[k].uv = src_uv[k];
-            vdst[k].col = sr->color;
+            vdst[k].col = tint;
         }
         uploaded = upload_transient_bytes(gfx::BufferKind::Vertex, vdst, vcount * sizeof(SpriteBatchVert), tvb, tvb_off);
         call.streams[0] = {tvb, sizeof(SpriteBatchVert), tvb_off};
@@ -2538,7 +2937,8 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     if (uploaded && upload_transient_bytes(gfx::BufferKind::Index, src_idx, icount * sizeof(uint16_t), tib, tib_off)) {
         call.index_buffer = tib;
         call.first_index = tib_off / 2;
-        emit_draw(call, world);
+        call.present_semantics = gfx::DrawCall::kSemanticMaskValid;
+        emit_draw(call, world, true);
     }
 }
 
@@ -2730,7 +3130,7 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
         }
     }
     out_uv.insert(out_uv.end(), src_uv, src_uv + vcount);
-    out_col.insert(out_col.end(), vcount, sr->color);
+    out_col.insert(out_col.end(), vcount, sprite_vertex_color(sr->color));
     out_idx.reserve(out_idx.size() + icount);
     if (fx != fy) {
         for (size_t k = 0; k + 2 < icount; k += 3) {
@@ -2844,6 +3244,7 @@ bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, BatchTransform
 
     const uint32_t base = uint32_t(out_verts.size());
     const bool fx = sr->flip_x, fy = sr->flip_y;
+    const Color tint = sprite_vertex_color(sr->color);
     out_verts.resize(base + vcount);
     VertT* dst = out_verts.data() + base;
     const Matrix4& world = transform.world;
@@ -2854,7 +3255,7 @@ bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, BatchTransform
             transform_sprite_quad(dst + k, src_pos + k, world, exact, order, fx, fy);
             for (size_t j = k; j < k + 4; ++j) {
                 dst[j].uv = src_uv[j];
-                write_col(dst[j], sr->color);
+                write_col(dst[j], tint);
             }
         }
     } else
@@ -2867,7 +3268,7 @@ bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, BatchTransform
         for (size_t k = 0; k < vcount; ++k) {
             dst[k].pos = {src_pos[k].x * esx + tx, src_pos[k].y * esy + ty, src_pos[k].z * sz + tz};
             dst[k].uv = src_uv[k];
-            write_col(dst[k], sr->color);
+            write_col(dst[k], tint);
         }
     } else {
         const int i0 = order[0], i1 = order[1], i2 = order[2];
@@ -2883,7 +3284,7 @@ bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, BatchTransform
                 ((m20 * c0 + m21 * c1) + m22 * c2) + tz,
             };
             dst[k].uv = src_uv[k];
-            write_col(dst[k], sr->color);
+            write_col(dst[k], tint);
         }
     }
     const size_t idx_base = out_idx.size();
@@ -2948,7 +3349,7 @@ bool submit_sprite_batch_buffers(const SpriteBatchKey& key, SpriteBatchVertexLay
     } else if (layout == SpriteBatchVertexLayout::UniformColorPosUv) {
         gfx::Buffer* col_buf = nullptr;
         uint32_t col_off = 0;
-        if (!upload_transient_constant_color(uniform_color, col_buf, col_off)) return false;
+        if (!upload_transient_constant_color(sprite_vertex_color(uniform_color), col_buf, col_off)) return false;
         call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
         call.streams[1] = {col_buf, 0, col_off};
         call.stream_count = 2;
@@ -3045,6 +3446,10 @@ struct StaticSpriteBatchCache {
         uint32_t alpha_tex_creation = 0;
         uint8_t xform_order[3] = {1, 0, 2};
         bool has_non_simple = false;
+        bool extended_batch = false;
+        bool hit_chunk_cap = false;
+        uint32_t run_verts = 0;
+        uint32_t run_indices = 0;
         uint64_t tex_state_gen = 0;
         int last_seen_frame = -1;
         uint32_t stable_frames = 0;
@@ -3069,15 +3474,29 @@ struct StaticSpriteBatchCache {
     int last_prune_frame = -1;
     std::vector<Entry> entries;
     uint16_t hash_table[kHashSlots];
+    uint16_t first_sr_table[kHashSlots];
 
-    StaticSpriteBatchCache() { std::fill_n(hash_table, kHashSlots, kEmptySlot); }
+    StaticSpriteBatchCache() {
+        std::fill_n(hash_table, kHashSlots, kEmptySlot);
+        std::fill_n(first_sr_table, kHashSlots, kEmptySlot);
+    }
+
+    static size_t first_sr_slot(int32_t sr_id) {
+        return size_t(hash_mix(14695981039346656037ull, uint64_t(uint32_t(sr_id)))) & (kHashSlots - 1);
+    }
 
     void rebuild_hash() {
         std::fill_n(hash_table, kHashSlots, kEmptySlot);
+        std::fill_n(first_sr_table, kHashSlots, kEmptySlot);
         for (uint16_t idx = 0; idx < uint16_t(entries.size()); ++idx) {
             size_t s = size_t(entries[idx].run_hash) & (kHashSlots - 1);
             while (hash_table[s] != kEmptySlot) s = (s + 1) & (kHashSlots - 1);
             hash_table[s] = idx;
+            if (!entries[idx].members.empty()) {
+                size_t fs = first_sr_slot(entries[idx].members[0].sr_id);
+                while (first_sr_table[fs] != kEmptySlot) fs = (fs + 1) & (kHashSlots - 1);
+                first_sr_table[fs] = idx;
+            }
         }
     }
 
@@ -3086,6 +3505,11 @@ struct StaticSpriteBatchCache {
         size_t s = size_t(ne.run_hash) & (kHashSlots - 1);
         while (hash_table[s] != kEmptySlot) s = (s + 1) & (kHashSlots - 1);
         hash_table[s] = idx;
+        if (!ne.members.empty()) {
+            size_t fs = first_sr_slot(ne.members[0].sr_id);
+            while (first_sr_table[fs] != kEmptySlot) fs = (fs + 1) & (kHashSlots - 1);
+            first_sr_table[fs] = idx;
+        }
         entries.push_back(std::move(ne));
     }
 
@@ -3117,6 +3541,7 @@ struct StaticSpriteBatchCache {
         for (Entry& e : entries) release_entry_gpu(e);
         entries.clear();
         std::fill_n(hash_table, kHashSlots, kEmptySlot);
+        std::fill_n(first_sr_table, kHashSlots, kEmptySlot);
         total_gpu_bytes = 0;
         dev = nullptr;
         tcache_epoch = 0;
@@ -3411,9 +3836,21 @@ void SkinnedMeshRenderer::release_skin_cache() const {
     c.poses.poses.clear();
     c.poses.valid.clear();
     c.world_stamp.clear();
+    c.gpu_palette_mesh = nullptr;
+    c.gpu_palette_mesh_rev = 0;
+    c.gpu_palette_bone_count = 0;
+    c.gpu_palette_bone_hash = 0;
+    c.gpu_palette_tgen = 0;
+    c.gpu_palette_stamp.clear();
+    c.gpu_palette_rows.clear();
+    c.gpu_palette_needs_scaled = false;
+    c.gpu_palette_valid = false;
 }
 
-void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
+void clear_static_sprite_batches() {
+    g_static_sprite_batches.clear();
+    g_tiled_sliced_sprites.clear();
+}
 
 namespace {
 
@@ -3746,30 +4183,52 @@ struct SkinDraw final : gfx::VertexSource {
     gfx::VertexStream cpu;
     std::unique_ptr<gfx::Buffer>* large = nullptr;
     gfx::VertexAttrib attributes[18];
+    gfx::UniformBufferBinding palette{};
+    bool needs_scaled = false;
     const Mesh* mesh = nullptr;
     const SkinBonePoses* poses = nullptr;
-    std::optional<gfx::UniformBufferBinding> palettes[2];
+    mutable std::optional<gfx::UniformBufferBinding> palettes[2];
+
+    static bool vs_reads_normal(const gfx::Program* vs) {
+        bool has_pos = false, has_normal = false;
+        for (const auto& input : vs->inputs) {
+            if (input.semantic == gfx::Semantic::Position) has_pos = true;
+            else if (input.semantic == gfx::Semantic::Normal) has_normal = true;
+        }
+        return has_normal || !has_pos;
+    }
+
+    bool uses_gpu_skin(gfx::Program* vs) const {
+        const size_t n = palette.data ? (palette.size / 48) : (poses ? poses->poses.size() : 0);
+        if (!supports_gpu_skin(vs, n, true)) return false;
+        const bool need_normals = vs_reads_normal(vs);
+        if (palette.data) return !need_normals || !needs_scaled || vs->uniform_buffer(0)->name == "u_SkinBonesScaled";
+        if (!mesh || !poses) return false;
+        auto& slot = palettes[need_normals];
+        if (!slot) {
+            static std::vector<Vector4> scratch[2];
+            auto& rows = scratch[need_normals];
+            slot.emplace();
+            if (pack_skin_palette(*mesh, *poses, rows, need_normals)) {
+                *slot = {gfx::Stage::Vertex, 0, rows.data(), rows.size() * sizeof(Vector4)};
+                if (need_normals) palettes[0] = slot;
+            }
+        }
+        return slot->data != nullptr;
+    }
+
+    bool same_position_path(gfx::Program* a, gfx::Program* b) const override {
+        return uses_gpu_skin(a) == uses_gpu_skin(b);
+    }
 
     bool resolve(gfx::Program* vs, gfx::DrawCall& call) override {
-        if (supports_gpu_skin(vs, poses->poses.size(), true)) {
-            // A material may mix position-only and lit passes. Cache successes and
-            // failures per requirement so a rejected lit pass can still use the CPU.
-            const bool need_normals = std::any_of(vs->inputs.begin(), vs->inputs.end(),
-                [](const auto& input) { return input.semantic == gfx::Semantic::Normal; });
-            auto& palette = palettes[need_normals];
-            if (!palette) {
-                static std::vector<Vector4> scratch[2];
-                auto& rows = scratch[need_normals];
-                palette.emplace();
-                if (pack_skin_palette(*mesh, *poses, rows, need_normals)) {
-                    *palette = {gfx::Stage::Vertex, 0, rows.data(), rows.size() * sizeof(Vector4)};
-                    if (need_normals) palettes[0] = palette;
-                }
+        if (uses_gpu_skin(vs)) {
+            if (palette.data) {
+                call.uniform_buffers = &palette;
+            } else {
+                call.uniform_buffers = &*palettes[vs_reads_normal(vs)];
             }
-            if (palette->data) {
-                call.uniform_buffers = &*palette;
-                return true;
-            }
+            return true;
         }
         if (!cpu.buffer && !skin_mesh_renderer_once(renderer, *world, cpu, *large, cache, world_idx)) return false;
         // Replace the compact stream with deformed position/normal/tangent.
@@ -3803,10 +4262,18 @@ struct SkinDraw final : gfx::VertexSource {
 
 void detail::preskin_visible_skinned_meshes(const std::vector<Drawable>& list, TransformWorldCache& tcache) {
     if (tcache.invalidated_in_pass) return;
+    static profile::Counter* const c_preskin = profile::counter("render: preskin");
+    std::optional<profile::Scope> sc_preskin;
+    if (profile::enabled()) sc_preskin.emplace(c_preskin);
     static std::vector<PendingSkin> pending;
+    static std::vector<SkinPoseJob> gpu_pending;
+    static std::vector<SkinPoseJob*> gpu_ptrs;
+    static const bool allow_scaled = env_switch("RADICAL_GPU_SKIN_SCALED", true);
     static uint64_t pass = 0;
     ++pass;
+    const uint64_t cur_tgen = transform_change_generation();
     size_t count = 0;
+    size_t gpu_count = 0;
     gfx::VertexStream ignored{};
     for (const Drawable& d : list) {
         if (d.kind != Drawable::MeshR) continue;
@@ -3819,10 +4286,70 @@ void detail::preskin_visible_skinned_meshes(const std::vector<Drawable>& list, T
         const Matrix4 world = tcache.mesh_world_at(d.world_idx);
         Matrix4 rigid_world;
         if (try_rigid_single_bone_world(*mesh, *skin, world, rigid_world, &tcache)) continue;
-        if (gpu_skin_candidate(*skin, *mesh)) continue;
+        if (gpu_skin_candidate(*skin, *mesh)) {
+            auto& c = skin->skin_cache_;
+            const uint64_t mesh_rev = mesh->revision();
+            const uint64_t bhash = skin->bone_ids_hash();
+            const uint32_t root_wver =
+                (d.world_idx != TransformWorldCache::kInvalid &&
+                 !std::memcmp(world.m, tcache.world_at(d.world_idx).m, sizeof(world.m)))
+                    ? tcache.world_ver_at(d.world_idx)
+                    : 0u;
+            const bool same_meta = c.gpu_palette_valid && c.gpu_palette_mesh == mesh &&
+                                   c.gpu_palette_mesh_rev == mesh_rev &&
+                                   c.gpu_palette_bone_count == skin->bone_ids.size() &&
+                                   c.gpu_palette_bone_hash == bhash;
+            if (same_meta &&
+                ((c.gpu_palette_tgen == cur_tgen &&
+                  std::memcmp(c.gpu_palette_world.m, world.m, sizeof(world.m)) == 0) ||
+                 check_skin_bones_unchanged(*mesh, *skin, bhash, root_wver, &tcache, c.gpu_palette_stamp))) {
+                c.gpu_palette_tgen = cur_tgen;
+                c.gpu_palette_world = world;
+                continue;
+            }
+            if (gpu_count == gpu_pending.size()) gpu_pending.emplace_back();
+            auto& j = gpu_pending[gpu_count++];
+            j.skin = skin;
+            j.mesh = mesh;
+            j.world = world;
+            j.root_world_ver = root_wver;
+            j.previous = nullptr;
+            j.can_reuse = false;
+            j.unchanged = false;
+            j.success = false;
+            j.skip_normals = true;
+            j.pack_palette = true;
+            j.allow_scaled_palette = allow_scaled;
+            j.palette_ok = false;
+            j.palette_needs_scaled = false;
+            j.palette_rows = &c.gpu_palette_rows;
+            continue;
+        }
         if (count == pending.size()) pending.emplace_back();
         prepare_skin(skin, world, ignored, &tcache, d.world_idx, pending[count]);
         if (pending[count].skin) ++count;
+    }
+    if (gpu_count) {
+        gpu_ptrs.resize(gpu_count);
+        for (size_t i = 0; i < gpu_count; ++i) gpu_ptrs[i] = &gpu_pending[i];
+        prepare_skin_poses(gpu_ptrs.data(), gpu_count, &tcache);
+        for (size_t i = 0; i < gpu_count; ++i) {
+            auto& j = gpu_pending[i];
+            auto& c = j.skin->skin_cache_;
+            if (j.success && j.palette_ok) {
+                c.gpu_palette_mesh = j.mesh;
+                c.gpu_palette_mesh_rev = j.mesh->revision();
+                c.gpu_palette_bone_count = j.skin->bone_ids.size();
+                c.gpu_palette_bone_hash = j.skin->bone_ids_hash();
+                c.gpu_palette_tgen = cur_tgen;
+                c.gpu_palette_world = j.world;
+                std::swap(c.gpu_palette_stamp, j.stamp);
+                c.gpu_palette_needs_scaled = j.palette_needs_scaled;
+                c.gpu_palette_valid = true;
+            } else {
+                c.gpu_palette_valid = false;
+            }
+        }
     }
     if (count) submit_skins(pending.data(), count, ignored, &tcache);
 }
@@ -3912,8 +4439,8 @@ void detail::draw_mesh_renderer_depth(const Renderer* mr, const Matrix4& world, 
     }
 }
 
-static void draw_mesh_renderer(MeshCall& mc, const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
-                               uint32_t world_idx) {
+static void draw_mesh_queue(MeshCall& mc, const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
+                            uint32_t world_idx, std::optional<uint32_t> queue) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
     const auto* rigid = fast_object_cast<MeshRenderer>(mr);
     const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
@@ -3932,31 +4459,93 @@ static void draw_mesh_renderer(MeshCall& mc, const Renderer* mr, const Matrix4& 
     const gfx::VertexStream* stream = nullptr;
     gfx::VertexStream deformed;
     std::unique_ptr<gfx::Buffer> large_buffer;
-    Matrix4 effective_world = world;
+    Matrix4 effective_world;
+    const bool has_skin_poses = (skin && !mesh->bind_poses().empty());
     bool used_rigid_bone_world = false;
     std::optional<SkinDraw> gpu;
     const uint32_t pre_skin_wver =
         (tcache && world_idx != TransformWorldCache::kInvalid) ? tcache->world_ver_at(world_idx) : 0u;
-    if (skin && !mesh->bind_poses().empty()) {
+    if (has_skin_poses) {
+        effective_world = world;
         TransformWorldCache* skin_tcache = (tcache && !tcache->invalidated_in_pass) ? tcache : nullptr;
         const uint32_t skin_widx = skin_tcache ? world_idx : TransformWorldCache::kInvalid;
         if (try_rigid_single_bone_world(*mesh, *skin, effective_world, effective_world, skin_tcache)) {
             used_rigid_bone_world = true;
         } else {
             if (gpu_skin_candidate(*skin, *mesh)) {
-                // Render submissions are synchronous. Deferred lights/finals own
-                // snapshots before the next renderer reuses this scratch.
-                static SkinBonePoses poses;
-                if (compute_skin_bone_poses(*mesh, *skin, effective_world, poses, skin_tcache, 0,
-                                            skin_tcache ? pre_skin_wver : 0)) {
+                auto& c = skin->skin_cache_;
+                const uint64_t cur_tgen = transform_change_generation();
+                const uint64_t mesh_rev = mesh->revision();
+                const uint64_t bhash = skin->bone_ids_hash();
+                const uint32_t root_wver =
+                    (skin_tcache && skin_widx != TransformWorldCache::kInvalid &&
+                     !std::memcmp(effective_world.m, skin_tcache->world_at(skin_widx).m, sizeof(effective_world.m)))
+                        ? pre_skin_wver
+                        : 0u;
+                const bool same_meta = c.gpu_palette_valid && c.gpu_palette_mesh == mesh &&
+                                       c.gpu_palette_mesh_rev == mesh_rev &&
+                                       c.gpu_palette_bone_count == skin->bone_ids.size() &&
+                                       c.gpu_palette_bone_hash == bhash;
+                bool palette_ready = same_meta &&
+                                     ((c.gpu_palette_tgen == cur_tgen &&
+                                       std::memcmp(c.gpu_palette_world.m, effective_world.m, sizeof(effective_world.m)) ==
+                                           0) ||
+                                      check_skin_bones_unchanged(*mesh, *skin, bhash, root_wver, skin_tcache,
+                                                                 c.gpu_palette_stamp));
+                if (palette_ready) {
+                    c.gpu_palette_tgen = cur_tgen;
+                    c.gpu_palette_world = effective_world;
                     auto& source = gpu.emplace();
+                    source.needs_scaled = c.gpu_palette_needs_scaled;
                     source.renderer = skin;
                     source.world = &effective_world;
                     source.cache = skin_tcache;
                     source.world_idx = skin_widx;
                     source.large = &large_buffer;
-                    source.mesh = mesh;
-                    source.poses = &poses;
+                    source.palette = {gfx::Stage::Vertex, 0, c.gpu_palette_rows.data(),
+                                      c.gpu_palette_rows.size() * sizeof(Vector4)};
+                } else {
+                    static SkinBonePoses poses;
+                    static const bool allow_scaled = env_switch("RADICAL_GPU_SKIN_SCALED", true);
+                    bool needs_scaled = false;
+                    SkinBoneWorldStamp stamp;
+                    if (compute_skin_bone_poses(*mesh, *skin, effective_world, poses, skin_tcache, bhash,
+                                                root_wver, skin_tcache ? &stamp : nullptr)) {
+                        if (pack_skin_palette(*mesh, poses, c.gpu_palette_rows, true,
+                                              allow_scaled ? &needs_scaled : nullptr)) {
+                            c.gpu_palette_mesh = mesh;
+                            c.gpu_palette_mesh_rev = mesh_rev;
+                            c.gpu_palette_bone_count = skin->bone_ids.size();
+                            c.gpu_palette_bone_hash = bhash;
+                            c.gpu_palette_tgen = cur_tgen;
+                            c.gpu_palette_world = effective_world;
+                            std::swap(c.gpu_palette_stamp, stamp);
+                            c.gpu_palette_needs_scaled = needs_scaled;
+                            c.gpu_palette_valid = true;
+                            auto& source = gpu.emplace();
+                            source.needs_scaled = c.gpu_palette_needs_scaled;
+                            source.renderer = skin;
+                            source.world = &effective_world;
+                            source.cache = skin_tcache;
+                            source.world_idx = skin_widx;
+                            source.large = &large_buffer;
+                            source.palette = {gfx::Stage::Vertex, 0, c.gpu_palette_rows.data(),
+                                              c.gpu_palette_rows.size() * sizeof(Vector4)};
+                        } else {
+                            c.gpu_palette_valid = false;
+                            // Non-uniform or sheared poses still use GPU skinning on passes that do not read NORMAL.
+                            auto& source = gpu.emplace();
+                            source.renderer = skin;
+                            source.world = &effective_world;
+                            source.cache = skin_tcache;
+                            source.world_idx = skin_widx;
+                            source.large = &large_buffer;
+                            source.mesh = mesh;
+                            source.poses = &poses;
+                        }
+                    } else {
+                        c.gpu_palette_valid = false;
+                    }
                 }
             }
             if (!gpu) {
@@ -3976,17 +4565,23 @@ static void draw_mesh_renderer(MeshCall& mc, const Renderer* mr, const Matrix4& 
     for (int s = 0; s < count; s++) {
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
-        if (!mat) continue;
+        if (!mat || (queue && uint32_t(mat->queue()) != *queue)) continue;
         const PropertySheet* sub_mpb = mr->property_block_for_material(s);
         const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
-        detail::submit_mesh_draw_cached(mc, mesh, first + s, effective_world, mat, eff_mpb, nullptr, stream, inv_tcache,
-                                        inv_idx, gpu ? &*gpu : nullptr);
+        detail::submit_mesh_draw_cached(mc, mesh, first + s, has_skin_poses ? effective_world : world, mat, eff_mpb,
+                                        nullptr, stream, inv_tcache, inv_idx, gpu ? &*gpu : nullptr);
     }
     // `large_buffer` is local to this draw; flush any pending deferred passes that reference it.
     if (large_buffer) {
         flush_opaque_forward_add_fast();
         flush_legacy_prepass_fast();
     }
+}
+
+void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
+                                uint32_t world_idx) {
+    MeshCall mc;
+    draw_mesh_queue(mc, mr, world, tcache, world_idx, std::nullopt);
 }
 
 namespace {
@@ -4558,14 +5153,16 @@ struct SceneDraw {
                                  std::optional<bool> uniform = std::nullopt);
     // Draws sprites [i, end) from their cached static batch when it is promoted, promoting it once it held still;
     // false when the caller draws them (dynamic batching).
+    bool try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0, const MaskPlan& plan0, size_t& i);
     bool draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t i, size_t end,
-                                bool run_non_simple, bool run_has_high_vert, uint64_t member_hash,
-                                const StencilOverride* stencil_ovr);
+                                bool run_non_simple, bool run_has_high_vert, bool hit_chunk_cap, uint32_t run_verts,
+                                uint32_t run_indices, uint64_t member_hash, const StencilOverride* stencil_ovr);
     bool promote_static_sprite_run(StaticSpriteBatchCache::Entry* entry, const SpriteBatchKey& k0,
                                    const uint8_t xform_order[3], size_t i, size_t end,
                                    const StencilOverride* stencil_ovr);
     void track_static_sprite_run(uint64_t h, const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t i,
-                                 size_t rcount, bool run_non_simple, uint64_t ts_gen);
+                                 size_t rcount, bool run_non_simple, bool hit_chunk_cap, uint32_t run_verts,
+                                 uint32_t run_indices, uint64_t ts_gen);
     void pf_upto(size_t x);
 
     // Each draws the item at `i`, or a run of items starting there; `i` is left at the run's last item.
@@ -4597,7 +5194,8 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
         auto* srp = static_cast<SpriteRenderer*>(list[p].obj);
         if (has_high_vertices && srp->draw_mode == 0 &&
             srp->sprite->draw_mesh().vertex_count > kMaxSpriteBatchVertices) {
-            draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr);
+            draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr, nullptr, &tcache,
+                                 list[p].world_idx);
             ++p;
             continue;
         }
@@ -4608,7 +5206,8 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
             ++sub_end;
         }
         if (sub_end == p + 1) {
-            draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr);
+            draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr, nullptr, &tcache,
+                                 list[p].world_idx);
             ++p;
             continue;
         }
@@ -4655,13 +5254,197 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
                 continue;
             }
         }
-        draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr);
+        draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr, nullptr, &tcache,
+                             list[p].world_idx);
         ++p;
     }
 }
 
+bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0, const MaskPlan& plan0, size_t& i) {
+    if (g_static_sprite_batches.entries.empty()) return false;
+    const size_t n_list = list.size();
+    const bool ext_batch = sprite_extended_batch_enabled();
+    Material* def_mat = nullptr;
+    Texture* white_tex = nullptr;
+    uint8_t cur_order[3] = {1, 0, 2};
+    bool order_checked = false;
+    bool order_ok = false;
+
+    size_t slot = StaticSpriteBatchCache::first_sr_slot(sr0->instance_id);
+    while (g_static_sprite_batches.first_sr_table[slot] != StaticSpriteBatchCache::kEmptySlot) {
+        auto& e = g_static_sprite_batches.entries[g_static_sprite_batches.first_sr_table[slot]];
+        slot = (slot + 1) & (StaticSpriteBatchCache::kHashSlots - 1);
+        if (!e.promoted || e.members.empty()) continue;
+        if (e.members[0].sr_id != sr0->instance_id || e.members[0].sr_creation != sr0->creation) continue;
+        if (e.mat != mat0 || e.mat_creation != mat0->creation) continue;
+        if (e.extended_batch != ext_batch) continue;
+        const size_t rcount = e.members.size();
+        if (rcount < 2 || i + rcount > n_list) continue;
+        if (e.has_non_simple && e.tex_state_gen != texture_state_generation()) continue;
+
+        if (!order_checked) {
+            order_checked = true;
+            order_ok = material_allows_cpu_transform_batching(mat0, true, ext_batch, cur_order);
+        }
+        if (!order_ok || e.xform_order[0] != cur_order[0] || e.xform_order[1] != cur_order[1] ||
+            e.xform_order[2] != cur_order[2]) {
+            continue;
+        }
+
+        // Validate boundary so a newly-compatible sprite appended right after the run never gets split
+        // differently from the full lookahead.
+        if (i + rcount < n_list && list[i + rcount].kind == Drawable::SpriteR) {
+            auto* sr_after = static_cast<SpriteRenderer*>(list[i + rcount].obj);
+            if (sr_after && sr_after->sprite &&
+                (sr_after->sprite->texture == sr0->sprite->texture || !sr_after->sprite->texture ||
+                 !sr0->sprite->texture)) {
+                Material* ma = sr_after->active_material_0();
+                if (!ma) {
+                    if (!def_mat) def_mat = default_sprite_material();
+                    ma = def_mat;
+                }
+                const bool ma_compat =
+                    (ma == mat0) ||
+                    (material_draw_equiv_id(mat0) != 0u && material_draw_equiv_id(ma) == material_draw_equiv_id(mat0));
+                if (ma_compat) {
+                    if (!e.hit_chunk_cap) continue;
+                    // Verify the chunk/vertex cap still stops at i + rcount.
+                    const Sprite::MeshView dma = sr_after->sprite->draw_mesh();
+                    const size_t sv = (sr_after->draw_mode == 0) ? dma.vertex_count : 0;
+                    const size_t si = (sr_after->draw_mode == 0) ? dma.index_count : 0;
+                    const bool next_uniform =
+                        (e.layout != SpriteBatchVertexLayout::PerVertColor) &&
+                        color_bits_equal(sr0->color, sr_after->color);
+                    const size_t next_stride = next_uniform ? sizeof(SpritePosUv) : sizeof(SpriteBatchVert);
+                    const bool still_capped =
+                        (size_t(e.run_verts) + sv > 65535u) ||
+                        ((ma == mat0) &&
+                         ((size_t(e.run_verts) + sv) * next_stride > StaticSpriteBatchCache::kMaxChunkVbBytes ||
+                          (size_t(e.run_indices) + si) * sizeof(uint16_t) > StaticSpriteBatchCache::kMaxChunkVbBytes));
+                    if (!still_capped) continue;
+                }
+            }
+        }
+
+        if (!e.main_tex || e.main_tex->is_destroyed() || e.main_tex->creation != e.main_tex_creation) continue;
+        if (e.alpha_tex && (e.alpha_tex->is_destroyed() || e.alpha_tex->creation != e.alpha_tex_creation)) continue;
+        if (!white_tex) white_tex = white_texture();
+        const bool main_is_white = (e.main_tex == white_tex);
+
+        bool all_match = true;
+        MaskPlan plann;
+        for (size_t r = 0; r < rcount; ++r) {
+            if (r >= 2) pf_upto(i + r);
+            const Drawable& dr = list[i + r];
+            if (dr.kind != Drawable::SpriteR) {
+                all_match = false;
+                break;
+            }
+            auto* sr = static_cast<SpriteRenderer*>(dr.obj);
+            const auto& m = e.members[r];
+            if (sr->instance_id != m.sr_id || sr->creation != m.sr_creation || sr->is_destroyed() || !sr->enabled ||
+                sr->force_rendering_off || !sr->game_object) {
+                all_match = false;
+                break;
+            }
+            const Sprite* sp = sr->sprite;
+            if (sp != m.sp || !sp || sp->is_destroyed() || sp->creation != m.sp_creation ||
+                sp->gpu_geo_.geo_ver != m.sp_geo_ver || !sp->secondary_textures.empty()) {
+                all_match = false;
+                break;
+            }
+            const Sprite::MeshView dm = sp->draw_mesh();
+            if (dm.vertex_count != m.sp_vcount || dm.index_count != m.sp_icount ||
+                tcache.world_ver_at(dr.world_idx) != m.world_ver || sr->draw_mode != m.draw_mode ||
+                !color_bits_equal(m.color, sr->color) || sr->flip_x != m.flip_x || sr->flip_y != m.flip_y) {
+                all_match = false;
+                break;
+            }
+            if (sr->draw_mode != 0 &&
+                (sr->tile_mode != m.tile_mode || !float_bits_equal(m.size.x, sr->size.x) ||
+                 !float_bits_equal(m.size.y, sr->size.y) ||
+                 !float_bits_equal(m.adaptive_threshold, sr->adaptive_mode_threshold))) {
+                all_match = false;
+                break;
+            }
+            if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) {
+                all_match = false;
+                break;
+            }
+            Texture* stex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture) : nullptr;
+            if (stex ? (stex != e.main_tex) : !main_is_white) {
+                all_match = false;
+                break;
+            }
+            Texture* atex = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
+            if (atex != e.alpha_tex) {
+                all_match = false;
+                break;
+            }
+            if (r > 0) {
+                Material* matn = sr->active_material_0();
+                if (!matn) {
+                    if (!def_mat) def_mat = default_sprite_material();
+                    matn = def_mat;
+                }
+                if (matn != mat0) {
+                    all_match = false;
+                    break;
+                }
+                if (sr->color.a == 0.0f && sprite_is_zero_alpha_noop(sr, mat0)) {
+                    all_match = false;
+                    break;
+                }
+                if (plan0.tested || sr->mask_interaction == 1 || sr->mask_interaction == 2) {
+                    if (!plan_mask_test(sr, plann) || !mask_plans_batch_compatible(plan0, plann)) {
+                        all_match = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!all_match) continue;
+
+        if (e.last_seen_frame != cur_frame) {
+            e.change_streak = 0;
+            e.next_check_frame = -1;
+            e.last_seen_frame = cur_frame;
+            if (e.stable_frames < 0xffffffffu) ++e.stable_frames;
+        }
+        StencilOverride st0;
+        if (!materialize_mask_stencil(plan0, st0)) {
+            i = i + rcount - 1;
+            return true;
+        }
+        const StencilOverride* stencil_ovr = st0.stencil.enabled ? &st0 : nullptr;
+        gfx::Buffer* vb = geometry::buffer(gfx::BufferKind::Vertex, e.vb.page);
+        gfx::Buffer* ib = geometry::buffer(gfx::BufferKind::Index, e.ib.page);
+        if (vb && ib) {
+            SpriteBatchKey k0;
+            k0.ok = true;
+            k0.mat = mat0;
+            k0.main_tex = (sr0->sprite->texture && !sr0->sprite->texture->is_destroyed())
+                              ? static_cast<Texture*>(sr0->sprite->texture)
+                              : white_tex;
+            k0.alpha_tex = (sr0->sprite->alpha_texture && !sr0->sprite->alpha_texture->is_destroyed())
+                               ? sr0->sprite->alpha_texture
+                               : nullptr;
+            if (submit_sprite_batch_buffers(k0, e.layout, e.uniform_color, vb, e.vb.offset, ib, e.ib.offset,
+                                            e.index_count, stencil_ovr)) {
+                i = i + rcount - 1;
+                return true;
+            }
+        } else {
+            g_static_sprite_batches.release_entry_gpu(e);
+        }
+        return false;
+    }
+    return false;
+}
+
 bool SceneDraw::draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t i, size_t end,
-                                       bool run_non_simple, bool run_has_high_vert, uint64_t h,
+                                       bool run_non_simple, bool run_has_high_vert, bool hit_chunk_cap,
+                                       uint32_t run_verts, uint32_t run_indices, uint64_t h,
                                        const StencilOverride* stencil_ovr) {
     bool handled = false;
     h = StaticSpriteBatchCache::hash_mix(
@@ -4743,9 +5526,13 @@ bool SceneDraw::draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t x
                 }
             }
             if (unchanged) {
-                entry->change_streak = 0;
-                entry->next_check_frame = -1;
+                entry->extended_batch = sprite_extended_batch_enabled();
+                entry->hit_chunk_cap = hit_chunk_cap;
+                entry->run_verts = run_verts;
+                entry->run_indices = run_indices;
                 if (entry->last_seen_frame != cur_frame) {
+                    entry->change_streak = 0;
+                    entry->next_check_frame = -1;
                     entry->last_seen_frame = cur_frame;
                     if (entry->stable_frames < 0xffffffffu)
                         ++entry->stable_frames;
@@ -4794,7 +5581,8 @@ bool SceneDraw::draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t x
             }
         }
     } else {
-        track_static_sprite_run(h, k0, xform_order, i, rcount, run_non_simple, ts_gen);
+        track_static_sprite_run(h, k0, xform_order, i, rcount, run_non_simple, hit_chunk_cap, run_verts, run_indices,
+                                ts_gen);
     }
     return handled;
 }
@@ -4881,7 +5669,8 @@ bool SceneDraw::promote_static_sprite_run(StaticSpriteBatchCache::Entry* entry, 
 }
 
 void SceneDraw::track_static_sprite_run(uint64_t h, const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t i,
-                                        size_t rcount, bool run_non_simple, uint64_t ts_gen) {
+                                        size_t rcount, bool run_non_simple, bool hit_chunk_cap, uint32_t run_verts,
+                                        uint32_t run_indices, uint64_t ts_gen) {
     // Track new static batch candidate if capacity allows (or evict oldest
     // idle).
     if (g_static_sprite_batches.entries.size() >=
@@ -4912,6 +5701,10 @@ void SceneDraw::track_static_sprite_run(uint64_t h, const SpriteBatchKey& k0, co
         ne.alpha_tex_creation = k0.alpha_tex ? k0.alpha_tex->creation : 0;
         std::memcpy(ne.xform_order, xform_order, 3);
         ne.has_non_simple = run_non_simple;
+        ne.extended_batch = sprite_extended_batch_enabled();
+        ne.hit_chunk_cap = hit_chunk_cap;
+        ne.run_verts = run_verts;
+        ne.run_indices = run_indices;
         ne.tex_state_gen = ts_gen;
         ne.last_seen_frame = cur_frame;
         ne.stable_frames = 1;
@@ -4972,6 +5765,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
     MaskPlan plan0;
     if (!plan_mask_test(sr0, plan0)) return;
     if (mat0 && sr0->sprite && i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
+        if (allow_static_batch && try_draw_promoted_static_run(sr0, mat0, plan0, i)) return;
         auto* sr1 = static_cast<SpriteRenderer*>(list[i + 1].obj);
         // Fast reject on texture mismatch before running mask-plan checks or full material equivalence
         // (most consecutive sprites in unbatched crowds use different character/effect atlases).
@@ -5033,11 +5827,14 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             member_hash = StaticSpriteBatchCache::hash_mix(member_hash, uint32_t(sr1->instance_id));
                         }
                         size_t end = i + 2;
+                        bool hit_chunk_cap = false;
                         MaskPlan plann;
                         while (end < list.size() && list[end].kind == Drawable::SpriteR) {
                             pf_upto(end);
                             auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
-                            if (!plan_mask_test(sr, plann) || !mask_plans_batch_compatible(plan0, plann)) break;
+                            if (plan0.tested || sr->mask_interaction == 1 || sr->mask_interaction == 2) {
+                                if (!plan_mask_test(sr, plann) || !mask_plans_batch_compatible(plan0, plann)) break;
+                            }
                             Material* matn = sr->active_material_0();
                             if (!matn) matn = default_sprite_material();
                             const bool next_same_mat_ptr = run_same_mat_ptr && (matn == k0.mat);
@@ -5055,7 +5852,10 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             const Sprite::MeshView dmn = sr->sprite->draw_mesh();
                             const size_t sv = (sr->draw_mode == 0) ? dmn.vertex_count : 0;
                             const size_t si = (sr->draw_mode == 0) ? dmn.index_count : 0;
-                            if (run_verts + sv > 65535u) break;
+                            if (run_verts + sv > 65535u) {
+                                hit_chunk_cap = true;
+                                break;
+                            }
                             const bool next_uniform =
                                 run_uniform_color && color_bits_equal(c0, sr->color);
                             const size_t next_stride =
@@ -5065,6 +5865,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                      StaticSpriteBatchCache::kMaxChunkVbBytes ||
                                  (run_indices + si) * sizeof(uint16_t) >
                                      StaticSpriteBatchCache::kMaxChunkVbBytes)) {
+                                hit_chunk_cap = true;
                                 break;
                             }
                             run_verts += sv;
@@ -5088,7 +5889,8 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                         bool handled = false;
                         if (allow_static_batch && run_same_mat_ptr && run_verts <= 65535u) {
                             handled = draw_static_sprite_run(k0, xform_order, i, end, run_non_simple,
-                                                             run_has_high_vert, member_hash, stencil_ovr);
+                                                             run_has_high_vert, hit_chunk_cap, uint32_t(run_verts),
+                                                             uint32_t(run_indices), member_hash, stencil_ovr);
                         }
 
                         if (!handled) {
@@ -5176,7 +5978,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
             }
         }
     }
-    draw_sprite_renderer(sr0, tcache.world_at(d.world_idx), mat0, nullptr, &plan0);
+    draw_sprite_renderer(sr0, tcache.world_at(d.world_idx), mat0, nullptr, &plan0, &tcache, d.world_idx, true);
 }
 
 void SceneDraw::draw_line_item(size_t& i) {
@@ -5516,10 +6318,10 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
             return last_coal_ok;
         }
         last_coal_mat = m;
-        last_coal_equiv = material_is_opaque_coalesceable(m) ? material_draw_equiv_id(m) : 0u;
-        last_coal_ok = (last_coal_equiv != 0u);
+        last_coal_ok = material_is_opaque_coalesceable(m);
+        last_coal_equiv = last_coal_ok ? material_draw_equiv_id(m) : 0u;
         out_equiv = last_coal_equiv;
-        return last_coal_ok;
+        return last_coal_ok && last_coal_equiv != 0u;
     };
     const Material* last_leg_mat = nullptr;
     bool last_leg_ok = false;
@@ -5534,7 +6336,7 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
     const bool allow_multi_sub = !draw_log::g_on;
     for (size_t i = 0; i < n; ++i) {
         const Drawable& d = list[lo + i];
-        if (d.transparent || d.kind != Drawable::MeshR) continue;
+        if (d.transparent || d.kind != Drawable::MeshR || d.split_queue) continue;
         const auto* rigid = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d.obj));
         if (!rigid || rigid->batch_count == 0 || rigid->is_destroyed() || !rigid->enabled ||
             rigid->force_rendering_off || !rigid->game_object)
@@ -5658,11 +6460,61 @@ bool dynamic_mesh_same_layout(const Mesh* a, const Mesh* b) {
     return true;
 }
 
+// Exact ForwardLit lighting tuple for a dynamic/instanced mesh. Two meshes with identical
+// (layer, rendering_layer_mask, receive_shadows, MeshLightSig) emit bit-identical ForwardBase
+// (ambient / directional / vertex lights / SH) and ordered ForwardAdd passes.
+struct MeshLightSig {
+    static constexpr uint32_t kMaxInlineAdd = 16;
+    const LightBlock* base = nullptr;
+    uint64_t base_ver = 0;
+    uint64_t hash = 0;
+    uint32_t add_count = 0;
+    uint32_t add_idx[kMaxInlineAdd]{};
+    uint8_t mode = 0;  // 0 = unlit, 1 = lit without local lights, 2 = lit with exact ObjectLights
+    bool vertex_lights = false;
+
+    bool operator==(const MeshLightSig& o) const {
+        if (mode != o.mode) return false;
+        if (mode < 2) return true;
+        if (hash != o.hash || base != o.base || base_ver != o.base_ver || vertex_lights != o.vertex_lights ||
+            add_count != o.add_count)
+            return false;
+        for (uint32_t i = 0; i < add_count; ++i)
+            if (add_idx[i] != o.add_idx[i]) return false;
+        return true;
+    }
+};
+
+uint64_t dynamic_mesh_layout_hash(const Mesh* m) {
+    uint64_t h = 14695981039346656037ull;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        const MeshBlob* b = m->channel(ch);
+        const uint64_t v = (b && b->size > 0) ? ((uint64_t(ch + 1) << 16) | (uint64_t(uint8_t(b->format)) << 8) |
+                                                 uint64_t(b->dim))
+                                              : 0ull;
+        h ^= v;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool dynamic_mesh_group_enabled() {
+#ifdef __vita__
+    static const bool on = env_switch("RADICAL_DYNAMIC_MESH_GROUP", false);
+#else
+    static const bool on = env_switch("RADICAL_DYNAMIC_MESH_GROUP", true);
+#endif
+    return on;
+}
+
 bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tcache, bool use_fast,
-                                const MeshRenderer*& out_mr, const Mesh*& out_mesh, Material*& out_mat,
-                                uint8_t& out_mat_flags, uint32_t& out_vc, uint32_t& out_ic, Matrix4& out_world,
+                                LightTarget& light_target, const MeshRenderer*& out_mr, const Mesh*& out_mesh,
+                                Material*& out_mat, uint8_t& out_mat_flags, uint32_t& out_vc, uint32_t& out_ic,
+                                Matrix4& out_world, bool& out_neg_det, MeshLightSig& out_light_sig,
                                 bool instancing = false) {
-    if (d.kind != Drawable::MeshR) return false;
+    // The batched submission draws every submesh. A split renderer owns
+    // only the submeshes matching this entry's render queue.
+    if (d.kind != Drawable::MeshR || d.split_queue) return false;
     const auto* rigid = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d.obj));
     if (!rigid || rigid->batch_count != 0 || rigid->is_destroyed() || !rigid->enabled ||
         rigid->force_rendering_off || !rigid->game_object)
@@ -5681,8 +6533,10 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
     if (!instancing && !ic) return false;
     Material* mat = rigid->active_material_0();
     if (!mat) return false;
-    uint8_t mflags = material_dynamic_batch_3d_flags(mat);
+    OnePassLightMode op_mode = OnePassLightMode::Off;
+    uint8_t mflags = material_dynamic_batch_3d_flags(mat, &op_mode);
     if ((mflags & kDynBatch3dAllowed) == 0) return false;
+    bool all_inst_add_rows = !(mflags & kDynBatch3dForwardLit) || ((mflags & kInstanceForwardAddRows) != 0);
     if (instancing) {
         if (!(mflags & kInstanceRows) || !material_is_opaque_coalesceable(mat) || mesh->submesh_count() < 1)
             return false;
@@ -5690,24 +6544,91 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
         for (int s = 1; s < mesh->submesh_count(); ++s) {
             Material* other = rigid->active_material(size_t(s));
             if (!other || other == mat) continue;  // Missing slots use material 0.
-            const uint8_t flags = material_dynamic_batch_3d_flags(other);
+            OnePassLightMode other_op = OnePassLightMode::Off;
+            const uint8_t flags = material_dynamic_batch_3d_flags(other, &other_op);
             if (!(flags & kInstanceRows) || !material_is_opaque_coalesceable(other)) return false;
+            if (flags & kDynBatch3dForwardLit) {
+                if (!(flags & kInstanceForwardAddRows)) all_inst_add_rows = false;
+                if (mflags & kDynBatch3dForwardLit) {
+                    if (other_op != op_mode) all_inst_add_rows = false;
+                } else {
+                    op_mode = other_op;
+                }
+            }
             mflags |= flags;
         }
+        if (!all_inst_add_rows) mflags &= ~kInstanceForwardAddRows;
     }
-    if (tcache.neg_det_at(d.world_idx)) return false;
+    const bool neg_det = tcache.neg_det_at(d.world_idx);
+    if (instancing && neg_det) return false;
     const Matrix4& world = tcache.mesh_world_at(d.world_idx);
     if (!cpu_affine_matrix(world)) return false;
-    if (matrix_det3(world) <= 1e-12f) return false;
-    // For Forward-lit shaders, skip items touched by local Point/Spot lights so per-object light
-    // selection (ForwardAdd / VERTEXLIGHT_ON / SH folding) stays identical to unbatched draws.
+    const float det = matrix_det3(world);
+    if (instancing ? (det <= 1e-12f) : (std::fabs(det) <= 1e-12f)) return false;
+    MeshLightSig lsig;
     if ((mflags & kDynBatch3dForwardLit) != 0) {
         const int layer = rigid->game_object->layer;
+        bool hits_local = false;
         if (layer_has_local_lights(layer)) {
-            Vector3 wc, we, lc = mesh->center, le = mesh->extents;
-            if (rigid->has_custom_bounds) rigid->get_custom_bounds(lc, le);
-            transform_aabb(world, lc, le, wc, we);
-            if (bounds_hit_local_light(layer, rigid->rendering_layer_mask, wc, we)) return false;
+            Vector3 wc, we;
+            const auto& cc = rigid->cull_cache;
+            if (use_fast && !rigid->has_custom_bounds && cc.valid && cc.has_bounds && !cc.mesh_is_dynamic &&
+                cc.mesh_cull_epoch == mesh_cull_epoch() && cc.world_ver == tcache.world_ver_at(d.world_idx)) {
+                wc = cc.wc;
+                we = cc.we;
+            } else {
+                Vector3 lc = mesh->center, le = mesh->extents;
+                if (rigid->has_custom_bounds) rigid->get_custom_bounds(lc, le);
+                transform_aabb(world, lc, le, wc, we);
+            }
+            hits_local = bounds_hit_local_light(layer, rigid->rendering_layer_mask, wc, we);
+        }
+        if (!hits_local) {
+            lsig.mode = 1;
+            lsig.hash = 1;
+        } else {
+            const Renderer* saved_r = light_target.renderer;
+            light_target.renderer = rigid;
+            const ObjectLights ol = object_lights(op_mode);
+            light_target.renderer = saved_r;
+            if (!ol.base || ol.add_count > MeshLightSig::kMaxInlineAdd) return false;
+            if (ol.add_count > 0) {
+                // Multi-pass ForwardBase + ForwardAdd only commutes across objects on Z-buffered opaque
+                // materials (ZTest Equal ensures only the frontmost surface receives ForwardAdd). On
+                // blended/transparent meshes, interleaving A.Add after B.Base breaks alpha attenuation.
+                if (d.transparent || !material_is_opaque_coalesceable(mat)) return false;
+                if (!ol.add_light_index) return false;
+            }
+            bool has_local_add = false;
+            for (uint32_t ai = 0; ai < ol.add_count; ++ai) {
+                if (ol.add_kind && ol.add_kind[ai] != AddKind::Directional) {
+                    has_local_add = true;
+#ifndef __vita__
+                    if (ol.add_kind[ai] == AddKind::PointCookie) return false;
+                    if (ol.add && ol.add[ai] && ol.add[ai]->shadow_depth && rigid->receive_shadows &&
+                        (rigid->rendering_layer_mask & ol.add[ai]->spot_shadow_mask))
+                        return false;
+#endif
+                }
+            }
+            if (has_local_add) {
+                const uint8_t need = instancing ? kInstanceForwardAddRows : kDynBatch3dForwardAddAllowed;
+                if ((mflags & need) == 0) return false;
+            }
+            lsig.mode = 2;
+            lsig.base = ol.base;
+            lsig.base_ver = ol.base->version;
+            lsig.vertex_lights = ol.vertex_lights;
+            lsig.add_count = ol.add_count;
+            uint64_t h = 14695981039346656037ull;
+            h = (h ^ uint64_t(uintptr_t(lsig.base))) * 1099511628211ull;
+            h = (h ^ lsig.base_ver) * 1099511628211ull;
+            h = (h ^ (uint64_t(lsig.vertex_lights ? 1u : 0u) | (uint64_t(lsig.add_count) << 1))) * 1099511628211ull;
+            for (uint32_t ai = 0; ai < ol.add_count; ++ai) {
+                lsig.add_idx[ai] = ol.add_light_index[ai];
+                h = (h ^ uint64_t(lsig.add_idx[ai] + 1u)) * 1099511628211ull;
+            }
+            lsig.hash = h;
         }
     }
     out_mr = rigid;
@@ -5717,7 +6638,266 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
     out_vc = uint32_t(mesh->vertex_count());
     out_ic = ic;
     out_world = world;
+    out_neg_det = neg_det;
+    out_light_sig = lsig;
     return true;
+}
+
+struct DynMeshGroupKey {
+    uint64_t mat_key = 0;
+    uint64_t geom_key = 0;  // layout hash for CPU-batchable, mesh ptr for instancing-only
+    int32_t layer = 0;
+    uint32_t rmask = 0;
+    bool recv_shadows = false;
+    bool neg_det = false;
+    bool inst_only = false;
+    MeshLightSig light_sig;
+
+    bool operator==(const DynMeshGroupKey& o) const {
+        return mat_key == o.mat_key && geom_key == o.geom_key && layer == o.layer && rmask == o.rmask &&
+               recv_shadows == o.recv_shadows && neg_det == o.neg_det && inst_only == o.inst_only &&
+               light_sig == o.light_sig;
+    }
+};
+
+struct DynMeshGroupKeyHash {
+    size_t operator()(const DynMeshGroupKey& k) const {
+        uint64_t h = k.mat_key * 11400714819323198485ull;
+        h ^= k.geom_key * 14029467366897019727ull;
+        h ^= (uint64_t(uint32_t(k.layer)) << 32) | uint64_t(k.rmask);
+        h ^= (k.recv_shadows ? 1ull : 0ull) | (k.neg_det ? 2ull : 0ull) | (k.inst_only ? 4ull : 0ull);
+        h ^= k.light_sig.hash * 2654435761ull;
+        h ^= h >> 33;
+        return size_t(h);
+    }
+};
+
+struct DynMeshGroupScratch {
+    struct HashSlot {
+        uint32_t gen = 0;
+        uint32_t bid = 0;
+    };
+    struct Bucket {
+        DynMeshGroupKey key;
+        int32_t head = -1;
+        int32_t tail = -1;
+        uint32_t count = 0;
+        uint32_t first_idx = 0;
+        bool multi_mesh = false;
+        const Mesh* first_mesh = nullptr;
+    };
+    struct Node {
+        uint32_t item_idx = 0;
+        const Mesh* mesh = nullptr;
+        int32_t next = -1;
+    };
+    std::vector<HashSlot> table;
+    uint32_t table_gen = 0;
+    std::vector<Bucket> buckets;
+    std::vector<Node> nodes;
+    struct PreMat {
+        uint64_t key = 0;
+        uint32_t count = 0;
+    };
+    std::vector<PreMat> pre_mats;
+    std::vector<int32_t> pre_slot;
+    std::vector<int32_t> item_bucket;
+    std::vector<uint8_t> emitted;
+    std::vector<uint32_t> tmp_order;
+    std::vector<Drawable> out;
+
+    void reset_table(size_t max_entries) {
+        size_t cap = 64;
+        while (cap < max_entries * 2) cap <<= 1;
+        if (table.size() < cap) {
+            table.assign(cap, HashSlot{});
+            table_gen = 1;
+        } else if (++table_gen == 0) {
+            std::fill(table.begin(), table.end(), HashSlot{});
+            table_gen = 1;
+        }
+    }
+
+    uint32_t find_or_insert(const DynMeshGroupKey& key, uint32_t first_idx, const Mesh* mesh) {
+        if ((buckets.size() + 1) * 2 >= table.size()) {
+            const size_t new_cap = table.size() * 2;
+            table.assign(new_cap, HashSlot{});
+            table_gen = 1;
+            const size_t mask = new_cap - 1;
+            for (uint32_t bid = 0; bid < uint32_t(buckets.size()); ++bid) {
+                size_t slot = DynMeshGroupKeyHash{}(buckets[bid].key) & mask;
+                while (table[slot].gen == table_gen) slot = (slot + 1) & mask;
+                table[slot] = {table_gen, bid};
+            }
+        }
+        const size_t mask = table.size() - 1;
+        size_t slot = DynMeshGroupKeyHash{}(key) & mask;
+        for (;;) {
+            HashSlot& hs = table[slot];
+            if (hs.gen != table_gen) {
+                const uint32_t bid = uint32_t(buckets.size());
+                buckets.push_back({key, -1, -1, 0, first_idx, false, mesh});
+                hs = {table_gen, bid};
+                return bid;
+            }
+            if (buckets[hs.bid].key == key) return hs.bid;
+            slot = (slot + 1) & mask;
+        }
+    }
+};
+
+// Reorders opaque Z-buffered dynamic/instanced MeshRenderers within a contiguous (opaque_group, queue)
+// segment so meshes sharing identical (material, layer, rendering_layer_mask, receive_shadows, neg_det,
+// layout/mesh, exact ObjectLights tuple) sit adjacent for GPU instancing and 3D dynamic mesh batching.
+// Preserves relative order of ungrouped items and emits each multi-item group at its first member's slot.
+void group_opaque_dynamic_meshes(std::vector<Drawable>& list, size_t lo, size_t hi, const TransformWorldCache& tcache,
+                                 bool use_fast, bool use_shared, bool allow_instances, bool allow_dynamic_batch_3d,
+                                 LightTarget& light_target) {
+    const size_t n = hi - lo;
+    if (n < 2 || (!allow_instances && !allow_dynamic_batch_3d)) return;
+    // Non-reentrant pre-pass over `list[lo..hi)`: always safe to reuse one scratch instance
+    // even on nested cameras (avoids per-segment heap allocations of 9 scratch vectors).
+    (void)use_shared;
+    static DynMeshGroupScratch ws;
+
+    // Cheap Pass 1: count candidate material keys so singleton materials skip shader flag,
+    // bounds, and ObjectLights lookups completely.
+    ws.pre_mats.clear();
+    ws.pre_slot.assign(n, -1);
+    ws.reset_table(n);
+    const size_t pre_mask = ws.table.size() - 1;
+    bool any_mat_dup = false;
+    for (size_t i = 0; i < n; ++i) {
+        const Drawable& d = list[lo + i];
+        if (d.transparent || d.kind != Drawable::MeshR || d.split_queue) continue;
+        const auto* rigid = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d.obj));
+        if (!rigid || rigid->batch_count != 0 || rigid->is_destroyed() || !rigid->enabled ||
+            rigid->force_rendering_off || !rigid->game_object)
+            continue;
+        if (!allow_instances) {
+            Mesh* m = (use_fast && rigid->cull_cache.valid && rigid->cull_cache.mesh &&
+                       rigid->cull_cache.mesh_cull_epoch == mesh_cull_epoch())
+                          ? const_cast<Mesh*>(rigid->cull_cache.mesh)
+                          : rigid->active_mesh();
+            if (!m || m->is_destroyed() || !m->dynamic_batch_index_count()) continue;
+        }
+        Material* mat = rigid->active_material_0();
+        if (!mat) continue;
+        const uint32_t eq = material_draw_equiv_id(mat);
+        const uint64_t mk = eq ? uint64_t(eq) : (uint64_t(uintptr_t(mat)) | (1ull << 63));
+        size_t slot = size_t((mk * 11400714819323198485ull) >> 32) & pre_mask;
+        for (;;) {
+            auto& hs = ws.table[slot];
+            if (hs.gen != ws.table_gen) {
+                const uint32_t mid = uint32_t(ws.pre_mats.size());
+                ws.pre_mats.push_back({mk, 1u});
+                hs = {ws.table_gen, mid};
+                ws.pre_slot[i] = int32_t(mid);
+                break;
+            }
+            if (ws.pre_mats[hs.bid].key == mk) {
+                if (++ws.pre_mats[hs.bid].count >= 2) any_mat_dup = true;
+                ws.pre_slot[i] = int32_t(hs.bid);
+                break;
+            }
+            slot = (slot + 1) & pre_mask;
+        }
+    }
+    if (!any_mat_dup) return;
+
+    ws.reset_table(n);
+    ws.buckets.clear();
+    ws.nodes.clear();
+    ws.item_bucket.assign(n, -1);
+
+    bool any_multi = false;
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t pslot = ws.pre_slot[i];
+        if (pslot < 0 || ws.pre_mats[size_t(pslot)].count < 2) continue;
+        const Drawable& d = list[lo + i];
+        const MeshRenderer* mr = nullptr;
+        const Mesh* mesh = nullptr;
+        Material* mat = nullptr;
+        uint8_t flags = 0;
+        uint32_t vc = 0, ic = 0;
+        Matrix4 world;
+        bool neg_det = false;
+        MeshLightSig lsig;
+        bool can_cpu = false;
+        bool can_inst = false;
+        const auto* pre_mr = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d.obj));
+        Mesh* pre_mesh = (pre_mr && use_fast && pre_mr->cull_cache.valid && pre_mr->cull_cache.mesh &&
+                          pre_mr->cull_cache.mesh_cull_epoch == mesh_cull_epoch())
+                             ? const_cast<Mesh*>(pre_mr->cull_cache.mesh)
+                             : (pre_mr ? pre_mr->active_mesh() : nullptr);
+        const bool has_dic = pre_mesh && !pre_mesh->is_destroyed() && pre_mesh->dynamic_batch_index_count() != 0;
+        if (allow_dynamic_batch_3d && has_dic) {
+            if (dynamic_mesh_item_eligible(d, tcache, use_fast, light_target, mr, mesh, mat, flags, vc, ic, world,
+                                           neg_det, lsig, false) &&
+                material_is_opaque_coalesceable(mat)) {
+                can_cpu = true;
+            }
+        } else if (allow_instances) {
+            if (dynamic_mesh_item_eligible(d, tcache, use_fast, light_target, mr, mesh, mat, flags, vc, ic, world,
+                                           neg_det, lsig, true)) {
+                can_inst = true;
+            }
+        }
+        if (!can_cpu && !can_inst) continue;
+
+        DynMeshGroupKey key;
+        key.mat_key = ws.pre_mats[size_t(pslot)].key;
+        key.geom_key = can_cpu ? dynamic_mesh_layout_hash(mesh) : uint64_t(uintptr_t(mesh));
+        key.layer = mr->game_object->layer;
+        key.rmask = mr->rendering_layer_mask;
+        key.recv_shadows = mr->receive_shadows;
+        key.neg_det = neg_det;
+        key.inst_only = !can_cpu;
+        key.light_sig = lsig;
+
+        const uint32_t bid = ws.find_or_insert(key, uint32_t(i), mesh);
+        const int32_t nid = int32_t(ws.nodes.size());
+        ws.nodes.push_back({uint32_t(i), mesh, -1});
+        auto& b = ws.buckets[bid];
+        if (b.head < 0) {
+            b.head = b.tail = nid;
+        } else {
+            ws.nodes[size_t(b.tail)].next = nid;
+            b.tail = nid;
+            if (mesh != b.first_mesh) b.multi_mesh = true;
+        }
+        if (++b.count >= 2) any_multi = true;
+        ws.item_bucket[i] = int32_t(bid);
+    }
+    if (!any_multi) return;
+
+    ws.out.clear();
+    ws.out.reserve(n);
+    ws.emitted.assign(ws.buckets.size(), 0);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t bid = ws.item_bucket[i];
+        if (bid < 0 || ws.buckets[size_t(bid)].count < 2) {
+            ws.out.push_back(list[lo + i]);
+            continue;
+        }
+        if (ws.emitted[size_t(bid)]) continue;
+        ws.emitted[size_t(bid)] = 1;
+        const auto& b = ws.buckets[size_t(bid)];
+        if (allow_instances && b.multi_mesh && !b.key.inst_only) {
+            // Sub-group identical Mesh* adjacent within the bucket so GPU instancing merges
+            // repeated meshes without CPU vertex transforms while singletons stay contiguous for CPU batching.
+            ws.tmp_order.clear();
+            for (int32_t cur = b.head; cur >= 0; cur = ws.nodes[size_t(cur)].next)
+                ws.tmp_order.push_back(uint32_t(cur));
+            std::stable_sort(ws.tmp_order.begin(), ws.tmp_order.end(),
+                             [&](uint32_t a, uint32_t b_idx) { return ws.nodes[a].mesh < ws.nodes[b_idx].mesh; });
+            for (uint32_t nid : ws.tmp_order) ws.out.push_back(list[lo + ws.nodes[nid].item_idx]);
+        } else {
+            for (int32_t cur = b.head; cur >= 0; cur = ws.nodes[size_t(cur)].next)
+                ws.out.push_back(list[lo + ws.nodes[size_t(cur)].item_idx]);
+        }
+    }
+    std::copy(ws.out.begin(), ws.out.end(), list.begin() + ptrdiff_t(lo));
 }
 
 // Preserve the sorted list and legacy depth boundaries. Unlike CPU dynamic batching this
@@ -5725,7 +6905,7 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
 size_t try_draw_instanced_meshes(const std::vector<Drawable>& list, size_t start, size_t opaque_end,
                                  const std::vector<uint32_t>& groups, const StaticMeshRunTable& static_runs,
                                  bool has_static_runs, const TransformWorldCache& tcache, bool use_fast,
-                                 bool use_shared, int cur_frame) {
+                                 bool use_shared, LightTarget& light_target, int cur_frame) {
     if (start + 1 >= opaque_end || list[start + 1].kind != Drawable::MeshR) return 0;
     const auto& first = list[start];
     const auto& next = list[start + 1];
@@ -5734,13 +6914,14 @@ size_t try_draw_instanced_meshes(const std::vector<Drawable>& list, size_t start
     const auto* r0 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(first.obj));
     const auto* r1 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(next.obj));
     if (!r0 || !r1 || r0->batch_count || r1->batch_count) return 0;
-    const uint64_t mc_epoch = use_fast ? mesh_cull_epoch() : 0;
-    auto fast_mesh = [&](const MeshRenderer* r) -> const Mesh* {
-        if (use_fast && r->cull_cache.valid && r->cull_cache.mesh && r->cull_cache.mesh_cull_epoch == mc_epoch)
-            return r->cull_cache.mesh;
-        return r->active_mesh();
-    };
-    if (fast_mesh(r0) != fast_mesh(r1)) return 0;
+    const uint64_t mce = mesh_cull_epoch();
+    const Mesh* m0_fast = (r0->cull_cache.valid && r0->cull_cache.mesh && r0->cull_cache.mesh_cull_epoch == mce)
+                              ? r0->cull_cache.mesh
+                              : r0->active_mesh();
+    const Mesh* m1_fast = (r1->cull_cache.valid && r1->cull_cache.mesh && r1->cull_cache.mesh_cull_epoch == mce)
+                              ? r1->cull_cache.mesh
+                              : r1->active_mesh();
+    if (!m0_fast || m0_fast != m1_fast) return 0;
     const auto group = [&](size_t i) { return i < groups.size() ? groups[i] : UINT32_MAX; };
     auto compatible_slot = [](Material* a, Material* b) {
         if (a == b) return true;
@@ -5750,6 +6931,7 @@ size_t try_draw_instanced_meshes(const std::vector<Drawable>& list, size_t start
     const MeshRenderer* rep = nullptr;
     const Mesh* mesh = nullptr;
     Material* mat = nullptr;
+    MeshLightSig lsig0;
     static std::vector<InstanceRows> shared_rows;
     std::vector<InstanceRows> own_rows;
     auto& rows = use_shared ? shared_rows : own_rows;
@@ -5764,15 +6946,21 @@ size_t try_draw_instanced_meshes(const std::vector<Drawable>& list, size_t start
         Matrix4 world;
         uint8_t flags;
         uint32_t vc, ic;
-        if (!dynamic_mesh_item_eligible(item, tcache, use_fast, mr, m, material, flags, vc, ic, world, true)) break;
+        bool neg_det = false;
+        MeshLightSig lsig;
+        if (!dynamic_mesh_item_eligible(item, tcache, use_fast, light_target, mr, m, material, flags, vc, ic, world,
+                                        neg_det, lsig, true))
+            break;
         if (!rep) {
             rep = mr;
             mesh = m;
             mat = material;
+            lsig0 = lsig;
         } else {
             if (m != mesh || rep->game_object->layer != mr->game_object->layer ||
                 rep->rendering_layer_mask != mr->rendering_layer_mask || rep->receive_shadows != mr->receive_shadows ||
-                !compatible_slot(mat, material)) break;
+                !(lsig == lsig0) || !compatible_slot(mat, material))
+                break;
             bool match = true;
             for (int s = 1; s < mesh->submesh_count(); ++s) {
                 Material* a = rep->active_material(size_t(s));
@@ -5806,6 +6994,7 @@ size_t try_draw_instanced_meshes(const std::vector<Drawable>& list, size_t start
     uint32_t offset;
     if (count < 2 || !upload_transient_bytes(gfx::BufferKind::Vertex, rows.data(), count * sizeof(InstanceRows),
                                              vb, offset)) return 0;
+    light_target.renderer = rep;
     for (int s = 0; s < n; ++s) {
         auto& c = calls[s].call;
         gfx::VertexAttrib attrs[16];
@@ -5844,7 +7033,10 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
     uint8_t flags0 = 0;
     uint32_t vc0 = 0, ic0 = 0;
     Matrix4 world0;
-    if (!dynamic_mesh_item_eligible(list[start], tcache, use_fast, mr0, mesh0, mat0, flags0, vc0, ic0, world0))
+    bool neg0 = false;
+    MeshLightSig lsig0;
+    if (!dynamic_mesh_item_eligible(list[start], tcache, use_fast, light_target, mr0, mesh0, mat0, flags0, vc0, ic0,
+                                    world0, neg0, lsig0))
         return 0;
 
     const int layer0 = mr0->game_object->layer;
@@ -5868,9 +7060,14 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
     uint8_t flags1 = 0;
     uint32_t vc1 = 0, ic1 = 0;
     Matrix4 world1;
-    if (!dynamic_mesh_item_eligible(d1, tcache, use_fast, mr1, mesh1, mat1, flags1, vc1, ic1, world1)) return 0;
-    if (!same_material(mat1) || mr1->game_object->layer != layer0 || mr1->rendering_layer_mask != rmask0 ||
-        mr1->receive_shadows != recv0 || (mesh1 != mesh0 && !dynamic_mesh_same_layout(mesh0, mesh1)))
+    bool neg1 = false;
+    MeshLightSig lsig1;
+    if (!dynamic_mesh_item_eligible(d1, tcache, use_fast, light_target, mr1, mesh1, mat1, flags1, vc1, ic1, world1,
+                                    neg1, lsig1))
+        return 0;
+    if (!same_material(mat1) || neg1 != neg0 || mr1->game_object->layer != layer0 ||
+        mr1->rendering_layer_mask != rmask0 || mr1->receive_shadows != recv0 || !(lsig1 == lsig0) ||
+        (mesh1 != mesh0 && !dynamic_mesh_same_layout(mesh0, mesh1)))
         return 0;
     if (vc0 + vc1 > kMaxDynamicBatch3DBatchVerts || ic0 + ic1 > kMaxDynamicBatch3DBatchIndices) return 0;
 
@@ -5878,8 +7075,8 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
     std::vector<DynamicMeshBatchItem> own_items;
     auto& batch_items = use_shared ? shared_items : own_items;
     batch_items.clear();
-    batch_items.push_back({mesh0, world0});
-    batch_items.push_back({mesh1, world1});
+    batch_items.push_back({mesh0, world0, neg0});
+    batch_items.push_back({mesh1, world1, neg1});
     uint32_t total_verts = vc0 + vc1;
     uint32_t total_indices = ic0 + ic1;
 
@@ -5895,13 +7092,18 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
         uint8_t flagsk = 0;
         uint32_t vck = 0, ick = 0;
         Matrix4 worldk;
-        if (!dynamic_mesh_item_eligible(dk, tcache, use_fast, mrk, meshk, matk, flagsk, vck, ick, worldk)) break;
-        if (!same_material(matk) || mrk->game_object->layer != layer0 || mrk->rendering_layer_mask != rmask0 ||
-            mrk->receive_shadows != recv0 || (meshk != mesh0 && !dynamic_mesh_same_layout(mesh0, meshk)))
+        bool negk = false;
+        MeshLightSig lsigk;
+        if (!dynamic_mesh_item_eligible(dk, tcache, use_fast, light_target, mrk, meshk, matk, flagsk, vck, ick, worldk,
+                                        negk, lsigk))
+            break;
+        if (!same_material(matk) || negk != neg0 || mrk->game_object->layer != layer0 ||
+            mrk->rendering_layer_mask != rmask0 || mrk->receive_shadows != recv0 || !(lsigk == lsig0) ||
+            (meshk != mesh0 && !dynamic_mesh_same_layout(mesh0, meshk)))
             break;
         if (total_verts + vck > kMaxDynamicBatch3DBatchVerts || total_indices + ick > kMaxDynamicBatch3DBatchIndices)
             break;
-        batch_items.push_back({meshk, worldk});
+        batch_items.push_back({meshk, worldk, negk});
         total_verts += vck;
         total_indices += ick;
     }
@@ -5919,7 +7121,13 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
 
 void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
                              const Vector3& fwd, bool use_fast, bool use_shared, bool need_prepass,
-                             bool has_opaque_static_batch) {
+                             bool has_opaque_static_batch, uint8_t kind_mask) {
+    const bool has_sprites_in_list = (kind_mask & (1u << int(Drawable::SpriteR))) != 0;
+    const bool has_meshes_in_list = (kind_mask & (1u << int(Drawable::MeshR))) != 0;
+    constexpr uint8_t kMaskableKinds = (1u << int(Drawable::SpriteR)) | (1u << int(Drawable::ParticleR)) |
+                                       (1u << int(Drawable::TilemapR)) | (1u << int(Drawable::ShapeR)) |
+                                       (1u << int(Drawable::LineR)) | (1u << int(Drawable::TrailR));
+    const bool has_maskable_in_list = (kind_mask & kMaskableKinds) != 0;
     struct ScopedMaskState {
         ~ScopedMaskState() {
             g_masks.clear();
@@ -5933,23 +7141,25 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     // list so zero-alpha sprite culling (and RADICAL_DRAW_LOG) never changes camera-level 0xf0 stencil reservation
     // for unrelated draws in the same camera.
     bool masked = false;
-    bool has_masks = false;
-    if (use_fast) {
-        has_masks = !g_active_masks.empty_in_mask(mask);
-    } else {
-        g_cache_masks.refresh(ClassID::SpriteMask);
-        has_masks = !g_cache_masks.empty();
-    }
-    if (has_masks)
-        for (const Drawable& d : list)
-            if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR ||
-                d.kind == Drawable::ShapeR || d.kind == Drawable::LineR || d.kind == Drawable::TrailR) {
-                const int32_t mi = static_cast<Renderer*>(d.obj)->mask_interaction;
-                if (mi == 1 || mi == 2) {
-                    masked = true;
-                    break;
+    if (has_maskable_in_list) {
+        bool has_masks = false;
+        if (use_fast) {
+            has_masks = !g_active_masks.empty_in_mask(mask);
+        } else {
+            g_cache_masks.refresh(ClassID::SpriteMask);
+            has_masks = !g_cache_masks.empty();
+        }
+        if (has_masks)
+            for (const Drawable& d : list)
+                if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR ||
+                    d.kind == Drawable::ShapeR || d.kind == Drawable::LineR || d.kind == Drawable::TrailR) {
+                    const int32_t mi = static_cast<Renderer*>(d.obj)->mask_interaction;
+                    if (mi == 1 || mi == 2) {
+                        masked = true;
+                        break;
+                    }
                 }
-            }
+    }
     if (masked) {
         static profile::Counter* const c_masks = profile::counter("render: sprite_masks");
         profile::Scope sc_masks(c_masks);
@@ -5962,7 +7172,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     // so invisible sprites neither thrash dynamic stencil mask slots during draws nor split adjacent visible
     // sprite batches. When RADICAL_DRAW_LOG is enabled, defer skipping to draw_sprite_item so draw_log still
     // records every culled drawable in exact draw order.
-    if (!draw_log::g_on && sprite_zero_alpha_cull_enabled()) {
+    if (has_sprites_in_list && !draw_log::g_on && sprite_zero_alpha_cull_enabled()) {
         const Material* last_za_mat = nullptr;
         bool last_za_ok = false;
         size_t w = 0;
@@ -6001,7 +7211,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     static std::vector<SpriteBatchVert> batch_verts;
     static std::vector<SpritePosUv> batch_pos_uv;
     static std::vector<uint16_t> batch_idx;
-    const bool allow_static_batch = sprite_static_batch_enabled() && use_fast && use_shared;
+    const bool allow_static_batch = has_sprites_in_list && sprite_static_batch_enabled() && use_fast && use_shared;
     const int cur_frame = player::state.frame_count;
     if (allow_static_batch) {
         g_static_sprite_batches.sync_context(device(), tcache.tcache_epoch, cur_frame);
@@ -6012,7 +7222,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     ScopedLightTarget scoped_light_target(&light_target);
     // The sprite batching scan reads each renderer, its sprite, material, world matrix and cache entry: dependent
     // misses on consoles too. Prefetch the sorted list ahead of the scan in two stages, as the cull loop does.
-    const bool draw_prefetch = use_fast && use_shared && scan_prefetch_enabled();
+    const bool draw_prefetch = has_sprites_in_list && use_fast && use_shared && scan_prefetch_enabled();
     SceneDraw draw{cam,          list,        tcache,     fwd,       allow_static_batch, cur_frame, run_tiles,
                    run_particles, batch_verts, batch_pos_uv, batch_idx, draw_prefetch};
     size_t opaque_end = 0;
@@ -6029,12 +7239,18 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     const bool split_deferred = is_deferred_cam && need_prepass;
     bool has_deferred_opaque = false;
     uint32_t forward_opaque_bucket = UINT32_MAX;
+    const bool allow_instances = has_meshes_in_list && opaque_end > 1 && gpu_instancing_enabled(device()) && !light_target.casting;
+    const bool allow_dynamic_batch_3d = has_meshes_in_list && dynamic_batching_3d_enabled();
     const bool allow_static_mesh_coalesce =
-        has_opaque_static_batch && g_masks.ranges.empty() && mesh_static_coalesce_enabled();
+        has_meshes_in_list && has_opaque_static_batch && g_masks.ranges.empty() && mesh_static_coalesce_enabled();
+    const bool allow_dynamic_mesh_group =
+        has_meshes_in_list && opaque_end > 1 && g_masks.ranges.empty() && dynamic_mesh_group_enabled() &&
+        (allow_instances || allow_dynamic_batch_3d);
     {
         static profile::Counter* const c_group = profile::counter("render: group_static_meshes");
         std::optional<profile::Scope> sc_group;
-        if (profile::enabled() && opaque_end > 1 && (split_deferred || allow_static_mesh_coalesce))
+        if (profile::enabled() && opaque_end > 1 &&
+            (split_deferred || allow_static_mesh_coalesce || allow_dynamic_mesh_group))
             sc_group.emplace(c_group);
         if (split_deferred) {
         // In Legacy Deferred (when prepass targets are active), opaque deferred drawables precede
@@ -6149,9 +7365,9 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
         }
     }
 
-    // Group opaque non-stencil static-batched MeshRenderers sharing (mesh, material, lightmap, receiver, world)
-    // within each contiguous (deferred_group, queue) MeshR segment, sorted by submesh index ascending.
-    if (allow_static_mesh_coalesce && opaque_end > 1) {
+    // Group opaque non-stencil static-batched MeshRenderers and dynamic/instanced MeshRenderers
+    // within each contiguous (deferred_group, queue) MeshR segment.
+    if ((allow_static_mesh_coalesce || allow_dynamic_mesh_group) && opaque_end > 1) {
         for (size_t seg = 0; seg < opaque_end; ) {
             if (list[seg].kind != Drawable::MeshR) {
                 ++seg;
@@ -6167,8 +7383,27 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             }
             const bool seg_is_deferred = has_deferred_opaque && seg_grp != forward_opaque_bucket;
             if (end - seg >= 2) {
-                group_opaque_static_meshes(list, seg, end, opaque_end, seg_q, split_deferred, seg_is_deferred,
-                                           tcache, use_fast, use_shared, static_runs);
+                const size_t prev_groups = static_runs.groups.size();
+                if (allow_static_mesh_coalesce) {
+                    group_opaque_static_meshes(list, seg, end, opaque_end, seg_q, split_deferred, seg_is_deferred,
+                                               tcache, use_fast, use_shared, static_runs);
+                }
+                if (allow_dynamic_mesh_group) {
+                    size_t dyn_end = end;
+                    if (static_runs.groups.size() > prev_groups) {
+                        // group_opaque_static_meshes placed absorbed static runs at the tail [pos, end).
+                        for (size_t pos = seg; pos < end; ++pos) {
+                            if (static_runs.find(pos) != nullptr) {
+                                dyn_end = pos;
+                                break;
+                            }
+                        }
+                    }
+                    if (dyn_end - seg >= 2) {
+                        group_opaque_dynamic_meshes(list, seg, dyn_end, tcache, use_fast, use_shared, allow_instances,
+                                                    allow_dynamic_batch_3d, light_target);
+                    }
+                }
             }
             seg = end;
         }
@@ -6179,14 +7414,15 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     std::vector<gfx::DrawIndexRange> own_mesh_runs;
     auto& mesh_runs = use_shared ? shared_mesh_runs : own_mesh_runs;
     const bool has_static_runs = !static_runs.groups.empty();
-    const bool allow_instances = opaque_end > 1 && gpu_instancing_enabled(device()) && !light_target.casting;
-    const bool allow_dynamic_batch_3d = dynamic_batching_3d_enabled();
+    CameraBlits camera_blits;
+    bool before_alpha = cam && !cam->command_buffers.empty();
     ScopedOpaqueForwardAddBatch opaque_fwdadd(false);
-
-    if (!use_fast || !g_active_meshes.empty_in_mask(mask)) preskin_visible_skinned_meshes(list, tcache);
     // One scratch per camera invocation, including nested renders. Keep instanced draws separate
     // since they append an instance stream and change instance_count.
     std::optional<MeshCall> mesh_scratch;
+
+    if (has_meshes_in_list && (!use_fast || !g_active_meshes.empty_in_mask(mask)))
+        preskin_visible_skinned_meshes(list, tcache);
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
         if (kind == Drawable::MeshR && !mesh_scratch) mesh_scratch.emplace();
@@ -6195,6 +7431,12 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
         profile::Scope sc_kind(c_kind[int(kind)]);
         while (i < list.size() && list[i].kind == kind) {
             if (kind == Drawable::MeshR) opaque_fwdadd.set_active(i < opaque_end);
+            if (before_alpha && i >= opaque_end) {
+                flush_opaque_forward_add_fast();
+                flush_legacy_prepass_fast();
+                camera_blits.execute(cam, active_target());
+                before_alpha = false;
+            }
             draw.pf_upto(i);
             const Drawable& d = list[i];
             light_target.renderer = d.kind == Drawable::CanvasC ? nullptr : static_cast<const Renderer*>(d.obj);
@@ -6221,9 +7463,8 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                             Material* run_mat = run.mat;
                             const Matrix4& run_world = tcache.mesh_world_at(run.world_idx);
                             if (run.sub_count == 1) {
-                                detail::submit_mesh_draw_cached(mesh_call, run_mesh, sub_data[run.sub_first],
-                                                                run_world, run_mat, nullptr, nullptr, nullptr,
-                                                                &tcache, run.world_idx);
+                                detail::submit_mesh_draw_cached(mesh_call, run_mesh, sub_data[run.sub_first], run_world, run_mat,
+                                                                nullptr, nullptr, nullptr, &tcache, run.world_idx);
                                 continue;
                             }
                             MeshCall& base_mc = mesh_call;
@@ -6282,7 +7523,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                     if (allow_instances) {
                         const size_t count = try_draw_instanced_meshes(list, i, opaque_end, opaque_groups, static_runs,
                                                                       has_static_runs, tcache, use_fast, use_shared,
-                                                                      cur_frame);
+                                                                      light_target, cur_frame);
                         if (count > 1) {
                             i += count - 1;
                             break;
@@ -6297,8 +7538,8 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                             break;
                         }
                     }
-                    draw_mesh_renderer(mesh_call, static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx),
-                                       &tcache, d.world_idx);
+                    draw_mesh_queue(mesh_call, static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx), &tcache,
+                                    d.world_idx, d.split_queue ? std::optional<uint32_t>(d.sub) : std::nullopt);
                     break;
                 }
                 case Drawable::ShapeR:
@@ -6315,6 +7556,10 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     }
     opaque_fwdadd.set_active(false);
     flush_legacy_prepass_fast();
+    if (before_alpha) {
+        camera_blits.execute(cam, active_target());
+        before_alpha = false;
+    }
 }
 
 // --- SpriteMask rules -----------------------------------------------------------------------
@@ -6403,6 +7648,7 @@ bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const 
 void forget_texture_in_sprites(const Texture* t) {
     if (!t) return;
     g_static_sprite_batches.evict_matching_texture(t);
+    g_tiled_sliced_sprites.evict_matching_texture(t);
     for (Object* o : objects_of_class_raw(ClassID::Sprite)) {
         auto* sp = static_cast<Sprite*>(o);
         bool lost_tex = false;
@@ -6469,6 +7715,7 @@ void forget_sprites(const std::vector<const Sprite*>& sorted) {
     if (sorted.empty()) return;
     auto gone = [&sorted](const Sprite* sp) { return sp && std::binary_search(sorted.begin(), sorted.end(), sp); };
     g_static_sprite_batches.evict_matching_sprites(gone);
+    g_tiled_sliced_sprites.evict_matching_sprites(gone);
     for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
         auto* sr = static_cast<SpriteRenderer*>(o);
         if (gone(sr->sprite)) {
@@ -6504,6 +7751,9 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
     if (!textures.empty() || !materials.empty() || !sprites.empty()) {
         g_static_sprite_batches.evict_matching_assets(!textures.empty(), tex_gone, !materials.empty(), mat_gone,
                                                       !sprites.empty(), sprite_gone);
+        if (!textures.empty() || !sprites.empty()) {
+            g_tiled_sliced_sprites.evict_matching_assets(!textures.empty(), tex_gone, !sprites.empty(), sprite_gone);
+        }
     }
     if (!materials.empty() && mat_gone(g_default_sprite_material)) g_default_sprite_material = nullptr;
 

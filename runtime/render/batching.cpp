@@ -81,7 +81,11 @@ bool dynamic_batching_3d_enabled() {
     if (g_dyn_batch_3d_override >= 0) return g_dyn_batch_3d_override != 0 && batching_enabled();
     static int on = -1;
     if (on < 0) {
+#ifdef __vita__
+        on = env_switch("RADICAL_DYNAMIC_BATCHING_3D", false);
+#else
         on = env_switch("RADICAL_DYNAMIC_BATCHING_3D", true);
+#endif
         if (!on) RLOG("render", "3D dynamic mesh batching off (RADICAL_DYNAMIC_BATCHING_3D=0)");
     }
     return on != 0 && batching_enabled();
@@ -266,10 +270,29 @@ size_t ring_reserve(gfx::BufferKind kind, size_t bytes, bool allow_rollover) {
     return off;
 }
 
-size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
-    const size_t off = ring_reserve(kind, bytes, true);
+size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes, bool allow_rollover) {
+    const size_t off = ring_reserve(kind, bytes, allow_rollover);
     if (off == SIZE_MAX || !device()->write_buffer(g_ring[int(kind)].buf.get(), off, data, bytes)) return SIZE_MAX;
     return off;
+}
+
+// Reserve matching vertex and index ring ranges before filling shared batch scratch vectors.
+// Any ring rollover flush (OpaqueForwardAdd / LegacyPrepass) completes before scratch memory is
+// written, and if the index reservation triggers a flush that also rolls the vertex ring, the
+// vertex range is re-reserved from the active buffer.
+bool ring_reserve_pair(size_t vbytes, size_t ibytes, bool allow_rollover, size_t& voff, size_t& ioff) {
+    voff = ring_reserve(gfx::BufferKind::Vertex, vbytes, allow_rollover);
+    if (voff == SIZE_MAX) return false;
+    const uint64_t vgen = g_ring[int(gfx::BufferKind::Vertex)].buffer_gen;
+    ioff = ring_reserve(gfx::BufferKind::Index, ibytes, allow_rollover);
+    if (ioff == SIZE_MAX) return false;
+    if (g_ring[int(gfx::BufferKind::Vertex)].buffer_gen != vgen) {
+        const uint64_t igen = g_ring[int(gfx::BufferKind::Index)].buffer_gen;
+        voff = ring_reserve(gfx::BufferKind::Vertex, vbytes, allow_rollover);
+        if (voff == SIZE_MAX || g_ring[int(gfx::BufferKind::Index)].buffer_gen != igen) return false;
+    }
+    return g_ring[int(gfx::BufferKind::Vertex)].buf != nullptr &&
+           g_ring[int(gfx::BufferKind::Index)].buf != nullptr;
 }
 
 // The rings are made at the first frame rendered, not at the first batch: on the Vita a ring's device memory (a kernel
@@ -403,7 +426,7 @@ void compute_normal_matrix_3x3(const Matrix4& w, float (&out_cols)[9]) {
     const float c0y = m[6] * m[8] - m[4] * m[10];
     const float c0z = m[4] * m[9] - m[5] * m[8];
     const float det = m[0] * c0x + m[1] * c0y + m[2] * c0z;
-    const float inv_det = (det > 1e-12f && std::isfinite(det)) ? (1.0f / det) : 1.0f;
+    const float inv_det = (std::fabs(det) > 1e-12f && std::isfinite(det)) ? (1.0f / det) : 1.0f;
     out_cols[0] = c0x * inv_det;
     out_cols[1] = c0y * inv_det;
     out_cols[2] = c0z * inv_det;
@@ -512,7 +535,9 @@ void transform_normals_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, ui
 #endif
 }
 
-void transform_tangents_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, uint32_t vc, size_t es, size_t stride) {
+void transform_tangents_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, uint32_t vc, size_t es, size_t stride,
+                           bool neg_det) {
+    const float w_sign = neg_det ? -1.0f : 1.0f;
 #if RADICAL_BATCH_NEON
     const float32x4_t c0 = vld1q_f32(w.m + 0);
     const float32x4_t c1 = vld1q_f32(w.m + 4);
@@ -528,7 +553,7 @@ void transform_tangents_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, u
         float* dt = reinterpret_cast<float*>(dst + size_t(v) * stride);
         vst1_f32(dt, vget_low_f32(out));
         vst1_lane_f32(dt + 2, vget_high_f32(out), 0);
-        dt[3] = st[3];
+        dt[3] = st[3] * w_sign;
     }
 #else
     const float m0 = w.m[0], m1 = w.m[1], m2 = w.m[2];
@@ -547,7 +572,7 @@ void transform_tangents_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, u
             y *= inv;
             z *= inv;
         }
-        const float dt[4] = {x, y, z, st[3]};
+        const float dt[4] = {x, y, z, st[3] * w_sign};
         std::memcpy(dst + size_t(v) * stride, dt, sizeof(dt));
     }
 #endif
@@ -571,6 +596,9 @@ bool draw_batch(Batch& b) {
         streams[n++] = {ch, blob, bytes, stride};
         bytes += (size_t(b.vertices) * stride + 15) & ~size_t(15);
     }
+    const size_t ibytes = size_t(b.indices) * 2;
+    size_t voff = SIZE_MAX, ioff = SIZE_MAX;
+    if (!detail::ring_reserve_pair(bytes, ibytes, true, voff, ioff)) return false;
     g_batch_vertices.assign(bytes, 0);
     g_batch_indices.clear();
     g_batch_indices.reserve(b.indices);
@@ -619,9 +647,11 @@ bool draw_batch(Batch& b) {
         }
         base += vc;
     }
-    size_t voff = ring_write(gfx::BufferKind::Vertex, g_batch_vertices.data(), g_batch_vertices.size());
-    size_t ioff = ring_write(gfx::BufferKind::Index, g_batch_indices.data(), g_batch_indices.size() * 2);
-    if (voff == SIZE_MAX || ioff == SIZE_MAX) return false;
+    if (g_batch_indices.size() * 2 > ibytes) return false;
+    gfx::Device* dev = device();
+    if (!dev || !dev->write_buffer(g_ring[0].buf.get(), voff, g_batch_vertices.data(), g_batch_vertices.size()) ||
+        !dev->write_buffer(g_ring[1].buf.get(), ioff, g_batch_indices.data(), g_batch_indices.size() * 2))
+        return false;
     MeshCall mc;
     gfx::DrawCall& c = mc.call;
     for (int s = 0; s < n; s++) {
@@ -666,9 +696,10 @@ bool draw_batch(Batch& b) {
 
 namespace detail {
 
-bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count, Material* material,
-                                uint32_t total_verts, uint32_t total_indices) {
-    if (!items || count < 2 || !material || total_verts == 0 || total_verts > 65535u || total_indices == 0)
+bool build_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count,
+                                 uint32_t total_verts, uint32_t total_indices,
+                                 MeshCall& out_mc, bool allow_rollover) {
+    if (!items || count < 2 || total_verts == 0 || total_verts > 65535u || total_indices == 0)
         return false;
     const Mesh* first = items[0].mesh;
     if (!first) return false;
@@ -690,6 +721,9 @@ bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count,
         else if (ch == 2) present_sem |= gfx::DrawCall::kSemanticTangent;
     }
     if (n == 0 || bytes == 0) return false;
+    const size_t ibytes = size_t(total_indices) * 2;
+    size_t voff = SIZE_MAX, ioff = SIZE_MAX;
+    if (!ring_reserve_pair(bytes, ibytes, allow_rollover, voff, ioff)) return false;
     g_batch_vertices.assign(bytes, 0);
     g_batch_indices.clear();
     g_batch_indices.reserve(total_indices);
@@ -710,7 +744,7 @@ bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count,
             } else if (streams[s].ch == 1) {
                 transform_normals_3d(w, src, dst, vc, es, stride);
             } else if (streams[s].ch == 2) {
-                transform_tangents_3d(w, src, dst, vc, es, stride);
+                transform_tangents_3d(w, src, dst, vc, es, stride, items[i].neg_det);
             } else if (stride == es) {
                 std::memcpy(dst, src, size_t(vc) * es);
             } else {
@@ -727,22 +761,35 @@ bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count,
             return uint16_t(int64_t(v) + bv + int64_t(base));
         };
         if (m->topology(0) == 2) {
-            for (size_t k = 0; k + 3 < ib->count(); k += 4)
-                for (size_t o : {0, 1, 2, 0, 2, 3}) g_batch_indices.push_back(read_idx(k + o));
+            if (items[i].neg_det) {
+                for (size_t k = 0; k + 3 < ib->count(); k += 4)
+                    for (size_t o : {0, 2, 1, 0, 3, 2}) g_batch_indices.push_back(read_idx(k + o));
+            } else {
+                for (size_t k = 0; k + 3 < ib->count(); k += 4)
+                    for (size_t o : {0, 1, 2, 0, 2, 3}) g_batch_indices.push_back(read_idx(k + o));
+            }
+        } else if (items[i].neg_det) {
+            for (size_t k = 0, n3 = ib->count() / 3 * 3; k < n3; k += 3) {
+                g_batch_indices.push_back(read_idx(k));
+                g_batch_indices.push_back(read_idx(k + 2));
+                g_batch_indices.push_back(read_idx(k + 1));
+            }
         } else {
             for (size_t k = 0, n3 = ib->count() / 3 * 3; k < n3; ++k) g_batch_indices.push_back(read_idx(k));
         }
         base += vc;
     }
 
-    const size_t voff = ring_write(gfx::BufferKind::Vertex, g_batch_vertices.data(), g_batch_vertices.size());
-    const size_t ioff = ring_write(gfx::BufferKind::Index, g_batch_indices.data(), g_batch_indices.size() * 2);
-    if (voff == SIZE_MAX || ioff == SIZE_MAX) return false;
+    if (g_batch_indices.size() * 2 > ibytes) return false;
+    gfx::Device* dev = device();
+    if (!dev || !dev->write_buffer(g_ring[0].buf.get(), voff, g_batch_vertices.data(), g_batch_vertices.size()) ||
+        !dev->write_buffer(g_ring[1].buf.get(), ioff, g_batch_indices.data(), g_batch_indices.size() * 2))
+        return false;
 
-    MeshCall mc;
-    gfx::DrawCall& c = mc.call;
+    out_mc = MeshCall{};
+    gfx::DrawCall& c = out_mc.call;
     for (int s = 0; s < n; ++s) {
-        gfx::VertexAttrib& a = mc.attribs[s];
+        gfx::VertexAttrib& a = out_mc.attribs[s];
         a.semantic = mesh_channel_semantic(streams[s].ch, a.index);
         a.format = streams[s].blob->format;
         a.dim = streams[s].blob->dim;
@@ -750,7 +797,7 @@ bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count,
         a.offset = 0;
         c.streams[s] = {g_ring[0].buf.get(), uint32_t(streams[s].stride), uint32_t(voff + streams[s].offset)};
     }
-    c.attribs = mc.attribs;
+    c.attribs = out_mc.attribs;
     c.attrib_count = n;
     c.stream_count = n;
     c.present_semantics = present_sem;
@@ -760,8 +807,15 @@ bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count,
     c.first_index = uint32_t(ioff / 2);
     c.base_vertex = 0;
     c.topology = gfx::Topology::Triangles;
+    return true;
+}
 
-    submit_mesh_draw_call(c, Matrix4::identity(), material);
+bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count, Material* material,
+                                uint32_t total_verts, uint32_t total_indices) {
+    if (!material) return false;
+    MeshCall mc;
+    if (!build_dynamic_mesh_batch_3d(items, count, total_verts, total_indices, mc, true)) return false;
+    submit_mesh_draw_call(mc.call, Matrix4::identity(), material);
     render_counters().batches++;
     render_counters().batched_draws += count;
     g_dyn_batch_3d_batches++;

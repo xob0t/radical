@@ -50,11 +50,13 @@ struct RangeCallRecord {
 
 struct SpyDevice final : gfx::Device {
     int draw_calls = 0;
+    std::vector<uint32_t> indices;
     std::vector<RangeCallRecord> range_calls;
     Matrix4 last_vs_world = Matrix4::identity();
 
     void reset_counts() {
         draw_calls = 0;
+        indices.clear();
         range_calls.clear();
         last_vs_world = Matrix4::identity();
     }
@@ -109,7 +111,17 @@ struct SpyDevice final : gfx::Device {
     float last_ps_val = 0.0f;
     void set_texture(gfx::Stage, int, gfx::Texture*) override {}
     void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
-    void draw(const gfx::DrawCall&) override { ++draw_calls; }
+    void draw(const gfx::DrawCall& draw) override {
+        ++draw_calls;
+        if (draw.index_buffer && draw.index_count) {
+            const auto* buf = static_cast<const TestBuffer*>(draw.index_buffer);
+            const size_t bytes = draw.index32 ? 4 : 2;
+            const size_t offset = size_t(draw.first_index) * bytes;
+            uint32_t first = 0;
+            if (offset + bytes <= buf->data.size()) std::memcpy(&first, buf->data.data() + offset, bytes);
+            indices.push_back(first + draw.base_vertex);
+        }
+    }
     bool draw_indexed_ranges(const gfx::DrawCall&, const gfx::DrawIndexRange* ranges, size_t range_count) override {
         RangeCallRecord rec;
         rec.world = last_vs_world;
@@ -533,6 +545,26 @@ void test_static_mesh_coalescing_multi_nonid_equiv(SpyDevice& dev) {
         go->add_component(mr);
         return std::make_tuple(go, mr);
     };
+
+    // Transparent submeshes in the same renderer must wait for all opaque
+    // draws, even on the cached static-batch path. Each submesh draws once.
+    {
+        auto* glass = make_mat(sh);
+        glass->render_queue = 3000;
+        auto [go, mr] = make_static_mr(0, 3, 0, {glass, matA, glass});
+        for (int frame : {295, 296}) {
+            dev.reset_counts();
+            render_camera_scene_components(cam, frame);
+            expect(dev.indices == std::vector<uint32_t>({3, 0, 6}) && dev.range_calls.empty(),
+                   "mixed queues: opaque submesh first, repeated glass queue stable and unique");
+        }
+        mr->set_shared_materials({matA, glass, matA});
+        dev.reset_counts();
+        render_camera_scene_components(cam, 297);
+        expect(dev.indices == std::vector<uint32_t>({0, 6, 3}) && dev.range_calls.empty(),
+               "mixed queues: changed material order splits on the current queues");
+        for (Object* o : std::vector<Object*>{mr, go, glass}) retire_object(o);
+    }
 
     // --- Subtest A: Multi-submesh coalescing (batch_count = 2) with shared & mixed materials ---
     {

@@ -165,7 +165,7 @@ RADICAL_ICALL("UnityEngine.Texture::set_filterMode_Injected(System.IntPtr,UnityE
               texture_set_filter_mode, (intptr_t self, int32_t mode)) {
     if (Texture* t = object_cast<Texture>(self); t && t->filter != mode) {
         t->filter = mode;
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(t);
     }
 }
 
@@ -173,7 +173,7 @@ RADICAL_ICALL("UnityEngine.Texture::set_wrapMode_Injected(System.IntPtr,UnityEng
               texture_set_wrap_mode, (intptr_t self, int32_t mode)) {
     if (Texture* t = object_cast<Texture>(self); t && (t->wrap_u != mode || t->wrap_v != mode || t->wrap_w != mode)) {
         t->wrap_u = t->wrap_v = t->wrap_w = mode;
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(t);
     }
 }
 
@@ -197,7 +197,7 @@ RADICAL_ICALL("UnityEngine.Texture::set_wrapModeU_Injected(System.IntPtr,UnityEn
               texture_set_wrap_u, (intptr_t self, int32_t mode)) {
     if (Texture* t = object_cast<Texture>(self); t && t->wrap_u != mode) {
         t->wrap_u = mode;
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(t);
     }
 }
 
@@ -210,7 +210,7 @@ RADICAL_ICALL("UnityEngine.Texture::set_wrapModeV_Injected(System.IntPtr,UnityEn
               texture_set_wrap_v, (intptr_t self, int32_t mode)) {
     if (Texture* t = object_cast<Texture>(self); t && t->wrap_v != mode) {
         t->wrap_v = mode;
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(t);
     }
 }
 
@@ -223,7 +223,7 @@ RADICAL_ICALL("UnityEngine.Texture::set_wrapModeW_Injected(System.IntPtr,UnityEn
               texture_set_wrap_w, (intptr_t self, int32_t mode)) {
     if (Texture* t = object_cast<Texture>(self); t && t->wrap_w != mode) {
         t->wrap_w = mode;
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(t);
     }
 }
 
@@ -236,7 +236,7 @@ RADICAL_ICALL("UnityEngine.Texture::set_anisoLevel_Injected(System.IntPtr,System
               (intptr_t self, int32_t v)) {
     if (Texture* t = object_cast<Texture>(self); t && t->aniso != v) {
         t->aniso = v;
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(t);
     }
 }
 
@@ -250,7 +250,7 @@ RADICAL_ICALL("UnityEngine.Texture::set_mipMapBias(System.Single)", void, textur
               (Il2CppObject* self, float bias)) {
     if (Texture* t = object_cast<Texture>(managed::cached_ptr(self)); t && t->mip_bias != bias) {
         t->mip_bias = bias;
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(t);
     }
 }
 
@@ -1090,7 +1090,7 @@ RADICAL_ICALL("UnityEngine.RenderTexture::set_width_Injected(System.IntPtr,Syste
         if (rt->width != v) {
             flush_deferred_blit_for(rt);
             rt->width = v;
-            bump_texture_state_generation();
+            bump_render_texture_state_generation();
         }
     }
 }
@@ -1101,7 +1101,7 @@ RADICAL_ICALL("UnityEngine.RenderTexture::set_height_Injected(System.IntPtr,Syst
         if (rt->height != v) {
             flush_deferred_blit_for(rt);
             rt->height = v;
-            bump_texture_state_generation();
+            bump_render_texture_state_generation();
         }
     }
 }
@@ -1420,7 +1420,7 @@ public:
         if (!retired_) forget_texture(this);
     }
     void on_retire() override {
-        bump_texture_state_generation();
+        bump_render_texture_state_generation();
         forget_texture(this);
         volume.reset();
         std::vector<uint8_t>().swap(pixels);
@@ -1451,7 +1451,7 @@ public:
             auto* dev = device();
             auto tex = dev ? dev->create_volume(desc, depth_or_slices, pixels) : nullptr;
             if (tex) {
-                bump_texture_state_generation();
+                bump_render_texture_state_generation();
                 volume = std::move(tex);
             } else {
                 RWARN("render", "failed to upload %dx%dx%d Texture3D (format %d)", width, height, depth_or_slices,

@@ -231,10 +231,18 @@ int mip_levels(int w, int h) {
 
 namespace {
 std::atomic<uint64_t> g_texture_state_gen{1};
+std::atomic<uint64_t> g_texture_asset_state_gen{1};
 }  // namespace
 
 uint64_t texture_state_generation() noexcept { return g_texture_state_gen.load(std::memory_order_acquire); }
-void bump_texture_state_generation() noexcept { g_texture_state_gen.fetch_add(1, std::memory_order_release); }
+void bump_texture_state_generation() noexcept {
+    g_texture_state_gen.fetch_add(1, std::memory_order_release);
+    g_texture_asset_state_gen.fetch_add(1, std::memory_order_release);
+}
+uint64_t texture_asset_state_generation() noexcept {
+    return g_texture_asset_state_gen.load(std::memory_order_acquire);
+}
+void bump_render_texture_state_generation() noexcept { g_texture_state_gen.fetch_add(1, std::memory_order_release); }
 
 // --- Texture2D ---------------------------------------------------------------------------
 
@@ -344,22 +352,6 @@ void Texture2D::apply(bool update_mips, bool make_non_readable) {
 
 namespace {
 
-// Ensures a SerializedFile's object table is loaded for a deferred lookup (e.g. a Texture2D
-// embedded in a level* scene file whose table was released after load_scene()) and releases it
-// again on scope exit if it was released on entry.
-struct ScopedObjectTable {
-    serialize::AssetDatabase& db;
-    serialize::SerializedFile* file = nullptr;
-    bool release_on_exit = false;
-
-    ScopedObjectTable(serialize::AssetDatabase& d, serialize::SerializedFile* f) : db(d), file(f) {
-        if (file && file->object_table_released() && file->ensure_object_table()) release_on_exit = true;
-    }
-    ~ScopedObjectTable() {
-        if (release_on_exit) db.release_object_table(file);
-    }
-};
-
 // Computes the SHA-256 of a texture asset's own texel bytes in fixed-size chunks without
 // buffering the whole texture in memory (used by unbound texture-substitution verification).
 bool hash_texture_source(serialize::AssetDatabase& db, serialize::SerializedFile* file,
@@ -429,8 +421,8 @@ void Texture2D::load_source() {
     source_loaded = true;
     first_use::TexelsScope traced(source.file, source.path_id, name.c_str());
     serialize::AssetDatabase& db = assets::db();
-    ScopedObjectTable table(db, source.file);
-    serialize::ObjectHandle h = db.find(source.file, source.path_id);
+    serialize::ScopedSourceRead lookup(db, source, source_info);
+    serialize::ObjectHandle h = lookup.handle;
     serialize::unity::Texture2D t;
     if (!db.load(h, t)) return;
     // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
@@ -467,8 +459,8 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
     // (or via row-by-row BC decode), avoiding buffering the full mip chain or compressed blocks in CPU RAM.
     first_use::TexelsScope traced(source.file, source.path_id, name.c_str());
     serialize::AssetDatabase& db = assets::db();
-    ScopedObjectTable table(db, source.file);
-    serialize::ObjectHandle h = db.find(source.file, source.path_id);
+    serialize::ScopedSourceRead lookup(db, source, source_info);
+    serialize::ObjectHandle h = lookup.handle;
     const auto cached = bound_header.generation && h && h.class_id() == int32_t(ClassID::Texture2D)
                             ? texture_subst::load_bound_header(*this) : texture_subst::Load::NotListed;
     if (cached == texture_subst::Load::Loaded) {
@@ -639,8 +631,8 @@ bool Texture2D::is_readable() {
     if (readable && source && !source_loaded &&
         texture_subst::is_approved_readable_listed(source.file->name(), source.path_id)) {
         serialize::AssetDatabase& db = assets::db();
-        ScopedObjectTable table(db, source.file);
-        serialize::ObjectHandle h = db.find(source.file, source.path_id);
+        serialize::ScopedSourceRead lookup(db, source, source_info);
+        serialize::ObjectHandle h = lookup.handle;
         serialize::unity::Texture2D t;
         if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t)) {
             source_loaded = true;
@@ -922,8 +914,8 @@ void Texture2D::sampled_size(int& w, int& h) const {
         // A readable asset is substituted only when the pack approves it (texture_subst.h).
         if (texture_subst::is_approved_readable_listed(source.file->name(), source.path_id)) {
             serialize::AssetDatabase& db = assets::db();
-            ScopedObjectTable table(db, source.file);
-            serialize::ObjectHandle h = db.find(source.file, source.path_id);
+            serialize::ScopedSourceRead lookup(db, source, source_info);
+            serialize::ObjectHandle h = lookup.handle;
             serialize::unity::Texture2D t;
             if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t)) return;
         }
@@ -1288,9 +1280,9 @@ gfx::Texture* Cubemap::gpu() {
     if (!dev) return nullptr;
 
     auto& db = assets::db();
-    ScopedObjectTable table(db, source.file);
+    serialize::ScopedSourceRead lookup(db, source, source_info);
     serialize::unity::Cubemap t;
-    if (!db.load(db.find(source.file, source.path_id), t)) return nullptr;
+    if (!db.load(lookup.handle, t)) return nullptr;
     gfx::TextureDesc d;
     bool expand;
     // Each face has its own complete mip chain, largest to smallest. Use serialized
@@ -1349,7 +1341,7 @@ gfx::Texture* Cubemap::gpu() {
 
 void RenderTexture::on_retire() {
     on_render_texture_retiring(this);
-    bump_texture_state_generation();
+    bump_render_texture_state_generation();
     forget_temporary(this);
     forget_texture(this);
     unbind_render_target(this);
@@ -1387,7 +1379,7 @@ void RenderTexture::apply_descriptor(const RenderTextureDescriptor& d) {
     use_mipmap = (d.flags & 1u) != 0;
     auto_generate_mips = (d.flags & 2u) != 0;
     srgb = (d.flags & 4u) != 0;
-    if (size_changed) bump_texture_state_generation();
+    if (size_changed) bump_render_texture_state_generation();
 }
 
 namespace {
@@ -1418,6 +1410,15 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
     bool want_depth = depth_format != fmt::None;
     const bool optional_prewarm = fast_memory_only || no_reclaim;
     gfx::Format cf = fmt::to_device(color_format), df = fmt::to_device(depth_format);
+    // ARGB64 is normalized. Preserve its blend range on devices without 16-bit UNorm targets.
+    if (want_color && cf == gfx::Format::RGBA16_UNorm) {
+        gfx::TextureDesc probe;
+        probe.width = width;
+        probe.height = height;
+        probe.format = cf;
+        probe.render_target = true;
+        if (!dev->texture_supported(probe)) cf = gfx::Format::RGBA8;
+    }
     if (want_color && is_hdr_target_format(cf)) {
         if (!dev->hdr_targets()) {
             // Backends without HDR render targets (sceGxm): draw as 8-bit UNorm without a format mismatch on later
@@ -1458,7 +1459,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         created_color_format = color ? cf : gfx::Format::Unknown;
         created_gformat = color ? color_format : fmt::None;
         created_mips = color ? levels : 0;
-        bump_texture_state_generation();
+        bump_render_texture_state_generation();
         if (color) log_if_spilled(temporary ? "RenderTexture(temp)" : "RenderTexture", name, dev, color.get(), false, false);
         if (!color && optional_prewarm) {
             depth.reset();
@@ -1474,7 +1475,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
     if (!want_color) {
         flush_deferred_blit_for(this);
         buffer_token = 0;
-        if (color) bump_texture_state_generation();
+        if (color) bump_render_texture_state_generation();
         color.reset();
         created_color_format = gfx::Format::Unknown;
         created_gformat = fmt::None;
@@ -1491,7 +1492,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         d.no_reclaim = no_reclaim || sample_depth;
         buffer_token = 0;
         depth = dev->create_texture(d, nullptr);
-        if (depth && sample_depth) bump_texture_state_generation();
+        if (depth && sample_depth) bump_render_texture_state_generation();
         if (!depth && optional_prewarm) {
             color.reset();
             created_color_format = gfx::Format::Unknown;
@@ -1531,7 +1532,7 @@ void RenderTexture::release() {
     on_render_texture_releasing(this);
     unbind_render_target(this);
     buffer_token = 0;
-    if (color || depth) bump_texture_state_generation();
+    if (color || depth) bump_render_texture_state_generation();
     color.reset();
     depth.reset();
     created_color_format = gfx::Format::Unknown;
@@ -1570,6 +1571,7 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     if (!assets::db().load(h, t)) return nullptr;
     auto* tex = new Texture2D();
     tex->source = serialize::ObjectRef::from(h);
+    tex->source_info.remember(h);
     texture_subst::remember_bound_header(*tex, t);
     set_texture_header(tex, t);
     tex->texture_format = t.texture_format;
@@ -1587,6 +1589,7 @@ Object* load_cubemap(serialize::ObjectHandle h) {
         t.mip_count < 1 || t.mip_count > mip_levels(t.width, t.height)) return nullptr;
     auto* tex = new Cubemap();
     tex->source = serialize::ObjectRef::from(h);
+    tex->source_info.remember(h);
     set_texture_header(tex, t);
     return tex;
 }

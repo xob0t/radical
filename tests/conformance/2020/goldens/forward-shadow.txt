@@ -1,0 +1,6 @@
+BEGIN forward-shadow default
+sample 1 lit=1 shadow=1
+sample 2 lit=1 shadow=0
+sample 3 lit=1 shadow=1
+sample 4 lit=1 shadow=0
+END

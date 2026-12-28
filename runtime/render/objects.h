@@ -13,7 +13,7 @@
 #include "render/properties.h"
 #include "render/shader.h"
 #include "render/skinning.h"
-#include "serialize/object_handle.h"
+#include "serialize/deferred_source.h"
 
 namespace radical::serialize {
 class AssetDatabase;
@@ -29,11 +29,22 @@ class Renderer;
 // Monotonic counter bumped whenever any Texture retires or changes its sampled size/dimensions or sampling state.
 uint64_t texture_state_generation() noexcept;
 void bump_texture_state_generation() noexcept;
+// Scoped counter bumped only for Texture2D/Cubemap (or generic bump_texture_state_generation()) mutations,
+// unaffected by RenderTexture / ScriptTexture churn (e.g. temporary post-process RenderTextures).
+uint64_t texture_asset_state_generation() noexcept;
+void bump_render_texture_state_generation() noexcept;
+inline void bump_texture_state_generation_for(const Object* t) noexcept {
+    if (!t || t->class_id == ClassID::Texture2D || t->class_id == ClassID::Cubemap) {
+        bump_texture_state_generation();
+    } else {
+        bump_render_texture_state_generation();
+    }
+}
 
 class Texture : public Object {
 public:
     ~Texture() override {
-        bump_texture_state_generation();
+        bump_texture_state_generation_for(this);
         begin_destroy();
     }
     int width = 0;
@@ -88,6 +99,7 @@ public:
     // Stored as (file, path_id) rather than ObjectHandle so releasing a level file's object table
     // never leaves a dangling ObjectInfo*.
     serialize::ObjectRef source;
+    serialize::DeferredSourceInfo source_info;
     bool source_loaded = false;
     // Header checked at first deserialize against one open bound pack. Never keep an ObjectInfo*
     // here, as the source's object table may be released between uploads.
@@ -209,6 +221,7 @@ public:
     bool is_readable() override { return readable; }
     bool readable = true;
     serialize::ObjectRef source;
+    serialize::DeferredSourceInfo source_info;
 
 private:
     std::unique_ptr<gfx::Texture> tex;
@@ -424,6 +437,12 @@ public:
     // nothing to draw there. The call borrows attribs or the mesh layout until the next geometry() call.
     bool geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
                   const gfx::VertexStream* skinned = nullptr, bool gpu_skin = false);
+    // True iff `p` points directly into this non-skinned mesh's cached rigid geo_cache.attribs,
+    // which stays valid across an opaque ForwardAdd deferral batch without copying.
+    bool has_stable_geo_attribs(const gfx::VertexAttrib* p) const noexcept {
+        return extra_ && extra_->bind_poses.empty() && !extra_->geo_cache.skinned && !extra_->geo_cache.gpu_skin &&
+               extra_->geo_cache.attrib_count > 0 && p == extra_->geo_cache.attribs;
+    }
     // Returns the GPU index buffer slice for `submesh` (uploading if needed). False if empty or failed.
     bool submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& index32, gfx::Topology& topology,
                             int32_t& base_vertex, uint32_t& first_index, uint32_t& index_count);
@@ -497,6 +516,7 @@ private:
             gfx::Buffer* sub0_index_buffer = nullptr;
         } geo_cache;
         serialize::ObjectRef source;
+        serialize::DeferredSourceInfo source_info;
     };
 
     MeshBlob* const* channel_slot(int ch) const;
@@ -593,6 +613,9 @@ public:
         bool allows_cpu_xform = false;
         bool allows_sprite_cpu_xform = false;
         bool allows_geom_batch = false;
+        // Cached deferred ForwardAdd batch eligibility (pass_binding.cpp):
+        // 0 = unchecked, 1 = disallowed, 2 = pass_ok (CPU only), 3 = pass_ok + GPU instancing (kInstanceRows).
+        uint8_t fwdadd_batch_state = 0;
         bool drawable_pass_checked = false;
         bool has_drawable_pass = false;
         // The single camera pass is a ForwardBase pass whose programs read a light input, or whose shader has a
@@ -676,8 +699,9 @@ public:
         uint64_t dyn_batch3d_global_kw_gen = ~uint64_t(0);
         size_t dyn_batch3d_kw_count = 0;
         int dyn_batch3d_queue = -1;
-        bool dyn_batch3d_deferred = false, dyn_batch3d_hdr = false;
+        bool dyn_batch3d_deferred = false, dyn_batch3d_hdr = false, dyn_batch3d_onepass_on = false;
         uint8_t dyn_batch3d_flags = 0;
+        uint8_t dyn_batch3d_onepass = 0;
         // Cached canonical draw-equivalence ID (material.cpp: material_draw_equiv_id).
         uint64_t equiv_props_ver = ~uint64_t(0);
         uint64_t equiv_kw_ver = ~uint64_t(0);

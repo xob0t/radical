@@ -1271,7 +1271,15 @@ static Mesh* mesh_filter_shared_mesh(intptr_t self) {
 
 static Mesh* mesh_filter_active_mesh(intptr_t self) {
     auto* mf = object_cast<MeshFilter>(self);
-    return mf ? mf->active_mesh() : nullptr;
+    if (!mf) return nullptr;
+    if (Mesh* mesh = mf->active_mesh()) return mesh;
+    // Reading MeshFilter.mesh creates a writable mesh on an empty filter.
+    // Keep sharedMesh, renderer lookups and culling side-effect free.
+    auto* mesh = new Mesh();
+    mesh->managed_class = render_classes().mesh;
+    mf->shared_mesh = mesh;
+    mf->instanced_mesh = mesh;
+    return mesh;
 }
 
 RADICAL_ICALL("UnityEngine.MeshFilter::get_sharedMesh_Injected(System.IntPtr)", intptr_t, mesh_filter_get_shared_mesh,

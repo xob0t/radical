@@ -122,20 +122,24 @@ struct LightBlock {
     mutable gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot)
     mutable uint64_t tex0_alloc_id = 0;    // gfx::Texture::alloc_id matching tex0 (0 when null)
     mutable int32_t pending_cookie = 0;
-    mutable int32_t cookie_id = 0;         // Texture instance_id when tex0 came from a spot cookie
+    mutable int32_t cookie_id = 0;         // Texture instance_id when tex0 came from a cookie
     gfx::Texture* texture0(const gfx::Program* program, int slot) const {
         if ((pending_cookie || cookie_id) && (!program || program->reads_texture_slot(slot))) resolve_cookie();
         return tex0;
     }
     void resolve_cookie() const;
     gfx::Sampler sampler0;
-    gfx::Texture* tex_b0 = nullptr;  // _LightTextureB0: a spot light's attenuation
+    gfx::Texture* tex_b0 = nullptr;  // _LightTextureB0: attenuation for lights with cookies
     gfx::Sampler sampler_b0;
 #ifndef __vita__
-    gfx::Texture* spot_depth = nullptr;
-    uint32_t spot_shadow_mask = 0;  // Light::rendering_layer_mask of the forward spot shadow map
+    bool point_cookie = false;
+    Matrix4 spot_projection{};  // Full XYZW projection for spot shaders using _LightTextureB0.
+    gfx::Texture* shadow_depth = nullptr;
+    uint32_t spot_shadow_mask = 0;  // Light::rendering_layer_mask of the forward shadow map
     Matrix4 world_to_shadow{};
     float shadow_data[4]{};
+    float light_projection[4]{};
+    float inverse_range = 0.0f;  // _LightPositionRange.w
 #endif
 };
 
@@ -146,14 +150,14 @@ LightMode light_mode_of(const ShaderPass& pass);
 
 // The keyword a ForwardAdd pass is drawn with for one light. SpotCookie selects Unity's SPOT variant while
 // instructing built-in Cg ForwardAdd shaders to sample _LightTexture0 instead of the analytic default spot cone.
-enum class AddKind : uint8_t { Directional, Point, Spot, SpotCookie, SpotShadow, Count };
+enum class AddKind : uint8_t { Directional, Point, Spot, SpotCookie, SpotShadow, PointShadow, PointCookie, PointCookieShadow, Count };
 #ifndef __vita__
-struct ForwardSpot {
+struct ForwardShadowLight {
     const Light* light;
     Matrix4 view;
     LightBlock* block;
 };
-void forward_spot_lights(uint32_t camera_mask, std::vector<ForwardSpot>& out);
+void forward_shadow_lights(uint32_t camera_mask, std::vector<ForwardShadowLight>& out);
 #endif
 const char* add_kind_keyword(AddKind k);
 
@@ -406,9 +410,11 @@ struct SHPoly {
     float eval(int channel, const Vector3& n) const;
 };
 
-// The unity_WorldToLight of a spot light: lightCoord.xy / lightCoord.w + 0.5 is the cookie coordinate (the cone's
-// edge at 0 and 1), dot(lightCoord.xyz) the squared distance over range squared, lightCoord.z > 0 in front.
-Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, float spot_angle_deg);
+// Returns the packed spotlight matrix used for CPU grids and analytic Cg shaders.
+// The optional full projection has the same cookie UVs and preserves squared
+// distance in dot(lightCoord.xyz, lightCoord.xyz) for the range lookup.
+Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, float spot_angle_deg,
+                            Matrix4* projected = nullptr);
 
 // Unity's forward light assignment for one renderer, on candidates already known to reach it.
 struct LightCandidate {

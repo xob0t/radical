@@ -2,9 +2,9 @@
 // packed as HLSL packs them (array elements one register apart, only the declared components written, matrices
 // row_major or column_major as the program's reflection data says).
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -812,7 +812,53 @@ int main() {
             expect(had_cg && jobs.size() == 2 && has_vs && has_fs,
                    "collect_shader_cg_jobs (2021+ lazy): expands lazy variants and emits VS + FS Cg jobs");
         }
-        // 5h. Frame-scoped shader segment cache: repeated unwarmed variants hit the same decompressed segment,
+        // 5h. collect_shader_cg_jobs emits a RADICAL_RIGID_VS companion job only for vertex Cg sources
+        // guarded by RADICAL_RIGID_VS (never for fragment stages or non-skinned vertex shaders).
+        {
+            const std::filesystem::path td = std::filesystem::temp_directory_path() / "radical_rigid_vs_test";
+            std::filesystem::create_directories(td);
+            {
+                std::ofstream(td / "cg-programs.txt")
+                    << "radical-cg-programs 1\n"
+                    << "program\tRigidSplitTest\t0\t-\tvert.cg\tfrag.cg\n";
+                std::ofstream(td / "vert.cg")
+                    << "#ifndef RADICAL_RIGID_VS\nuniform float4 u_SkinBonesScaled[177] : BUFFER[0];\n#endif\n"
+                    << "void main(float3 p : POSITION, out float4 o : POSITION) { o = float4(p, 1); }\n";
+                std::ofstream(td / "frag.cg")
+                    << "half4 main() : COLOR { return half4(1,1,1,1); }\n";
+            }
+            std::string cg_err;
+            const bool loaded = radical::render::load_cg_programs((td / "cg-programs.txt").string(), cg_err);
+            expect(loaded, "RADICAL_RIGID_VS test manifest loads cleanly");
+            TreeOpts opts;
+            opts.inline_params = true;
+            opts.omit_keyword_space = true;
+            opts.shader_name = "RigidSplitTest";
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            auto bytes = serialize_shader(opts);
+            auto shader = load_shader_bytes(tree, bytes.data(), bytes.size());
+            std::map<uint64_t, radical::gfx::gxm::CgCompileJob> jobs;
+            bool any_legacy = false;
+            const bool had = radical::host::collect_shader_cg_jobs(*shader, jobs, any_legacy);
+            int vs_skinned = 0, vs_rigid = 0, fs_cnt = 0;
+            for (const auto& [k, j] : jobs) {
+                const bool has_rigid =
+                    std::find(j.defines.begin(), j.defines.end(), "RADICAL_RIGID_VS") != j.defines.end();
+                if (j.stage == radical::gfx::Stage::Vertex) {
+                    if (has_rigid) vs_rigid++;
+                    else vs_skinned++;
+                } else {
+                    expect(!has_rigid, "collect_shader_cg_jobs: never adds RADICAL_RIGID_VS to fragment stage");
+                    fs_cnt++;
+                }
+            }
+            expect(had && vs_skinned == 1 && vs_rigid == 1 && fs_cnt == 1,
+                   "collect_shader_cg_jobs: emits 1 skinned VS + 1 RADICAL_RIGID_VS + 1 FS job");
+            radical::render::clear_game_cg_programs();
+            std::error_code ec;
+            std::filesystem::remove_all(td, ec);
+        }
+        // 5i. Frame-scoped shader segment cache: repeated unwarmed variants hit the same decompressed segment,
         //     LRU eviction obeys max_entries/max_bytes, release_frame_shader_cache() drops bytes to 0, and
         //     destroying a ShaderData mid-frame erases its ShaderBlob slot safely.
         {
@@ -1161,7 +1207,7 @@ int main() {
             set_frame_shader_cache_limits_for_test(16 * 1024 * 1024, 4);
             reset_frame_shader_cache_stats_for_test();
         }
-        // 5i. find_shader() fast db.object_name(h) lookup: avoids skipping unrelated shader bodies on m_Name hits,
+        // 5j. find_shader() fast db.object_name(h) lookup: avoids skipping unrelated shader bodies on m_Name hits,
         //     matches tail-after-slash m_Name candidates, and falls back to m_ParsedForm.m_Name when m_Name differs.
         {
             const std::filesystem::path td = std::filesystem::temp_directory_path() / "radical_find_shader_fast_test";

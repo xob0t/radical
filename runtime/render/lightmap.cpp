@@ -71,7 +71,7 @@ Texture2D* texture(int32_t id) {
 
 void LightmapData::resolve_cached() const {
     const uint64_t tgen = class_generation(ClassID::Texture2D);
-    const uint64_t gy = graveyard_flush_epoch();
+    const uint64_t gy = texture_asset_retire_epoch();
     const uint64_t idep = instance_id_change_epoch();
     if (cached_tex_gen == tgen && cached_gy_epoch == gy && cached_id_epoch == idep) return;
     cached_color = texture(color_id);

@@ -371,8 +371,8 @@ void note_scene_has_postprocess_layer();
 // blobs are not retained in memory.
 void warmup_scene_shaders();
 
-// The subprogram for a set of enabled keywords (names): the variant whose keywords are all
-// enabled and that has the most of them.
+// Choose the fewest missing and unwanted keywords combined. At equal distance,
+// prefer more enabled keywords, then default keywords and serialized order.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords);
 
 // Materializes every D3D11 subprogram descriptor of a lazily-loaded StageProgram into `p.variants`

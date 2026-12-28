@@ -29,6 +29,7 @@
 #include "render/line.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/renderer_internal.h"
 #include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
@@ -120,6 +121,7 @@ struct CountingDevice final : gfx::Device {
     gfx::Texture* last_ps_tex[4] = {};
     std::vector<gfx::Texture*> drawn_ps_tex0;
     gfx::PipelineState last_state{};
+    gfx::VertexStream last_stream1{};
     int last_stream_count = 0;
     int last_attrib_count = 0;
     uint32_t last_stream0_stride = 0;
@@ -252,6 +254,7 @@ struct CountingDevice final : gfx::Device {
         last_first_index = c.first_index;
         last_index_count = c.index_count;
         last_state = c.state;
+        last_stream1 = c.stream_count > 1 ? c.streams[1] : gfx::VertexStream{};
         last_stream_count = c.stream_count;
         last_attrib_count = c.attrib_count;
         last_stream0_stride = c.stream_count > 0 ? c.streams[0].stride : 0;
@@ -415,7 +418,14 @@ int main() {
         // Sprite 0: unflipped (base = 0) -> winding preserved (0, 1, 2, 0, 2, 3).
         sr1->flip_x = false;
         sr1->flip_y = false;
+        const Color saved_tint = sr1->color;
+        sr1->color = {0.49f / 255, 1.5f / 255, 2.51f / 255, 2};
         expect(append_sprite_to_batch(sr1, xform, pos, uv, col, idx), "append unflipped sprite succeeds");
+        expect(col.size() == 4 && col.front().a == 1 && col.back().a == 1 && sr1->color.a == 2,
+               "batch assembly bounds vertex alpha without changing renderer alpha");
+        expect(col.size() == 4 && col[0].r == 0 && col[0].g == 2.0f / 255 && col[0].b == 3.0f / 255,
+               "sprite vertex channels round to the nearest byte with ties up");
+        sr1->color = saved_tint;
         expect_eq(pos.size(), size_t(4), "unflipped sprite appends 4 vertices");
         expect_near(pos[0].x, 8.0f, 1e-6f, "unflipped v0.x = -1 * 2 + 10 = 8");
         expect_near(pos[0].y, 14.0f, 1e-6f, "unflipped v0.y = -2 * 3 + 20 = 14");
@@ -2003,6 +2013,36 @@ int main() {
                 std::memcpy(&t_y, dev.last_vs_cb0.data() + 68, 4);
                 expect_near(t_y, 5.5f, 1e-4f, "11c: cached replay updates _Time.y to 5.5");
 
+                // A custom reflected view keeps its eye fixed even if the camera Transform moves.
+                GameObject camera_go;
+                Transform camera_transform;
+                Camera camera;
+                camera_go.add_component(&camera_transform);
+                camera_go.add_component(&camera);
+                Camera* saved_camera = detail::g_current;
+                detail::g_current = &camera;
+                camera.has_custom_world_to_camera = true;
+                camera.custom_world_to_camera = Matrix4::identity();
+                camera.custom_world_to_camera.m[5] = -1.0f;
+                camera.custom_world_to_camera.m[12] = -2.0f;
+                camera.custom_world_to_camera.m[13] = 3.0f;
+                camera.custom_world_to_camera.m[14] = 4.0f;
+                auto check_eye = [&](float x, float y, float z) {
+                    draw_canvas_tree(canvas, true, ~0u);
+                    float eye[3];
+                    std::memcpy(eye, dev.last_vs_cb0.data() + 80, sizeof(eye));
+                    expect_near(eye[0], x, 1e-4f, "11c: cached camera x");
+                    expect_near(eye[1], y, 1e-4f, "11c: cached camera y");
+                    expect_near(eye[2], z, 1e-4f, "11c: cached camera z");
+                };
+                check_eye(2, 3, -4);
+                camera_transform.set_local_position({7, 8, 9});
+                check_eye(2, 3, -4);
+                camera.has_custom_world_to_camera = false;
+                camera_transform.set_local_position({4, 5, 6});
+                check_eye(4, 5, 6);
+                detail::g_current = saved_camera;
+
                 player::state.time = saved_time;
                 player::state.level_load_time = saved_load_time;
 
@@ -3451,16 +3491,26 @@ int main() {
             expect_eq(dev.draw_calls, 1, "14a: moved static run re-promotes after 4 stable frames");
 
             // Uniform non-white tint invalidates and promotes with 20-byte VB + stride-0 color stream.
-            const Color tint{0.5f, 0.25f, 0.75f, 0.8f};
+            const Color tint{3.0f, -0.5f, 102.25f / 255.0f, 50.5f / 255.0f};
+            auto check_tint = [&](gfx::Buffer* buffer, size_t offset, const char* label) {
+                auto* vb = dynamic_cast<CountingBuffer*>(buffer);
+                Color c{};
+                if (vb && offset + sizeof(c) <= vb->data.size())
+                    std::memcpy(&c, vb->data.data() + offset, sizeof(c));
+                expect(c.r == 1 && c.g == 0 && c.b == 102.0f / 255 && c.a == 51.0f / 255, label);
+            };
             sr_h1->color = sr_h2->color = sr_h3->color = tint;
             render_frame(109);
             expect_eq(dev.draw_calls, 3, "14a: color change invalidates cached static batch");
+            check_tint(dev.last_stream1.buffer, dev.last_stream1.offset, "14a: individual sprite vertex tint");
+            expect(sr_h3->color.r == tint.r && sr_h3->color.g == tint.g, "14a: renderer retains unclamped color");
             render_frame(110);
             render_frame(111);
             render_frame(112);
             expect_eq(dev.draw_calls, 1, "14a: uniform-tinted high-vertex run promotes to 1 draw");
             expect_eq(dev.last_stream_count, 2, "14a: uniform-tinted static batch uses 2 streams (PosUv + const Color)");
             expect_eq(dev.last_stream0_stride, uint32_t(20), "14a: uniform-tinted static batch uses 20-byte PosUv stride");
+            check_tint(dev.last_stream1.buffer, dev.last_stream1.offset, "14a: cached uniform sprite vertex tint");
 
             // Disabling static sprite batching via test toggle keeps high-vertex sprites individual.
             set_sprite_static_batch_for_test(0);
@@ -3504,17 +3554,28 @@ int main() {
             expect_eq(dev.last_stream_count, 1, "14c: white dynamic batch uses 1 stream");
             expect_eq(dev.last_stream0_stride, uint32_t(20), "14c: white dynamic batch uses 20-byte SpritePosUv stride");
 
-            sr_d1->color = sr_d2->color = {0.2f, 0.4f, 0.6f, 1.0f};
+            sr_d1->color = sr_d2->color = tint;
             render_frame(131);
             expect_eq(dev.draw_calls, 1, "14c: uniform-tinted dynamic quad run batches into 1 draw");
             expect_eq(dev.last_stream_count, 2, "14c: uniform-tinted dynamic batch uses 2 streams");
             expect_eq(dev.last_stream0_stride, uint32_t(20), "14c: uniform-tinted dynamic batch uses 20-byte PosUv stride");
+            check_tint(dev.last_stream1.buffer, dev.last_stream1.offset, "14c: uniform dynamic sprite vertex tint");
 
             sr_d2->color = {0.9f, 0.1f, 0.2f, 1.0f};
             render_frame(132);
             expect_eq(dev.draw_calls, 1, "14c: mixed-color dynamic quad run batches into 1 draw");
             expect_eq(dev.last_stream_count, 1, "14c: mixed-color dynamic batch uses 1 stream");
             expect_eq(dev.last_stream0_stride, uint32_t(36), "14c: mixed-color dynamic batch uses 36-byte SpriteBatchVert stride");
+            check_tint(dev.last_stream0_buf, dev.last_stream0_offset + 20, "14c: mixed dynamic sprite vertex tint");
+
+            set_renderer_enabled(sr_d2, false);
+            sr_d1->draw_mode = 1;
+            sr_d1->size = {1, 1};
+            render_frame(133);
+            expect_eq(dev.draw_calls, 1, "14c: individual sliced sprite draws");
+            check_tint(dev.last_stream0_buf, dev.last_stream0_offset + 20, "14c: sliced sprite vertex tint");
+            sr_d1->draw_mode = 0;
+            set_renderer_enabled(sr_d2, true);
 
             // 14d. Low-vertex static batch promotes on frame 2 and evicts cleanly on forget_sprite_in_renderers.
             set_sprite_static_batch_for_test(1);
@@ -5764,6 +5825,226 @@ int main() {
         set_device_for_test(nullptr);
         for (Object* o : std::vector<Object*>{sr, sr_t, sr_go, cam, cam_t, cam_go, sp, tex, mat_canon, mat_custom,
                                               sh_canon, sh_custom})
+            retire_object(o);
+        flush_graveyard();
+    }
+
+
+    // TiledSlicedSpriteGpuCache promotion, invalidation, canonical flip, and StaticSpriteBatchCache
+    // promoted-run single-pass fast path + boundary extension + multi-camera moving-run stability.
+    {
+        CountingDevice dev;
+        set_device_for_test(&dev);
+        clear_static_sprite_batches();
+
+        auto* sh = new Shader();
+        auto sd = std::make_shared<ShaderData>();
+        sd->name = "Test/SpriteFastPath";
+        sd->ok = true;
+        SubShader sub;
+        ShaderPass pass;
+        pass.type = 0;
+        pass.state.cull.value = 2.0f;  // Cull Back
+        ProgramVariant vs, ps;
+        vs.key.shader = sd->name;
+        ps.key.shader = sd->name;
+        vs.canonical_object_transform = true;
+        vs.program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+        ps.program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+        CBLayout vcb;
+        vcb.slot = 0;
+        vcb.size = 64;
+        CBParam o2w;
+        o2w.prop = property_id("unity_ObjectToWorld");
+        o2w.name = "unity_ObjectToWorld";
+        o2w.offset = 0;
+        o2w.rows = 4;
+        o2w.columns = 4;
+        o2w.matrix = true;
+        vcb.params.push_back(o2w);
+        vs.cbs.push_back(std::move(vcb));
+        pass.vs.variants.push_back(std::move(vs));
+        pass.ps.variants.push_back(std::move(ps));
+        sub.passes.push_back(std::move(pass));
+        sd->subshaders.push_back(std::move(sub));
+        sh->data = std::move(sd);
+
+        auto* mat = new Material();
+        mat->shader = sh;
+
+        auto* tex = new Texture2D();
+        tex->width = 16;
+        tex->height = 16;
+        tex->pixels.assign(16 * 16 * 4, 220);
+
+        auto* sp_tiled = make_quad_sprite(tex);
+        sp_tiled->rect = {0.0f, 0.0f, 16.0f, 16.0f};
+        sp_tiled->pixels_per_unit = 16.0f;
+        sp_tiled->pivot_norm = {0.5f, 0.5f};
+
+        auto* cam_go = new GameObject();
+        auto* cam_t = new Transform();
+        cam_t->local_position = {0, 0, -10};
+        cam_go->add_component(cam_t);
+        auto* cam = new Camera();
+        cam->orthographic = true;
+        cam->orthographic_size = 10.0f;
+        cam->culling_mask = 1u << 6;
+        cam_go->add_component(cam);
+
+        auto* cam2_go = new GameObject();
+        auto* cam2_t = new Transform();
+        cam2_t->local_position = {0, 0, -10};
+        cam2_go->add_component(cam2_t);
+        auto* cam2 = new Camera();
+        cam2->orthographic = true;
+        cam2->orthographic_size = 10.0f;
+        cam2->culling_mask = 1u << 6;
+        cam2_go->add_component(cam2);
+
+        // (A) TiledSlicedSpriteGpuCache: frame 1 transient -> frame 2 promote -> frame 3+ 0 transient writes.
+        auto* tiled_go = new GameObject();
+        tiled_go->layer = 6;
+        auto* tiled_t = new Transform();
+        tiled_go->add_component(tiled_t);
+        auto* tiled_sr = make_sprite_renderer(tiled_go, sp_tiled, mat);
+        tiled_sr->draw_mode = 2;  // Tiled
+        tiled_sr->size = {4.0f, 4.0f};  // 4x4 = 16 quads = 96 indices
+        tiled_sr->color = {1.0f, 1.0f, 1.0f, 1.0f};
+
+        set_active_target(nullptr);
+        set_render_matrices(camera_world_to_camera(cam), camera_projection(cam), Matrix4::identity());
+
+        player::state.frame_count = 200;
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 200);
+        expect_eq(dev.draw_calls, 1, "tiled GPU cache frame 1: 1 draw");
+        expect_eq(dev.last_index_count, 96u, "tiled GPU cache frame 1: 4x4 tiles = 96 indices");
+        expect(dev.write_buffer_calls >= 2, "tiled GPU cache frame 1: transient upload before promotion");
+
+        player::state.frame_count = 201;
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 201);
+        expect_eq(dev.draw_calls, 1, "tiled GPU cache frame 2: promotes and draws");
+        expect_eq(dev.last_index_count, 96u, "tiled GPU cache frame 2: 96 indices");
+        gfx::Buffer* cached_tiled_vb = dev.last_stream0_buf;
+        expect(cached_tiled_vb != nullptr, "tiled GPU cache frame 2: pooled VB bound");
+
+        player::state.frame_count = 202;
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 202);
+        expect_eq(dev.draw_calls, 1, "tiled GPU cache frame 3: 1 draw");
+        expect_eq(dev.write_buffer_calls, 0, "tiled GPU cache frame 3: 0 transient ring writes");
+        expect(dev.last_stream0_buf == cached_tiled_vb, "tiled GPU cache frame 3: reuses pooled VB");
+        expect_eq(dev.last_index_count, 96u, "tiled GPU cache frame 3: 96 indices");
+
+        // Canonical flip_x on cached tiled sprite: reuses exact same pooled VB with 0 transient writes & flipped winding.
+        tiled_sr->flip_x = true;
+        player::state.frame_count = 203;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 203);
+        expect_eq(dev.write_buffer_calls, 0, "tiled GPU cache canonical flip_x: 0 transient writes");
+        expect(dev.last_stream0_buf == cached_tiled_vb, "tiled GPU cache canonical flip_x: reuses pooled VB");
+        expect(dev.last_state.front_ccw, "tiled GPU cache canonical flip_x: front_ccw flipped");
+        tiled_sr->flip_x = false;
+
+        // Mutating sr->size immediately invalidates the tiled cache entry.
+        tiled_sr->size = {2.0f, 2.0f};  // 2x2 = 4 quads = 24 indices
+        player::state.frame_count = 204;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 204);
+        expect_eq(dev.last_index_count, 24u, "tiled GPU cache size change: immediately rebuilds to 24 indices");
+        expect(dev.write_buffer_calls >= 2, "tiled GPU cache size change: fresh transient upload on frame 1 of new size");
+
+        tiled_sr->enabled = false;
+
+        // (B) StaticSpriteBatchCache promoted-run fast path + boundary extension when a 4th sprite joins.
+        std::vector<GameObject*> r_gos;
+        std::vector<Transform*> r_ts;
+        std::vector<SpriteRenderer*> r_srs;
+        for (int k = 0; k < 4; ++k) {
+            auto* g = new GameObject();
+            g->layer = 6;
+            auto* t = new Transform();
+            t->local_position = {float(k) * 2.0f, 0.0f, 0.0f};
+            g->add_component(t);
+            auto* s = make_sprite_renderer(g, sp_tiled, mat);
+            s->draw_mode = 0;
+            s->sorting_order = k;
+            s->enabled = (k < 3);
+            r_gos.push_back(g);
+            r_ts.push_back(t);
+            r_srs.push_back(s);
+        }
+
+        for (int f = 300; f <= 302; ++f) {
+            player::state.frame_count = f;
+            dev.draw_calls = 0;
+            dev.write_buffer_calls = 0;
+            render_camera_scene_components(cam, f);
+        }
+        expect_eq(dev.draw_calls, 1, "promoted static run: 3 sprites batched into 1 draw");
+        expect_eq(dev.last_index_count, 18u, "promoted static run: 3 quads = 18 indices");
+        gfx::Buffer* promoted_vb = dev.last_stream0_buf;
+
+        // Frame 303: promoted fast path hits with 0 transient ring writes and same pooled VB.
+        player::state.frame_count = 303;
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 303);
+        expect_eq(dev.draw_calls, 1, "promoted static run fast path: 1 draw");
+        expect_eq(dev.write_buffer_calls, 0, "promoted static run fast path: 0 transient ring writes");
+        expect(dev.last_stream0_buf == promoted_vb, "promoted static run fast path: reuses pooled VB");
+        expect_eq(dev.last_index_count, 18u, "promoted static run fast path: 18 indices");
+
+        // Frame 304: enabling a 4th compatible sprite immediately after the run extends the run (24 indices, 1 draw).
+        r_srs[3]->enabled = true;
+        player::state.frame_count = 304;
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 304);
+        expect_eq(dev.draw_calls, 1, "promoted static run boundary extension: all 4 sprites in 1 draw");
+        expect_eq(dev.last_index_count, 24u, "promoted static run boundary extension: 4 quads = 24 indices");
+
+        // Frame 305: disabling 4th and moving member 1 invalidates the promoted fast path cleanly.
+        r_srs[3]->enabled = false;
+        r_ts[1]->local_position = {2.5f, 1.0f, 0.0f};
+        r_ts[1]->mark_transform_changed();
+        player::state.frame_count = 305;
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 305);
+        expect_eq(dev.draw_calls, 1, "promoted static run member move: falls back to dynamic batch (1 draw)");
+        expect_eq(dev.last_index_count, 18u, "promoted static run member move: 18 indices");
+        expect(dev.write_buffer_calls >= 2, "promoted static run member move: uploads fresh transient geometry");
+
+        // (C) Multi-camera moving run: moving once per frame + rendering 2 cameras per frame keeps rendering cleanly.
+        r_srs[2]->enabled = false;
+        for (int f = 400; f <= 405; ++f) {
+            r_ts[0]->local_position.x = float(f - 400) * 0.25f;
+            r_ts[0]->mark_transform_changed();
+            player::state.frame_count = f;
+            dev.draw_calls = 0;
+            render_camera_scene_components(cam, f * 2);
+            expect_eq(dev.draw_calls, 1, "multi-cam moving run cam1: 1 batched draw");
+            expect_eq(dev.last_index_count, 12u, "multi-cam moving run cam1: 12 indices");
+            dev.draw_calls = 0;
+            render_camera_scene_components(cam2, f * 2 + 1);
+            expect_eq(dev.draw_calls, 1, "multi-cam moving run cam2: 1 batched draw");
+            expect_eq(dev.last_index_count, 12u, "multi-cam moving run cam2: 12 indices");
+        }
+
+        clear_static_sprite_batches();
+        set_device_for_test(nullptr);
+        for (int k = 0; k < 4; ++k) {
+            retire_object(r_srs[k]);
+            retire_object(r_ts[k]);
+            retire_object(r_gos[k]);
+        }
+        for (Object* o : std::vector<Object*>{tiled_sr, tiled_t, tiled_go, cam2, cam2_t, cam2_go, cam, cam_t, cam_go,
+                                              sp_tiled, tex, mat, sh})
             retire_object(o);
         flush_graveyard();
     }

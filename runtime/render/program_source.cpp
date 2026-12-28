@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <set>
 #include <unordered_map>
@@ -451,6 +453,33 @@ bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, 
     return true;
 }
 
+bool try_attach_precompiled_rigid_vertex_program(gfx::Device* dev, gfx::Program* base_vs, const CgProgram& program,
+                                                 const ProgramKey& key, const gfx::ProgramLayout& layout,
+                                                 const std::vector<std::string>& extra, PrecompiledCgLoader loader,
+                                                 void* loader_ctx) {
+    if (!dev || !base_vs || !loader || key.stage != gfx::Stage::Vertex) return false;
+    if (program.vertex.find("RADICAL_RIGID_VS") == std::string::npos) return false;
+    if (std::find(extra.begin(), extra.end(), "RADICAL_RIGID_VS") != extra.end()) return false;
+    const char* rigid_env = std::getenv("RADICAL_RIGID_VS");
+    if (rigid_env && std::strcmp(rigid_env, "0") == 0) return false;
+
+    std::vector<std::string> rextra = extra;
+    rextra.emplace_back("RADICAL_RIGID_VS");
+    const std::vector<std::string> rdefs = cg_defines(program, key, layout, rextra);
+    const std::string label = key.shader + "#" + std::to_string(key.pass) + " rigid vertex";
+    std::vector<uint8_t> gxp;
+    if (!loader(loader_ctx, label, program.vertex, rdefs, gxp) || gxp.empty()) return false;
+    auto rp = dev->create_program(gfx::Stage::Vertex, gxp.data(), gxp.size(), &layout);
+    if (!rp) {
+        RWARN("shader", "%s pass %d rigid vertex: device rejected optional precompiled program; skipping",
+              key.shader.c_str(), key.pass);
+        return false;
+    }
+    rp->debug_name = key.shader + "#" + std::to_string(key.pass) + ":rigid";
+    dev->attach_rigid_vertex_program(base_vs, std::move(rp));
+    return true;
+}
+
 #ifndef __vita__
 
 std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& key, const uint8_t* dxbc, size_t dxbc_size,
@@ -505,6 +534,21 @@ std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram&
             if (!vertex && program.has_blend) {
                 p->blend_override = true;
                 p->blend = program.blend;
+            }
+            if (vertex) {
+                try_attach_precompiled_rigid_vertex_program(
+                    dev, p.get(), program, key, layout, extra,
+                    [](void*, const std::string& label, const std::string& source,
+                       const std::vector<std::string>& defines, std::vector<uint8_t>& out_gxp) -> bool {
+                        if (!gfx::gxm::has_precompiled_entry(gfx::Stage::Vertex, source, defines)) return false;
+                        gfx::gxm::CgCompileJob job;
+                        job.stage = gfx::Stage::Vertex;
+                        job.key = gfx::gxm::cache_key(gfx::Stage::Vertex, source, defines);
+                        job.label = label;
+                        job.source = source;
+                        job.defines = defines;
+                        return gfx::gxm::load_precompiled(job, out_gxp);
+                    });
             }
             return p;
         }

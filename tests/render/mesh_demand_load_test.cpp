@@ -2,7 +2,7 @@
 // 1. Real serialized demand-load via MeshLoader/kMeshHeaderTable: is_source_loaded() stays false across metadata &
 //    static_batch_bounds(); first geometry() materializes + auto-drops !readable >300-vert mesh; late ensure_cpu_data()
 //    reloads CPU blobs with stable revision() and suppresses reload/drop thrashing on subsequent draws.
-// 2. ScopedObjectTable reload after AssetDatabase::release_object_table() (scene-embedded mesh).
+// 2. Demand loading after AssetDatabase::release_object_table() (scene-embedded mesh).
 // 3. Multi-submesh packed_ib survives Mesh::changed() (mesh.bounds = ... / MarkModified) and set_submesh_count()
 //    is rejected on !readable meshes (regression for packed_ib destruction on bounds edit).
 // 4. Mesh::rigid_single_bone_index() materializes an unloaded demand-loaded skinned mesh and returns the bone index.
@@ -15,8 +15,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "assets/assets.h"
@@ -28,6 +30,7 @@
 #include "render/sprite.h"
 #include "render/ui.h"
 #include "serialize/asset_db.h"
+#include "serialize/deferred_source.h"
 #include "test_assert.h"
 #include "test_env.h"
 
@@ -489,6 +492,91 @@ std::vector<uint8_t> make_mesh_payload(const MeshSpec& spec) {
     return p;
 }
 
+// A release + restore cycle also leaves the table dropped, so count the actual metadata reads.
+struct CountingFile : MemoryFile {
+    using MemoryFile::MemoryFile;
+    uint64_t data_start = 0;
+    int metadata_reads = 0;
+    bool read(uint64_t offset, void* dst, size_t len) override {
+        if (offset < data_start) ++metadata_reads;
+        return MemoryFile::read(offset, dst, len);
+    }
+};
+
+void test_released_mesh_sources() {
+    auto bytes = build_serialized_file({
+        {9, 43, std::vector<uint8_t>(128 * 1024)},  // keep block read-ahead away from metadata
+        {10, 43, make_mesh_payload({"First", 320, 1})},
+        {2, 43, make_mesh_payload({"Replacement", 321, 1})},
+        {3, 43, make_mesh_payload({"Shadowed", 322, 1})},
+        {3, 43, make_mesh_payload({"Canonical", 323, 1})},
+        {4, 43, make_mesh_payload({"Large", 90000, 1})},
+    });
+    auto& db = assets::db();
+    auto input = std::make_unique<CountingFile>(std::move(bytes));
+    auto* stats = input.get();
+    auto file = SerializedFile::open(std::move(input), "level0", &db.schemas());
+    expect(bool(file), "open synthetic scene for deferred mesh reads");
+    if (!file) return;
+    stats->data_start = file->data_offset();
+
+    std::unique_ptr<Mesh> first, replaced, large;
+    {
+        assets::SceneLoadScope scene(file.get());
+        auto load = [&](int id) { return dynamic_cast<Mesh*>(assets::load(db.find(file.get(), id))); };
+        first.reset(load(10));
+        replaced.reset(load(2));
+        large.reset(load(4));
+    }
+    expect(first && replaced && large, "scene mesh factories succeeded");
+    if (!first || !replaced || !large) return;
+    replaced->set_source({file.get(), 3});
+
+    DeferredSourceInfo saved, shadowed, detached, other_file;
+    other_file.remember(db.find(db.file("level0"), 10));
+    saved.remember(db.find(file.get(), 10));
+    shadowed.remember({file.get(), &file->objects()[3]});
+    const ObjectInfo copy = *file->find(10);
+    detached.remember(db.find(file.get(), 10));
+    detached.remember({file.get(), &copy});
+    {
+        ScopedSourceRead read(db, {file.get(), 10}, saved);
+        expect(read.handle.info == file->find(10), "a resident table takes precedence over a saved row");
+    }
+    expect(!file->object_table_released(), "a borrowed resident table stays live");
+    db.release_object_table(file.get());
+    stats->metadata_reads = 0;
+
+    gfx::DrawCall dc{};
+    gfx::VertexAttrib attribs[Mesh::kChannels]{};
+    const uint64_t rev = first->revision();
+    expect(first->geometry(0, dc, attribs) && !first->has_cpu_data() && first->vertex_count() == 320,
+           "first scene draw auto-drops CPU geometry");
+    expect(first->ensure_cpu_data() && first->has_cpu_data() && first->revision() == rev &&
+               first->geometry(0, dc, attribs) && file->object_table_released() && stats->metadata_reads == 0,
+           "first draw, CPU reload and redraw preserve revision and avoid all metadata reads");
+    expect(replaced->ensure_cpu_data() && replaced->vertex_count() == 323 && file->object_table_released() &&
+               stats->metadata_reads == 1,
+           "replacement path resolves to the canonical duplicate and releases the index");
+    expect(large->ensure_cpu_data() && large->vertex_count() == 90000 && file->object_table_released() &&
+               stats->metadata_reads == 2,
+           "overflow size resolves via the original side table and releases it again");
+
+    auto fallback = [&](int id, const DeferredSourceInfo& row) {
+        const int reads = stats->metadata_reads;
+        bool canonical;
+        {
+            ScopedSourceRead read(db, {file.get(), id}, row);
+            canonical = read.handle && read.handle.info == file->find(id);
+        }
+        return canonical && file->object_table_released() && stats->metadata_reads == reads + 1;
+    };
+    expect(fallback(3, shadowed), "noncanonical duplicate row cannot override the file lookup");
+    expect(fallback(10, detached), "detached row invalidates a previous saved source");
+    expect(fallback(10, other_file), "a different file can have the same name and path ID");
+    expect(fallback(2, saved), "saved row cannot be used for a different path");
+}
+
 void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
     fs::create_directories(p.parent_path());
     std::ofstream out(p, std::ios::binary | std::ios::trunc);
@@ -532,6 +620,8 @@ int main() {
     SerializedFile* level0 = assets::db().file("level0");
     expect(level0 != nullptr, "level0 opened");
     if (!level0) return 1;
+
+    test_released_mesh_sources();
 
     auto load_mesh = [&](int64_t path_id) -> Mesh* {
         Object* o = assets::load(assets::db().find(level0, path_id));
@@ -588,7 +678,7 @@ int main() {
                "1: subsequent geometry() keeps CPU blobs resident (no reload/drop thrashing)");
     }
 
-    // 2. ScopedObjectTable reload after release_object_table()
+    // 2. Demand loading after release_object_table()
     {
         Mesh* m = load_mesh(11);
         expect(m != nullptr && !m->is_source_loaded(), "2: SceneEmbedded starts unloaded");

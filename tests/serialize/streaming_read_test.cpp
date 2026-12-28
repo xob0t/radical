@@ -446,6 +446,56 @@ public:
     void copy_texture(gfx::Texture*, gfx::Texture*) override {}
 };
 
+// A scene drops its index before prewarm. Check the actual reads, since restoring and
+// releasing the whole table per texture would also leave object_table_released() true.
+void test_released_texture_sources() {
+    const auto a = make_pattern(4 * 128 * 4, 5);
+    const auto b = make_pattern(32 * 4, 6);
+    const auto large = make_pattern(512 * 512 * 4, 7);
+    ReadStats stats;
+    auto bytes = build_serialized_file({
+        {9, 128, std::vector<uint8_t>(128 * 1024)},  // keep block read-ahead away from metadata
+        {4, 28, make_texture2d_payload("", 4, 128, fmt::tex::RGBA32, 1, false, a)},
+        {3, 28, make_texture2d_payload("", 1, 32, fmt::tex::RGBA32, 1, true, b)},
+        {5, 89, make_texture2d_payload("", 2, 2, fmt::tex::RGBA32, 1, false, make_pattern(96, 8), "", 0, 0, 6)},
+        {6, 28, make_texture2d_payload("", 512, 512, fmt::tex::RGBA32, 1, false, large)},
+    });
+    auto& db = assets::db();
+    auto file = SerializedFile::open(std::make_unique<CountingFile>(std::move(bytes), &stats), "level0", &db.schemas());
+    expect(bool(file), "open synthetic scene for deferred texture reads");
+    if (!file) return;
+    std::unique_ptr<render::Texture2D> first, second, overflow;
+    std::unique_ptr<render::Cubemap> cube;
+    {
+        assets::SceneLoadScope scope(file.get());
+        auto load = [&](int id) { return assets::load(db.find(file.get(), id)); };
+        first.reset(dynamic_cast<render::Texture2D*>(load(4)));
+        second.reset(dynamic_cast<render::Texture2D*>(load(3)));
+        cube.reset(dynamic_cast<render::Cubemap*>(load(5)));
+        overflow.reset(dynamic_cast<render::Texture2D*>(load(6)));
+    }
+    expect(first && second && cube && overflow, "scene texture factories succeeded");
+    if (!first || !second || !cube || !overflow) return;
+    db.release_object_table(file.get());
+    stats.reset();
+    stats.forbidden_hi = file->data_offset();
+    auto* gpu = static_cast<MockTexture*>(first->prewarm_gpu());
+    expect(gpu && gpu->mips[0] == a, "prewarm reads the correct unnamed texture");
+    std::vector<uint8_t> pixels;
+    expect(second->read_rgba8(0, 0, 1, 32, pixels) && pixels == b, "readable scene texture retains its own bytes");
+    expect(cube->gpu() != nullptr, "scene cubemap uploads after table release");
+    expect(first->unload_asset_data() && first->gpu(), "re-upload after unloading a scene texture");
+    expect(!stats.touched_forbidden && file->object_table_released(), "lazy texture reads never reload the scene index");
+
+    gpu = static_cast<MockTexture*>(overflow->prewarm_gpu());
+    expect(gpu && gpu->mips[0] == large && stats.touched_forbidden && file->object_table_released(),
+           "overflow size resolves via the original side table and releases it again");
+    expect(first->unload_asset_data(), "discard original texture before replacing source");
+    first->source.path_id = 3;
+    first->load_source();
+    expect(first->pixels == b && file->object_table_released(), "replacement path id cannot reuse stale texture data");
+}
+
 void write_file(const fs::path& p, const std::vector<uint8_t>& bytes) {
     fs::create_directories(p.parent_path());
     std::ofstream out(p, std::ios::binary | std::ios::trunc);
@@ -854,6 +904,8 @@ int main(int argc, char** argv) {
 
         MockDevice dev;
         render::set_device_for_test(&dev);
+
+        test_released_texture_sources();
 
         // 5a. Multi-mip RGB24 streaming upload (all 3 mips).
         {

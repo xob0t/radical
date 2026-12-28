@@ -165,7 +165,7 @@ bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, V
     if (ui_transform_change_generation() != ctx->ui_tgen) return false;
     const bool tgen_changed = (transform_change_generation() != ctx->tgen);
     const SpriteRenderer::CullCache& cc = sr->cull_cache;
-    const uint64_t gy_epoch = graveyard_flush_epoch();
+    const uint64_t gy_epoch = cull_graveyard_epoch();
     const uint64_t sb_epoch = detail::g_sprite_bounds_epoch.load(std::memory_order_relaxed);
     const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
     const Transform* t = nullptr;
@@ -209,16 +209,23 @@ bool try_cached_mesh_world_bounds(const MeshRenderer* mr, Vector3& center, Vecto
         return false;
     if (!cc.tf_is_null) {
         const Transform* t = cc.render_tf;
-        if (!t || cc.graveyard_epoch != graveyard_flush_epoch() || t->is_destroyed() || cc.tf_creation != t->creation)
+        if (!t || cc.graveyard_epoch != cull_graveyard_epoch() || t->is_destroyed() || cc.tf_creation != t->creation)
             return false;
         if (mr->batch_count == 0 && (!mr->game_object || t->game_object != mr->game_object)) return false;
-        const uint32_t slot = ctx->tcache->lookup_slot(t);
-        if (slot == detail::TransformWorldCache::kInvalid) return false;
-        const auto& he = ctx->tcache->hot[slot];
-        if ((he.checked_stamp != ctx->cull_pass_stamp && he.checked_stamp != ctx->tcache->pass_stamp) ||
-            he.world_ver != cc.world_ver)
-            return false;
-        if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t, ctx->cull_pass_stamp)) return false;
+        // Fast path: cull_meshes already validated cc.(wc, we) under this tcache's current validation_token
+        // (including cross-camera reuse where he.checked_stamp belongs to an earlier camera in the same pass).
+        const uint64_t vtok = ctx->tcache->validation_token();
+        const bool vtok_ok = (vtok != 0u && cc.validated_pass_stamp == vtok);
+        if (tgen_changed || !vtok_ok) {
+            const uint32_t slot = ctx->tcache->lookup_slot(t);
+            if (slot == detail::TransformWorldCache::kInvalid) return false;
+            const auto& he = ctx->tcache->hot[slot];
+            if (he.world_ver != cc.world_ver) return false;
+            if (!vtok_ok && he.checked_stamp != ctx->cull_pass_stamp && he.checked_stamp != ctx->tcache->pass_stamp)
+                return false;
+            if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t, ctx->cull_pass_stamp, !vtok_ok))
+                return false;
+        }
     }
     center = cc.wc;
     extents = cc.we;
@@ -345,6 +352,9 @@ LightMode light_mode_of(const ShaderPass& pass) {
 const char* add_kind_keyword(AddKind k) {
     switch (k) {
         case AddKind::Directional: return "DIRECTIONAL";
+        case AddKind::PointCookieShadow:
+        case AddKind::PointCookie: return "POINT_COOKIE";
+        case AddKind::PointShadow:
         case AddKind::Point: return "POINT";
         case AddKind::Spot:
         case AddKind::SpotShadow:
@@ -441,17 +451,27 @@ float SHPoly::eval(int ch, const Vector3& n) const {
            k[7] * n.z * n.x + k[8] * (n.x * n.x - n.y * n.y);
 }
 
-Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, float spot_angle_deg) {
-    // lightCoord = (-x c/2, -y c/2, z, z) / range, c = cot(angle / 2): lightCoord.xy / w + 0.5 spans the cone over
-    // 0..1 (mirrored, as Unity's cookie), lightCoord.z > 0 in front, and dot(lightCoord.xyz) is the squared distance
-    // over range squared along the axis.
+Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, float spot_angle_deg,
+                            Matrix4* projected) {
     const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * 3.14159265358979f / 180.0f;
-    const float cot = 1.0f / std::tan(half);
+    const float slope = std::tan(half);
     const float inv_r = range > 0.0f ? 1.0f / range : 0.0f;
     Matrix4 p{};
     std::memset(p.m, 0, sizeof p.m);
-    p.m[0] = -0.5f * cot * inv_r;   // (0, 0)
-    p.m[5] = -0.5f * cot * inv_r;   // (1, 1)
+    // The ForwardAdd shader samples distance from dot(xyz, xyz). Put the
+    // cone factor in W so only the projected cookie coordinates depend on it.
+    if (projected) {
+        // Positive light-local X and Y project towards increasing cookie U and V.
+        p.m[0] = p.m[5] = inv_r;
+        p.m[10] = inv_r;
+        p.m[11] = 2.0f * slope * inv_r;
+        *projected = p * light_world_to_local;
+    }
+    // The analytic grid and Cg paths use a packed three-component coordinate
+    // with an implicit W equal to Z.
+    const float cot = 1.0f / slope;
+    p.m[0] = 0.5f * cot * inv_r;   // (0, 0)
+    p.m[5] = 0.5f * cot * inv_r;   // (1, 1)
     p.m[10] = inv_r;                // (2, 2)
     p.m[11] = inv_r;                // (3, 2): w = z / range
     return p * light_world_to_local;
@@ -533,20 +553,25 @@ float spot_slope(float spot_angle_deg) {
     return std::tan(half);
 }
 
-// Builds the 9-vertex conservative convex hull of a Unity spot light's illuminated volume in world space:
-//   - apex at 0
-//   - 4 corners at z1 = (2/sqrt(5)) * R with |x|,|y| = r1 = z1 * tan(half)
-//   - 4 corners at z2 = R with |x|,|y| = r2 = (2*sqrt(5) - 4) * R * tan(half)
-// Proof: in Unity's spot shader, d2 = (0.25 * cot^2 * (x^2 + y^2) + z^2) / R^2 <= 1 and |x|,|y| <= z * tan(half).
-// The ellipsoid's tangent planes at (x = ±r1, z = z1) meet z = R at |x| = r2, so every point with atten > 0
-// (for circular or square cookies) lies strictly inside this hull.
+// Intersect the cone side x = z*tan_h with the range boundary, then
+// extend its tangent to z = R. Use the larger of the two axial sections
+// (spherical distance for projected lights, packed coordinates for grids).
+// At the cone side the squared radius is z^2 * (1 + min(tan_h^2, 1/4)).
 void build_spot_hull(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
                      float range, float tan_h, Vector3 out[9]) {
     const float r_pad = range * 1.001f;
-    const float z1 = kTwoOverSqrt5 * r_pad;
+    float axial = kTwoOverSqrt5, cap = kCapRadiusRatio;
+#ifndef __vita__
+    if (tan_h < 0.5f) {
+        const float d = std::sqrt(1.0f + tan_h * tan_h);
+        axial = 1.0f / d;
+        cap = 1.0f / (1.0f + d);
+    }
+#endif
+    const float z1 = axial * r_pad;
     const float r1 = z1 * tan_h;
     const float z2 = r_pad;
-    const float r2 = kCapRadiusRatio * r_pad * tan_h;
+    const float r2 = cap * r_pad * tan_h;
 
     out[0] = apex;
     auto pt = [&](float sx, float sy, float sz) -> Vector3 {
@@ -1562,7 +1587,6 @@ struct FrameLight {
     Vector3 fwd{0, 0, 1};
     float range = 10.0f;
     float range_sq = 100.0f;
-    float inv_range_sq = 0.01f;
     float vertex_atten = 0.25f;
     Vector3 aabb_min{0, 0, 0};
     Vector3 aabb_max{0, 0, 0};
@@ -1714,7 +1738,6 @@ void populate_frame_light(FrameLight& fl, const Light* l, const Vector3& pos, co
     fl.mask = l->culling_mask;
     fl.range = l->range;
     fl.range_sq = fl.range * fl.range;
-    fl.inv_range_sq = fl.range_sq > 0.0f ? (1.0f / fl.range_sq) : 0.0f;
     fl.vertex_atten = fl.type == Light::Directional ? 0.0f : 25.0f / fl.range_sq;
     fl.spot_angle = l->spot_angle;
     fl.raw_color = l->color;
@@ -2064,8 +2087,15 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
         b.light_pos[1] = fl.pos.y;
         b.light_pos[2] = fl.pos.z;
         b.light_pos[3] = 1.0f;
+#ifndef __vita__
+        b.inverse_range = fl.range > 0.0f ? 1.0f / fl.range : 0.0f;
+#endif
         if (fl.type == Light::Spot) {
-            const Matrix4 m = spot_world_to_light(fl.world_to_local, fl.range, fl.spot_angle);
+            Matrix4* projected = nullptr;
+#ifndef __vita__
+            projected = &b.spot_projection;
+#endif
+            const Matrix4 m = spot_world_to_light(fl.world_to_local, fl.range, fl.spot_angle, projected);
             std::memcpy(b.world_to_light, m.m, sizeof b.world_to_light);
             Texture* cookie = fl.cookie ? fl.cookie : f.spot_cookie;
             static const bool defer = env_switch("RADICAL_DEFER_SPOT_COOKIE", false);
@@ -2094,6 +2124,19 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
             b.tex0 = g_tex.attenuation.get();
             b.tex0_alloc_id = b.tex0 ? b.tex0->alloc_id : 0;
             b.sampler0 = clamp_bilinear();
+#ifndef __vita__
+            if (fl.cookie && fl.cookie->texture_dimension() == 4) {
+                // A point cookie is sampled in the light's local direction. Distance
+                // attenuation moves to the second texture, as for a projected spot.
+                b.point_cookie = true;
+                b.tex_b0 = b.tex0;
+                b.sampler_b0 = b.sampler0;
+                b.cookie_id = fl.cookie->instance_id;
+                b.tex0 = nullptr;
+                b.tex0_alloc_id = 0;
+                b.sampler0 = fl.cookie->sampler();
+            }
+#endif
         }
     }
     b.light_color[0] = fl.color[0];
@@ -2109,11 +2152,14 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
 
 // The base blocks of the last few renderers: one with the same contents keeps its version, so a draw plan rewrites
 // its light constants only when they change, and consecutive single-pass lit sprites with matching base blocks batch.
-constexpr int kBaseCache = 32;
-constexpr int kBaseHashMask = 63;
+constexpr int kBaseCache = 512;
+constexpr int kBaseHashMask = 1023;
+constexpr int16_t kBaseHtEmpty = -1;
+constexpr int16_t kBaseHtTombstone = -2;
 LightBlock g_base[kBaseCache];
 uint64_t g_base_epoch[kBaseCache] = {};
 uint64_t g_base_hash[kBaseCache] = {};
+int16_t g_base_slot_bucket[kBaseCache];
 int16_t g_base_ht[kBaseHashMask + 1];
 uint64_t g_base_ht_epoch = 0;
 int g_base_next = 0;
@@ -2154,34 +2200,39 @@ inline bool base_blocks_equal(const LightBlock& a, const LightBlock& b) {
 
 const LightBlock* intern_base(const LightBlock& b, uint64_t epoch) {
     if (g_base_ht_epoch != epoch) {
-        std::memset(g_base_ht, -1, sizeof(g_base_ht));
+        std::fill(std::begin(g_base_ht), std::end(g_base_ht), kBaseHtEmpty);
+        std::fill(std::begin(g_base_slot_bucket), std::end(g_base_slot_bucket), kBaseHtEmpty);
         g_base_ht_epoch = epoch;
     }
     const uint64_t h = hash_base_block(b);
     uint32_t bucket = uint32_t(h ^ (h >> 32)) & kBaseHashMask;
-    for (int probe = 0; probe < 16; ++probe) {
+    int32_t first_free = -1;
+    for (int probe = 0; probe < 32; ++probe) {
         const int16_t idx = g_base_ht[bucket];
-        if (idx < 0) break;
-        if (g_base_epoch[idx] == epoch && g_base_hash[idx] == h && base_blocks_equal(g_base[idx], b))
+        if (idx == kBaseHtEmpty) {
+            if (first_free < 0) first_free = int32_t(bucket);
+            break;
+        }
+        if (idx == kBaseHtTombstone || g_base_epoch[idx] != epoch) {
+            if (first_free < 0) first_free = int32_t(bucket);
+        } else if (g_base_hash[idx] == h && base_blocks_equal(g_base[idx], b)) {
             return &g_base[idx];
+        }
         bucket = (bucket + 1u) & kBaseHashMask;
     }
     const int slot = g_base_next;
     g_base_next = (g_base_next + 1) & (kBaseCache - 1);
+    if (g_base_epoch[slot] == epoch) {
+        const int16_t old_b = g_base_slot_bucket[slot];
+        if (old_b >= 0 && g_base_ht[old_b] == slot) g_base_ht[old_b] = kBaseHtTombstone;
+    }
     g_base[slot] = b;
     g_base[slot].version = next_block_version();
     g_base_epoch[slot] = epoch;
     g_base_hash[slot] = h;
-    bucket = uint32_t(h ^ (h >> 32)) & kBaseHashMask;
-    for (int probe = 0; probe < 16; ++probe) {
-        const int16_t cur = g_base_ht[bucket];
-        if (cur < 0 || g_base_epoch[cur] != epoch || cur == slot) {
-            g_base_ht[bucket] = int16_t(slot);
-            return &g_base[slot];
-        }
-        bucket = (bucket + 1u) & kBaseHashMask;
-    }
-    g_base_ht[uint32_t(h ^ (h >> 32)) & kBaseHashMask] = int16_t(slot);
+    const uint32_t dst_b = (first_free >= 0) ? uint32_t(first_free) : (uint32_t(h ^ (h >> 32)) & kBaseHashMask);
+    g_base_ht[dst_b] = int16_t(slot);
+    g_base_slot_bucket[slot] = int16_t(dst_b);
     return &g_base[slot];
 }
 
@@ -2209,6 +2260,13 @@ void LightBlock::resolve_cookie() const {
     pending_cookie = 0;
     if (cid == 0) return;
     auto* cookie = fast_object_cast<Texture>(find_object(cid));
+#ifndef __vita__
+    if (point_cookie) {
+        tex0 = cookie && !cookie->is_destroyed() ? cookie->gpu() : nullptr;
+        tex0_alloc_id = tex0 ? tex0->alloc_id : 0;
+        return;
+    }
+#endif
     if (!cookie || cookie->is_destroyed()) {
         cookie_id = 0;
         if (!had_pending) {
@@ -2235,18 +2293,18 @@ void begin_camera_lighting() {
 #ifndef __vita__
     // The light assignment cache can survive a camera change. Shadow maps cannot.
     for (auto& l : g_frame.lights) {
-        l.add.spot_depth = nullptr;
+        l.add.shadow_depth = nullptr;
         l.add.spot_shadow_mask = 0;
     }
 #endif
 }
 
 #ifndef __vita__
-void forward_spot_lights(uint32_t camera_mask, std::vector<ForwardSpot>& out) {
+void forward_shadow_lights(uint32_t camera_mask, std::vector<ForwardShadowLight>& out) {
     out.clear();
     FrameLights& f = frame_lights();
     for (FrameLight& l : f.lights) {
-        if (l.type != Light::Spot || !l.light->shadows || !(l.light->shadow_strength > 0) ||
+        if ((l.type != Light::Spot && l.type != Light::Point) || !l.light->shadows || !(l.light->shadow_strength > 0) ||
             !(l.mask & camera_mask) || !l.light->rendering_layer_mask) continue;
         add_block(f, l);
         l.add.version = next_block_version();
@@ -2838,9 +2896,11 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                                      fl.cookie != nullptr || f.spot_cookie_custom, bc, be))
                     continue;
             }
-            // Unity ranks a light by its strength at the renderer's centre; the bounds only decide whether it reaches.
+            // The bounds already established reach. Rank by the vertex attenuation at
+            // the centre, without the pixel lookup's range cutoff. Otherwise bright,
+            // local lights on a large mesh tie at zero and spill across it as vertex lights.
             const float cx = bc.x - fl.pos.x, cy = bc.y - fl.pos.y, cz = bc.z - fl.pos.z;
-            importance *= light_attenuation((cx * cx + cy * cy + cz * cz) * fl.inv_range_sq);
+            importance /= 1.0f + fl.vertex_atten * (cx * cx + cy * cy + cz * cz);
         }
         LightCandidate c;
         c.type = fl.type;
@@ -3032,6 +3092,12 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     for (uint32_t li : remain_pixel) {
         FrameLight& p = f.lights[li];
         add_blocks.push_back(&add_block(f, p));
+#ifndef __vita__
+        if (add_blocks.back()->point_cookie) {
+            add_kinds.push_back(AddKind::PointCookie);
+            continue;
+        }
+#endif
         add_kinds.push_back(p.type == Light::Directional                                 ? AddKind::Directional
                             : p.type == Light::Spot && (p.cookie || f.spot_cookie_custom) ? AddKind::SpotCookie
                             : p.type == Light::Spot                                      ? AddKind::Spot

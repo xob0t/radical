@@ -4,10 +4,12 @@
 // the cache, which follows the global keywords; and select_exact_variant, which ignores them.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "render/program_source.h"
 #include "render/properties.h"
 #include "render/shader.h"
 #include "serialize/io.h"
@@ -67,6 +69,25 @@ int main() {
     expect(names(plain, pick(plain, p2, {"FOO"})) == "FOO", "FOO: exactly FOO");
     expect(names(plain, pick(plain, p2, {"BAR", "FOO"})) == "FOO BAR", "both: both");
     expect(names(plain, pick(plain, p2, {"OTHER"})) == "(no keywords)", "a keyword the shader doesn't have changes nothing");
+
+    // The requested combination was stripped. Dropping a single feature
+    // is closer than adding two unrelated effects to retain both.
+    ShaderData stripped;
+    stripped.keyword_names = {"LENS", "NOISE", "JITTER", "STRETCH"};
+    StageProgram reduced;
+    for (std::vector<uint16_t> k : {std::vector<uint16_t>{0, 3}, {0, 1, 2, 3}, {0}, {1}}) {
+        ProgramVariant v;
+        v.keywords = k;
+        reduced.variants.push_back(v);
+    }
+    expect(names(stripped, pick(stripped, reduced, {"LENS", "NOISE"})) == "LENS",
+           "stripped pair minimizes mismatches and breaks ties in table order");
+    expect(names(stripped, pick(stripped, reduced, {"LENS", "NOISE", "JITTER"})) ==
+               "LENS NOISE JITTER STRETCH", "one extra is closer than two missing keywords");
+    expect(names(stripped, pick(stripped, reduced, {"LENS", "NOISE", "STRETCH"})) ==
+               "LENS NOISE JITTER STRETCH", "at equal distance retain more requested keywords");
+    expect(select_exact_variant(stripped, reduced, {"LENS", "NOISE"}) == nullptr,
+           "exact warmup never substitutes a nearest variant");
 
     // select_exact_variant (the first-use list's warm of a recorded variant): exactly that keyword set, whatever the
     // global keywords are at the moment; nothing for a set or keyword the shader doesn't have.
@@ -266,6 +287,173 @@ int main() {
             expect(sd_ft && sd_val && sd_ft->keyword_names == sd_val->keyword_names &&
                        sd_ft->keyword_flags == sd_val->keyword_flags,
                    "load_shader_bytes matches load_shader_value keyword names and flags");
+        }
+    }
+
+    // Engine Review M3: Optional precompiled RADICAL_RIGID_VS companion vertex program is loaded
+    // once via loader + create_program and NEVER retries or invokes runtime compilation on missing,
+    // damaged, or device-rejected blobs.
+    {
+        struct MockRigidDevice final : radical::gfx::Device {
+            bool reject_create = false;
+            int create_calls = 0;
+            int attach_calls = 0;
+            radical::gfx::Program* attached_to = nullptr;
+            std::unique_ptr<radical::gfx::Program> attached_rigid;
+
+            std::unique_ptr<radical::gfx::Texture> create_texture(const radical::gfx::TextureDesc&, const void*,
+                                                                  size_t) override {
+                return nullptr;
+            }
+            void update_texture(radical::gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(radical::gfx::Texture*) override {}
+            std::unique_ptr<radical::gfx::Buffer> create_buffer(radical::gfx::BufferKind, size_t, const void*,
+                                                                radical::gfx::BufferUsage) override {
+                return nullptr;
+            }
+            bool update_buffer(radical::gfx::Buffer*, const void*, size_t) override { return false; }
+            bool write_buffer(radical::gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+            uint64_t insert_fence() override { return 0; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<radical::gfx::Program> create_program(radical::gfx::Stage stage, const void*, size_t,
+                                                                  const radical::gfx::ProgramLayout*) override {
+                ++create_calls;
+                if (reject_create) return nullptr;
+                auto p = std::make_unique<radical::gfx::Program>();
+                p->stage = stage;
+                return p;
+            }
+            void attach_rigid_vertex_program(radical::gfx::Program* skinned_vs,
+                                             std::unique_ptr<radical::gfx::Program> rigid_vs) override {
+                ++attach_calls;
+                attached_to = skinned_vs;
+                attached_rigid = std::move(rigid_vs);
+            }
+            void set_render_target(radical::gfx::Texture*, radical::gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 16; h = 16; }
+            void set_viewport(const radical::gfx::Viewport&) override {}
+            void set_scissor(const radical::gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(radical::gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(radical::gfx::Stage, int, radical::gfx::Texture*) override {}
+            void set_sampler(radical::gfx::Stage, int, const radical::gfx::Sampler&) override {}
+            void draw(const radical::gfx::DrawCall&) override {}
+            void backbuffer_size(int& w, int& h) const override { w = 16; h = 16; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(radical::gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override {
+                return false;
+            }
+            void copy_texture(radical::gfx::Texture*, radical::gfx::Texture*) override {}
+            bool copy_backbuffer(radical::gfx::Texture*) override { return false; }
+        };
+        struct LoaderCtx {
+            int calls = 0;
+            bool succeed = true;
+            bool empty_blob = false;
+            bool saw_rigid_define = false;
+        };
+        auto mock_loader = [](void* raw, const std::string&, const std::string&,
+                              const std::vector<std::string>& defines, std::vector<uint8_t>& out) -> bool {
+            auto& c = *static_cast<LoaderCtx*>(raw);
+            ++c.calls;
+            for (const auto& d : defines)
+                if (d == "RADICAL_RIGID_VS") c.saw_rigid_define = true;
+            if (!c.succeed) return false;
+            if (c.empty_blob) {
+                out.clear();
+                return true;
+            }
+            out = {0x47, 0x58, 0x50, 0x00};
+            return true;
+        };
+
+        // Explicitly isolate RADICAL_RIGID_VS from any inherited process environment and restore on exit.
+        struct RigidEnvGuard {
+            bool had = false;
+            std::string prev;
+            RigidEnvGuard() {
+                if (const char* v = std::getenv("RADICAL_RIGID_VS")) {
+                    had = true;
+                    prev = v;
+                }
+            }
+            static void set(const char* val) {
+#ifdef _WIN32
+                _putenv_s("RADICAL_RIGID_VS", val ? val : "");
+#else
+                if (val) setenv("RADICAL_RIGID_VS", val, 1);
+                else unsetenv("RADICAL_RIGID_VS");
+#endif
+            }
+            ~RigidEnvGuard() { set(had ? prev.c_str() : nullptr); }
+        } env_guard;
+
+        CgProgram cg;
+        cg.shader = "Test/SkinnedRigid";
+        cg.pass = 0;
+        cg.vertex = "#ifdef RADICAL_RIGID_VS\n// rigid\n#endif\n";
+        ProgramKey key;
+        key.shader = cg.shader;
+        key.pass = 0;
+        key.stage = radical::gfx::Stage::Vertex;
+        radical::gfx::ProgramLayout layout;
+        radical::gfx::Program base_vs;
+        base_vs.stage = radical::gfx::Stage::Vertex;
+
+        // 0. RADICAL_RIGID_VS=0 disables optional precompiled rigid attachment cleanly.
+        {
+            RigidEnvGuard::set("0");
+            MockRigidDevice dev;
+            LoaderCtx lctx;
+            const bool ok = try_attach_precompiled_rigid_vertex_program(&dev, &base_vs, cg, key, layout, {},
+                                                                        mock_loader, &lctx);
+            expect(!ok && lctx.calls == 0 && dev.create_calls == 0 && dev.attach_calls == 0,
+                   "M3 rigid_vs: RADICAL_RIGID_VS=0 skips precompiled loader");
+        }
+        RigidEnvGuard::set(nullptr);
+
+        // 1. Valid precompiled blob attaches once.
+        {
+            MockRigidDevice dev;
+            LoaderCtx lctx;
+            const bool ok = try_attach_precompiled_rigid_vertex_program(&dev, &base_vs, cg, key, layout, {},
+                                                                        mock_loader, &lctx);
+            expect(ok && lctx.calls == 1 && lctx.saw_rigid_define && dev.create_calls == 1 &&
+                       dev.attach_calls == 1 && dev.attached_to == &base_vs && dev.attached_rigid != nullptr,
+                   "M3 rigid_vs: valid precompiled entry attaches in one shot");
+        }
+        // 2. Missing/damaged precompiled entry returns false without create_program or retries.
+        {
+            MockRigidDevice dev;
+            LoaderCtx lctx;
+            lctx.succeed = false;
+            const bool ok = try_attach_precompiled_rigid_vertex_program(&dev, &base_vs, cg, key, layout, {},
+                                                                        mock_loader, &lctx);
+            expect(!ok && lctx.calls == 1 && dev.create_calls == 0 && dev.attach_calls == 0,
+                   "M3 rigid_vs: missing/damaged precompiled entry never retries or invokes create_program");
+        }
+        // 3. Device-rejected precompiled entry fails cleanly once without runtime compile fallback.
+        {
+            MockRigidDevice dev;
+            dev.reject_create = true;
+            LoaderCtx lctx;
+            const bool ok = try_attach_precompiled_rigid_vertex_program(&dev, &base_vs, cg, key, layout, {},
+                                                                        mock_loader, &lctx);
+            expect(!ok && lctx.calls == 1 && dev.create_calls == 1 && dev.attach_calls == 0,
+                   "M3 rigid_vs: device-rejected precompiled entry fails once with no recompile fallback");
+        }
+        // 4. Shader without RADICAL_RIGID_VS token does not touch precompiled loader.
+        {
+            CgProgram plain = cg;
+            plain.vertex = "void main() {}";
+            MockRigidDevice dev;
+            LoaderCtx lctx;
+            const bool ok = try_attach_precompiled_rigid_vertex_program(&dev, &base_vs, plain, key, layout, {},
+                                                                        mock_loader, &lctx);
+            expect(!ok && lctx.calls == 0 && dev.create_calls == 0 && dev.attach_calls == 0,
+                   "M3 rigid_vs: non-rigid vertex program skips precompiled loader");
         }
     }
 

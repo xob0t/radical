@@ -1,6 +1,7 @@
 // Renderer visibility from the cameras' culling: visibility.h.
 #include "render/visibility.h"
 
+#include <unordered_map>
 #include <vector>
 
 #include "core/object.h"
@@ -30,6 +31,7 @@ bool g_ever_rendered = false;
 uint32_t g_stamps_valid_from = 0;
 // Renderers in the visible set (Renderer::visible_slot is the index).
 std::vector<Renderer*> g_visible;
+std::unordered_map<const Renderer*, uint32_t> g_skin_shadows;
 // Renderers a cull took in that weren't in the set: they join it, with their messages, once that cull is over.
 std::vector<Renderer*> g_entered;
 std::vector<int32_t> g_will_render;
@@ -77,7 +79,7 @@ void send_to_collected(VisibilityMessage message) {
 void on_activity_changed(GameObject* go) {
     if (!go || go->active_in_hierarchy()) return;
     ++g_off_events;
-    if (g_visibility.stamp) visibility_game_object_off(go);
+    if (g_visibility.stamp || !g_skin_shadows.empty()) visibility_game_object_off(go);
 }
 
 void enable_stamps() {
@@ -113,6 +115,13 @@ bool renderer_is_visible(const Renderer* r) {
     if (g_stamps_valid_from != 0 && g_last_rendered < g_stamps_valid_from) return renderer_on(r);
     // Drawn in the last frame that rendered, or already in this one. Disabled or inactive: invisible at once.
     return r->seen_frame != 0 && r->seen_frame >= g_last_rendered && renderer_on(r);
+}
+
+void visibility_note_skin_shadow(const Renderer* r) { g_skin_shadows[r] = g_visibility.frame; }
+
+bool skin_shadow_visible(const Renderer* r) {
+    const auto it = g_skin_shadows.find(r);
+    return it != g_skin_shadows.end() && (it->second == g_visibility.frame || it->second == g_last_rendered);
 }
 
 void detail::visibility_entered(Renderer* r) { g_entered.push_back(r); }
@@ -192,6 +201,7 @@ void visibility_frame_start() {
 void visibility_renderer_off(Renderer* r) {
     if (!r) return;
     ++g_off_events;
+    g_skin_shadows.erase(r);
     r->seen_frame = 0;  // drawn again in this frame, it enters again
     if (r->visible_slot < 0) return;
     set_remove(r);
@@ -202,11 +212,12 @@ void visibility_renderer_off(Renderer* r) {
 }
 
 void visibility_game_object_off(GameObject* go) {
-    if (!go || !g_visibility.stamp) return;
+    if (!go || (!g_visibility.stamp && g_skin_shadows.empty())) return;
     bool any = false;
     for (Component* c : go->components) {
         auto* r = fast_object_cast<Renderer>(c);
         if (!r) continue;
+        g_skin_shadows.erase(r);
         r->seen_frame = 0;
         if (r->visible_slot < 0) continue;
         set_remove(r);
@@ -230,6 +241,7 @@ void set_renderer_enabled(Renderer* r, bool enabled, bool from_animator) {
 
 void set_renderer_force_rendering_off(Renderer* r, bool off) {
     if (!r || r->force_rendering_off == off) return;
+    if (off) g_skin_shadows.erase(r);
     r->force_rendering_off = off;
     sync_active_renderer(r);
 }
@@ -237,6 +249,7 @@ void set_renderer_force_rendering_off(Renderer* r, bool off) {
 void visibility_forget(Renderer* r) {
     if (!r) return;
     ++g_off_events;
+    g_skin_shadows.erase(r);
     set_remove(r);
     for (Renderer*& e : g_entered)
         if (e == r) e = nullptr;
