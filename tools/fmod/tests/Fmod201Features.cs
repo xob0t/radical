@@ -1923,6 +1923,121 @@ namespace Radical.Fmod
             Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instH2, 1) == 0, "Stop TrackSend B");
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(instH2) == 0, "Release TrackSend B");
             Assert(freePool.Count == poolBefore, "Track bus ID returned cleanly on release");
+
+            // Case C: Allocate() succeeds, EnsureTrackBus() creates a brand-new track bus, and RouteVoice() throws ->
+            // BOTH the voice and the newly created track bus must be rolled back (zero pool leak).
+            IntPtr instH3;
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out instH3) == 0, "Create TrackSend C");
+            FmodRuntime.TestSetSourceBusSink = delegate { throw routeFail; };
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(instH3) == 0, "Start TrackSend C");
+            threw = false;
+            try { FmodRuntime.LateTick(); }
+            catch (InvalidOperationException ex) { threw = (ex == routeFail); }
+            Assert(threw, "RouteVoice failure after new track bus must propagate");
+            Assert(usedVoices.Count == 0, "Case C must not strand voice, got " + usedVoices.Count);
+            Assert(freePool.Count == poolBefore, "Case C must roll back newly allocated track bus (" + freePool.Count + " vs " + poolBefore + ")");
+            FmodRuntime.TestSetSourceBusSink = delegate { };
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instH3, 1) == 0, "Stop TrackSend C");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(instH3) == 0, "Release TrackSend C");
+        }
+
+        // Regression for P2: when Allocate() rejects a voice (voice pool / budget refusal), no new dynamic
+        // track bus may be reserved, while a pre-existing shared track bus must remain intact.
+        static void TestVoiceRejectionDoesNotReserveTrackBus()
+        {
+            const string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[
+                    {""path"":""bus:/"",""guid"":[1,0,0,0],""parent"":-1,""volume"":0}
+                ],
+                ""clips"":[
+                    {""path"":""Master/0000_tone"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""tone"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
+                ],
+                ""instruments"":[
+                    {""kind"":0,""clip"":0,""loopCount"":-1,""volume"":0,""pitch"":0,""probability"":100}
+                ],
+                ""events"":[
+                    {
+                        ""path"":""event:/Blocker"",""guid"":[70,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
+                        ""placements"":[{""instrument"":0,""start"":0,""length"":96000,""async"":true,""sheet"":false,""volume"":0}]
+                    },
+                    {
+                        ""path"":""event:/TrackRejected"",""guid"":[71,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
+                        ""trackDynamics"":[{""dynamics"":[],""sends"":[0,0]}],
+                        ""placements"":[{""instrument"":0,""start"":0,""length"":96000,""async"":true,""sheet"":false,""volume"":0,""trackDynamics"":0}]
+                    },
+                    {
+                        ""path"":""event:/SharedTrackTwoPlacements"",""guid"":[72,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
+                        ""trackDynamics"":[{""dynamics"":[],""sends"":[0,0]}],
+                        ""placements"":[
+                            {""instrument"":0,""start"":0,""length"":96000,""async"":true,""sheet"":false,""volume"":0,""trackDynamics"":0},
+                            {""instrument"":0,""start"":0,""length"":96000,""async"":true,""sheet"":false,""volume"":-12,""trackDynamics"":0}
+                        ]
+                    }
+                ]
+            }";
+            ResetRuntime(json);
+            FmodRuntime.TestClearBusEffectsSink = delegate { };
+            FmodRuntime.TestSetBusSink = delegate { };
+            FmodRuntime.TestSetSourceBusSink = delegate { };
+            FmodRuntime.TestSetBusSendSink = delegate { return true; };
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount = 1;
+
+            IntPtr sys;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            InstallMockClips(1);
+            FmodRuntime.EventSends = true;
+
+            // Restrict voice pool to 1 voice.
+            var freeVoices = (List<FmodVoice>)typeof(FmodRuntime).GetField("freeVoices", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            while (freeVoices.Count > 1) freeVoices.RemoveAt(freeVoices.Count - 1);
+            var usedVoices = (List<FmodVoice>)typeof(FmodRuntime).GetField("usedVoices", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            var freePool = (Stack<int>)typeof(FmodRuntime).GetField("freeDynamicBuses", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            int poolBefore = freePool.Count;
+
+            // Part A: Blocker holds the sole voice at full volume -> weaker TrackRejected is rejected by Allocate()
+            // and must NOT consume a dynamic bus ID from freeDynamicBuses!
+            IntPtr descBlock, descRej, instBlock, instRej;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/Blocker", out descBlock) == 0, "GetEvent Blocker");
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/TrackRejected", out descRej) == 0, "GetEvent TrackRejected");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(descBlock, out instBlock) == 0, "Create Blocker");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(descRej, out instRej) == 0, "Create TrackRejected");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(instBlock) == 0, "Start Blocker");
+            FmodRuntime.LateTick();
+            Assert(usedVoices.Count == 1, "Blocker acquired sole voice");
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetVolume(instRej, 0.25f) == 0, "Set TrackRejected vol=0.25");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(instRej) == 0, "Start TrackRejected");
+            FmodRuntime.LateTick();
+            Assert(usedVoices.Count == 1 && usedVoices[0].Owner.Event.Data.path == "event:/Blocker",
+                   "TrackRejected voice was rejected by Allocate()");
+            Assert(freePool.Count == poolBefore,
+                   "Rejected voice must NOT reserve a dynamic track bus (" + freePool.Count + " vs " + poolBefore + ")");
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instRej, 1) == 0, "Stop TrackRejected");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(instRej) == 0, "Release TrackRejected");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instBlock, 1) == 0, "Stop Blocker");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(instBlock) == 0, "Release Blocker");
+
+            // Part B: Shared track bus with 2 placements and only 1 voice available: placement 0 allocates the
+            // shared track bus and voice; placement 1 is rejected by Allocate() -> shared track bus stays intact!
+            IntPtr descShared, instShared;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/SharedTrackTwoPlacements", out descShared) == 0, "GetEvent Shared");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(descShared, out instShared) == 0, "Create Shared");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(instShared) == 0, "Start Shared");
+            FmodRuntime.LateTick();
+            Assert(usedVoices.Count == 1, "Placement 0 acquired the single voice");
+            Assert(freePool.Count == poolBefore - 1, "Shared track bus allocated once and remains intact after placement 1 rejection");
+            Assert(usedVoices[0].BusId > 0, "Placement 0 remains routed to shared track bus");
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instShared, 1) == 0, "Stop Shared");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(instShared) == 0, "Release Shared");
+            Assert(freePool.Count == poolBefore, "Shared track bus returned cleanly on teardown");
         }
 
         static unsafe void TestHotpathCachingAndEdgeInvariants()
@@ -2142,6 +2257,7 @@ namespace Radical.Fmod
                 TestOutputTapUnderMutedNativeGrandparentWithExhaustedPool();
                 TestAcquireBusTapRollsBackChildAndParentOnTapFailure();
                 TestTrackBusFailureDoesNotStrandAllocatedVoice();
+                TestVoiceRejectionDoesNotReserveTrackBus();
                 TestHotpathCachingAndEdgeInvariants();
                 Console.WriteLine("FMOD_201_FEATURES_OK");
                 return 0;

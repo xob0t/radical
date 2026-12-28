@@ -1921,21 +1921,24 @@ namespace Radical.Fmod
                 bool fadingOut;
                 VoiceRequestMetrics(saved.Placement, now, dsp, saved.Db, saved.Attack, dsp - saved.AttackElapsed, 0,
                                     out requestGain, out preAudible, out fadingOut);
-                int targetBus = 0;
-                int tdIdx = -1;
-                if (FmodRuntime.BusDspAvailable)
-                {
-                    int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics) : 0;
-                    if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
-                    else if (eventBusId > 0) targetBus = eventBusId;
-                    else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
-                }
                 int tier = FmodRuntime.ComputeStealTier(IsMusic, IsEnvironment, IsPlayerFeedback, fadingOut);
                 bool shedByBudget;
                 FmodVoice voice = FmodRuntime.Allocate(stream, IsEnvironment, tier, requestGain, false, IsPlayerFeedback, voices.Count, !hasPlayedAnyVoice && voices.Count == 0, out shedByBudget, this);
                 if (voice == null) continue;
+                int createdTrackBus = -1;
                 try
                 {
+                    int targetBus = 0;
+                    int tdIdx = -1;
+                    if (FmodRuntime.BusDspAvailable)
+                    {
+                        bool trackCreated = false;
+                        int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics, out trackCreated) : 0;
+                        if (trackCreated) createdTrackBus = where.trackDynamics;
+                        if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
+                        else if (eventBusId > 0) targetBus = eventBusId;
+                        else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
+                    }
                     voice.Owner = this;
                     voice.Placement = saved.Placement;
                     voice.Occurrence = placementState[saved.Placement].Epoch;
@@ -1976,6 +1979,7 @@ namespace Radical.Fmod
                 }
                 catch
                 {
+                    if (createdTrackBus >= 0) RollbackTrackBus(createdTrackBus);
                     FmodRuntime.Free(voice);
                     throw;
                 }
@@ -2462,8 +2466,9 @@ namespace Radical.Fmod
             }
         }
 
-        int EnsureTrackBus(int tdIdx)
+        int EnsureTrackBus(int tdIdx, out bool created)
         {
+            created = false;
             if (!FmodRuntime.BusDspAvailable) return 0;
             FmodTrackDynamicsData[] tds = Event.Data.trackDynamics;
             if (tds == null || tdIdx < 0 || tdIdx >= tds.Length) return 0;
@@ -2511,8 +2516,22 @@ namespace Radical.Fmod
                 trackBusIds[tdIdx] = id;
                 lastTrackBusParent[tdIdx] = tParent;
                 lastTrackBusPost[tdIdx] = tPost;
+                created = id > 0;
             }
             return trackBusIds[tdIdx];
+        }
+
+        void RollbackTrackBus(int tdIdx)
+        {
+            if (trackBusIds == null || tdIdx < 0 || tdIdx >= trackBusIds.Length) return;
+            int id = trackBusIds[tdIdx];
+            trackBusIds[tdIdx] = 0;
+            if (lastTrackBusPost != null && tdIdx < lastTrackBusPost.Length) lastTrackBusPost[tdIdx] = -1f;
+            if (lastTrackBusParent != null && tdIdx < lastTrackBusParent.Length) lastTrackBusParent[tdIdx] = -1;
+            if (id > 0)
+            {
+                try { FmodRuntime.ReleaseDynamicBus(id); } catch { }
+            }
         }
 
         float DistanceTo()
@@ -3455,23 +3474,26 @@ namespace Radical.Fmod
                 FmodRuntime.Free(replaceLocal);
                 concurrent--;
             }
-            int targetBus = 0;
-            int tdIdx = -1;
-            if (FmodRuntime.BusDspAvailable)
-            {
-                int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics) : 0;
-                if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
-                else if (eventBusId > 0) targetBus = eventBusId;
-                else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
-            }
             FmodVoice voice = FmodRuntime.Allocate(stream, IsEnvironment, tier, requestGain, reviving, IsPlayerFeedback, concurrent, firstAudibility, out shedByBudget, this);
             if (voice == null)
             {
                 if (IsRevivable(placement)) needsRevive = true;
                 return;
             }
+            int createdTrackBus = -1;
             try
             {
+                int targetBus = 0;
+                int tdIdx = -1;
+                if (FmodRuntime.BusDspAvailable)
+                {
+                    bool trackCreated = false;
+                    int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics, out trackCreated) : 0;
+                    if (trackCreated) createdTrackBus = where.trackDynamics;
+                    if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
+                    else if (eventBusId > 0) targetBus = eventBusId;
+                    else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
+                }
                 if (reviving && FmodNative.Tracing)
                     Debug.Log((string.IsNullOrEmpty(FmodConfig.LogTag) ? "RADICAL_FMOD" : FmodConfig.LogTag) + "_EV f=" + Time.frameCount + " voice revived " + Event.Data.path + " pl=" + placement + " sample=" + sample);
                 voice.Owner = this;
@@ -3530,6 +3552,7 @@ namespace Radical.Fmod
             }
             catch
             {
+                if (createdTrackBus >= 0) RollbackTrackBus(createdTrackBus);
                 FmodRuntime.Free(voice);
                 throw;
             }
