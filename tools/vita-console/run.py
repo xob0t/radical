@@ -54,11 +54,10 @@ ab:
   longest frame, from tools/frames.py) and phase timings (lock wait, deploy, boot to
   frame 0, scene warp, measurement window).
 
-The screen (--screen off, the default; docs/vita-console.md, "The screen"): a game run's run.txt gets
-RADICAL_VITA_SCREEN=off before the --env lines (so an --env RADICAL_VITA_SCREEN=on still wins), and the game host shows
-black while it renders and paces as with the screen on; screenshots (RADICAL_RENDER_SHOT) read the back buffer and are
-unchanged. After every run, and after the console agent answers, the display is turned off (the next button press turns it
-on). --screen on leaves the screen as it was: the game draws, and the display stays on.
+The screen (--screen off, the default; docs/vita-console.md, "The screen"): uses vitacompanion's `panel off`
+(supported in 1.13+) so the OLED/LCD panel stays physically powered off while the game and console agent run normally
+(vblank pacing, RADICAL_RENDER_SHOT, and vitacompanion perf are unchanged; no engine black-framebuffer shim is needed),
+and stays off after the run (Console.rest()). --screen on sends `panel on` so the screen lights up for watching a run.
 
 probes: the engine probe VPK (hosts/vita/vita.cmake, RDCL00010). ux0:data/radical-engine/ is emptied (but its
 shader-cache with --keep-cache); with --texture-pack, ux0:radical-data/texture-pack.request names that manifest and
@@ -164,7 +163,6 @@ WORKER_READY_GRACE_SECONDS = 30.0    # wait for 2-hop lock.py -> _ab-worker star
 WORKER_JOIN_WINDOW_SECONDS = 2.0     # after first acquire in a --wait wave, let other free consoles join
 LOCK_NOT_TAKEN = 75
 DEFAULT_SYSTEM_LANGUAGE = "English"
-SCREEN_OFF_ENV = "RADICAL_VITA_SCREEN=off"  # run.txt env line for --screen off (hosts/vita: the game shows black)
 # UnityEngine.SystemLanguage names (runtime/core/language.h).
 UNITY_SYSTEM_LANGUAGES = (
     "Afrikaans", "Arabic", "Basque", "Belarusian", "Bulgarian", "Catalan", "Chinese", "Czech",
@@ -343,6 +341,8 @@ def inspect_vpk(vpk):
 
 def app_running(c, title):
     """True/False from perf's "app:" line, None if it can't tell."""
+    if not device.has_perf(c):
+        return None, ""
     try:
         out = c.cmd("perf", timeout=3)
     except OSError:
@@ -690,17 +690,22 @@ def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log, abort_path
     c.cmd("quit all", timeout=5)
     if _sleep_cancelable(2, abort_path):
         return None, 0.0, "aborted"
-    c.awake()  # the display back on (an earlier run's rest() turned it off): the system pauses an app while it is off
+    c.awake()  # wakes OS display; turns OLED/LCD panel off when screen="off" (panel off keeps apps running)
     t_launch = time.time()
     reply = c.cmd(f"launch {title}", timeout=5)
     print(f"launch {title}: {reply}", flush=True)
+    perf_ok = device.has_perf(c)
+    if not perf_ok:
+        perf_log.write("# vitacompanion `perf` unavailable; hardware telemetry is in radical.log and frames.tsv\n")
+        perf_log.flush()
+    keep_awake = getattr(c, "keep_awake", c.awake)
     seen_running, gone_polls, last_perf, data, lost = False, 0, 0.0, None, 0
     while time.time() - t_launch < seconds:
         if _is_aborted(abort_path):
             return data, time.time() - t_launch, "aborted"
-        c.awake()
+        keep_awake()
         now = time.time()
-        if now - last_perf >= 10:
+        if perf_ok and now - last_perf >= 10:
             last_perf = now
             running, out = app_running(c, title)
             perf_log.write(f"== {now - t_launch:.0f} s\n{out}\n")
@@ -1433,8 +1438,6 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
     )
     if pinned_lang:
         lines.append(f"env RADICAL_SYSTEM_LANGUAGE={pinned_lang}")
-    if getattr(a, "screen", "off") == "off":
-        lines.append(f"env {SCREEN_OFF_ENV}")  # before --env, so an --env RADICAL_VITA_SCREEN=on wins
     lines += [f"env {e}" for e in a.env]
     for ga in getattr(a, "arg", ()) or ():
         if "\n" in ga or "\r" in ga:
@@ -2703,8 +2706,8 @@ def main(argv=None):
 
     for s in (g, ab, p):
         s.add_argument("--screen", choices=("off", "on"), default="off",
-                       help="off (default): the game shows black while it runs (RADICAL_VITA_SCREEN=off) and the "
-                            "display goes off after the run; on: the screen as it was")
+                       help="off (default): powers off only the OLED/LCD panel via vitacompanion `panel off` while "
+                            "the app runs and after it finishes; on: turns the panel on to watch the run")
         s.add_argument("--vpk", required=True)
         s.add_argument("--out", required=True)
         s.add_argument("--seconds", type=int, default=600)

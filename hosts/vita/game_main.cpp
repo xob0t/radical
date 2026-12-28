@@ -60,8 +60,7 @@
 //                             read from run.txt, never from app0:radical-game.txt).
 //     env NAME=VALUE          set before the engine starts (overrides any pack default of the same name from
 //                             app0:radical-game.txt): RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
-//                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables (RADICAL_VITA_SCREEN=off,
-//                             a black screen for agent runs, only from here, never from app0:radical-game.txt). RADICAL_TEXTURE_PACK,
+//                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
 //                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
 //                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys, and RADICAL_CG_PROGRAMS over cg_programs. A build without write
 //                             barriers (vita.gc_time_slice_ms 0) refuses GC_ENABLE_INCREMENTAL, which turns Boehm's
@@ -975,6 +974,119 @@ void log_display() {
          g_disp_lost ? (", " + std::to_string(g_disp_lost) + " flips not recorded").c_str() : "");
 }
 
+// Hardware performance telemetry collected directly in user mode (sceKernelGetSystemInfo per-core idle clocks,
+// scePowerGet*ClockFrequency, scePowerGetBattery*): sampled at 500 ms for CPU load and 5 s for battery so frames.tsv
+// rows pay no per-frame I2C/syscall overhead, and summarized at run end in radical.log even without vitacompanion perf.
+struct VitaPerfState {
+    bool cpu_ready = false;
+    bool is_pstv = false;
+    SceUInt64 start_us = 0;
+    SceUInt64 last_cpu_us = 0;
+    SceUInt64 last_batt_us = 0;
+    SceUInt64 start_idle[4] = {};
+    SceUInt64 last_idle[4] = {};
+    float cpu_pct[4] = {};
+    float cpu_peak[4] = {};
+    float batt_c = -1.0f;
+};
+VitaPerfState g_perf;
+
+float cpu_load_pct(SceUInt64 idle_delta, SceUInt64 elapsed_us) {
+    if (elapsed_us == 0) return 0.0f;
+    const double busy = 100.0 - (double(idle_delta) * 100.0 / double(elapsed_us));
+    return float(std::clamp(busy, 0.0, 100.0));
+}
+
+void sample_battery_now(SceUInt64 now) {
+    g_perf.last_batt_us = now;
+    if (g_perf.is_pstv) {
+        g_perf.batt_c = -1.0f;
+        return;
+    }
+    const int temp = scePowerGetBatteryTemp();
+    g_perf.batt_c = temp > 0 ? float(temp) / 100.0f : -1.0f;
+}
+
+void init_perf_telemetry() {
+    g_perf = VitaPerfState{};
+    g_perf.is_pstv = sceKernelIsPSVitaTV() != 0;
+    const SceUInt64 now = sceKernelGetProcessTimeWide();
+    SceKernelSystemInfo info{};
+    info.size = sizeof info;
+    if (sceKernelGetSystemInfo(&info) >= 0) {
+        g_perf.cpu_ready = true;
+        g_perf.start_us = now;
+        g_perf.last_cpu_us = now;
+        for (int i = 0; i < 4; ++i) {
+            g_perf.start_idle[i] = info.cpuInfo[i].idleClock;
+            g_perf.last_idle[i] = info.cpuInfo[i].idleClock;
+        }
+    }
+    sample_battery_now(now);
+}
+
+void sample_perf_telemetry() {
+    const SceUInt64 now = sceKernelGetProcessTimeWide();
+    if (g_perf.cpu_ready && now >= g_perf.last_cpu_us + 500000ULL) {
+        SceKernelSystemInfo info{};
+        info.size = sizeof info;
+        if (sceKernelGetSystemInfo(&info) >= 0) {
+            const SceUInt64 elapsed = now - g_perf.last_cpu_us;
+            for (int i = 0; i < 4; ++i) {
+                const SceUInt64 idle = info.cpuInfo[i].idleClock;
+                const float pct = cpu_load_pct(idle >= g_perf.last_idle[i] ? idle - g_perf.last_idle[i] : 0, elapsed);
+                g_perf.cpu_pct[i] = pct;
+                if (pct > g_perf.cpu_peak[i]) g_perf.cpu_peak[i] = pct;
+                g_perf.last_idle[i] = idle;
+            }
+            g_perf.last_cpu_us = now;
+        }
+    }
+    if (now >= g_perf.last_batt_us + 5000000ULL) sample_battery_now(now);
+}
+
+void log_perf() {
+    const int cpu_mhz = scePowerGetArmClockFrequency();
+    const int bus_mhz = scePowerGetBusClockFrequency();
+    const int gpu_mhz = scePowerGetGpuClockFrequency();
+    const int xbar_mhz = scePowerGetGpuXbarClockFrequency();
+
+    char cpu_buf[128] = "cpu_load unavailable";
+    if (g_perf.cpu_ready) {
+        const SceUInt64 now = sceKernelGetProcessTimeWide();
+        SceKernelSystemInfo info{};
+        info.size = sizeof info;
+        if (sceKernelGetSystemInfo(&info) >= 0 && now > g_perf.start_us) {
+            const SceUInt64 total = now - g_perf.start_us;
+            float avg[4] = {};
+            for (int i = 0; i < 4; ++i) {
+                const SceUInt64 idle = info.cpuInfo[i].idleClock;
+                avg[i] = cpu_load_pct(idle >= g_perf.start_idle[i] ? idle - g_perf.start_idle[i] : 0, total);
+                if (avg[i] > g_perf.cpu_peak[i]) g_perf.cpu_peak[i] = avg[i];
+            }
+            std::snprintf(cpu_buf, sizeof cpu_buf,
+                          "cpu_load avg %.0f%% %.0f%% %.0f%% %.0f%% (peak %.0f%% %.0f%% %.0f%% %.0f%%)",
+                          avg[0], avg[1], avg[2], avg[3],
+                          g_perf.cpu_peak[0], g_perf.cpu_peak[1], g_perf.cpu_peak[2], g_perf.cpu_peak[3]);
+        }
+    }
+
+    char batt_buf[96];
+    if (g_perf.is_pstv) {
+        std::snprintf(batt_buf, sizeof batt_buf, "battery none");
+    } else {
+        const int pct = scePowerGetBatteryLifePercent();
+        const int temp = scePowerGetBatteryTemp();
+        const int mv = scePowerGetBatteryVolt();
+        const bool chg = scePowerIsBatteryCharging() != 0;
+        std::snprintf(batt_buf, sizeof batt_buf, "battery %d%% %.1fC %dmV%s",
+                      pct, double(temp) / 100.0, mv, chg ? " charging" : "");
+    }
+
+    RLOG("host", "perf: clocks cpu=%d bus=%d gpu=%d gpu_xbar=%d MHz; %s; %s",
+         cpu_mhz, bus_mhz, gpu_mhz, xbar_mhz, cpu_buf, batt_buf);
+}
+
 // The Vita's heaps, in every row of frames.tsv (player/stats.h), and the GC since the row before: the collections
 // finished (gc_collections), the collector's own time (gc_ms) and the world stopped (gc_pause_ms), as on_gc_event
 // counts them; the stops (gc_stops) and the longest (gc_stop_max_ms); the player's frame slice (gc_slice_ms,
@@ -996,14 +1108,17 @@ void add_heap_columns() {
         if (!player::stats::frames_enabled()) {
             drain_gc_slices();
             drain_display_figures();
+            sample_perf_telemetry();
         }
     });
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
          "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms", "gc_stops", "gc_stop_max_ms", "gc_slice_ms",
          "gc_alloc_kib", "gpu_wait_ms", "gxm_blocks_made", "gxm_blocks_released", "gxm_block_ms", "gxm_clear_ms",
-         "disp_flips", "disp_vblanks", "disp_missed", "disp_max_ms"},
+         "disp_flips", "disp_vblanks", "disp_missed", "disp_max_ms",
+         "cpu0_pct", "cpu1_pct", "cpu2_pct", "cpu3_pct", "batt_c"},
         [](std::vector<float>& out) {
+            sample_perf_telemetry();
             const auto mi = mallinfo();
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
             gfx::gxm::FreeMemory f = gfx::gxm::free_memory();
@@ -1036,6 +1151,11 @@ void add_heap_columns() {
             out.push_back(float(disp.vblanks));
             out.push_back(float(disp.missed_vblanks));
             out.push_back(float(disp.max_interval_ms));
+            out.push_back(g_perf.cpu_pct[0]);
+            out.push_back(g_perf.cpu_pct[1]);
+            out.push_back(g_perf.cpu_pct[2]);
+            out.push_back(g_perf.cpu_pct[3]);
+            out.push_back(g_perf.batt_c);
         });
 }
 
@@ -1851,6 +1971,7 @@ int run_game() {
             return fail_data_check("texture pack failed to open or did not match expected SHA-256");
         }
         log_memory("texture pack");
+        init_perf_telemetry();
         add_heap_columns();
 
         // Native PS Vita trophies (SceNpTrophy + SceNpTrophySetupDialog): needs GXM and CommonDialog up first.
@@ -1900,6 +2021,7 @@ int run_game() {
     log_gc();
     log_gc_profile();
     log_display();
+    log_perf();
     RLOG("host", "done in %.1f s, exit code %d; C heap peak taken %.1f MiB", platform::now() - t_start, rc,
          mib(mi.usmblks));
     return rc;
@@ -1968,19 +2090,13 @@ int main() {
         size_t eq = e.find('=');
         if (eq != std::string::npos && eq > 0) setenv(e.substr(0, eq).c_str(), e.substr(eq + 1).c_str(), 1);
     }
-    // RADICAL_VITA_SCREEN=off (a black screen while the game runs; gfx/gxm) is for test runs only: a player's launch,
-    // without run.txt, always shows the game, whatever the pack's defaults say.
     platform::configure_kernel_objects();  // before any thread starts
-    const char* screen_env = std::getenv("RADICAL_VITA_SCREEN");
-    const bool screen_dropped = !g_has_run_txt && screen_env && *screen_env;
-    if (screen_dropped) unsetenv("RADICAL_VITA_SCREEN");
     // Coalesce async log writes on Vita (5 s default; RADICAL_LOG_COALESCE_MS overrides, 0 disables)
     // so infrequent Info/Warn lines don't issue immediate ux0: writes that collide with concurrent
     // sceIoPread asset reads. Errors, RESULT lines, power-suspend log_flush(), and log_close() still
     // flush immediately.
     log_set_write_coalesce_ms(5000);
     log_open((g_out + "/radical.log").c_str());
-    if (screen_dropped) RWARN("host", "RADICAL_VITA_SCREEN ignored: it is honoured from run.txt only (test runs)");
     g_report_path = g_out + "/icall-report.txt";
     for (const std::string& e : ignored)
         RWARN("host", "env %s ignored: a TEST-ONLY control, and this VPK was built without test controls "

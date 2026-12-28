@@ -1276,15 +1276,10 @@ class Screen(Quick):
 
     def test_off_by_default(self):
         seen, c = self._run()
-        self.assertIn(f"env {run.SCREEN_OFF_ENV}\n", seen["run.txt"])
+        self.assertNotIn("RADICAL_VITA_SCREEN", seen["run.txt"])  # panel off replaces the engine shim
         self.assertFalse(seen["rested"])  # not while the game runs
         self.assertEqual(c.commands[-1], "rest")  # after it, also after run.txt is gone
         self.assertNotIn("ux0:data/radical-game/DEMO00001/run.txt", c.files)
-
-    def test_env_wins_over_the_default(self):
-        seen, _ = self._run(env=["RADICAL_VITA_SCREEN=on"])
-        lines = seen["run.txt"].splitlines()
-        self.assertLess(lines.index(f"env {run.SCREEN_OFF_ENV}"), lines.index("env RADICAL_VITA_SCREEN=on"))
 
     def test_on(self):
         seen, _ = self._run(screen="on")
@@ -1295,18 +1290,46 @@ class Screen(Quick):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 run.main(["--host", HOST, what, "--vpk", "x", "--out", "y", "--screen", "dim"])
 
-    def test_console_rest(self):
+    def test_console_rest_and_awake_panel(self):
+        help_with_panel = "Command\t\tDescription\nhelp\t\tDisplay\nnosleep\t\tControl\npanel\t\tPanel\nscreen\t\tScreen\n"
+        help_legacy = "Command\t\tDescription\nhelp\t\tDisplay\nnosleep\t\tControl\nscreen\t\tScreen\n"
         with mock.patch.object(device, "require_lock", return_value=None), \
                 mock.patch.object(device, "check_fallback", return_value=None):
             with self.assertRaises(ValueError):
                 device.Console(HOST, screen="dim")
+
             sent = []
             off = device.Console(HOST)
             on = device.Console(HOST, screen="on")
             for con in (off, on):
-                con.cmd = lambda chain, timeout=10, con=con: sent.append((con.screen, chain))
+                con.cmd = lambda chain, timeout=10, con=con: (
+                    help_with_panel if chain == "help" else (sent.append((con.screen, chain)) or "")
+                )
+                con.awake()
+                con.keep_awake()
                 con.rest()
-            self.assertEqual(sent, [("off", "nosleep on; screen off")])
+            self.assertEqual(sent, [
+                ("off", "nosleep on; screen on; wait 500ms; panel off"),
+                ("off", "nosleep on"),
+                ("off", "nosleep on; panel off"),
+                ("on", "nosleep on; screen on; panel on"),
+                ("on", "nosleep on; screen on"),
+            ])
+
+            # Legacy vitacompanion without `panel` falls back to `screen on` / `screen off`.
+            legacy_sent = []
+            legacy = device.Console(HOST)
+            legacy.cmd = lambda chain, timeout=10: (
+                help_legacy if chain == "help" else (legacy_sent.append(chain) or "")
+            )
+            legacy.awake()
+            legacy.keep_awake()
+            legacy.rest()
+            self.assertEqual(legacy_sent, [
+                "nosleep on; screen on",
+                "nosleep on; screen on",
+                "nosleep on; screen off",
+            ])
 
             def broken(chain, timeout=10):
                 raise OSError("no route")
@@ -1324,18 +1347,106 @@ class Screen(Quick):
         device.refuse_shell_screenshot("nosleep on; screen on")  # everything else goes through
 
     def test_agent_rests_after_its_answer(self):
+        help_with_panel = "Command\t\tDescription\nhelp\t\tDisplay\npanel\t\tPanel\nscreen\t\tScreen\n"
         with mock.patch.object(device, "require_lock", return_value=None), \
                 mock.patch.object(device, "check_fallback", return_value=None):
             con = device.Console(HOST)
         sent = []
-        con.cmd = lambda chain, timeout=10: sent.append(chain) or ""
+        con.cmd = lambda chain, timeout=10: (
+            help_with_panel if chain == "help" else (sent.append(chain) or "")
+        )
         con.ensure_agent = lambda: None
         con.mkdirs = con.remove = con.put_bytes = lambda *a, **k: None
         con._agent_answer = mock.Mock(side_effect=device.Failed("no answer"))
         with mock.patch.object(device.time, "sleep"), self.assertRaises(device.Failed):
             con.agent(["df ux0:"])
-        self.assertEqual(sent[-1], "nosleep on; screen off")
-        self.assertIn("nosleep on; screen on", sent)  # the agent runs only while the display is on
+        self.assertEqual(sent[-1], "nosleep on; panel off")
+        self.assertIn("nosleep on; screen on; wait 500ms; panel off", sent)
+
+    def test_stock_vitacompanion_capabilities_and_fallbacks(self):
+        stock_help = (
+            "Command\t\tDescription\n"
+            "help\t\tDisplay this help screen\n"
+            "launch\t\tLaunch an app\n"
+            "nosleep\t\tControl sleep\n"
+            "panel\t\tPanel\n"
+            "promote\t\tPromote dir\n"
+            "quit\t\tQuit app\n"
+            "screen\t\tScreen\n"
+        )
+        cmds = device.parse_help_commands(stock_help)
+        self.assertEqual(cmds, frozenset({"help", "launch", "nosleep", "panel", "promote", "quit", "screen"}))
+
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None):
+            con = device.Console(HOST)
+        sent = []
+        uploaded = {}
+        removed_trees = []
+
+        def fake_cmd(chain, timeout=10):
+            sent.append(chain)
+            if chain == "help":
+                return stock_help
+            if chain == "quit all":
+                return "Apps quit."
+            if chain.startswith("promote "):
+                return "Promoted."
+            return ""
+
+        con.cmd = fake_cmd
+        con.listing = lambda p: []
+        con.mkdirs = lambda p: None
+        con.put_bytes = lambda data, path: uploaded.__setitem__(path, data)
+        con.remove_tree = lambda p: removed_trees.append(p)
+        con.check_lock = lambda: None
+
+        self.assertTrue(con.has_cmd("panel"))
+        self.assertFalse(con.has_cmd("perf"))
+        self.assertFalse(con.has_cmd("install"))
+        self.assertIsNone(device.app_status(con))
+        with mock.patch.object(device.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            device.require_idle(con)
+        self.assertNotIn("perf", sent)
+
+        vpk = self.dir / "stock.vpk"
+        make_vpk(vpk, "DEMO00001", ["data ux0:radical-data/demo/Data"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            reply = con.install(str(vpk))
+        self.assertEqual(reply, "Promoted.")
+        self.assertTrue(any(p.endswith("/radical-game.txt") for p in uploaded))
+        self.assertTrue(any(p.endswith("/sce_sys/param.sfo") for p in uploaded))
+        self.assertEqual(len(removed_trees), 1)
+
+    def test_usb_host_routes_through_usb_transport(self):
+        import types
+        fake_usb = mock.MagicMock()
+        fake_usb.command.side_effect = lambda chain, timeout=20: (
+            "Command\t\tDescription\nhelp\t\tHelp\ninstall\t\tInstall\npanel\t\tPanel\n"
+            if chain == "help" else "Installed DEMO00001."
+        )
+        fake_usb.get_bytes.return_value = b"hello"
+        fake_usb.stat.return_value = (False, 5)
+        fake_usb.listing.return_value = [("a.txt", False, 5)]
+        fake_mod = types.SimpleNamespace(Vita=mock.Mock(return_value=fake_usb))
+
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None), \
+                mock.patch.object(device, "_usb_transport", return_value=fake_mod):
+            con = device.Console("usb:COM4")
+            self.assertTrue(con.is_usb)
+            self.assertEqual(con.get("ux0:data/a.txt"), b"hello")
+            self.assertEqual(con.size("ux0:data/a.txt"), 5)
+            self.assertEqual(con.listing("ux0:data"), [("a.txt", False, 5)])
+            vpk = self.dir / "usb.vpk"
+            make_vpk(vpk, "DEMO00001", ["data ux0:radical-data/demo/Data"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                reply = con.install(str(vpk))
+            self.assertEqual(reply, "Installed DEMO00001.")
+            fake_usb.put_file.assert_called_once()
+            fake_mod.Vita.assert_called_once_with("COM4")
+            con.close()
+            fake_usb.close.assert_called_once()
 
 
 class SizedFakeConsole(FakeConsole):

@@ -1,5 +1,6 @@
-"""A PS Vita console over vitacompanion (FTP on port 1337, commands on 1338) and Radical's console agent
-(tools/vita-console/agent, title RDCT00001): what a port's staging and run tools need on a console.
+"""A PS Vita console over vitacompanion (Wi-Fi FTP 1337 / commands 1338, or USB CDC serial via `usb:<port|auto>`) and
+Radical's console agent (tools/vita-console/agent, title RDCT00001): what a port's staging and run tools need on a
+console.
 
 Which console, and its lock. The host is always given; there is no default. Radical's tools drive only the consoles
 the local config lists (its `consoles`, docs/local-config.md; tools/local_config.py reads it), each bound to its own
@@ -15,10 +16,10 @@ with, so it takes the host's own lock file:
 
     python -I tools/vita-console/lock.py run vita-device "<you>: <purpose>" --wait 1800 -- <command...>
 
-    python -I tools/vita-console/device.py --host <ip> df [ux0:]
-    python -I tools/vita-console/device.py --host <ip> hash <console folder>     # the agent's SHA-256 of every file
-    python -I tools/vita-console/device.py --host <ip> ls <console folder>
-    python -I tools/vita-console/device.py --host <ip> settle                    # run markers and publish intents
+    python -I tools/vita-console/device.py --host <ip|usb:auto> df [ux0:]
+    python -I tools/vita-console/device.py --host <ip|usb:auto> hash <console folder>  # agent's SHA-256 of every file
+    python -I tools/vita-console/device.py --host <ip|usb:auto> ls <console folder>
+    python -I tools/vita-console/device.py --host <ip|usb:auto> settle                 # run markers and publish intents
 
 As a library (a port's tools load it by path):
     c = device.Console(host)          # checks the host and the lock receipt
@@ -26,12 +27,14 @@ As a library (a port's tools load it by path):
     c.hash(folder) -> {relative path: (size, sha256)}, plus the folders, from the agent on the console
     c.put(file, path), c.get(path) -> bytes, c.size(path), c.mkdirs(path), c.rename(a, b), c.listing(folder),
     c.remove_tree(folder), c.install(vpk), c.cmd(chain), c.wait_file(path, marker, seconds)
-    c.rest()                          # the display off once nothing of ours runs (screen="off", the default)
+    c.awake(), c.keep_awake(), c.rest()  # panel off while running/resting (screen="off", the default)
 
-The screen. A tool's work shouldn't keep the console's OLED lit (docs/vita-console.md, "The screen"). An app only runs
-while the display is on (the system pauses it while the display is off), so awake() turns it on while something runs,
-and rest() turns it off again once that has quit: after every agent answer, and run.py after every run. The display
-comes back on at the next button press, as after the system's own idle timeout. Console(host, screen="on") leaves it on.
+The screen. A tool's work shouldn't keep the console's OLED lit (docs/vita-console.md, "The screen"). On vitacompanion
+1.13+ (supporting `panel on|off`), awake() ensures the OS display is awake and turns only the OLED/LCD panel off
+(`nosleep on; screen on; wait 500ms; panel off`) while apps keep running; keep_awake() sends `nosleep on` during polls
+without lighting the panel; rest() keeps the panel off (`nosleep on; panel off`). Console(host, screen="on") sends
+`panel on` so the screen lights back up. On older vitacompanion builds without `panel`, awake()/rest() fall back to
+`screen on` / `screen off`.
 
 Data a run reads, and publishing it (the module's functions take a Console, or anything with its methods):
 - Run markers. A run writes ux0:data/radical-console/runs/<title> before it launches a title (mark_run) and removes
@@ -92,9 +95,54 @@ OWNER_FILE = ".radical-stager"     # in a version a stager wrote: {"owner", "dig
 RETIRED_FILE = ".radical-retired"  # in a version put aside: when, so pruning removes the oldest first
 # Radical's own roots under ux0:data/ (saves, sandboxed test saves, game runs, engine probes, console agent).
 DATA_ROOTS = ("radical", "radical-test", "radical-game", "radical-engine", "radical-console")
-AGENT_POLL_RETRIES = 10            # consecutive transient FTP drops allowed while waiting for the agent
+AGENT_POLL_RETRIES = 10            # consecutive transient FTP/USB drops allowed while waiting for the agent
 # A connection that broke, or a reply that never came: the command may or may not have run.
 LOST = (OSError, EOFError, ftplib.error_temp, ftplib.error_reply, ftplib.error_proto)
+MISSING = (ftplib.error_perm, FileNotFoundError)
+
+
+_usb_mod = None
+
+
+def _usb_transport():
+    global _usb_mod
+    if _usb_mod is None:
+        spec = importlib.util.spec_from_file_location("radical_vita_usb_transport", HERE / "usb_transport.py")
+        _usb_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_usb_mod)
+    return _usb_mod
+
+
+def is_usb_host(host):
+    return isinstance(host, str) and host.lower().startswith("usb:")
+
+
+def usb_port_name(host):
+    port = host[4:].strip()
+    return None if port in ("", "auto") else port
+
+
+def parse_help_commands(text):
+    """Parses vitacompanion's `help` output into a frozenset of lowercase command names, or None if unparseable."""
+    if not text:
+        return None
+    cmds = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        word = line.split()[0].lower()
+        if word in ("command", "error:") or word.startswith("-"):
+            continue
+        if re.fullmatch(r"[a-z][a-z0-9_-]*", word):
+            cmds.add(word)
+    return frozenset(cmds) if cmds else None
+
+
+def has_perf(c):
+    """True when the console's vitacompanion supports `perf` (or capability detection isn't available, e.g. mocks)."""
+    fn = getattr(c, "has_cmd", None)
+    return fn("perf", default=True) if callable(fn) else True
 
 
 class Failed(Exception):
@@ -349,8 +397,10 @@ def text_or_none(c, path):
 
 # ---- what runs ----
 def app_status(c):
-    """perf's "app:" line: "none", the app it names, or None if perf can't tell (no answer, or no such line).
+    """perf's "app:" line: "none", the app it names, or None if perf can't tell (unsupported, no answer, or no such line).
     A game the display's timeout paused, and one still starting, show as "none" too."""
+    if not has_perf(c):
+        return None
     try:
         out = c.cmd("perf", timeout=3)
     except OSError:
@@ -362,15 +412,20 @@ def app_status(c):
 
 
 def quit_all(c, attempts=8):
-    """vitacompanion's `quit all` (every app), then perf until it shows no app. True once
+    """vitacompanion's `quit all` (every app), then perf until it shows no app (when perf is supported). True once
     confirmed."""
+    perf_ok = has_perf(c)
     for _ in range(attempts):
         try:
-            c.cmd("quit all", timeout=5)
+            reply = c.cmd("quit all", timeout=5)
         except OSError:
             time.sleep(2)
             continue
         time.sleep(2)
+        if not perf_ok:
+            if not (reply or "").lower().startswith("error"):
+                return True
+            continue
         if app_status(c) == "none":
             return True
     return False
@@ -391,7 +446,7 @@ def end_run(c, title):
                 c.close()
                 c.remove(f"{RUNS}/{title}")
                 return True
-        except ftplib.error_perm:
+        except MISSING:
             return True  # no marker
         except LOST:
             c.close()
@@ -415,10 +470,16 @@ def settle_runs(c):
 
 def require_idle(c):
     """Before data a run reads changes: earlier runs settled, no app running (perf), and then every app quit, since
-    perf shows a paused or starting app as none. Failed otherwise."""
+    perf shows a paused or starting app as none. Failed otherwise. On stock vitacompanion without `perf`, settles runs
+    and issues `quit all` with a warning."""
     settle_runs(c)
     c.awake()
     time.sleep(2)
+    if not has_perf(c):
+        print(f"warning: {c.host} vitacompanion has no `perf` command; sending `quit all` before publish", flush=True)
+        if not quit_all(c):
+            raise Failed(f"{c.host}: `quit all` failed; nothing published")
+        return
     status = app_status(c)
     if status is None:
         raise Failed(f"can't tell whether an app runs on {c.host} (perf didn't answer): nothing published")
@@ -523,7 +584,7 @@ def settle_intent(c, intent):
         raise Failed(f"{dest}: an earlier publish left nothing to put there ({tmp} and {aside} are gone); stage it again")
     try:
         c.remove(intent_path(dest))
-    except ftplib.error_perm:
+    except MISSING:
         pass
     return how
 
@@ -537,7 +598,7 @@ def reconcile(c):
         if TEMP_INTENT.fullmatch(name):
             try:
                 c.remove(f"{JOURNAL}/{name}")
-            except ftplib.error_perm:
+            except MISSING:
                 pass
             continue
         if not name.endswith(".json"):
@@ -588,9 +649,9 @@ def prune(c, dest, keep, owner, record, current_tmp=None):
         print(f"  removed {parent}/{name}", flush=True)
 
 
-# vitacompanion commands no tool sends. `screenshot` saves the displayed frame from the system's side: on a console
-# running a game it answered "out of memory" and then took the whole console down (2026-12-10, both consoles needed a
-# restart). A run's screenshots come from the game itself (RADICAL_RENDER_SHOT, read back from its own frames).
+# vitacompanion commands no tool sends. Automated runs take deterministic back-buffer screenshots from the game itself
+# (RADICAL_RENDER_SHOT); older vitacompanion builds' BMP `screenshot` OOM'd and crashed consoles running a game
+# (2026-12-10), so tools keep blocking `screenshot` over port 1338 even on 1.13+ native SceShell captures.
 REFUSED_COMMANDS = ("screenshot",)
 
 
@@ -621,8 +682,11 @@ class Console:
         self.lock = require_lock(host, env, alive)
         check_fallback(host, alive, mine)  # admission only: every later step checks this console's own lock
         self.host = host
+        self.is_usb = is_usb_host(host)
         self.agent_vpk = Path(agent_vpk)
         self._ftp = None
+        self._usb = None
+        self._cmds = None
         self._agent_ok = False
 
     def _drop_ftp(self):
@@ -632,9 +696,21 @@ class Console:
             except Exception:
                 pass
             self._ftp = None
+        if self._usb is not None:
+            try:
+                self._usb.close()
+            except Exception:
+                pass
+            self._usb = None
+
+    def usb(self):
+        self.check_lock()
+        if self._usb is None:
+            self._usb = _usb_transport().Vita(usb_port_name(self.host))
+        return self._usb
 
     def check_lock(self):
-        """The lock receipt, again: before every command or FTP operation."""
+        """The lock receipt, again: before every command or FTP/USB operation."""
         try:
             require_lock(self.host, self._env, self._alive)
         except Failed:
@@ -645,6 +721,8 @@ class Console:
     def cmd(self, chain, timeout=10):
         refuse_shell_screenshot(chain)
         self.check_lock()
+        if getattr(self, "is_usb", False):
+            return self.usb().command(chain, timeout=max(timeout, 20)).strip()
         with socket.create_connection((self.host, 1338), timeout=10) as s:
             s.sendall((chain + "\n").encode())
             s.settimeout(timeout)
@@ -656,32 +734,71 @@ class Console:
                 pass
         return out.decode(errors="replace").strip()
 
-    def awake(self):
-        """Keeps the console from sleeping and its display on: an app runs only while the display is on."""
+    def capabilities(self):
+        """Probes vitacompanion's `help` once and returns the frozenset of supported commands, or None if unavailable."""
+        cmds = getattr(self, "_cmds", None)
+        if cmds is not None:
+            return cmds
         try:
-            self.cmd("nosleep on; screen on", timeout=2)
+            out = self.cmd("help", timeout=3)
+        except (OSError, Failed):
+            return None
+        parsed = parse_help_commands(out)
+        if parsed is not None:
+            self._cmds = parsed
+        return parsed
+
+    def has_cmd(self, name, default=True):
+        """Whether vitacompanion advertises command `name` in `help` (falls back to `default` if `help` is unavailable)."""
+        cmds = self.capabilities()
+        return default if cmds is None else (name.lower() in cmds)
+
+    def awake(self):
+        """Wakes the console so apps aren't paused by ScePower display-off. With screen="off" and vitacompanion's
+        `panel` command, turns only the OLED/LCD panel off while the app runs; with screen="on", turns the panel on."""
+        try:
+            if self.has_cmd("panel"):
+                if self.screen == "off":
+                    self.cmd("nosleep on; screen on; wait 500ms; panel off", timeout=5)
+                else:
+                    self.cmd("nosleep on; screen on; panel on", timeout=3)
+            else:
+                self.cmd("nosleep on; screen on", timeout=2)
+        except OSError:
+            pass
+
+    def keep_awake(self):
+        """Keeps the console from sleeping during polling loops without flashing the OLED back on (`screen on`)."""
+        try:
+            if self.screen == "off" and self.has_cmd("panel"):
+                self.cmd("nosleep on", timeout=2)
+            else:
+                self.cmd("nosleep on; screen on", timeout=2)
         except OSError:
             pass
 
     def rest(self):
-        """The display off (screen="off"), once nothing of ours runs: the system turns it on again at the next button
-        press. It sends awake()'s "nosleep on" with it: a display turned off this way must not let the console go to
-        standby (and drop Wi-Fi) any sooner than with the display on. Best effort: called from cleanup paths, it never
-        raises."""
+        """Leaves the OLED/LCD panel dark (screen="off") once nothing of ours runs: uses `panel off` when supported
+        (keeping the console awake/unlocked without flashing on the next run) or falls back to `screen off`. Best
+        effort: called from cleanup paths, it never raises."""
         if self.screen != "off":
             return
         try:
-            self.cmd("nosleep on; screen off", timeout=2)
+            if self.has_cmd("panel"):
+                self.cmd("nosleep on; panel off", timeout=2)
+            else:
+                self.cmd("nosleep on; screen off", timeout=2)
         except (OSError, Failed):
             pass
 
     def _install_via_ftp(self, vpk, size):
-        """Uploads a VPK over FTP to ux0:data/radical-console/ and installs it from storage.
-        Needed when vitacompanion's streamed 'install -' hits out-of-memory on large VPKs."""
+        """Uploads a VPK via FTP/USB to ux0:data/radical-console/ and installs it from storage.
+        Used for USB hosts (streaming `install -` is TCP-only) or when streamed `install -` hits OOM on large VPKs."""
         self.mkdirs(AGENT_DIR)
         remote = f"{AGENT_DIR}/install-{secrets.token_hex(4)}.vpk"
         t0 = time.monotonic()
-        print(f"install: uploading {size / 2**20:.1f} MiB via FTP to {remote}", flush=True)
+        via = "USB" if self.is_usb else "FTP"
+        print(f"install: uploading {size / 2**20:.1f} MiB via {via} to {remote}", flush=True)
         try:
             self.put(vpk, remote, blocksize=1 << 20)
             wait = install_answer_seconds(size)
@@ -696,12 +813,58 @@ class Console:
             raise Failed(f"installing {vpk} (via {remote}): {reply or 'no answer'}")
         return reply
 
+    def _install_via_promote(self, vpk, size):
+        """Fallback for stock vitacompanion builds that have `promote <dir>` but not `install`: unpacks the VPK locally,
+        uploads the files to ux0:data/radical-console/pkg-<hex>/, and calls `promote`."""
+        self.mkdirs(AGENT_DIR)
+        pkg_dir = f"{AGENT_DIR}/pkg-{secrets.token_hex(4)}"
+        self.mkdirs(pkg_dir)
+        made_dirs = {pkg_dir}
+        t0 = time.monotonic()
+        print(f"install: `install` unavailable on {self.host}; uploading unpacked VPK to {pkg_dir} for `promote`",
+              flush=True)
+        try:
+            with zipfile.ZipFile(vpk) as zf:
+                for info in zf.infolist():
+                    rel = info.filename.replace("\\", "/").lstrip("/")
+                    if not rel or rel.endswith("/"):
+                        continue
+                    parts = rel.split("/")
+                    if any(not plain_name(p) for p in parts):
+                        raise Failed(f"installing {vpk}: unsafe entry name {info.filename!r}")
+                    parent = f"{pkg_dir}/{'/'.join(parts[:-1])}" if len(parts) > 1 else pkg_dir
+                    if parent not in made_dirs:
+                        self.mkdirs(parent)
+                        made_dirs.add(parent)
+                    self.put_bytes(zf.read(info), f"{pkg_dir}/{rel}")
+            wait = install_answer_seconds(size)
+            print(f"install: uploaded unpacked VPK in {time.monotonic() - t0:.1f} s; promoting {pkg_dir}", flush=True)
+            reply = self.cmd(f"promote {pkg_dir}", timeout=wait)
+        finally:
+            try:
+                self.remove_tree(pkg_dir)
+            except Exception as exc:
+                print(f"install: warning: failed to remove staged {pkg_dir}: {exc}", flush=True)
+        if not reply.startswith("Promoted"):
+            raise Failed(f"promoting {vpk} (via {pkg_dir}): {reply or 'no answer'}")
+        return reply
+
     def install(self, vpk):
-        """Streams the VPK to vitacompanion's installer ("install - <size>", then the bytes; the console unpacks it
-        as it arrives and promotes it after the last byte). Falls back to FTP staging when vitacompanion reports
-        out-of-memory on a large VPK."""
+        """Installs a VPK: streams over TCP (`install - <size>`) when supported (falling back to upload + `install` on
+        OOM or USB hosts), or unpacks + uploads + calls stock `promote` when `install` is unavailable."""
         self.check_lock()
         size = os.path.getsize(vpk)
+        cached = getattr(self, "_cmds", None)
+        if cached is not None and "install" not in cached:
+            if "promote" in cached:
+                return self._install_via_promote(vpk, size)
+            raise Failed(f"installing {vpk}: {self.host} vitacompanion supports neither `install` nor `promote`")
+        if getattr(self, "is_usb", False):
+            if not self.has_cmd("install"):
+                if self.has_cmd("promote"):
+                    return self._install_via_promote(vpk, size)
+                raise Failed(f"installing {vpk}: {self.host} vitacompanion supports neither `install` nor `promote`")
+            return self._install_via_ftp(vpk, size)
         with socket.create_connection((self.host, 1338), timeout=30) as s, open(vpk, "rb") as f:
             s.sendall(f"install - {size}\n".encode())
             s.settimeout(300)  # the console stops reading while it writes out a large file
@@ -731,6 +894,8 @@ class Console:
                 if not reply and send_err is not None:
                     raise Failed(f"installing {vpk}: connection dropped after {sent} of {size} bytes ({send_err})")
         reply = reply.decode(errors="replace").strip()
+        if "unknown command" in reply.lower() and self.has_cmd("promote"):
+            return self._install_via_promote(vpk, size)
         if "out of memory" in reply.lower():
             return self._install_via_ftp(vpk, size)
         if not reply.startswith("Installed"):
@@ -753,6 +918,12 @@ class Console:
         return c
 
     def close(self):
+        if self._usb is not None:
+            try:
+                self._usb.close()
+            except Exception:
+                pass
+            self._usb = None
         if self._ftp is not None:
             try:
                 require_lock(self.host, self._env, self._alive)
@@ -767,6 +938,8 @@ class Console:
                 self._ftp = None
 
     def get(self, path):
+        if self.is_usb:
+            return self.usb().get_bytes(path)
         buf = io.BytesIO()
         self.ftp().retrbinary(f"RETR {path}", buf.write)
         return buf.getvalue()
@@ -774,18 +947,27 @@ class Console:
     def get_or_none(self, path):
         try:
             return self.get(path)
-        except ftplib.error_perm:
+        except MISSING:
             return None
 
     def put(self, src, path, blocksize=1 << 18):
+        if self.is_usb:
+            self.usb().put_file(src, path)
+            return
         with open(src, "rb") as f:
             self.ftp().storbinary(f"STOR {path}", f, blocksize=blocksize)
 
     def put_bytes(self, data, path):
+        if self.is_usb:
+            self.usb().put_bytes(data, path)
+            return
         self.ftp().storbinary(f"STOR {path}", io.BytesIO(data))
 
     def size(self, path):
         """The file's size, or None if there is no such file."""
+        if self.is_usb:
+            st = self.usb().stat(path)
+            return None if st is None or st[0] else st[1]
         try:
             self.ftp().voidcmd("TYPE I")
             return self.ftp().size(path)
@@ -794,6 +976,8 @@ class Console:
 
     def listing(self, folder):
         """[(name, is_folder, size)] of a folder, or None if it isn't one. FTPVita's LIST is ls -l style."""
+        if self.is_usb:
+            return self.usb().listing(folder)
         lines = []
         try:
             self.ftp().retrlines(f"LIST {folder}", lines.append)
@@ -808,6 +992,8 @@ class Console:
         return out
 
     def exists(self, path):
+        if self.is_usb:
+            return self.usb().stat(path) is not None
         parent, name = posixpath.split(path)
         entries = self.listing(parent)
         want = name.lower()  # ux0: is exFAT and case-insensitive
@@ -818,18 +1004,30 @@ class Console:
         cur = dev + ":"
         for part in [p for p in rest.split("/") if p]:
             cur = f"{cur}/{part}" if not cur.endswith(":") else f"{cur}{part}"
+            if self.is_usb:
+                self.usb().mkdir(cur)
+                continue
             try:
                 self.ftp().mkd(cur)
             except ftplib.error_perm:
                 pass
 
     def rename(self, a, b):
+        if self.is_usb:
+            self.usb().rename(a, b)
+            return
         self.ftp().rename(a, b)
 
     def remove(self, path):
+        if self.is_usb:
+            self.usb().delete(path)
+            return
         self.ftp().delete(path)
 
     def rmdir(self, path):
+        if self.is_usb:
+            self.usb().delete(path)
+            return
         self.ftp().rmd(path)
 
     def remove_tree(self, folder):
@@ -840,10 +1038,10 @@ class Console:
         start = time.time()
         data = None
         while time.time() - start < seconds:
-            self.awake()
+            self.keep_awake()
             try:
                 data = self.get(path)
-            except ftplib.error_perm:
+            except MISSING:
                 pass
             except LOST:
                 self.close()
@@ -875,7 +1073,7 @@ class Console:
         for name in ("result.txt", "progress.txt", "error.txt"):
             try:
                 self.remove(f"{AGENT_DIR}/{name}")
-            except ftplib.error_perm:
+            except MISSING:
                 pass
         self.put_bytes(("\n".join([f"id {token}"] + list(lines)) + "\n").encode(), f"{AGENT_DIR}/request.txt")
         self.cmd(f"quit {AGENT_TITLE}", timeout=3)
@@ -892,7 +1090,7 @@ class Console:
         last = None
         lost = 0
         while time.time() - start < seconds:
-            self.awake()
+            self.keep_awake()
             try:
                 data = self.get_or_none(f"{AGENT_DIR}/result.txt")
                 if data is not None:
