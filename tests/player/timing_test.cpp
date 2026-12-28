@@ -142,13 +142,19 @@ int main() {
         const float delta = state.unscaled_delta_time;
         bool rejected = !player::timing::apply_unscaled_sample(samples, 2.1);
         for (const char* bad : {"3 1 3", "5 1 3", "4 -1 3", "4 1 2", "4 1 inf", "4 nan 3",
-                                "4 1e99 3", "4.0 3", "4 1.0.2", "4 1\n3", "4 1 3 junk", ""}) {
+                                "4 60.01 62.11", "4 1e12 1e12", "4 1e99 3", "4.0 3", "4 1.0.2",
+                                "4 1\n3", "4 1 3 junk", ""}) {
             std::istringstream row(bad);
             if (player::timing::apply_unscaled_sample(row, 2.1) ||
                 state.unscaled_time != previous || state.unscaled_delta_time != delta)
                 rejected = false;
         }
-        expect(rejected, "reject invalid, truncated and misnumbered rows without changing time");
+        expect(rejected, "reject invalid, oversized, truncated and misnumbered rows without changing time");
+        // Exact upper bound (60 s) is accepted.
+        std::istringstream max_row("4 60 62.1");
+        expect(player::timing::apply_unscaled_sample(max_row, 2.1) && near(state.unscaled_delta_time, 60.0) &&
+                   near(state.unscaled_time, 62.1),
+               "accept unscaled trace delta at the 60 s cap");
     }
 
     // Unity runs the initial step on frame 0 even when Awake paused the clock.

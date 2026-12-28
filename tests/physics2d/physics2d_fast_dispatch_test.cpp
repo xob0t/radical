@@ -1668,6 +1668,82 @@ void test_review_regressions() {
         destroy_go(frc_go);
         destroy_go(imp_go);
     }
+
+    // R8: shares_transform_with_3d_rigidbody() compares collider generations individually (no XOR collision
+    // when adding two BoxCollider2Ds and one CircleCollider2D from aligned parity).
+    {
+        struct FakeRigidbody3D final : Component {
+            FakeRigidbody3D() : Component(ClassID::Rigidbody) {}
+        };
+        reset_for_test();
+        set_event_sink(nullptr);
+
+        GameObject* holder = make_go("overlap_holder", {0, 0, 0});
+        // Align BoxCollider2D generation to 0 mod 4 and CircleCollider2D to 0 mod 2 so the old
+        // box_gen ^ (circle_gen << 1) key is guaranteed identical after +2 BoxCollider2D and +1 CircleCollider2D.
+        add_box(holder, {1, 1}, false);
+        while ((class_generation(ClassID::BoxCollider2D) & 3u) != 0u) add_box(holder, {1, 1}, false);
+        if ((class_generation(ClassID::CircleCollider2D) & 1u) != 0u) {
+            auto* pad = new Collider2D(ClassID::CircleCollider2D);
+            pad->radius = 0.5f;
+            holder->add_component(pad);
+        }
+
+        GameObject* rb3d_go = make_go("overlap_rb3d", {5, 0, 0});
+        rb3d_go->add_component(new FakeRigidbody3D());
+
+        const uint64_t xor_before =
+            class_generation(ClassID::BoxCollider2D) ^ (class_generation(ClassID::CircleCollider2D) << 1);
+        expect(!shares_transform_with_3d_rigidbody(),
+               "R8: shares_transform_with_3d_rigidbody() caches false before 2D collider shares 3D Rigidbody");
+
+        // Now add two BoxCollider2Ds on the unrelated GO and one CircleCollider2D on rb3d_go.
+        add_box(holder, {1, 1}, false);
+        add_box(holder, {1, 1}, false);
+        auto* shared_circle = new Collider2D(ClassID::CircleCollider2D);
+        shared_circle->radius = 0.5f;
+        rb3d_go->add_component(shared_circle);
+        const uint64_t xor_after =
+            class_generation(ClassID::BoxCollider2D) ^ (class_generation(ClassID::CircleCollider2D) << 1);
+        expect(xor_before == xor_after,
+               "R8: setup reproduces exact BoxCollider2D/CircleCollider2D XOR collision");
+
+        expect(shares_transform_with_3d_rigidbody(),
+               "R8: shares_transform_with_3d_rigidbody() invalidates after +2 BoxCollider2D and +1 CircleCollider2D");
+
+        destroy_go(rb3d_go);
+        destroy_go(holder);
+    }
+
+    // R9: Nested fixed_update_step_only() before fixed_update_dispatch_only() must reject reentry
+    // without clearing pending dispatch or stranding g_stepping == true.
+    {
+        reset_for_test();
+        settings().gravity = {0, 0};
+        static int r9_dispatched_events = 0;
+        r9_dispatched_events = 0;
+        set_event_sink([](const Event&) { r9_dispatched_events++; });
+
+        GameObject* a = make_go("split_a", {0, 0, 0});
+        add_box(a, {2, 2}, true);
+        GameObject* b = make_go("split_b", {0, 0, 0});
+        add_box(b, {1, 1}, false);
+        add_body(b, 1);
+
+        expect(fixed_update_step_only(0.02f, 0.02), "R9: first fixed_update_step_only succeeds");
+        expect(!fixed_update_step_only(0.02f, 0.04),
+               "R9: nested fixed_update_step_only before dispatch is rejected");
+        fixed_update_dispatch_only();
+        expect(r9_dispatched_events > 0,
+               "R9: fixed_update_dispatch_only still dispatches pending events after rejected nested step");
+        expect(fixed_update_step_only(0.02f, 0.04),
+               "R9: subsequent fixed_update_step_only succeeds (g_stepping was properly reset)");
+        fixed_update_dispatch_only();
+
+        set_event_sink(nullptr);
+        destroy_go(b);
+        destroy_go(a);
+    }
 }
 
 }  // namespace

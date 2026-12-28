@@ -5075,11 +5075,42 @@ void reset_interpolation() {
 }
 
 namespace {
+struct OverlapGenerations {
+    uint64_t tf = ~uint64_t(0);
+    uint64_t rb3d = ~uint64_t(0);
+    uint64_t rb2d = ~uint64_t(0);
+    uint64_t box2d = ~uint64_t(0);
+    uint64_t circle2d = ~uint64_t(0);
+    uint64_t polygon2d = ~uint64_t(0);
+    uint64_t capsule2d = ~uint64_t(0);
+    uint64_t edge2d = ~uint64_t(0);
+    uint64_t composite2d = ~uint64_t(0);
+    uint64_t move2d = ~uint64_t(0);
+
+    bool operator==(const OverlapGenerations& o) const noexcept {
+        return tf == o.tf && rb3d == o.rb3d && rb2d == o.rb2d && box2d == o.box2d && circle2d == o.circle2d &&
+               polygon2d == o.polygon2d && capsule2d == o.capsule2d && edge2d == o.edge2d &&
+               composite2d == o.composite2d && move2d == o.move2d;
+    }
+};
+
+OverlapGenerations current_overlap_generations() noexcept {
+    return {
+        transform_reparent_generation(),
+        class_generation(ClassID::Rigidbody),
+        class_generation(ClassID::Rigidbody2D),
+        class_generation(ClassID::BoxCollider2D),
+        class_generation(ClassID::CircleCollider2D),
+        class_generation(ClassID::PolygonCollider2D),
+        class_generation(ClassID::CapsuleCollider2D),
+        class_generation(ClassID::EdgeCollider2D),
+        class_generation(ClassID::CompositeCollider2D),
+        physics_component_move_generation(),
+    };
+}
+
 bool g_overlap_pending_dispatch = false;
-uint64_t g_overlap_tf_gen = ~uint64_t(0);
-uint64_t g_overlap_rb3d_gen = ~uint64_t(0);
-uint64_t g_overlap_rb2d_gen = ~uint64_t(0);
-uint64_t g_overlap_col2d_gen = ~uint64_t(0);
+OverlapGenerations g_overlap_gens{};
 bool g_overlap_shares_rb3d = false;
 
 bool transform_has_rb3d_ancestor(Transform* t) {
@@ -5100,17 +5131,8 @@ bool has_fixed_step_work() {
 
 bool shares_transform_with_3d_rigidbody() {
     if (g_bodies.empty() && g_colliders.empty()) return false;
-    const uint64_t tf_gen = transform_reparent_generation();
-    const uint64_t rb3d_gen = class_generation(ClassID::Rigidbody);
-    const uint64_t rb2d_gen = class_generation(ClassID::Rigidbody2D);
-    const uint64_t col2d_gen = class_generation(ClassID::BoxCollider2D) ^
-                               (class_generation(ClassID::CircleCollider2D) << 1) ^
-                               (class_generation(ClassID::PolygonCollider2D) << 2) ^
-                               (class_generation(ClassID::CapsuleCollider2D) << 3) ^
-                               (class_generation(ClassID::EdgeCollider2D) << 4) ^
-                               (class_generation(ClassID::CompositeCollider2D) << 5);
-    if (tf_gen == g_overlap_tf_gen && rb3d_gen == g_overlap_rb3d_gen &&
-        rb2d_gen == g_overlap_rb2d_gen && col2d_gen == g_overlap_col2d_gen) {
+    const OverlapGenerations gens = current_overlap_generations();
+    if (gens == g_overlap_gens) {
         return g_overlap_shares_rb3d;
     }
     bool shared = false;
@@ -5130,21 +5152,17 @@ bool shares_transform_with_3d_rigidbody() {
             }
         }
     }
-    g_overlap_tf_gen = tf_gen;
-    g_overlap_rb3d_gen = rb3d_gen;
-    g_overlap_rb2d_gen = rb2d_gen;
-    g_overlap_col2d_gen = col2d_gen;
+    g_overlap_gens = gens;
     g_overlap_shares_rb3d = shared;
     return shared;
 }
 
 bool fixed_update_step_only(float dt, double fixed_time) {
-    g_overlap_pending_dispatch = false;
-    if (settings().simulation_mode != 0) return false;
-    if (g_stepping) {
+    if (g_stepping || g_overlap_pending_dispatch) {
         RWARN("physics2d", "Physics2D.Simulate called while the world is stepping; ignored");
         return false;
     }
+    if (settings().simulation_mode != 0) return false;
     if (!g_world && g_bodies.empty() && g_colliders.empty()) return false;
     if (!(dt > 0)) return false;
     static profile::Counter* p_fixed = nullptr;
@@ -5631,6 +5649,9 @@ void reset_for_test() {
     g_total_delivered_callbacks = 0;
     g_substep_cache_override = -1;
     g_event_hash_override = -1;
+    g_overlap_pending_dispatch = false;
+    g_overlap_gens = {};
+    g_overlap_shares_rb3d = false;
     g_skipped_stays.clear();
     g_skipped_contacts.clear();
     g_skipped_trigger_count = 0;

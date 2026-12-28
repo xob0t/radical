@@ -118,6 +118,9 @@ int present_interval() {
 }
 
 bool apply_unscaled_sample(std::istream& input, double previous_time) {
+    // Reject absurdly large finite trace deltas (e.g. 1e12 s) so corrupted captures
+    // cannot drive deterministic audio/frame loops into unbounded work.
+    constexpr double kMaxUnscaledTraceDt = 60.0;
     std::string line;
     if (!std::getline(input, line)) return false;
     std::istringstream row(line);
@@ -128,7 +131,8 @@ bool apply_unscaled_sample(std::istream& input, double previous_time) {
     auto separator = [&] { return row.peek() == ' ' || row.peek() == '\t'; };
     if (!(row >> update) || update != state.frame_count || !separator() ||
         !(row >> delta) || !separator() || !(row >> time) || !(row >> std::ws).eof() ||
-        !std::isfinite(delta) || delta < 0 || !std::isfinite(time) || time < previous_time)
+        !std::isfinite(delta) || delta < 0.0f || double(delta) > kMaxUnscaledTraceDt ||
+        !std::isfinite(time) || time < previous_time)
         return false;
     state.unscaled_delta_time = delta;
     state.unscaled_time = time;
