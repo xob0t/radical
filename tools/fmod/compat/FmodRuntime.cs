@@ -405,6 +405,7 @@ namespace Radical.Fmod
         internal static Func<int, float[], int, bool, int> TestBusSpectrumSource = null;
         internal static Action<int, bool> TestClearBusEffectsSink = null;
         internal static Action<int, int, float, float> TestSetBusSink = null;
+        internal static Action<AudioSource, int, float> TestSetSourceBusSink = null;
 
         static bool DetectBusDsp()
         {
@@ -497,9 +498,16 @@ namespace Radical.Fmod
             }
         }
 
+        static void MarkLiveInstancesDirty()
+        {
+            List<FmodInstance> live = FmodNative.LiveInstances();
+            for (int i = 0; i < live.Count; i++) live[i].MarkDirty();
+        }
+
         internal static bool AcquireBusTap(FmodBus bus, bool input)
         {
             if (bus == null || !busDspAvailable || !busTapAvailable) return false;
+            bool allocatedBus = false;
             if (bus.MixerBusId <= 0)
             {
                 if (freeDynamicBuses.Count == 0)
@@ -518,15 +526,22 @@ namespace Radical.Fmod
                 RecomputeBusHierarchy();
                 BusesDirty = true;
                 UpdateBuses();
-                List<FmodInstance> live = FmodNative.LiveInstances();
-                for (int i = 0; i < live.Count; i++) live[i].MarkDirty();
+                allocatedBus = true;
             }
-            int count = input ? ++bus.InputTapRefCount : ++bus.TapRefCount;
-            if (count == 1)
+            int current = input ? bus.InputTapRefCount : bus.TapRefCount;
+            if (current == 0)
             {
                 try { ApplyNativeBusTap(bus.MixerBusId, true, input); }
-                catch (Exception) { busTapAvailable = false; return false; }
+                catch (Exception)
+                {
+                    busTapAvailable = false;
+                    if (allocatedBus) MarkLiveInstancesDirty();
+                    return false;
+                }
             }
+            if (input) bus.InputTapRefCount++;
+            else bus.TapRefCount++;
+            if (allocatedBus || current == 0) MarkLiveInstancesDirty();
             return true;
         }
 
@@ -534,10 +549,14 @@ namespace Radical.Fmod
         {
             if (bus == null || (input ? bus.InputTapRefCount : bus.TapRefCount) <= 0) return;
             int count = input ? --bus.InputTapRefCount : --bus.TapRefCount;
-            if (count == 0 && busDspAvailable && busTapAvailable && bus.MixerBusId > 0)
+            if (count == 0)
             {
-                try { ApplyNativeBusTap(bus.MixerBusId, false, input); }
-                catch (Exception) { busTapAvailable = false; }
+                if (busDspAvailable && busTapAvailable && bus.MixerBusId > 0)
+                {
+                    try { ApplyNativeBusTap(bus.MixerBusId, false, input); }
+                    catch (Exception) { busTapAvailable = false; }
+                }
+                MarkLiveInstancesDirty();
             }
         }
 
@@ -807,8 +826,8 @@ namespace Radical.Fmod
                 return 0;
             }
             int id = freeDynamicBuses.Pop();
-            Radical.Audio.ClearBusEffects(id, true);
-            Radical.Audio.SetBus(id, parentBusId, gain, postGain);
+            ClearNativeBusEffects(id, true);
+            ApplyNativeBus(id, parentBusId, gain, postGain);
             ApplyDynamicsToBus(id, dynamics);
             return id;
         }
@@ -816,14 +835,14 @@ namespace Radical.Fmod
         internal static void UpdateDynamicBus(int busId, int parentBusId, float gain, float postGain)
         {
             if (!busDspAvailable || busId <= 0) return;
-            Radical.Audio.SetBus(busId, parentBusId, gain, postGain);
+            ApplyNativeBus(busId, parentBusId, gain, postGain);
         }
 
         internal static void ReleaseDynamicBus(int busId)
         {
             if (!busDspAvailable || busId <= 0) return;
-            Radical.Audio.ClearBusEffects(busId, true);
-            Radical.Audio.SetBus(busId, 0, 1f, 0f);
+            ClearNativeBusEffects(busId, true);
+            ApplyNativeBus(busId, 0, 1f, 0f);
             freeDynamicBuses.Push(busId);
         }
 
@@ -847,9 +866,9 @@ namespace Radical.Fmod
         {
             if (!busDspAvailable || voice == null || voice.Source == null) return;
             if (voice.BusId == busId && Math.Abs(voice.BusInputScale - inputScale) <= 1e-4f) return;
+            ApplyVoiceRoute(voice.Source, busId, inputScale);
             voice.BusId = busId;
             voice.BusInputScale = inputScale;
-            ApplyVoiceRoute(voice.Source, busId, inputScale);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -865,9 +884,15 @@ namespace Radical.Fmod
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static void ApplyVoiceRoute(AudioSource source, int busId, float inputScale)
+        static void ApplyVoiceRouteIcall(AudioSource source, int busId, float inputScale)
         {
             Radical.Audio.SetSourceBus(source, busId, inputScale);
+        }
+
+        static void ApplyVoiceRoute(AudioSource source, int busId, float inputScale)
+        {
+            if (TestSetSourceBusSink != null) { TestSetSourceBusSink(source, busId, inputScale); return; }
+            ApplyVoiceRouteIcall(source, busId, inputScale);
         }
 
         static string LoadEventsJsonText()
@@ -1830,22 +1855,16 @@ namespace Radical.Fmod
                 float own = bus.Muted ? 0f : Decibels(bus.SnapshotDb) * bus.Fader * bus.Vca;
                 float newGain = (bus.Parent != null ? bus.Parent.Gain : 1f) * own;
                 bool newPaused = bus.Paused || (bus.Parent != null && bus.Parent.ChainPaused);
-                if (Math.Abs(newGain - bus.Gain) > 1e-5f || newPaused != bus.ChainPaused)
-                    stateChanged = true;
-                bus.OwnGain = own;
-                bus.Gain = newGain;
-                bus.ChainPaused = newPaused;
                 if (bus.MixerBusId > 0)
                 {
-                    bus.GainBelowNativeBus = 1f;
-                    bus.GainToParentNative = bus.Parent != null
+                    float gainToParent = bus.Parent != null
                         ? (bus.ParentNativeBus != null ? bus.Parent.GainBelowNativeBus : bus.Parent.Gain)
                         : 1f;
                     if (busDspAvailable)
                     {
                         float postGain = bus.ParentNativeBus != null
-                            ? bus.GainToParentNative
-                            : (VoiceHeadroom > 0f ? bus.GainToParentNative / VoiceHeadroom : 0f);
+                            ? gainToParent
+                            : (VoiceHeadroom > 0f ? gainToParent / VoiceHeadroom : 0f);
                         float pre = own;
                         if (bus.FaderAfterEffects)
                         {
@@ -1854,11 +1873,13 @@ namespace Radical.Fmod
                         }
                         if (Math.Abs(pre - bus.LastNativeGain) > 1e-4f || Math.Abs(postGain - bus.LastNativePostGain) > 1e-4f)
                         {
+                            ApplyNativeBus(bus.MixerBusId, bus.ParentNativeBus != null ? bus.ParentNativeBus.MixerBusId : 0, pre, postGain);
                             bus.LastNativeGain = pre;
                             bus.LastNativePostGain = postGain;
-                            ApplyNativeBus(bus.MixerBusId, bus.ParentNativeBus != null ? bus.ParentNativeBus.MixerBusId : 0, pre, postGain);
                         }
                     }
+                    bus.GainBelowNativeBus = 1f;
+                    bus.GainToParentNative = gainToParent;
                 }
                 else
                 {
@@ -1866,6 +1887,11 @@ namespace Radical.Fmod
                         ? bus.Parent.GainBelowNativeBus * own
                         : (bus.Parent != null ? bus.Parent.Gain * own : own);
                 }
+                if (Math.Abs(newGain - bus.Gain) > 1e-5f || newPaused != bus.ChainPaused)
+                    stateChanged = true;
+                bus.OwnGain = own;
+                bus.Gain = newGain;
+                bus.ChainPaused = newPaused;
             }
             if (stateChanged)
             {
@@ -1979,23 +2005,33 @@ namespace Radical.Fmod
                 hasNow = true;
                 ReconcileStandbyEvents(now);
             }
-            lateSnapshot.Clear();
-            for (int i = 0; i < updating.Count; i++)
+            float unscaledDt = 0f;
+            bool hasDt = false;
+            const int MaxLatePasses = 4;
+            for (int pass = 0; pass < MaxLatePasses; pass++)
             {
-                FmodInstance inst = updating[i];
-                if (inst.NeedsLateUpdate) lateSnapshot.Add(inst);
-            }
-            if (lateSnapshot.Count == 0) return;
-            if (!hasNow) now = AudioSettings.dspTime;
-            float unscaledDt = Time.unscaledDeltaTime;
-            for (int i = lateSnapshot.Count - 1; i >= 0; i--)
-                FlushLateInstance(lateSnapshot[i], now, unscaledDt, frame);
-            lateSnapshot.Clear();
-            if (standbyEvents.Count > 0) ReconcileStandbyEvents(now);
-            for (int i = updating.Count - 1; i >= 0; i--)
-            {
-                if (i < updating.Count && updating[i].PendingStart)
-                    FlushLateInstance(updating[i], now, unscaledDt, frame);
+                lateSnapshot.Clear();
+                for (int i = 0; i < updating.Count; i++)
+                {
+                    FmodInstance inst = updating[i];
+                    if (inst.NeedsLateUpdate) lateSnapshot.Add(inst);
+                }
+                if (lateSnapshot.Count == 0) break;
+                if (!hasNow)
+                {
+                    now = AudioSettings.dspTime;
+                    hasNow = true;
+                }
+                if (!hasDt)
+                {
+                    unscaledDt = Time.unscaledDeltaTime;
+                    hasDt = true;
+                }
+                for (int i = lateSnapshot.Count - 1; i >= 0; i--)
+                    FlushLateInstance(lateSnapshot[i], now, unscaledDt, frame);
+                lateSnapshot.Clear();
+                if (BusesDirty) UpdateBuses();
+                if (standbyEvents.Count > 0) ReconcileStandbyEvents(now);
             }
         }
     }

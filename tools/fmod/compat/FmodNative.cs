@@ -101,6 +101,7 @@ namespace Radical.Fmod
             public int WindowType = 3; // HANNING default
             public int AttachedBusIndex = -1;
             public bool AtInput;
+            public bool TapAcquired;
             public float[] SpectrumBuf;
             public GCHandle SpectrumPin;
             public bool SpectrumPinned;
@@ -1952,11 +1953,13 @@ namespace Radical.Fmod
         {
             if (slot.AttachedBusIndex < 0) return;
             int busIdx = slot.AttachedBusIndex;
+            bool releaseTap = slot.TapAcquired;
             slot.AttachedBusIndex = -1;
+            slot.TapAcquired = false;
             List<int> list;
             if (busAttachedDsps.TryGetValue(busIdx, out list))
                 list.Remove(slot.Slot);
-            if (slot.IsFft && busIdx < FmodRuntime.Buses.Length)
+            if (releaseTap && busIdx < FmodRuntime.Buses.Length)
                 FmodRuntime.ReleaseBusTap(FmodRuntime.Buses[busIdx], slot.AtInput);
         }
 
@@ -2026,8 +2029,8 @@ namespace Radical.Fmod
             else list.Add(slot.Slot);
             slot.AttachedBusIndex = busIdx;
             slot.AtInput = index == -3;  // CHANNELCONTROL_DSP_INDEX.TAIL precedes the channel group effects.
-            if (slot.IsFft && busIdx < FmodRuntime.Buses.Length)
-                FmodRuntime.AcquireBusTap(FmodRuntime.Buses[busIdx], slot.AtInput);
+            slot.TapAcquired = slot.IsFft && busIdx < FmodRuntime.Buses.Length &&
+                               FmodRuntime.AcquireBusTap(FmodRuntime.Buses[busIdx], slot.AtInput);
             return OK;
         }
 
