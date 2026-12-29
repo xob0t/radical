@@ -2075,6 +2075,17 @@ namespace RadicalBridgeTest
             if (!ogParams[1].IsDefined(typeof(OutAttribute), false) || ogParams[1].GetCustomAttributes(typeof(OutAttribute), false).Length != 1) return 82;
             if (!ogParams[2].IsDefined(typeof(OptionalAttribute), false) || ogParams[2].GetCustomAttributes(typeof(OptionalAttribute), false).Length != 1) return 83;
 
+            // 7. Generic CustomAttributeExtensions.GetCustomAttribute<T>() / GetCustomAttributes<T>() over pseudo-attributes.
+            if (fOnly.GetCustomAttribute<NonSerializedAttribute>() == null) return 90;
+            if (fOnly.GetCustomAttributes<NonSerializedAttribute>().Count() != 1) return 91;
+            if (fPlain.GetCustomAttribute<NonSerializedAttribute>() != null) return 92;
+            if (fPlain.GetCustomAttributes<NonSerializedAttribute>().Count() != 0) return 93;
+            if (baseT.GetCustomAttribute<SerializableAttribute>() == null) return 94;
+            if (derivedT.GetCustomAttribute<SerializableAttribute>(true) != null) return 95;
+            if (ps[0].GetCustomAttribute<InAttribute>() == null) return 96;
+            if (ps[1].GetCustomAttribute<OutAttribute>() == null) return 97;
+            if (ps[2].GetCustomAttribute<OptionalAttribute>() == null) return 98;
+
             return 0;
         }
     }

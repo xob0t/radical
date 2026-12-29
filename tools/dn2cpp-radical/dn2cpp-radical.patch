@@ -2904,15 +2904,33 @@ index 4a60dae..4dba747 100644
  }
  
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.AttributeDemands.cs b/src/Dn2Cpp.Transpiler/Compilation.AttributeDemands.cs
-index 648abf0..bcc0b15 100644
+index 648abf0..c741f1d 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.AttributeDemands.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.AttributeDemands.cs
-@@ -184,10 +184,13 @@ internal sealed partial class Compilation
+@@ -104,7 +104,9 @@ internal sealed partial class Compilation
+ 
+     private void NoteBoundAttributeReader(MethodInfo target)
+     {
+-        if (!CoreIntrinsics.MsCustomAttributesOfT.Matches(target.DeclaringClass.FullName, target.Name)
++        if (!(CoreIntrinsics.MsCustomAttributesOfT.Matches(target.DeclaringClass.FullName, target.Name)
++              || (target.DeclaringClass.FullName == "System.Reflection.CustomAttributeExtensions"
++                  && target.Name == "GetCustomAttribute"))
+             || target.Module.AssemblyName is not ("System.Private.CoreLib" or "mscorlib")
+             || target.Context.MethodArgs is not [{ Kind: TypeKind.Class, Class: { } filter }]
+             || ContainsGenericVar(filter) || ContainsCanonPlaceholder(filter)
+@@ -113,6 +115,7 @@ internal sealed partial class Compilation
+             || _boundAttributeFilters.Contains(filter))
+             return;
+         _boundAttributeFilters.Add(filter);
++        RecordCanonicalPseudoAttributeClass(filter);
+     }
+ 
+     private bool ReachBoundAttributeRows()
+@@ -184,10 +187,12 @@ internal sealed partial class Compilation
  
      private readonly HashSet<(int Module, CustomAttributeHandle Handle)> _backendAttributeRows = new();
      private readonly Queue<(Module Module, CustomAttributeHandle Handle)> _pendingBackendAttributes = new();
 +    private PseudoCustomAttributes _backendPseudoAttributeDemands;
-+    private PseudoCustomAttributes _pendingBackendPseudoAttributes;
      private long _backendAttributeReplayCount;
      private int _backendAllocationCursor;
  
@@ -2922,58 +2940,23 @@ index 648abf0..bcc0b15 100644
      {
          foreach (var handle in handles)
          {
-@@ -199,7 +202,9 @@ internal sealed partial class Compilation
+@@ -199,11 +204,15 @@ internal sealed partial class Compilation
                  _backendAttributeDemands.Add(name, rows = new List<(Module, CustomAttributeHandle)>());
              rows.Add((module, handle));
          }
--        ReachAttributesOf(module, handles, reach: true);
 +        if (pseudo != PseudoCustomAttributes.None)
 +            _backendPseudoAttributeDemands |= pseudo;
-+        ReachAttributesOf(module, handles, reach: true, pseudo: pseudo);
+         ReachAttributesOf(module, handles, reach: true);
      }
  
-     private void NoteUserTypeofFrameworkType(string name)
-@@ -214,6 +219,12 @@ internal sealed partial class Compilation
-                 _pendingBackendAttributes.Enqueue(row);
-             _backendAttributeDemands.Remove(name);
-         }
-+        var pseudoFlag = PseudoAttributeFlagOf(name);
-+        if (pseudoFlag != PseudoCustomAttributes.None && (_backendPseudoAttributeDemands & pseudoFlag) != 0)
-+        {
-+            _pendingBackendPseudoAttributes |= pseudoFlag;
-+            _backendPseudoAttributeDemands &= ~pseudoFlag;
-+        }
-     }
- 
-     private bool ReachPendingBackendDemands()
-@@ -236,7 +247,7 @@ internal sealed partial class Compilation
-                 foreach (var field in roots.NamedStaticFields)
-                     KeepNamedStaticFieldRow(field);
-             }
--        pending |= _pendingBackendAttributes.Count > 0;
-+        pending |= _pendingBackendAttributes.Count > 0 || _pendingBackendPseudoAttributes != PseudoCustomAttributes.None;
-         while (_pendingBackendAttributes.Count > 0)
-         {
-             var row = _pendingBackendAttributes.Dequeue();
-@@ -244,6 +255,18 @@ internal sealed partial class Compilation
-             if (DecodeCustomAttribute(row.Module, row.Handle, AttributeRows.All) is { } attribute)
-                 ConstructAttributeRow(attribute);
-         }
-+        if (_pendingBackendPseudoAttributes != PseudoCustomAttributes.None)
-+        {
-+            var pseudo = _pendingBackendPseudoAttributes;
-+            _pendingBackendPseudoAttributes = PseudoCustomAttributes.None;
-+            var decoded = new List<DecodedAttribute>();
-+            AppendPseudoCustomAttributes(decoded, AttributeRows.All, pseudo);
-+            foreach (var attribute in decoded)
-+            {
-+                _backendAttributeReplayCount++;
-+                ConstructAttributeRow(attribute);
-+            }
-+        }
-         return pending;
-     }
- }
+-    private void NoteUserTypeofFrameworkType(string name)
++    private void NoteUserTypeofFrameworkType(string name, ClassInfo? cls = null)
+     {
++        if (cls is not null)
++            RecordCanonicalPseudoAttributeClass(cls);
+         if (!_userTypeofNamedFrameworkTypes.Add(name))
+             return;
+         // A backend's instance read also constructs rows admitted by a later typeof.
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs b/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
 index a69ba55..817eca0 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
@@ -3074,7 +3057,7 @@ index a69ba55..817eca0 100644
          // Reflection enters a reflected slot through the slot, which reaches the runtime
          // override standing for it.
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
-index 75d3710..6532489 100644
+index 75d3710..790747b 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 @@ -4015,9 +4015,9 @@ internal sealed partial class Compilation
@@ -3126,7 +3109,7 @@ index 75d3710..6532489 100644
          // Reaching happens during emit (after the initial scan), so drain the scan
          // queue now to pull in the transitive closure of the just-reached wrapper
          // members (e.g. Contains -> IndexOf -> EqualityComparer<T>); the emit fixpoint
-@@ -5795,13 +5795,148 @@ internal sealed partial class Compilation
+@@ -5795,13 +5795,267 @@ internal sealed partial class Compilation
      /// managed-stripping divergence as before, asserted by the reflect-types gate's
      /// framework-attribute section). The row filter runs before decoding the blob so
      /// decoding mints no instantiation or type-info for a row that never renders.</summary>
@@ -3142,7 +3125,27 @@ index 75d3710..6532489 100644
 +        In = 1 << 2,
 +        Out = 1 << 3,
 +        Optional = 1 << 4,
++        All = NotSerialized | Serializable | In | Out | Optional,
 +    }
++
++    private static readonly (PseudoCustomAttributes Flag, string FullName)[] s_pseudoAttributes =
++    [
++        (PseudoCustomAttributes.NotSerialized, "System.NonSerializedAttribute"),
++        (PseudoCustomAttributes.Serializable, "System.SerializableAttribute"),
++        (PseudoCustomAttributes.In, "System.Runtime.InteropServices.InAttribute"),
++        (PseudoCustomAttributes.Out, "System.Runtime.InteropServices.OutAttribute"),
++        (PseudoCustomAttributes.Optional, "System.Runtime.InteropServices.OptionalAttribute"),
++    ];
++
++    // Order-independent 5-bit bitmasks for ECMA-335 pseudo-custom attributes.
++    // Because all 5 have parameterless .ctor() and zero fixed/named arguments,
++    // recording observation and construct-demand bits unconditionally decouples
++    // reachability from method/type scan order.
++    private PseudoCustomAttributes _observedUserPseudoAttributes;
++    private PseudoCustomAttributes _knownConstructPseudoOpen;
++    private PseudoCustomAttributes _knownConstructPseudo;
++    private PseudoCustomAttributes _notedPseudoAttributes;
++    private PseudoCustomAttributes _constructedPseudoAttributes;
 +
 +    internal static PseudoCustomAttributes PseudoAttributesOf(FieldAttributes attributes) =>
 +        ((int)attributes & 0x0080) != 0 /* FieldAttributes.NotSerialized */
@@ -3171,37 +3174,82 @@ index 75d3710..6532489 100644
 +        _ => PseudoCustomAttributes.None,
 +    };
 +
-+    private static bool IsPseudoAttributeClass(ClassInfo cls) =>
++    private static bool IsTopLevelFrameworkType(ClassInfo cls) =>
 +        IsFrameworkAssemblyName(cls.Module.AssemblyName)
-+        && PseudoAttributeFlagOf(cls.FullName) != PseudoCustomAttributes.None;
++        && (cls.Handle.IsNil || cls.Module.Reader.GetTypeDefinition(cls.Handle).GetDeclaringType().IsNil);
 +
++    private static PseudoCustomAttributes PseudoMaskAdmittedBy(List<ClassInfo>? admitted)
++    {
++        if (admitted is null)
++            return PseudoCustomAttributes.All;
++        var mask = PseudoCustomAttributes.None;
++        foreach (var filter in admitted)
++        {
++            if (!IsTopLevelFrameworkType(filter))
++                continue;
++            if (filter.FullName is "System.Attribute" or "System.Object")
++                return PseudoCustomAttributes.All;
++            mask |= PseudoAttributeFlagOf(filter.FullName);
++        }
++        return mask;
++    }
++
++    private readonly Dictionary<PseudoCustomAttributes, ClassInfo> _pseudoAttrCanonicalClasses = new();
 +    private readonly Dictionary<PseudoCustomAttributes, MethodInfo?> _pseudoAttrCtors = new();
++
++    private void RecordCanonicalPseudoAttributeClass(ClassInfo cls)
++    {
++        if (!IsTopLevelFrameworkType(cls))
++            return;
++        var flag = PseudoAttributeFlagOf(cls.FullName);
++        if (flag == PseudoCustomAttributes.None)
++            return;
++        if (!_pseudoAttrCanonicalClasses.TryGetValue(flag, out var existing))
++        {
++            _pseudoAttrCanonicalClasses[flag] = cls;
++            _pseudoAttrCtors.Remove(flag);
++        }
++        else if (existing != cls && cls.Module.AssemblyName == "System.Private.CoreLib"
++                 && existing.Module.AssemblyName != "System.Private.CoreLib")
++        {
++            _pseudoAttrCanonicalClasses[flag] = cls;
++            _pseudoAttrCtors.Remove(flag);
++        }
++    }
 +
 +    private MethodInfo? ResolvePseudoAttributeCtor(PseudoCustomAttributes flag, string fullName)
 +    {
 +        if (_pseudoAttrCtors.TryGetValue(flag, out var cached))
 +            return cached;
-+        ClassInfo? cls = null;
-+        int dot = fullName.LastIndexOf('.');
-+        string ns = dot < 0 ? "" : fullName[..dot];
-+        string name = dot < 0 ? fullName : fullName[(dot + 1)..];
-+        if (TypeIndex().TryGetValue((ns, name), out var cands))
++        ClassInfo? cls = _pseudoAttrCanonicalClasses.GetValueOrDefault(flag);
++        if (cls is null)
 +        {
-+            foreach (var (m, tdh) in cands)
-+                if (m.AssemblyName == "System.Private.CoreLib" && m.ClassMap.TryGetValue(tdh, out var coreCls))
-+                {
-+                    cls = coreCls;
-+                    break;
-+                }
-+            if (cls is null)
++            int dot = fullName.LastIndexOf('.');
++            string ns = dot < 0 ? "" : fullName[..dot];
++            string name = dot < 0 ? fullName : fullName[(dot + 1)..];
++            if (TypeIndex().TryGetValue((ns, name), out var cands))
++            {
 +                foreach (var (m, tdh) in cands)
-+                    if (IsFrameworkAssemblyName(m.AssemblyName) && m.ClassMap.TryGetValue(tdh, out var fwCls))
++                    if (m.AssemblyName == "System.Private.CoreLib"
++                        && m.Reader.GetTypeDefinition(tdh).GetDeclaringType().IsNil
++                        && m.ClassMap.TryGetValue(tdh, out var coreCls))
 +                    {
-+                        cls = fwCls;
++                        cls = coreCls;
 +                        break;
 +                    }
++                if (cls is null)
++                    foreach (var (m, tdh) in cands)
++                        if (IsFrameworkAssemblyName(m.AssemblyName)
++                            && m.Reader.GetTypeDefinition(tdh).GetDeclaringType().IsNil
++                            && m.ClassMap.TryGetValue(tdh, out var fwCls))
++                        {
++                            cls = fwCls;
++                            break;
++                        }
++            }
++            if (cls is null && FindClassByFullName(fullName) is { } fallback && IsTopLevelFrameworkType(fallback))
++                cls = fallback;
 +        }
-+        cls ??= FindClassByFullName(fullName);
 +        MethodInfo? ctor = null;
 +        if (cls is not null)
 +        {
@@ -3216,6 +3264,80 @@ index 75d3710..6532489 100644
 +        return ctor;
 +    }
 +
++    private bool IsPseudoAttributeAdmitted(PseudoCustomAttributes flag, string fullName,
++        out MethodInfo? ctor, out bool boundAdmitted)
++    {
++        ctor = null;
++        boundAdmitted = false;
++        bool userNamed = IsUserTypeofNamedFrameworkType(fullName);
++        bool boundCandidate = _boundAttributeFilters.Count != 0
++            && (PseudoMaskAdmittedBy(_boundAttributeFilters) & flag) != 0;
++        if (!userNamed && !boundCandidate)
++            return false;
++        ctor = ResolvePseudoAttributeCtor(flag, fullName);
++        if (ctor is null)
++            return false;
++        boundAdmitted = boundCandidate && Admits(_boundAttributeFilters, ctor.DeclaringClass);
++        return userNamed || boundAdmitted;
++    }
++
++    private static DecodedAttribute MakePseudoDecodedAttribute(MethodInfo ctor) => new()
++    {
++        AttrClass = ctor.DeclaringClass,
++        Ctor = ctor,
++        Fixed = ImmutableArray<CustomAttributeTypedArgument<TypeDesc>>.Empty,
++        Named = ImmutableArray<CustomAttributeNamedArgument<TypeDesc>>.Empty,
++    };
++
++    internal bool DrainPendingPseudoAttributes()
++    {
++        if (_userTypeofNamedFrameworkTypes.Count == 0 && _boundAttributeFilters.Count == 0)
++            return false;
++        PseudoCustomAttributes active = _observedUserPseudoAttributes
++            | _knownConstructPseudoOpen
++            | _knownConstructPseudo
++            | _backendPseudoAttributeDemands;
++        if (active == PseudoCustomAttributes.None)
++            return false;
++        bool progress = false;
++        foreach (var (flag, fullName) in s_pseudoAttributes)
++        {
++            if ((active & flag) == 0)
++                continue;
++            bool alreadyConstructed = (_constructedPseudoAttributes & flag) != 0;
++            bool alreadyNoted = (_notedPseudoAttributes & flag) != 0;
++            if (alreadyConstructed && alreadyNoted)
++                continue;
++            if (!IsPseudoAttributeAdmitted(flag, fullName, out var ctor, out bool boundAdmitted) || ctor is null)
++                continue;
++
++            bool backendDemanded = (_backendPseudoAttributeDemands & flag) != 0;
++            bool demanded = (_knownConstructPseudo & flag) != 0
++                || (_knownConstructPseudoOpen & flag) != 0
++                || backendDemanded
++                || ((_observedUserPseudoAttributes & flag) != 0
++                    && (boundAdmitted || ShouldConstructUnknownOwnerPseudoAttribute(ctor.DeclaringClass)));
++
++            if (demanded && !alreadyConstructed)
++            {
++                _constructedPseudoAttributes |= flag;
++                _notedPseudoAttributes |= flag;
++                if (backendDemanded)
++                    _backendAttributeReplayCount++;
++                ConstructAttributeRow(MakePseudoDecodedAttribute(ctor));
++                progress = true;
++            }
++            else if (!alreadyNoted && (_observedUserPseudoAttributes & flag) != 0)
++            {
++                _notedPseudoAttributes |= flag;
++                EnsureCompleted(ctor.DeclaringClass);
++                NoteTypeIdentityClosure(TypeDesc.MakeClass(ctor.DeclaringClass), keepSeed: false);
++                progress = true;
++            }
++        }
++        return progress;
++    }
++
 +    private void AppendPseudoCustomAttributes(List<DecodedAttribute> result, AttributeRows filter,
 +        PseudoCustomAttributes pseudo)
 +    {
@@ -3223,29 +3345,15 @@ index 75d3710..6532489 100644
 +            || filter is AttributeRows.FieldNullability or AttributeRows.NullableContext
 +            || (_userTypeofNamedFrameworkTypes.Count == 0 && _boundAttributeFilters.Count == 0))
 +            return;
-+        if ((pseudo & PseudoCustomAttributes.NotSerialized) != 0)
-+            TryAppendPseudoAttribute(result, filter, PseudoCustomAttributes.NotSerialized, "System.NonSerializedAttribute");
-+        if ((pseudo & PseudoCustomAttributes.Serializable) != 0)
-+            TryAppendPseudoAttribute(result, filter, PseudoCustomAttributes.Serializable, "System.SerializableAttribute");
-+        if ((pseudo & PseudoCustomAttributes.In) != 0)
-+            TryAppendPseudoAttribute(result, filter, PseudoCustomAttributes.In, "System.Runtime.InteropServices.InAttribute");
-+        if ((pseudo & PseudoCustomAttributes.Out) != 0)
-+            TryAppendPseudoAttribute(result, filter, PseudoCustomAttributes.Out, "System.Runtime.InteropServices.OutAttribute");
-+        if ((pseudo & PseudoCustomAttributes.Optional) != 0)
-+            TryAppendPseudoAttribute(result, filter, PseudoCustomAttributes.Optional, "System.Runtime.InteropServices.OptionalAttribute");
++        foreach (var (flag, fullName) in s_pseudoAttributes)
++            if ((pseudo & flag) != 0)
++                TryAppendPseudoAttribute(result, filter, flag, fullName);
 +    }
 +
 +    private void TryAppendPseudoAttribute(List<DecodedAttribute> result, AttributeRows filter,
 +        PseudoCustomAttributes flag, string fullName)
 +    {
-+        bool userNamed = IsUserTypeofNamedFrameworkType(fullName);
-+        if (!userNamed && _boundAttributeFilters.Count == 0)
-+            return;
-+        MethodInfo? ctor = ResolvePseudoAttributeCtor(flag, fullName);
-+        if (ctor is null)
-+            return;
-+        bool boundAdmitted = _boundAttributeFilters.Count != 0 && Admits(_boundAttributeFilters, ctor.DeclaringClass);
-+        if (!userNamed && !boundAdmitted)
++        if (!IsPseudoAttributeAdmitted(flag, fullName, out var ctor, out bool boundAdmitted) || ctor is null)
 +            return;
 +        if (filter == AttributeRows.ReachedConstructors && !Reachable.Contains(ctor))
 +            return;
@@ -3254,13 +3362,7 @@ index 75d3710..6532489 100644
 +        for (int i = 0; i < result.Count; i++)
 +            if (result[i].AttrClass == ctor.DeclaringClass)
 +                return;
-+        result.Add(new DecodedAttribute
-+        {
-+            AttrClass = ctor.DeclaringClass,
-+            Ctor = ctor,
-+            Fixed = ImmutableArray<CustomAttributeTypedArgument<TypeDesc>>.Empty,
-+            Named = ImmutableArray<CustomAttributeNamedArgument<TypeDesc>>.Empty,
-+        });
++        result.Add(MakePseudoDecodedAttribute(ctor));
 +    }
 +
      internal List<DecodedAttribute> DecodeCustomAttributes(Module module, CustomAttributeHandleCollection handles,
@@ -3279,7 +3381,7 @@ index 75d3710..6532489 100644
          return result;
      }
  
-@@ -6103,6 +6238,7 @@ internal sealed partial class Compilation
+@@ -6103,6 +6357,7 @@ internal sealed partial class Compilation
          if (spec.IntrinsicCppName is not null)
          {
              spec.MembersCompleted = true;
@@ -3287,7 +3389,7 @@ index 75d3710..6532489 100644
              // Reference forms (Task<T> -> "Dn2CppTask*") stay reference types;
              // the value forms (builder/awaiter) are structs embedded by value.
              spec.IsValueType = !spec.IntrinsicCppName.EndsWith('*');
-@@ -6279,51 +6415,61 @@ internal sealed partial class Compilation
+@@ -6279,51 +6534,61 @@ internal sealed partial class Compilation
              return;
          spec.MembersCompleted = true;
          _membersCompletedOrder.Add(spec);
@@ -3389,7 +3491,7 @@ index 75d3710..6532489 100644
      }
  
      private void BuildVtableForSpecialization(ClassInfo spec)
-@@ -6333,6 +6479,7 @@ internal sealed partial class Compilation
+@@ -6333,6 +6598,7 @@ internal sealed partial class Compilation
              int slot = 0;
              foreach (var m in spec.Methods)
                  m.VtableSlot = slot++;
@@ -3397,7 +3499,7 @@ index 75d3710..6532489 100644
              return;
          }
  
-@@ -6344,6 +6491,10 @@ internal sealed partial class Compilation
+@@ -6344,6 +6610,10 @@ internal sealed partial class Compilation
              // one place a pull recurses, and it recurses along the inheritance chain, which
              // is finite and shallow — not along the signature graph, which is neither.
              EnsureCompleted(spec.BaseClass);
@@ -3408,7 +3510,7 @@ index 75d3710..6532489 100644
              owners.AddRange(spec.BaseClass.SlotOwners);
              impls.AddRange(spec.BaseClass.Vtable);
          }
-@@ -6351,6 +6502,7 @@ internal sealed partial class Compilation
+@@ -6351,6 +6621,7 @@ internal sealed partial class Compilation
          AssignClassVirtualSlots(spec, owners, impls);
          spec.SlotOwners = owners;
          spec.Vtable = impls;
@@ -3416,6 +3518,33 @@ index 75d3710..6532489 100644
      }
  
      private static void AssignClassVirtualSlots(ClassInfo cls, List<MethodInfo> owners, List<MethodInfo?> impls)
+@@ -6838,7 +7109,7 @@ internal sealed partial class Compilation
+                             if (IsUserModule(module)
+                                 && lastLdtokenType is { Kind: TypeKind.Class, Class: { } ltc }
+                                 && IsFrameworkAssemblyName(ltc.Module.AssemblyName))
+-                                NoteUserTypeofFrameworkType(ltc.FullName);
++                                NoteUserTypeofFrameworkType(ltc.FullName, ltc);
+                             // --trim-godot-classes release trigger: typeof(Sprite2D)
+                             // names the wrapper (and a generic token's arguments).
+                             if (trimUserSite)
+@@ -7337,6 +7608,17 @@ internal sealed partial class Compilation
+                             // (use-site gated on the spec).
+                             if (IsGenericJoinCall(specOwner, specName))
+                                 ReachJoinEnumeration(fms.DecodeSignature(SigProvider, m.Context).ToArray());
++                            // A direct generic attribute read (`GetCustomAttribute<T>` /
++                            // `GetCustomAttributes<T>`) names T in the MethodSpec rather than
++                            // an ldtoken instruction. Record framework attribute type arguments
++                            // identically to a user typeof(T).
++                            if (IsUserModule(module)
++                                && specOwner == "System.Reflection.CustomAttributeExtensions"
++                                && specName is "GetCustomAttribute" or "GetCustomAttributes"
++                                && fms.DecodeSignature(SigProvider, m.Context).ToArray() is [{ Kind: TypeKind.Class, Class: { } attrFilter }]
++                                && !ContainsGenericVar(attrFilter) && !ContainsCanonPlaceholder(attrFilter)
++                                && IsFrameworkAssemblyName(attrFilter.Module.AssemblyName))
++                                NoteUserTypeofFrameworkType(attrFilter.FullName, attrFilter);
+                         }
+                         // The string-element non-generic overloads — Join(string,
+                         // IEnumerable<string>) / Concat(IEnumerable<string>) — are a
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs b/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs
 index 801d4f6..008de24 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs
@@ -3439,7 +3568,7 @@ index 801d4f6..008de24 100644
  
      internal bool UsesNativeReflectionMetadata(string definitionName)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs b/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs
-index b196aa8..caa0c16 100644
+index b196aa8..3d32975 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs
 @@ -2033,11 +2033,28 @@ internal sealed partial class Compilation
@@ -3515,7 +3644,7 @@ index b196aa8..caa0c16 100644
              case REntityKind.Property when e.Owner is { } owner:
                  ReachAttributeRows(owner.Module,
                      owner.Module.Reader.GetPropertyDefinition((PropertyDefinitionHandle)e.Member).GetCustomAttributes(),
-@@ -2148,16 +2171,19 @@ internal sealed partial class Compilation
+@@ -2148,8 +2171,21 @@ internal sealed partial class Compilation
      /// an instance read runs named-argument setters: a row whose constructor another route
      /// reached keeps a factory-less row for a data read, which answers from metadata.</summary>
      private void ReachAttributeRows(Module module, CustomAttributeHandleCollection handles, List<ClassInfo>? admitted,
@@ -3523,23 +3652,22 @@ index b196aa8..caa0c16 100644
 +        bool construct, bool declared = true, HashSet<ClassInfo>? seen = null,
 +        PseudoCustomAttributes pseudo = PseudoCustomAttributes.None)
      {
--        if (handles.Count == 0)
-+        bool hasPseudo = pseudo != PseudoCustomAttributes.None
-+            && (_userTypeofNamedFrameworkTypes.Count != 0 || _boundAttributeFilters.Count != 0);
-+        if (handles.Count == 0 && !hasPseudo)
++        if (pseudo != PseudoCustomAttributes.None)
++        {
++            if (IsUserModule(module))
++                _observedUserPseudoAttributes |= pseudo;
++            if (construct && declared)
++            {
++                if (admitted is null)
++                    _knownConstructPseudoOpen |= pseudo;
++                else
++                    _knownConstructPseudo |= pseudo & PseudoMaskAdmittedBy(admitted);
++            }
++        }
+         if (handles.Count == 0)
              return;
          _reflectionSelectionCount++;
--        ReachAttributesOf(module, handles, reach: false);
-+        ReachAttributesOf(module, handles, reach: false, pseudo: pseudo);
-         List<DecodedAttribute> rows;
-         try
-         {
--            rows = DecodeCustomAttributes(module, handles);
-+            rows = DecodeCustomAttributes(module, handles, pseudo: pseudo);
-         }
-         catch (NotSupportedException e) when (!IsMustEscape(e))
-         {
-@@ -2764,7 +2790,7 @@ internal sealed partial class Compilation
+@@ -2764,7 +2800,7 @@ internal sealed partial class Compilation
              IsValueType = baseName is "System.ValueType" or "System.Enum", IsEnum = baseName == "System.Enum",
              IsAbstract = (td.Attributes & TypeAttributes.Abstract) != 0, IsSealed = (td.Attributes & TypeAttributes.Sealed) != 0,
              GenericArity = tuple.Length, Context = new GenericContext(tuple, Array.Empty<TypeDesc>()),
@@ -3595,7 +3723,7 @@ index f29f4a0..0e08189 100644
          "dn2cpp_alloc_type_associated(", // RuntimeHelpers.AllocateTypeAssociatedMemory
          "dn2cpp_newarr_",           // every array-allocation variant (i4/ref/n, _t, _atomic_t)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Stripping.cs b/src/Dn2Cpp.Transpiler/Compilation.Stripping.cs
-index 1f6b762..f93e6cd 100644
+index 1f6b762..cc31e43 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Stripping.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Stripping.cs
 @@ -737,7 +737,7 @@ internal sealed partial class Compilation
@@ -3638,17 +3766,19 @@ index 1f6b762..f93e6cd 100644
      {
          foreach (var handle in handles)
          {
-@@ -913,7 +917,7 @@ internal sealed partial class Compilation
+@@ -913,7 +917,9 @@ internal sealed partial class Compilation
              foreach (var argument in value.NamedArguments)
                  NoteMediumAttributeArgument(argument.Type, argument.Value);
          }
 -        ReachAttributesOf(module, handles, reach: true, identityOnlyStateMachines: signatureOnly);
++        if (pseudo != PseudoCustomAttributes.None)
++            _observedUserPseudoAttributes |= pseudo;
 +        ReachAttributesOf(module, handles, reach: true, identityOnlyStateMachines: signatureOnly, pseudo: pseudo);
      }
  
      private string MediumAttributeTarget(Module module, EntityHandle parent)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.cs b/src/Dn2Cpp.Transpiler/Compilation.cs
-index c3aece2..45b3c7a 100644
+index c3aece2..478c404 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.cs
 @@ -552,6 +552,7 @@ internal sealed partial class Compilation
@@ -3808,52 +3938,62 @@ index c3aece2..45b3c7a 100644
          ArrayNongenericInterfaces = itfs;
          return true;
      }
-@@ -6051,6 +6053,11 @@ internal sealed partial class Compilation
+@@ -6038,6 +6040,7 @@ internal sealed partial class Compilation
+     /// <summary>How far <see cref="NoteUnwalkedAttributeRows"/> has visited
+     /// <see cref="Classes"/>.</summary>
+     private int _unwalkedAttributeCursor;
++    private readonly HashSet<(int Module, TypeDefinitionHandle Handle)> _observedOpenGenericPseudoDefs = new();
+ 
+     /// <summary>Notes what the attribute rows of every user-module class and of every
+     /// assembly name, for the attributes whose ctor is reached: those rows render, and each
+@@ -6051,8 +6054,19 @@ internal sealed partial class Compilation
              foreach (string name in _typeofOpenGenericDefNames.Concat(TypeofOpenGenericDefs.Keys).Distinct().ToList())
                  if (OpenGenericDefHandleByName(name) is { } owner && IsUserModule(owner.Module))
                      NoteFieldNullabilityDefinition(owner.Module, owner.Handle);
-+        if (_userTypeofNamedFrameworkTypes.Count != 0 || _boundAttributeFilters.Count != 0)
-+            foreach (string name in _typeofOpenGenericDefNames.Concat(TypeofOpenGenericDefs.Keys)
-+                .Concat(_reflectionDefinitionMemberOwners).Distinct().ToList())
-+                if (OpenGenericDefHandleByName(name) is { } owner && IsUserModule(owner.Module))
-+                    ReachTypeDefinitionPseudoAttributes(owner.Module, owner.Handle);
++        bool openGenericObserved;
          do
          {
++            openGenericObserved = false;
++            foreach (string name in _typeofOpenGenericDefNames.Concat(TypeofOpenGenericDefs.Keys)
++                .Concat(_reflectionDefinitionMemberOwners).Distinct().ToList())
++                if (OpenGenericDefHandleByName(name) is { } owner
++                    && IsUserModule(owner.Module)
++                    && _observedOpenGenericPseudoDefs.Add((owner.Module.Index, owner.Handle)))
++                {
++                    ObserveTypeDefinitionPseudoAttributes(owner.Module, owner.Handle);
++                    openGenericObserved = true;
++                }
              for (; _unwalkedAttributeCursor < Classes.Count; _unwalkedAttributeCursor++)
-@@ -6064,6 +6071,32 @@ internal sealed partial class Compilation
-         while (_unwalkedAttributeCursor != Classes.Count);
-     }
- 
-+    private void ReachTypeDefinitionPseudoAttributes(Module module, TypeDefinitionHandle handle)
+             {
+                 var cls = Classes[_unwalkedAttributeCursor];
+@@ -6061,7 +6075,25 @@ internal sealed partial class Compilation
+             }
+             DrainReachability();
+         }
+-        while (_unwalkedAttributeCursor != Classes.Count);
++        while (_unwalkedAttributeCursor != Classes.Count || openGenericObserved);
++    }
++
++    private void ObserveTypeDefinitionPseudoAttributes(Module module, TypeDefinitionHandle handle)
 +    {
 +        try
 +        {
 +            var reader = module.Reader;
 +            var td = reader.GetTypeDefinition(handle);
-+            var tdPseudo = PseudoAttributesOf(td.Attributes);
-+            if (tdPseudo != PseudoCustomAttributes.None)
-+                ReachAttributesOf(module, default, reach: false, AttributeRows.All, pseudo: tdPseudo);
++            var pseudo = PseudoAttributesOf(td.Attributes);
 +            foreach (var fh in td.GetFields())
-+            {
-+                var fdPseudo = PseudoAttributesOf(reader.GetFieldDefinition(fh).Attributes);
-+                if (fdPseudo != PseudoCustomAttributes.None)
-+                    ReachAttributesOf(module, default, reach: false, AttributeRows.All, pseudo: fdPseudo);
-+            }
++                pseudo |= PseudoAttributesOf(reader.GetFieldDefinition(fh).Attributes);
 +            foreach (var mh in td.GetMethods())
 +                foreach (var pph in reader.GetMethodDefinition(mh).GetParameters())
-+                {
-+                    var pPseudo = PseudoAttributesOf(reader.GetParameter(pph).Attributes);
-+                    if (pPseudo != PseudoCustomAttributes.None)
-+                        ReachAttributesOf(module, default, reach: false, AttributeRows.All, pseudo: pPseudo);
-+                }
++                    pseudo |= PseudoAttributesOf(reader.GetParameter(pph).Attributes);
++            if (pseudo != PseudoCustomAttributes.None)
++                _observedUserPseudoAttributes |= pseudo;
 +        }
 +        catch (Exception e) when (!IsMustEscape(e)) { }
-+    }
-+
+     }
+ 
      /// <summary>Whether the image carries <paramref name="cls"/>'s unretained attribute rows:
-     /// every application class is emitted, a library class only once the program reaches a
-     /// member of it or allocates it. A library loaded but unused therefore adds no
-@@ -6092,15 +6125,21 @@ internal sealed partial class Compilation
+@@ -6092,15 +6124,21 @@ internal sealed partial class Compilation
              if (!bound && FieldNullabilityDataUsed && (unretained || ReferencedTypes.Contains(cls) || _reflectionMetadataOwnersSeen.Contains(cls)))
                  NoteFieldNullabilityDefinition(cls.Module, cls.Handle);
              var rows = bound ? AttributeRows.Bound : unretained ? AttributeRows.All : AttributeRows.ReachedConstructors;
@@ -3878,7 +4018,7 @@ index c3aece2..45b3c7a 100644
              }
              foreach (var ph in td.GetProperties())
                  ReachAttributesOf(cls.Module, reader.GetPropertyDefinition(ph).GetCustomAttributes(), reach, rows);
-@@ -6128,7 +6167,7 @@ internal sealed partial class Compilation
+@@ -6128,7 +6166,7 @@ internal sealed partial class Compilation
              return;
          var reader = cls.Module.Reader;
          var td = reader.GetTypeDefinition(cls.Handle);
@@ -3887,7 +4027,7 @@ index c3aece2..45b3c7a 100644
          foreach (var mh in td.GetMethods())
              ReachBackendAttributes(cls.Module, reader.GetMethodDefinition(mh).GetCustomAttributes());
      }
-@@ -6160,17 +6199,25 @@ internal sealed partial class Compilation
+@@ -6160,8 +6198,18 @@ internal sealed partial class Compilation
      /// (<see cref="KeepsUnretainedAttributeRow"/>) admitted by <paramref name="rows"/>, whose
      /// row names the attribute's type-info.</summary>
      private void ReachAttributesOf(Module module, CustomAttributeHandleCollection handles, bool reach,
@@ -3895,27 +4035,27 @@ index c3aece2..45b3c7a 100644
 +        AttributeRows rows = AttributeRows.All, bool identityOnlyStateMachines = false,
 +        PseudoCustomAttributes pseudo = PseudoCustomAttributes.None)
      {
++        if (pseudo != PseudoCustomAttributes.None)
++        {
++            if (IsUserModule(module))
++                _observedUserPseudoAttributes |= pseudo;
++            if (reach)
++                _knownConstructPseudoOpen |= pseudo;
++        }
++        if (handles.Count == 0)
++            return;
          // A row only another route rendered is read by nothing unless attributes are read.
          bool keep = reach || _reflectionAttrUsed;
--        foreach (var da in DecodeCustomAttributes(module, handles, rows))
-+        foreach (var da in DecodeCustomAttributes(module, handles, rows, pseudo))
-         {
-             if (rows == AttributeRows.Bound)
-             {
-                 ConstructAttributeRow(da);
-                 continue;
-             }
-+            if (!reach && rows != AttributeRows.ReachedConstructors
-+                && IsPseudoAttributeClass(da.AttrClass)
-+                && ShouldConstructUnknownOwnerPseudoAttribute(da.AttrClass))
-+            {
-+                ConstructAttributeRow(da);
-+                continue;
-+            }
-             if (!reach && rows != AttributeRows.ReachedConstructors && KeepsUnretainedAttributeRow(da))
-             {
-                 EnsureCompleted(da.AttrClass);
-@@ -6363,6 +6410,8 @@ internal sealed partial class Compilation
+         foreach (var da in DecodeCustomAttributes(module, handles, rows))
+@@ -6357,12 +6405,16 @@ internal sealed partial class Compilation
+                 progress = true;
+             if (ReachPendingBackendDemands())
+                 progress = true;
++            if (DrainPendingPseudoAttributes())
++                progress = true;
+             if (ApplyPendingMemberContracts())
+                 progress = true;
+             if (ActivateEmbeddedPreservationPolicies())
                  progress = true;
              if (ActivateConditionalPreservationPolicies())
                  progress = true;
@@ -3924,7 +4064,7 @@ index c3aece2..45b3c7a 100644
              if (RetainPendingMediumTypes())
                  progress = true;
          }
-@@ -7526,16 +7575,32 @@ internal sealed partial class Compilation
+@@ -7526,16 +7578,32 @@ internal sealed partial class Compilation
                  // builders) so the completed spec's real layout is used.
                  if (cls.BaseClass.GenericArity > 0)
                      EnsureCompleted(cls.BaseClass);
@@ -3957,7 +4097,7 @@ index c3aece2..45b3c7a 100644
          }
      }
  
-@@ -7547,11 +7612,15 @@ internal sealed partial class Compilation
+@@ -7547,11 +7615,15 @@ internal sealed partial class Compilation
          {
              if (!visited.Add(c))
                  return;
@@ -4365,10 +4505,19 @@ index df3df24..e3e0d42 100644
                  catch (Exception e) when (!Compilation.IsMustEscape(e))
                  { /* no decodable type metadata -> no attributes */ }
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-index 9d80e85..487838e 100644
+index 9d80e85..d256c44 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-@@ -3723,6 +3723,30 @@ internal sealed partial class CppEmitter
+@@ -2548,6 +2548,8 @@ internal sealed partial class CppEmitter
+             _c.ApplyPendingReflectionSelections();
+             if (_c.ApplyPendingMemberContracts())
+                 _c.DrainReachability();
++            if (_c.DrainPendingPseudoAttributes())
++                _c.DrainReachability();
+             _c.NoteAttributeArrayHandle();
+             // A generic virtual override's row needs the row of the method that
+             // introduces its chain.
+@@ -3723,6 +3725,30 @@ internal sealed partial class CppEmitter
      /// epilogue references type-infos only for types that are really there.</summary>
      internal bool IsEmitted(ClassInfo cls) => _emit.Contains(cls);
  
@@ -4399,7 +4548,7 @@ index 9d80e85..487838e 100644
      /// <summary>The noted SZArray element types, keyed by the mangle that names
      /// their emitted <c>ti_arr_&lt;key&gt;</c> symbol — exposed so a backend
      /// epilogue can register the precise array type-infos of this compilation.</summary>
-@@ -5392,10 +5416,11 @@ internal sealed partial class CppEmitter
+@@ -5392,10 +5418,11 @@ internal sealed partial class CppEmitter
      /// (Compilation.ReachAttributesOf notes its type for the row). Other rows are dropped
      /// (the IL2CPP-stripping bound).</summary>
      private (string Expr, int Count) BuildAttrTable(StringBuilder sb, string key, Module module, CustomAttributeHandleCollection handles,
@@ -4413,7 +4562,7 @@ index 9d80e85..487838e 100644
          {
              string? create = RenderAttrCreate(sb, da, out var setter) is { } createName ? "&" + createName
                  : (setter is not null ? TypeInfoSymbolDefined(setter.DeclaringClass.CppTypeInfoName)
-@@ -5581,7 +5606,7 @@ internal sealed partial class CppEmitter
+@@ -5581,7 +5608,7 @@ internal sealed partial class CppEmitter
          bool refs = declared.ContainsGcReferences();
          string store = MethodCompiler.StoreValue($"o->{field.CppName}", value, refs);
          return refs
@@ -4422,7 +4571,7 @@ index 9d80e85..487838e 100644
              : store;
      }
  
-@@ -5761,10 +5786,10 @@ internal sealed partial class CppEmitter
+@@ -5761,10 +5788,10 @@ internal sealed partial class CppEmitter
              pre.Add(tagged
                  ? $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref_t({elemExprs.Count}, {ti});"
                  : $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref({elemExprs.Count});");
@@ -4435,7 +4584,7 @@ index 9d80e85..487838e 100644
          }
          else if (hdr == "Dn2CppArrayI4*")
          {
-@@ -5903,9 +5928,9 @@ internal sealed partial class CppEmitter
+@@ -5903,9 +5930,9 @@ internal sealed partial class CppEmitter
  
      // This pointer spelling is a value payload, not a managed object reference.
      private static bool IsRuntimeTypeHandleValue(TypeDesc type) =>
@@ -4447,7 +4596,7 @@ index 9d80e85..487838e 100644
  
      /// <summary>Emits (once per distinct C++ ABI shape) the signature-deduplicated
      /// invoker thunk for a reachable method and returns its name. The thunk
-@@ -7742,10 +7767,11 @@ internal sealed partial class CppEmitter
+@@ -7742,10 +7769,11 @@ internal sealed partial class CppEmitter
              sb.AppendLine("    intptr_t ip = (intptr_t)p;");
              sb.AppendLine($"    auto* dg = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
              sb.AppendLine($"    ((Dn2CppObject*)dg)->type = {TypeInfoRef(cls, "Marshal function-pointer delegate wrapper")};");
@@ -4461,7 +4610,7 @@ index 9d80e85..487838e 100644
              sb.AppendLine("    return (Dn2CppObject*)dg;");
              sb.AppendLine("}");
          }
-@@ -8461,12 +8487,10 @@ internal sealed partial class CppEmitter
+@@ -8461,12 +8489,10 @@ internal sealed partial class CppEmitter
              // marshal-out: native -> managed (string decoded; a native-replaced pointer freed).
              o.Data.AppendLine($"void dn2cpp_marshalout_{cls.CppName}({tn}* src, {tm}* dst, {tn}* insnap)");
              o.Data.AppendLine("{");
@@ -4476,7 +4625,7 @@ index 9d80e85..487838e 100644
              o.Data.AppendLine("}");
          }
          o.Header.AppendLine();
-@@ -9372,6 +9396,8 @@ internal sealed partial class CppEmitter
+@@ -9372,6 +9398,8 @@ internal sealed partial class CppEmitter
              return ise;
          // These runtime representations are sized only for the cache's gap walk;
          // ordinary explicit-layout support retains its existing field policy.
@@ -4485,7 +4634,7 @@ index 9d80e85..487838e 100644
          if (taskCache)
          {
              switch (ct)
-@@ -10354,6 +10380,11 @@ internal sealed class CppOutput
+@@ -10354,6 +10382,11 @@ internal sealed class CppOutput
          _metaBytes += block.Length + 1;
      }
  
