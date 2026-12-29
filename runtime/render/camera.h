@@ -73,6 +73,22 @@ public:
     static constexpr int32_t TransparencySortCustomAxis = 3;
     int32_t transparency_sort_mode = TransparencySortDefault;
     Vector3 transparency_sort_axis{0.0f, 0.0f, 1.0f};
+    bool has_custom_transparency_sort_mode = false;
+    bool has_custom_transparency_sort_axis = false;
+    void set_transparency_sort_mode(int32_t mode) {
+        transparency_sort_mode = mode;
+        has_custom_transparency_sort_mode = true;
+    }
+    void set_transparency_sort_axis(const Vector3& axis) {
+        transparency_sort_axis = axis;
+        has_custom_transparency_sort_axis = true;
+    }
+    void reset_transparency_sort_settings() {
+        transparency_sort_mode = TransparencySortDefault;
+        transparency_sort_axis = {0.0f, 0.0f, 1.0f};
+        has_custom_transparency_sort_mode = false;
+        has_custom_transparency_sort_axis = false;
+    }
     bool has_custom_projection = false;
     render::Matrix4 custom_projection = render::Matrix4::identity();
     bool has_custom_world_to_camera = false;
@@ -130,9 +146,7 @@ struct ResolvedTransparencySort {
 
 inline ResolvedTransparencySort resolve_transparency_sort(const Camera* cam, const Vector3& cam_fwd,
                                                           int32_t global_mode, const Vector3& global_axis) {
-    int32_t mode = cam ? cam->transparency_sort_mode : Camera::TransparencySortDefault;
-    const bool from_camera = (mode != Camera::TransparencySortDefault);
-    if (!from_camera) mode = global_mode;
+    int32_t mode = (cam && cam->has_custom_transparency_sort_mode) ? cam->transparency_sort_mode : global_mode;
     if (mode == Camera::TransparencySortDefault) {
         mode = (cam && cam->orthographic) ? Camera::TransparencySortOrthographic
                                           : Camera::TransparencySortPerspective;
@@ -144,7 +158,7 @@ inline ResolvedTransparencySort resolve_transparency_sort(const Camera* cam, con
         r.z_fwd = (r.axis.x == 0.0f && r.axis.y == 0.0f && r.axis.z == 1.0f);
     } else if (mode == Camera::TransparencySortCustomAxis) {
         r.use_axis = true;
-        Vector3 raw = from_camera ? cam->transparency_sort_axis : global_axis;
+        Vector3 raw = (cam && cam->has_custom_transparency_sort_axis) ? cam->transparency_sort_axis : global_axis;
         const float len2 = raw.x * raw.x + raw.y * raw.y + raw.z * raw.z;
         if (len2 > 1e-12f && std::isfinite(len2)) {
             if (std::fabs(len2 - 1.0f) > 1e-6f) {

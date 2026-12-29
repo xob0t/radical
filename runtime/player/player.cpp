@@ -3900,6 +3900,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     dc->target_texture = sc->target_texture;
                     dc->transparency_sort_mode = sc->transparency_sort_mode;
                     dc->transparency_sort_axis = sc->transparency_sort_axis;
+                    dc->has_custom_transparency_sort_mode = sc->has_custom_transparency_sort_mode;
+                    dc->has_custom_transparency_sort_axis = sc->has_custom_transparency_sort_axis;
                     dst_c = dc;
                     break;
                 }

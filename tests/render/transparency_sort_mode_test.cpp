@@ -11,6 +11,7 @@
 #include "assets/settings.h"
 #include "core/object.h"
 #include "gfx/device.h"
+#include "particles/particles.h"
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/matrix.h"
@@ -222,19 +223,53 @@ void test_resolve_transparency_sort() {
                "Default/Default on rotated Orthographic resolves to camera forward");
     }
 
-    // Default cam + Global CustomAxis uses global axis (and normalizes non-unit axis)
+    // Unoverridden cam + Global CustomAxis uses global axis (and normalizes non-unit axis)
     cam->orthographic = false;
-    cam->transparency_sort_mode = Camera::TransparencySortDefault;
-    cam->transparency_sort_axis = {1, 0, 0};
+    cam->reset_transparency_sort_settings();
     {
         auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortCustomAxis, {0, 3, 0});
         expect(r.use_axis && !r.z_fwd && near_f(r.axis.x, 0.0f) && near_f(r.axis.y, 1.0f) && near_f(r.axis.z, 0.0f),
-               "Default cam + Global CustomAxis uses normalized global axis, ignoring cam axis");
+               "Unoverridden cam + Global CustomAxis uses normalized global axis");
     }
 
-    // Camera CustomAxis overrides Global CustomAxis and uses camera's axis
-    cam->transparency_sort_mode = Camera::TransparencySortCustomAxis;
-    cam->transparency_sort_axis = {0, 0, 4};
+    // Setting Camera.transparencySortAxis alone while Global is CustomAxis overrides axis without setting mode
+    cam->reset_transparency_sort_settings();
+    cam->set_transparency_sort_axis({0, 0, 4});
+    {
+        auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortCustomAxis, {0, 1, 0});
+        expect(r.use_axis && r.z_fwd && near_f(r.axis.z, 1.0f),
+               "Camera axis-only override + Global CustomAxis uses normalized camera axis");
+    }
+
+    // Setting Camera.transparencySortMode = CustomAxis alone inherits Global axis
+    cam->reset_transparency_sort_settings();
+    cam->set_transparency_sort_mode(Camera::TransparencySortCustomAxis);
+    {
+        auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortDefault, {0, 5, 0});
+        expect(r.use_axis && !r.z_fwd && near_f(r.axis.x, 0.0f) && near_f(r.axis.y, 1.0f) && near_f(r.axis.z, 0.0f),
+               "Camera mode=CustomAxis alone inherits normalized global axis");
+    }
+
+    // Explicitly setting Camera.transparencySortMode = Default overrides non-Default Global mode
+    cam->reset_transparency_sort_settings();
+    cam->orthographic = false;
+    cam->set_transparency_sort_mode(Camera::TransparencySortDefault);
+    {
+        auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortCustomAxis, {0, 1, 0});
+        expect(!r.use_axis && !r.z_fwd,
+               "Explicit Camera mode=Default overrides Global CustomAxis back to Perspective on persp cam");
+    }
+    cam->orthographic = true;
+    {
+        auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortPerspective, {0, 1, 0});
+        expect(r.use_axis && r.z_fwd && near_f(r.axis.z, 1.0f),
+               "Explicit Camera mode=Default overrides Global Perspective back to Orthographic on ortho cam");
+    }
+
+    // Camera CustomAxis + axis overrides Global CustomAxis and uses camera's axis
+    cam->orthographic = false;
+    cam->set_transparency_sort_mode(Camera::TransparencySortCustomAxis);
+    cam->set_transparency_sort_axis({0, 0, 4});
     {
         auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortCustomAxis, {0, 1, 0});
         expect(r.use_axis && r.z_fwd && near_f(r.axis.z, 1.0f),
@@ -242,11 +277,21 @@ void test_resolve_transparency_sort() {
     }
 
     // Degenerate zero custom axis resolves cleanly to {0,0,0} without NaN
-    cam->transparency_sort_axis = {0, 0, 0};
+    cam->set_transparency_sort_axis({0, 0, 0});
     {
         auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortDefault, {0, 0, 1});
         expect(r.use_axis && !r.z_fwd && r.axis.x == 0.0f && r.axis.y == 0.0f && r.axis.z == 0.0f,
                "Degenerate zero CustomAxis resolves cleanly without NaN");
+    }
+
+    // ResetTransparencySortSettings clears both override flags and reverts to global mode + axis
+    cam->reset_transparency_sort_settings();
+    expect(!cam->has_custom_transparency_sort_mode && !cam->has_custom_transparency_sort_axis,
+           "reset_transparency_sort_settings clears custom override flags");
+    {
+        auto r = resolve_transparency_sort(cam, {0, 0, 1}, Camera::TransparencySortCustomAxis, {0, 2, 0});
+        expect(r.use_axis && !r.z_fwd && near_f(r.axis.x, 0.0f) && near_f(r.axis.y, 1.0f) && near_f(r.axis.z, 0.0f),
+               "After reset_transparency_sort_settings, resolve_transparency_sort reverts to global settings");
     }
 
     player::destroy_immediate(cam);
@@ -312,7 +357,7 @@ void test_icalls_copy_and_instantiate() {
     expect(near_f(got_gs_axis.x, 0.0f) && near_f(got_gs_axis.y, 1.0f) && near_f(got_gs_axis.z, -0.25f),
            "GraphicsSettings.transparencySortAxis round-trip preserves raw Vector3");
 
-    // Round-trip Camera icalls, CopyFrom, Instantiate, ResetTransparencySortSettings.
+    // Round-trip Camera icalls, GraphicsSettings inheritance, CopyFrom, Instantiate, ResetTransparencySortSettings.
     auto* src_go = new GameObject();
     src_go->add_component(new Transform());
     auto* src_cam = new Camera();
@@ -320,28 +365,47 @@ void test_icalls_copy_and_instantiate() {
     src_go->set_active_self(true);
 
     const intptr_t src_ptr = reinterpret_cast<intptr_t>(src_cam);
-    Vector3 def_axis{};
-    cam_get_axis(src_ptr, &def_axis);
-    expect(cam_get_mode(src_ptr) == Camera::TransparencySortDefault &&
-               near_f(def_axis.x, 0.0f) && near_f(def_axis.y, 0.0f) && near_f(def_axis.z, 1.0f),
-           "Fresh Camera defaults to mode=Default, axis=(0,0,1)");
+    // Unoverridden camera inherits GraphicsSettings.transparencySortMode and transparencySortAxis!
+    Vector3 inherited_axis{};
+    cam_get_axis(src_ptr, &inherited_axis);
+    expect(cam_get_mode(src_ptr) == Camera::TransparencySortCustomAxis &&
+               near_f(inherited_axis.x, 0.0f) && near_f(inherited_axis.y, 1.0f) && near_f(inherited_axis.z, -0.25f),
+           "Unoverridden Camera inherits GraphicsSettings.transparencySortMode and transparencySortAxis");
+    expect(!src_cam->has_custom_transparency_sort_mode && !src_cam->has_custom_transparency_sort_axis,
+           "Fresh Camera starts with both custom transparency sort flags false");
 
+    // Setting Camera.transparencySortAxis alone overrides axis while mode still inherits GraphicsSettings.
     const Vector3 custom_axis{0.2f, 1.0f, -0.5f};
-    cam_set_mode(src_ptr, Camera::TransparencySortCustomAxis);
     cam_set_axis(src_ptr, &custom_axis);
-    expect_eq(cam_get_mode(src_ptr), Camera::TransparencySortCustomAxis, "Camera.transparencySortMode round-trip");
+    expect(!src_cam->has_custom_transparency_sort_mode && src_cam->has_custom_transparency_sort_axis,
+           "set_transparencySortAxis sets only has_custom_transparency_sort_axis");
+    expect_eq(cam_get_mode(src_ptr), Camera::TransparencySortCustomAxis,
+              "Camera.transparencySortMode still inherits GraphicsSettings after setting axis alone");
     Vector3 got_axis{};
     cam_get_axis(src_ptr, &got_axis);
     expect(near_f(got_axis.x, 0.2f) && near_f(got_axis.y, 1.0f) && near_f(got_axis.z, -0.5f),
            "Camera.transparencySortAxis round-trip preserves raw Vector3");
 
-    // CopyFrom preserves both transparency_sort_mode and transparency_sort_axis.
+    // Explicitly setting Camera.transparencySortMode = Default overrides non-Default GraphicsSettings.
+    cam_set_mode(src_ptr, Camera::TransparencySortDefault);
+    expect(src_cam->has_custom_transparency_sort_mode,
+           "set_transparencySortMode(Default) sets has_custom_transparency_sort_mode");
+    expect_eq(cam_get_mode(src_ptr), Camera::TransparencySortDefault,
+              "Explicit Camera.transparencySortMode=Default overrides GraphicsSettings=CustomAxis");
+
+    // Set both mode and axis to custom overrides for CopyFrom / Instantiate checks.
+    cam_set_mode(src_ptr, Camera::TransparencySortCustomAxis);
+    expect_eq(cam_get_mode(src_ptr), Camera::TransparencySortCustomAxis, "Camera.transparencySortMode round-trip");
+
+    // CopyFrom preserves mode, axis, and both custom override flags.
     auto* dst_go = new GameObject();
     dst_go->add_component(new Transform());
     auto* dst_cam = new Camera();
     dst_go->add_component(dst_cam);
     dst_go->set_active_self(true);
     cam_copy_from(reinterpret_cast<intptr_t>(dst_cam), src_ptr);
+    expect(dst_cam->has_custom_transparency_sort_mode && dst_cam->has_custom_transparency_sort_axis,
+           "Camera.CopyFrom copies has_custom_transparency_sort_mode/axis");
     expect_eq(dst_cam->transparency_sort_mode, Camera::TransparencySortCustomAxis,
               "Camera.CopyFrom copies transparency_sort_mode");
     expect(near_f(dst_cam->transparency_sort_axis.x, 0.2f) &&
@@ -349,7 +413,7 @@ void test_icalls_copy_and_instantiate() {
                near_f(dst_cam->transparency_sort_axis.z, -0.5f),
            "Camera.CopyFrom copies transparency_sort_axis");
 
-    // Instantiate preserves both transparency_sort_mode and transparency_sort_axis.
+    // Instantiate preserves mode, axis, and both custom override flags.
     Object* cloned_obj = player::instantiate(src_go);
     auto* cloned_go = fast_object_cast<GameObject>(cloned_obj);
     Camera* cloned_cam = nullptr;
@@ -363,6 +427,8 @@ void test_icalls_copy_and_instantiate() {
     }
     expect(cloned_cam != nullptr, "player::instantiate clones GameObject with Camera");
     if (cloned_cam) {
+        expect(cloned_cam->has_custom_transparency_sort_mode && cloned_cam->has_custom_transparency_sort_axis,
+               "Instantiate preserves has_custom_transparency_sort_mode/axis");
         expect_eq(cloned_cam->transparency_sort_mode, Camera::TransparencySortCustomAxis,
                   "Instantiate preserves Camera.transparency_sort_mode");
         expect(near_f(cloned_cam->transparency_sort_axis.x, 0.2f) &&
@@ -371,14 +437,27 @@ void test_icalls_copy_and_instantiate() {
                "Instantiate preserves Camera.transparency_sort_axis");
     }
 
-    // ResetTransparencySortSettings resets mode to Default and axis to (0,0,1).
+    // ResetTransparencySortSettings clears override flags and reverts getters back to GraphicsSettings.
     cam_reset_sort(src_ptr);
+    expect(!src_cam->has_custom_transparency_sort_mode && !src_cam->has_custom_transparency_sort_axis,
+           "ResetTransparencySortSettings clears custom override flags");
     expect_eq(src_cam->transparency_sort_mode, Camera::TransparencySortDefault,
-              "ResetTransparencySortSettings resets mode to Default");
+              "ResetTransparencySortSettings resets stored mode to Default");
     expect(near_f(src_cam->transparency_sort_axis.x, 0.0f) &&
                near_f(src_cam->transparency_sort_axis.y, 0.0f) &&
                near_f(src_cam->transparency_sort_axis.z, 1.0f),
-           "ResetTransparencySortSettings resets axis to (0,0,1)");
+           "ResetTransparencySortSettings resets stored axis to (0,0,1)");
+    Vector3 reset_got_axis{};
+    cam_get_axis(src_ptr, &reset_got_axis);
+    expect_eq(cam_get_mode(src_ptr), Camera::TransparencySortCustomAxis,
+              "After ResetTransparencySortSettings, get_transparencySortMode inherits GraphicsSettings");
+    expect(near_f(reset_got_axis.x, 0.0f) && near_f(reset_got_axis.y, 1.0f) && near_f(reset_got_axis.z, -0.25f),
+           "After ResetTransparencySortSettings, get_transparencySortAxis inherits GraphicsSettings");
+
+    // CopyFrom an unoverridden camera clears override flags on destination camera.
+    cam_copy_from(reinterpret_cast<intptr_t>(dst_cam), src_ptr);
+    expect(!dst_cam->has_custom_transparency_sort_mode && !dst_cam->has_custom_transparency_sort_axis,
+           "Camera.CopyFrom from unoverridden camera clears override flags on destination");
 
     if (cloned_go) player::destroy_immediate(cloned_go);
     player::destroy_immediate(dst_go);
@@ -507,11 +586,20 @@ void test_scene_cull_transparency_sorting() {
         return dev.drawn_tags;
     };
 
+    auto cam_get_mode = reinterpret_cast<int32_t (*)(intptr_t)>(
+        icalls::registered_for_test("UnityEngine.Camera::get_transparencySortMode_Injected(System.IntPtr)"));
+    auto cam_get_axis = reinterpret_cast<void (*)(intptr_t, Vector3*)>(
+        icalls::registered_for_test(
+            "UnityEngine.Camera::get_transparencySortAxis_Injected(System.IntPtr,UnityEngine.Vector3&)"));
+    auto cam_reset_sort = reinterpret_cast<void (*)(intptr_t)>(
+        icalls::registered_for_test("UnityEngine.Camera::ResetTransparencySortSettings_Injected(System.IntPtr)"));
+    const intptr_t cam_ptr = reinterpret_cast<intptr_t>(cam);
+
     // Case A: Perspective camera + Default/Default -> transparent sorts by Perspective Euclidean distance:
     //   Opaque front-to-back (Perspective): OpCenter (10.0) before OpOffAxis (10.75)
     //   Transparent back-to-front (Perspective): FgSprite (10.75) before BgMesh (10.0) -> BgMesh drawn in front!
     cam->orthographic = false;
-    cam->transparency_sort_mode = Camera::TransparencySortDefault;
+    cam->reset_transparency_sort_settings();
     assets::set_transparency_sort_mode(Camera::TransparencySortDefault);
     {
         auto tags = render_tags();
@@ -527,7 +615,7 @@ void test_scene_cull_transparency_sorting() {
     // Case B: Perspective camera + Camera.transparencySortMode = Orthographic:
     //   Opaque STILL front-to-back by Perspective: OpCenter (10.0) before OpOffAxis (10.75)!
     //   Transparent back-to-front by Z-projection: BgMesh (z=0.0, d=10.0) BEFORE FgSprite (z=-0.48, d=9.52)!
-    cam->transparency_sort_mode = Camera::TransparencySortOrthographic;
+    cam->set_transparency_sort_mode(Camera::TransparencySortOrthographic);
     {
         auto tags = render_tags();
         expect_eq(tags.size(), size_t(4), "Case B: 4 draws submitted");
@@ -539,8 +627,8 @@ void test_scene_cull_transparency_sorting() {
         }
     }
 
-    // Case C: Perspective camera + Camera=Default, GraphicsSettings=Orthographic -> falls back to Orthographic!
-    cam->transparency_sort_mode = Camera::TransparencySortDefault;
+    // Case C: Perspective camera + unoverridden Camera, GraphicsSettings=Orthographic -> falls back to Orthographic!
+    cam->reset_transparency_sort_settings();
     assets::set_transparency_sort_mode(Camera::TransparencySortOrthographic);
     {
         auto tags = render_tags();
@@ -549,15 +637,27 @@ void test_scene_cull_transparency_sorting() {
             expect(tags[0] == kTagOpCenter && tags[1] == kTagOpOffAxis,
                    "Case C: Opaque unaffected by GraphicsSettings=Orthographic");
             expect(tags[2] == kTagBgMesh && tags[3] == kTagFgSprite,
-                   "Case C: Default cam falls back to GraphicsSettings.transparencySortMode=Orthographic");
+                   "Case C: Unoverridden cam falls back to GraphicsSettings.transparencySortMode=Orthographic");
         }
     }
 
-    // Case D: Orthographic camera + Camera=Default, GraphicsSettings=Perspective ->
+    // Case C2: Explicitly setting Camera.transparencySortMode = Default overrides GraphicsSettings=Orthographic,
+    //   opting back into projection-based sorting (Perspective on this perspective camera)!
+    cam->set_transparency_sort_mode(Camera::TransparencySortDefault);
+    {
+        auto tags = render_tags();
+        expect_eq(tags.size(), size_t(4), "Case C2: 4 draws submitted");
+        if (tags.size() == 4) {
+            expect(tags[2] == kTagFgSprite && tags[3] == kTagBgMesh,
+                   "Case C2: Explicit Camera.transparencySortMode=Default overrides GraphicsSettings=Orthographic back to Perspective");
+        }
+    }
+
+    // Case D: Orthographic camera + unoverridden Camera, GraphicsSettings=Perspective ->
     //   Opaque STILL front-to-back by Orthographic Z: OpOffAxis (9.52) before OpCenter (10.0)!
     //   Transparent back-to-front by Perspective Euclidean: FgSprite (10.75) before BgMesh (10.0)!
     cam->orthographic = true;
-    cam->transparency_sort_mode = Camera::TransparencySortDefault;
+    cam->reset_transparency_sort_settings();
     assets::set_transparency_sort_mode(Camera::TransparencySortPerspective);
     {
         auto tags = render_tags();
@@ -566,11 +666,24 @@ void test_scene_cull_transparency_sorting() {
             expect(tags[0] == kTagOpOffAxis && tags[1] == kTagOpCenter,
                    "Case D: Orthographic cam opaque stays Z front-to-back even when transparent is Perspective");
             expect(tags[2] == kTagFgSprite && tags[3] == kTagBgMesh,
-                   "Case D: Default ortho cam falls back to GraphicsSettings.transparencySortMode=Perspective");
+                   "Case D: Unoverridden ortho cam falls back to GraphicsSettings.transparencySortMode=Perspective");
+        }
+    }
+
+    // Case D2: Explicitly setting Camera.transparencySortMode = Default on Orthographic camera overrides
+    //   GraphicsSettings=Perspective, opting back into Orthographic sorting!
+    cam->set_transparency_sort_mode(Camera::TransparencySortDefault);
+    {
+        auto tags = render_tags();
+        expect_eq(tags.size(), size_t(4), "Case D2: 4 draws submitted");
+        if (tags.size() == 4) {
+            expect(tags[2] == kTagBgMesh && tags[3] == kTagFgSprite,
+                   "Case D2: Explicit Camera.transparencySortMode=Default on ortho cam overrides GraphicsSettings=Perspective");
         }
     }
 
     // Case E: Orthographic camera + Default/Default -> falls back to cam->orthographic (Orthographic)!
+    cam->reset_transparency_sort_settings();
     assets::set_transparency_sort_mode(Camera::TransparencySortDefault);
     {
         auto tags = render_tags();
@@ -583,12 +696,11 @@ void test_scene_cull_transparency_sorting() {
         }
     }
 
-    // Case F: Top-down 2D Y-sorting via GraphicsSettings CustomAxis (0, 1, 0) with Camera=Default:
+    // Case F: Top-down 2D Y-sorting via GraphicsSettings CustomAxis (0, 1, 0) with unoverridden Camera:
     //   FgSprite has y=+3.0 (higher on screen = farther -> draws FIRST / behind)
     //   BgMesh has y=0.0 (lower on screen = closer -> draws SECOND / in front)
     cam->orthographic = false;
-    cam->transparency_sort_mode = Camera::TransparencySortDefault;
-    cam->transparency_sort_axis = {0.0f, 0.0f, 1.0f};
+    cam->reset_transparency_sort_settings();
     assets::set_transparency_sort_mode(Camera::TransparencySortCustomAxis);
     assets::set_transparency_sort_axis({0.0f, 1.0f, 0.0f});
     {
@@ -602,10 +714,24 @@ void test_scene_cull_transparency_sorting() {
         }
     }
 
+    // Case F2: Setting Camera.transparencySortAxis alone while GraphicsSettings.transparencySortMode == CustomAxis
+    //   overrides the axis without touching Camera.transparencySortMode!
+    cam->set_transparency_sort_axis({0.0f, -1.0f, 0.0f});
+    expect(!cam->has_custom_transparency_sort_mode && cam->has_custom_transparency_sort_axis,
+           "Case F2: only custom axis flag is set");
+    {
+        auto tags = render_tags();
+        expect_eq(tags.size(), size_t(4), "Case F2: 4 draws submitted");
+        if (tags.size() == 4) {
+            expect(tags[2] == kTagBgMesh && tags[3] == kTagFgSprite,
+                   "Case F2: Camera.transparencySortAxis alone overrides GraphicsSettings CustomAxis (0,1,0) to (0,-1,0)");
+        }
+    }
+
     // Case G: Camera CustomAxis (0, 0, 1) overrides GraphicsSettings CustomAxis (0, 1, 0):
     //   BgMesh has z=0.0 (farther along +Z -> draws FIRST), FgSprite has z=-0.48 (closer -> draws SECOND).
-    cam->transparency_sort_mode = Camera::TransparencySortCustomAxis;
-    cam->transparency_sort_axis = {0.0f, 0.0f, 1.0f};
+    cam->set_transparency_sort_mode(Camera::TransparencySortCustomAxis);
+    cam->set_transparency_sort_axis({0.0f, 0.0f, 1.0f});
     {
         auto tags = render_tags();
         expect_eq(tags.size(), size_t(4), "Case G: 4 draws submitted");
@@ -616,13 +742,31 @@ void test_scene_cull_transparency_sorting() {
     }
 
     // Case H: Camera CustomAxis (0, -1, 0) flips Y order so lower Y (0) draws FIRST and higher Y (+3) draws SECOND.
-    cam->transparency_sort_axis = {0.0f, -1.0f, 0.0f};
+    cam->set_transparency_sort_axis({0.0f, -1.0f, 0.0f});
     {
         auto tags = render_tags();
         expect_eq(tags.size(), size_t(4), "Case H: 4 draws submitted");
         if (tags.size() == 4) {
             expect(tags[2] == kTagBgMesh && tags[3] == kTagFgSprite,
                    "Case H: Camera CustomAxis (0,-1,0) reverses Y order");
+        }
+    }
+
+    // Case H2: ResetTransparencySortSettings reverts BOTH getters AND rendering back to GraphicsSettings
+    //   (GraphicsSettings is still CustomAxis with axis (0, 1, 0) -> FgSprite draws before BgMesh).
+    cam_reset_sort(cam_ptr);
+    {
+        Vector3 got_axis{};
+        cam_get_axis(cam_ptr, &got_axis);
+        expect_eq(cam_get_mode(cam_ptr), Camera::TransparencySortCustomAxis,
+                  "Case H2: ResetTransparencySortSettings reverts mode getter to GraphicsSettings");
+        expect(near_f(got_axis.x, 0.0f) && near_f(got_axis.y, 1.0f) && near_f(got_axis.z, 0.0f),
+               "Case H2: ResetTransparencySortSettings reverts axis getter to GraphicsSettings");
+        auto tags = render_tags();
+        expect_eq(tags.size(), size_t(4), "Case H2: 4 draws submitted");
+        if (tags.size() == 4) {
+            expect(tags[2] == kTagFgSprite && tags[3] == kTagBgMesh,
+                   "Case H2: ResetTransparencySortSettings reverts rendering back to GraphicsSettings CustomAxis (0,1,0)");
         }
     }
 
@@ -639,7 +783,7 @@ void test_scene_cull_transparency_sorting() {
     fg_tf->set_local_position({-0.48f, 3.0f, 4.0f});
 
     assets::set_transparency_sort_mode(Camera::TransparencySortDefault);
-    cam->transparency_sort_mode = Camera::TransparencySortPerspective;
+    cam->set_transparency_sort_mode(Camera::TransparencySortPerspective);
     {
         auto tags = render_tags();
         // Opaque meshes are now behind the camera (at z=0 / x=4 vs x=-10 looking +X; wait: (0,0,0) and (4,3,-0.48)
@@ -652,7 +796,7 @@ void test_scene_cull_transparency_sorting() {
         expect(bg_idx >= 0 && fg_idx >= 0 && fg_idx < bg_idx,
                "Case I (Perspective rotated cam): off-axis sprite draws behind centered mesh");
     }
-    cam->transparency_sort_mode = Camera::TransparencySortOrthographic;
+    cam->set_transparency_sort_mode(Camera::TransparencySortOrthographic);
     {
         auto tags = render_tags();
         int bg_idx = -1, fg_idx = -1;
@@ -740,7 +884,7 @@ void test_draw_mesh_transparency_sorting() {
     };
 
     // 1. Perspective mode: B (off-axis, d=10.75) draws before A (centered, d=10.0).
-    cam->transparency_sort_mode = Camera::TransparencySortPerspective;
+    cam->set_transparency_sort_mode(Camera::TransparencySortPerspective);
     {
         auto tags = run_draw_mesh();
         expect_eq(tags.size(), size_t(4), "DrawMesh Perspective: 4 draws");
@@ -751,7 +895,7 @@ void test_draw_mesh_transparency_sorting() {
     }
 
     // 2. Orthographic mode on Perspective camera: A (z=0.0) draws before B (z=-0.48).
-    cam->transparency_sort_mode = Camera::TransparencySortOrthographic;
+    cam->set_transparency_sort_mode(Camera::TransparencySortOrthographic);
     {
         auto tags = run_draw_mesh();
         expect_eq(tags.size(), size_t(4), "DrawMesh Orthographic: 4 draws");
@@ -763,8 +907,8 @@ void test_draw_mesh_transparency_sorting() {
     }
 
     // 3. CustomAxis (0, 1, 0): B (y=+3) draws before A (y=0).
-    cam->transparency_sort_mode = Camera::TransparencySortCustomAxis;
-    cam->transparency_sort_axis = {0.0f, 1.0f, 0.0f};
+    cam->set_transparency_sort_mode(Camera::TransparencySortCustomAxis);
+    cam->set_transparency_sort_axis({0.0f, 1.0f, 0.0f});
     {
         auto tags = run_draw_mesh();
         expect_eq(tags.size(), size_t(4), "DrawMesh CustomAxis (0,1,0): 4 draws");
@@ -774,16 +918,165 @@ void test_draw_mesh_transparency_sorting() {
         }
     }
 
-    // 4. Default camera falls back to GraphicsSettings.transparencySortMode = Orthographic.
-    cam->transparency_sort_mode = Camera::TransparencySortDefault;
+    // 4. Unoverridden camera falls back to GraphicsSettings.transparencySortMode = Orthographic.
+    cam->reset_transparency_sort_settings();
     assets::set_transparency_sort_mode(Camera::TransparencySortOrthographic);
     {
         auto tags = run_draw_mesh();
-        expect_eq(tags.size(), size_t(4), "DrawMesh Default->GraphicsSettings=Orthographic: 4 draws");
+        expect_eq(tags.size(), size_t(4), "DrawMesh Unoverridden->GraphicsSettings=Orthographic: 4 draws");
         if (tags.size() == 4) {
             expect(tags[2] == kTagA && tags[3] == kTagB,
-                   "DrawMesh Default->GraphicsSettings=Orthographic: centered (z=0) draws behind off-axis (z=-0.48)");
+                   "DrawMesh Unoverridden->GraphicsSettings=Orthographic: centered (z=0) draws behind off-axis (z=-0.48)");
         }
+    }
+
+    // 5. Explicit Camera.transparencySortMode = Default overrides GraphicsSettings = Orthographic back to Perspective.
+    cam->set_transparency_sort_mode(Camera::TransparencySortDefault);
+    {
+        auto tags = run_draw_mesh();
+        expect_eq(tags.size(), size_t(4), "DrawMesh explicit Default overrides GraphicsSettings=Orthographic: 4 draws");
+        if (tags.size() == 4) {
+            expect(tags[2] == kTagB && tags[3] == kTagA,
+                   "DrawMesh explicit Default reverts to Perspective (off-axis behind centered)");
+        }
+    }
+
+    // 6. Axis-only override on Camera while GraphicsSettings = CustomAxis (0, 1, 0) flips order to (0, -1, 0),
+    //    and ResetTransparencySortSettings reverts back to GraphicsSettings (0, 1, 0).
+    cam->reset_transparency_sort_settings();
+    assets::set_transparency_sort_mode(Camera::TransparencySortCustomAxis);
+    assets::set_transparency_sort_axis({0.0f, 1.0f, 0.0f});
+    cam->set_transparency_sort_axis({0.0f, -1.0f, 0.0f});
+    {
+        auto tags = run_draw_mesh();
+        expect_eq(tags.size(), size_t(4), "DrawMesh axis-only override: 4 draws");
+        if (tags.size() == 4) {
+            expect(tags[2] == kTagA && tags[3] == kTagB,
+                   "DrawMesh axis-only override (0,-1,0) reverses GraphicsSettings CustomAxis (0,1,0)");
+        }
+    }
+    cam->reset_transparency_sort_settings();
+    {
+        auto tags = run_draw_mesh();
+        expect_eq(tags.size(), size_t(4), "DrawMesh after ResetTransparencySortSettings: 4 draws");
+        if (tags.size() == 4) {
+            expect(tags[2] == kTagB && tags[3] == kTagA,
+                   "DrawMesh after ResetTransparencySortSettings reverts to GraphicsSettings CustomAxis (0,1,0)");
+        }
+    }
+}
+
+// =========================================================================
+// 5. Orthographic camera + TransparencySortMode.Perspective + transparent
+//    particle with non-zero sortingFudge drops from d^2 to linear sqrt(d^2)
+// =========================================================================
+void test_ortho_perspective_particle_sorting_fudge() {
+    SettingsGuard guard;
+    detail::set_tbdr_opaque_sort_for_test(0);
+    detail::set_dynamic_batching_3d_for_test(0);
+
+    SpyDevice dev;
+    set_device_for_test(&dev);
+
+    struct Cleanup {
+        std::vector<GameObject*> gos;
+        ~Cleanup() {
+            detail::set_tbdr_opaque_sort_for_test(-1);
+            detail::set_dynamic_batching_3d_for_test(-1);
+            for (GameObject* go : gos) {
+                if (go && !go->is_destroyed()) player::destroy_immediate(go);
+            }
+            flush_graveyard();
+            set_device_for_test(nullptr);
+        }
+    } cleanup;
+
+    auto* cam_go = new GameObject();
+    cleanup.gos.push_back(cam_go);
+    auto* cam_tf = new Transform();
+    cam_tf->local_position = {0.0f, 0.0f, -10.0f};
+    cam_go->add_component(cam_tf);
+    auto* cam = new Camera();
+    cam->orthographic = true;
+    cam->orthographic_size = 10.0f;
+    cam->near_clip = 0.1f;
+    cam->far_clip = 100.0f;
+    cam->set_transparency_sort_mode(Camera::TransparencySortPerspective);
+    cam_go->add_component(cam);
+    cam_go->set_active_self(true);
+
+    std::shared_ptr<gfx::Program> ps_mesh, ps_part;
+    constexpr int kTagMesh = 201;
+    constexpr int kTagParticle = 202;
+    Shader* sh_mesh = make_spy_shader(dev, "Test/FudgeMesh", kTagMesh, ps_mesh);
+    Shader* sh_part = make_spy_shader(dev, "Test/FudgeParticle", kTagParticle, ps_part);
+
+    auto* mat_mesh = new Material();
+    mat_mesh->shader = sh_mesh;
+    mat_mesh->render_queue = 3000;
+    auto* mat_part = new Material();
+    mat_part->shader = sh_part;
+    mat_part->render_queue = 3000;
+
+    // Transparent mesh at (0, 0, 0): Euclidean d = 10.0 (d^2 = 100.0).
+    auto* mesh_go = new GameObject();
+    cleanup.gos.push_back(mesh_go);
+    auto* mesh_tf = new Transform();
+    mesh_tf->local_position = {0.0f, 0.0f, 0.0f};
+    mesh_go->add_component(mesh_tf);
+    auto* mesh_mf = new MeshFilter();
+    mesh_mf->shared_mesh = make_unit_quad_mesh();
+    mesh_go->add_component(mesh_mf);
+    auto* mesh_mr = new MeshRenderer();
+    mesh_mr->set_shared_material(0, mat_mesh);
+    mesh_go->add_component(mesh_mr);
+    mesh_go->set_active_self(true);
+
+    // Transparent particle system at (0, 0, 2): Euclidean d = 12.0 (d^2 = 144.0).
+    auto* ps_go = new GameObject();
+    cleanup.gos.push_back(ps_go);
+    auto* ps_tf = new Transform();
+    ps_tf->local_position = {0.0f, 0.0f, 2.0f};
+    ps_go->add_component(ps_tf);
+    auto* ps_sys = new particles::ParticleSystem();
+    auto* ps_ren = new particles::ParticleSystemRenderer();
+    ps_go->add_component(ps_sys);
+    ps_go->add_component(ps_ren);
+    ps_sys->edit().main.simulation_space = 1;
+    ps_ren->set_shared_material(0, mat_part);
+    ps_ren->sorting_order = 0;
+    {
+        particles::Particle p{};
+        p.position = {0.0f, 0.0f, 2.0f};
+        p.start_size = {1.0f, 1.0f, 1.0f};
+        p.start_color = 0xffffffffu;
+        p.start_lifetime = 5.0f;
+        p.lifetime = 4.0f;
+        ps_sys->particles.push_back(p);
+        particles::sync_nonempty(ps_sys);
+    }
+    ps_go->set_active_self(true);
+
+    // Baseline (sorting_fudge = 0): particle at d=12 draws behind mesh at d=10.
+    ps_ren->sorting_fudge = 0.0f;
+    dev.drawn_tags.clear();
+    render_camera_scene_components(cam);
+    expect_eq(dev.drawn_tags.size(), size_t(2), "Ortho+Perspective particle fudge=0: 2 draws");
+    if (dev.drawn_tags.size() == 2) {
+        expect(dev.drawn_tags[0] == kTagParticle && dev.drawn_tags[1] == kTagMesh,
+               "Ortho+Perspective particle fudge=0: particle (d=12) draws behind mesh (d=10)");
+    }
+
+    // With sorting_fudge = -5.0f:
+    //   Linear sqrt(d^2): 12.0 - 5.0 = 7.0 < 10.0 -> particle draws AFTER (in front of) mesh!
+    //   (If squared distance d^2 had stayed enabled: 144.0 - 5.0 = 139.0 > 100.0 -> wrong order!)
+    ps_ren->sorting_fudge = -5.0f;
+    dev.drawn_tags.clear();
+    render_camera_scene_components(cam);
+    expect_eq(dev.drawn_tags.size(), size_t(2), "Ortho+Perspective particle fudge=-5: 2 draws");
+    if (dev.drawn_tags.size() == 2) {
+        expect(dev.drawn_tags[0] == kTagMesh && dev.drawn_tags[1] == kTagParticle,
+               "Ortho+Perspective particle fudge=-5 drops from d^2 to linear sqrt(d^2) so particle draws in front");
     }
 }
 
@@ -794,6 +1087,7 @@ int main() {
     test_icalls_copy_and_instantiate();
     test_scene_cull_transparency_sorting();
     test_draw_mesh_transparency_sorting();
+    test_ortho_perspective_particle_sorting_fudge();
     if (radical::test::g_failures == 0) {
         std::printf("PASS: transparency_sort_mode_test\n");
         return 0;
