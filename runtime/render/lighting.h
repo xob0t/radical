@@ -78,6 +78,7 @@ class RenderSettings final : public Object {
 public:
     RenderSettings();
     ~RenderSettings() override;
+    void on_retire() override;
     std::string file;  // the serialized file it came from ("level3"); empty when made at run time
     int32_t ambient_mode = 0;  // AmbientMode: 0 Skybox, 1 Trilight, 3 Flat, 4 Custom
     Color ambient_sky{0.212f, 0.227f, 0.259f, 1};
@@ -100,6 +101,17 @@ public:
 
 // The RenderSettings drawn with: the active scene's, else the last one loaded, else defaults.
 RenderSettings& active_render_settings();
+
+// Per-frame scene ambient colors (UnityPerFrame: unity_AmbientSky, unity_AmbientEquator, unity_AmbientGround,
+// glstate_lightmodel_ambient), populated for all passes regardless of LightMode.
+struct FrameAmbient {
+    uint64_t version = 0;  // monotonic, non-zero once initialized; bumps only when ambient colors change
+    float sky[4] = {};
+    float equator[4] = {};
+    float ground[4] = {};
+    float lightmodel[4] = {};
+};
+const FrameAmbient& frame_ambient();
 
 // QualitySettings.pixelLightCount (the current quality level's until a script sets it).
 int32_t pixel_light_count();
@@ -263,9 +275,9 @@ void light_enabled_changed(Behaviour* b);
 // off since the last render, Camera.Render included).
 void begin_camera_lighting();
 // Whether drawing a ForwardBase pass lit can change anything for a program reading `reads` (ProgramVariant::
-// light_reads): a light is active for this camera, or the program reads an ambient source that is non-zero (the SH,
-// bit 2; the ambient colours, bit 8). When it can't, the pass is drawn as an unlit one, exactly as before lights
-// existed, and batches as one.
+// light_reads): a light is active for this camera, or the program reads the ambient SH (bit 2) and it is non-zero.
+// Per-frame ambient colors (unity_Ambient*, glstate_lightmodel_ambient) are always bound via Builtins for all passes.
+// When lighting doesn't matter, the pass is drawn as an unlit one and batches as one.
 bool lighting_matters(uint8_t reads);
 // True when any active non-directional (Point or Spot) light for this camera includes `layer` in its culling mask.
 bool layer_has_local_lights(int layer);

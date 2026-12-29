@@ -140,11 +140,12 @@ struct Builtins {
         ObjectToWorld, WorldToObject, MatrixVP, MatrixV, MatrixInvV, MatrixP, MatrixMVP, MatrixMV,
         WorldTransformParams, Time, SinTime, CosTime, DeltaTime, ProjectionParams, ScreenParams,
         ZBufferParams, OrthoParams, CameraPos, CameraProjection, CameraInvProjection, ColorSpaceDouble,
-        ProbesOcclusion,
+        ProbesOcclusion, AmbientSky, AmbientEquator, AmbientGround, LightModelAmbient,
     };
     int32_t object_to_world, world_to_object, matrix_vp, matrix_v, matrix_inv_v, matrix_p, matrix_mvp, matrix_mv,
         world_transform_params, time, sin_time, cos_time, delta_time, projection_params, screen_params, zbuffer_params,
         ortho_params, camera_pos, camera_projection, camera_inv_projection, color_space_double, probes_occlusion,
+        ambient_sky, ambient_equator, ambient_ground, lightmodel_ambient,
         lod_fade, main_tex,
         glstate_mvp, glstate_mv;
     std::vector<uint8_t> kinds;  // indexed by property_id for O(1) dispatch
@@ -181,6 +182,11 @@ struct Builtins {
         camera_inv_projection = reg("unity_CameraInvProjection", CameraInvProjection);
         color_space_double = reg("unity_ColorSpaceDouble", ColorSpaceDouble);
         probes_occlusion = reg("unity_ProbesOcclusion", ProbesOcclusion);
+        ambient_sky = reg("unity_AmbientSky", AmbientSky);
+        reg("unity_Ambient", AmbientSky);  // legacy Unity 4 / PrePassFinal alias
+        ambient_equator = reg("unity_AmbientEquator", AmbientEquator);
+        ambient_ground = reg("unity_AmbientGround", AmbientGround);
+        lightmodel_ambient = reg("glstate_lightmodel_ambient", LightModelAmbient);
         lod_fade = reg("unity_LODFade", None);
         main_tex = reg("_MainTex", None);
     }
