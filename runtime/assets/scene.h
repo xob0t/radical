@@ -35,6 +35,11 @@ bool load_scene_file(const std::string& file_name, const std::string& scene_path
 // Loads a scene from an already-resolved exact SerializedFile (prevents cross-generation CAB-* aliasing).
 bool load_scene_file(serialize::SerializedFile* file, const std::string& scene_path, LoadedScene& out);
 
+// TEST-ONLY: fires right after deferred OnAfterDeserialize / ScriptableObject.OnEnable callbacks
+// and immediately before Pass 2 iterates f->objects() in load_scene_file().
+using SceneLoadMidCallbackForTest = void (*)();
+void set_scene_load_mid_callback_for_test(SceneLoadMidCallbackForTest cb);
+
 // Recomputes active_in_hierarchy across loaded scene roots in one O(n) iterative pass (called at the end of
 // load_scene() before any Awake runs; exposed for tests of deferred scene-load wiring).
 void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects);

@@ -189,6 +189,48 @@ void AssetDatabase::evict_file_caches(SerializedFile* f) {
     }
 }
 
+void AssetDatabase::pin_file(const SerializedFile* f) {
+    if (f) ++file_pins_[f];
+}
+
+void AssetDatabase::unpin_file(const SerializedFile* f) {
+    if (!f) return;
+    auto it = file_pins_.find(f);
+    if (it == file_pins_.end()) return;
+    if (--it->second == 0) file_pins_.erase(it);
+}
+
+bool AssetDatabase::is_file_pinned(const SerializedFile* f) const {
+    if (!f) return false;
+    auto it = file_pins_.find(f);
+    return it != file_pins_.end() && it->second > 0;
+}
+
+bool AssetDatabase::is_file_closing(const SerializedFile* f) const {
+    if (!f) return false;
+    auto it = retired_file_owner_.find(f);
+    return it != retired_file_owner_.end() && it->second && it->second->force_reclaim_when_unpinned;
+}
+
+std::vector<SerializedFile*> AssetDatabase::unpinned_force_reclaim_files() const {
+    std::vector<SerializedFile*> out;
+    for (const auto& rb : retired_bundles_) {
+        if (!rb || !rb->force_reclaim_when_unpinned) continue;
+        bool any_pinned = false;
+        for (const auto& sf : rb->files) {
+            if (is_file_pinned(sf.get())) {
+                any_pinned = true;
+                break;
+            }
+        }
+        if (any_pinned) continue;
+        for (const auto& sf : rb->files) {
+            if (sf) out.push_back(sf.get());
+        }
+    }
+    return out;
+}
+
 void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool close_files) {
     if (!bundle) return;
     const Bundle* target = bundle.get();
@@ -205,8 +247,17 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
             ++it;
         }
     }
+    bool any_pinned = false;
+    for (SerializedFile* sf : owned_files) {
+        if (is_file_pinned(sf)) {
+            any_pinned = true;
+            break;
+        }
+    }
+    const bool destroy_now = close_files && !any_pinned;
+
     if (!owned_files.empty()) {
-        if (close_files) {
+        if (destroy_now) {
             for (SerializedFile* sf : owned_files) {
                 evict_file_caches(sf);
                 external_cache_.erase(sf);
@@ -238,14 +289,14 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
         order_.erase(std::remove_if(order_.begin(), order_.end(),
                                     [&](SerializedFile* sf) { return owned_files.count(sf) != 0; }),
                      order_.end());
-        if (close_files) {
+        if (destroy_now) {
             for (auto it = files_.begin(); it != files_.end();) {
                 if (owned_files.count(it->second.get())) it = files_.erase(it);
                 else ++it;
             }
         }
     }
-    if (close_files) {
+    if (destroy_now) {
         for (auto it = stream_bundle_.begin(); it != stream_bundle_.end();) {
             if (it->second == target) {
                 streams_.erase(it->first);
@@ -260,6 +311,7 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
 
     auto rb = std::make_unique<RetiredBundle>();
     rb->bundle = bundle;
+    rb->force_reclaim_when_unpinned = close_files;
     if (!owned_files.empty()) {
         for (auto it = files_.begin(); it != files_.end();) {
             if (owned_files.count(it->second.get())) {
@@ -298,14 +350,18 @@ size_t AssetDatabase::reclaim_retired_bundles(const std::unordered_set<const Ser
     std::unordered_set<const SerializedFile*> dead_files;
     for (auto it = retired_bundles_.begin(); it != retired_bundles_.end();) {
         RetiredBundle& rb = **it;
+        bool pinned = false;
         bool in_use = false;
         for (const auto& sf : rb.files) {
-            if (referenced_files.count(sf.get()) != 0) {
-                in_use = true;
+            if (is_file_pinned(sf.get())) {
+                pinned = true;
                 break;
             }
+            if (!rb.force_reclaim_when_unpinned && referenced_files.count(sf.get()) != 0) {
+                in_use = true;
+            }
         }
-        if (in_use) {
+        if (pinned || in_use) {
             ++it;
             continue;
         }

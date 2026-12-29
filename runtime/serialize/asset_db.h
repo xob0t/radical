@@ -54,6 +54,17 @@ public:
     size_t reclaim_retired_bundles(const std::unordered_set<const SerializedFile*>& referenced_files,
                                    std::vector<SerializedFile*>* reclaimed_files = nullptr);
     size_t retired_bundle_count() const { return retired_bundles_.size(); }
+    // Pins a SerializedFile* across operations that run managed callbacks while holding raw pointers
+    // to it (e.g. load_scene_file()). While pin count > 0, unmount_bundle(..., true) immediately
+    // removes the bundle from all active lookup maps but defers freeing its SerializedFiles until
+    // unpin_file() drops the pin count to 0 and reclaim_retired_bundles() runs.
+    void pin_file(const SerializedFile* f);
+    void unpin_file(const SerializedFile* f);
+    bool is_file_pinned(const SerializedFile* f) const;
+    // True when `f` belongs to a bundle whose Unload(true) was deferred only because a file was pinned.
+    bool is_file_closing(const SerializedFile* f) const;
+    // Returns all files belonging to force-reclaim retired bundles that are now completely unpinned.
+    std::vector<SerializedFile*> unpinned_force_reclaim_files() const;
     const std::vector<std::shared_ptr<Bundle>>& mounted_bundles() const { return mounted_bundles_; }
     // All currently open SerializedFiles that were opened from `bundle`.
     std::vector<SerializedFile*> files_from_bundle(const Bundle* bundle) const;
@@ -280,6 +291,8 @@ private:
         std::vector<std::unique_ptr<SerializedFile>> files;
         std::unordered_map<std::string, SerializedFile*> files_by_key;
         std::unordered_map<std::string, std::unique_ptr<IFile>> streams;
+        // True when Unload(true) deferred destruction only because a file was pinned on the stack.
+        bool force_reclaim_when_unpinned = false;
     };
     SerializedFile* file_in_retired_bundle(RetiredBundle& rb, const std::string& name);
 
@@ -294,6 +307,7 @@ private:
     std::vector<std::shared_ptr<Bundle>> mounted_bundles_;
     std::vector<std::unique_ptr<RetiredBundle>> retired_bundles_;
     std::unordered_map<const SerializedFile*, RetiredBundle*> retired_file_owner_;
+    std::unordered_map<const SerializedFile*, uint32_t> file_pins_;
     std::string game_unity_version_;
     bool probing_ggm_ = false;
     std::unordered_map<std::string, std::unique_ptr<SerializedFile>> files_;  // by lower-case name

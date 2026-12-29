@@ -14,6 +14,7 @@
 #include "assets/asset_bundle.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "assets/scene.h"
 #include "core/object.h"
 #include "lz4.h"
 #include "player/player.h"
@@ -1515,6 +1516,20 @@ void r4_reentrant_unload_on_scene_unloaded(int32_t) {
     }
 }
 
+AssetBundle* g_r5_mid_unload_bundle = nullptr;
+bool g_r5_mid_callback_ran = false;
+bool g_r5_unmounted_immediately = false;
+size_t g_r5_retired_while_pinned = 0;
+void r5_unload_bundle_mid_scene_load() {
+    g_r5_mid_callback_ran = true;
+    if (AssetBundle* ab = g_r5_mid_unload_bundle) {
+        g_r5_mid_unload_bundle = nullptr;
+        assets::unload_asset_bundle(ab, /*unload_all_loaded_objects=*/true);
+        g_r5_unmounted_immediately = !assets::db().has_file("CAB-mid-scene");
+        g_r5_retired_while_pinned = assets::db().retired_bundle_count();
+    }
+}
+
 void test_round3_regressions() {
     TypeTree t_text = make_text_asset_tree();
     TypeTree t_ab = make_asset_bundle_tree();
@@ -1680,6 +1695,73 @@ void test_round3_regressions() {
             expect(player::find_scene(pending_reent) == nullptr,
                    "pending SceneRecord cleaned up after reentrant Unload(true) failure");
             player::async_op_destroy(op_reent);
+        }
+
+        // (d) Reentrant Unload(true) triggered INSIDE load_scene_file() between Pass 1 (after
+        //     OnAfterDeserialize / ScriptableObject.OnEnable) and Pass 2 (f->objects() + ActiveLoadGuard):
+        //     Include an embedded persistent TextAsset in the scene file to also verify Pass 2 does
+        //     NOT resurrect retired persistent assets from the closing file, and ScopedFilePin keeps
+        //     `f` memory-safe through Pass 2 & ActiveLoadGuard teardown before reclaiming on exit!
+        {
+            // Build a streamed-scene bundle whose scene file contains BOTH a GameObject+Transform
+            // AND an embedded TextAsset (persistent asset referencing CAB-mid-scene).
+            TypeTree t_go_local = make_game_object_tree();
+            TypeTree t_tr_local = make_transform_tree();
+            std::vector<uint8_t> sf_mid_scene = build_v22_file(
+                "6000.0.61f1", true, {t_go_local, t_tr_local, t_text},
+                {{1000, 0, encode_game_object("MidUnloadRoot", 1001)},
+                 {1001, 1, encode_transform(1000)},
+                 {1002, 2, encode_text_asset("MidEmbeddedText", "embedded_payload")}});
+            unity::AssetBundle mid_meta;
+            mid_meta.name = "mid_unload_bundle";
+            mid_meta.is_streamed_scene = true;
+            mid_meta.container.push_back({"Assets/Scenes/MidUnload.unity", {0, 0, {0, 0}}});
+            mid_meta.scene_hashes.push_back({"Assets/Scenes/MidUnload.unity", "CAB-mid-scene"});
+            std::vector<uint8_t> sf_mid_manifest =
+                build_v22_file("6000.0.61f1", true, {t_ab}, {{1, 0, encode_asset_bundle(mid_meta)}});
+            std::vector<uint8_t> b_mid =
+                build_unityfs_bundle({{"CAB-mid-m", 4, sf_mid_manifest}, {"CAB-mid-scene", 4, sf_mid_scene}});
+
+            AssetBundle* ab_mid = assets::load_asset_bundle_from_memory(b_mid.data(), b_mid.size());
+            expect(ab_mid != nullptr, "mid-load Unload(true) streamed-scene bundle mounts");
+
+            g_r5_mid_unload_bundle = ab_mid;
+            g_r5_mid_callback_ran = false;
+            g_r5_unmounted_immediately = false;
+            g_r5_retired_while_pinned = 0;
+            assets::set_scene_load_mid_callback_for_test(r5_unload_bundle_mid_scene_load);
+
+            intptr_t op_mid = player::queue_load_scene_async("MidUnload", -1, /*Additive=*/1, false);
+            expect(op_mid != 0, "Additive LoadSceneAsync(MidUnload) queued");
+            const int32_t mid_handle = player::scene_at(player::scene_count() - 1);
+            player::tick_async_scene_ops_for_test("r5_mid_load_unload_true");
+
+            assets::set_scene_load_mid_callback_for_test(nullptr);
+            g_r5_mid_unload_bundle = nullptr;
+
+            expect(g_r5_mid_callback_ran, "mid-load callback fired between Pass 1 and Pass 2");
+            expect(g_r5_unmounted_immediately,
+                   "Unload(true) during load_scene_file immediately removes CAB-mid-scene from active lookup");
+            expect_eq(g_r5_retired_while_pinned, size_t(1),
+                      "pinned bundle defers free into retired_bundles_ while load_scene_file holds f");
+            expect_eq(assets::db().retired_bundle_count(), size_t(0),
+                      "retired_bundle_count drops to 0 immediately when load_scene_file unpins f");
+            expect(!assets::db().has_file("CAB-mid-scene"),
+                   "CAB-mid-scene remains unmounted after load_scene_file returns");
+            expect(player::async_op_is_done(op_mid), "op_mid completes with zero UAF through Pass 2 and ActiveLoadGuard");
+            bool embedded_text_survived = false;
+            for (Object* o : objects_of_class_raw(ClassID::TextAsset)) {
+                if (o && !o->is_destroyed() && o->name == "MidEmbeddedText") embedded_text_survived = true;
+            }
+            expect(!embedded_text_survived,
+                   "embedded TextAsset retired by mid-load Unload(true) is NOT resurrected by Pass 2");
+
+            // Reloading the exact same bundle afterwards works cleanly!
+            AssetBundle* ab_mid2 = assets::load_asset_bundle_from_memory(b_mid.data(), b_mid.size());
+            expect(ab_mid2 != nullptr, "remounting same bundle after mid-load Unload(true) succeeds");
+            assets::unload_asset_bundle(ab_mid2, true);
+            player::unload_scene_runtime(mid_handle);
+            player::async_op_destroy(op_mid);
         }
     }
 
