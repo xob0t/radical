@@ -130,6 +130,7 @@ const bool g_registered = [] {
     PS_FLOAT("ShapeModule.randomDirectionAmount", shape.random_direction);
     PS_FLOAT("ShapeModule.sphericalDirectionAmount", shape.spherical_direction);
     PS_FLOAT("ShapeModule.randomPositionAmount", shape.random_position);
+    PS_FLOAT("ShapeModule.m_MeshNormalOffset", shape.mesh_normal_offset);
 
     // VelocityModule.
     PS_OPT_BOOL("VelocityModule.enabled", velocity, enabled);

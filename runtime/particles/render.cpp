@@ -3782,6 +3782,7 @@ bool system_uses_unorm8_color(const SystemConfig& c) {
 void forget_mesh(const render::Mesh* m) {
     if (!m) return;
     const int32_t id = m->instance_id;
+    forget_mesh_shape_cache(id);
     g_pvb_cache.detach_by_mesh(id);
     for (size_t i = 0; i < kMeshTemplates; ++i) {
         if (g_mesh_templates[i].mesh_id == id) {

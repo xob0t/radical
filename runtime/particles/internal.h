@@ -81,5 +81,10 @@ bool make_frame(const ParticleSystem* ps, Frame& f);
 bool make_render_frame(const ParticleSystem* ps, int32_t render_alignment, Frame& f);
 Vector3 world_to_sim_point(const Frame& f, Vector3 wp);
 Vector3 safe_inv(Vector3 s);
+// Releases cached mesh emission sampling tables for a retired/destroyed Mesh (called by particles::forget_mesh).
+void forget_mesh_shape_cache(int32_t mesh_id);
+// TEST-ONLY: override MeshShapeCache byte budget (0 restores platform default) and clear all cached slots.
+void set_mesh_shape_cache_budget_for_test(size_t max_total_bytes);
+void clear_mesh_shape_cache_for_test();
 
 }  // namespace radical::particles

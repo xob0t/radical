@@ -3988,7 +3988,16 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     break;
                 }
                 default: {
-                    if (const ComponentFactoryEntry* entry = component_maker_for(klass)) {
+                    const ComponentFactoryEntry* entry = component_maker_for(klass);
+                    if (!entry) {
+                        const char* cname = class_id_name(src_c->class_id);
+                        if (cname && cname[0]) {
+                            const auto& makers = component_makers();
+                            auto mit = makers.find(std::string("UnityEngine.") + cname);
+                            if (mit != makers.end()) entry = &mit->second;
+                        }
+                    }
+                    if (entry) {
                         if (entry->clone) dst_c = entry->clone(src_c);
                         else if (entry->make) dst_c = entry->make();
                     }
@@ -4495,6 +4504,9 @@ void for_each_native_ref(Object* o, F&& f) {
                 by_id(cfg.shape.sprite_id);
                 by_id(cfg.shape.sprite_renderer_id);
                 by_id(cfg.shape.texture_id);
+                by_id(cfg.shape.mesh_id);
+                by_id(cfg.shape.mesh_renderer_id);
+                by_id(cfg.shape.skinned_mesh_renderer_id);
                 if (cfg.texture_sheet) {
                     for (int32_t sid : cfg.texture_sheet.raw()->sprite_ids) by_id(sid);
                 }

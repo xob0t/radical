@@ -6277,6 +6277,806 @@ int main() {
         }
     }
 
+    // --- Mesh / MeshRenderer / SkinnedMeshRenderer emission shapes --------------------------------------------------
+    {
+        auto build_plane_10x10 = [](bool with_normals) {
+            auto* m = new render::Mesh();
+            m->name = "Plane10x10";
+            std::vector<Vector3> verts;
+            std::vector<Vector3> norms;
+            verts.reserve(121);
+            norms.reserve(121);
+            for (int iz = 0; iz <= 10; ++iz) {
+                for (int ix = 0; ix <= 10; ++ix) {
+                    verts.push_back({float(ix - 5), 0.0f, float(iz - 5)});
+                    norms.push_back({0.0f, 1.0f, 0.0f});
+                }
+            }
+            std::vector<uint32_t> idx;
+            idx.reserve(10 * 10 * 6);
+            for (int iz = 0; iz < 10; ++iz) {
+                for (int ix = 0; ix < 10; ++ix) {
+                    const uint32_t a = uint32_t(iz * 11 + ix);
+                    const uint32_t b = a + 11;
+                    const uint32_t c = b + 1;
+                    const uint32_t d = a + 1;
+                    // Clockwise from +Y: (a, b, c), (a, c, d) -> cross(b-a, c-a) = +Y.
+                    idx.push_back(a); idx.push_back(b); idx.push_back(c);
+                    idx.push_back(a); idx.push_back(c); idx.push_back(d);
+                }
+            }
+            m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts.data()),
+                           int(verts.size()), true);
+            if (with_normals) {
+                m->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(norms.data()),
+                               int(norms.size()));
+            }
+            m->set_indices(0, 0, idx.data(), int(idx.size()), true, 0);
+            return m;
+        };
+
+        render::Mesh* plane = build_plane_10x10(true);
+
+        // 1. kMesh Vertex mode (placementMode = 0) across 10x10 plane.
+        {
+            ParticleSystem* ps = make_system("mesh-vertex");
+            auto& c = ps->edit();
+            c.main.auto_random_seed = false;
+            c.main.random_seed = 1001u;
+            c.main.max_particles = 1000;
+            c.main.start_speed = MinMaxCurve(4.0f);
+            c.shape.enabled = true;
+            c.shape.type = kMesh;
+            c.shape.mesh_id = plane->instance_id;
+            c.shape.mesh_shape_type = 0;  // Vertex
+            emit(ps, 500);
+            expect_count(ps, 500, "mesh Vertex mode emits 500 particles");
+            bool all_on_vertex = true;
+            bool all_vel_up = true;
+            float min_x = 1e9f, max_x = -1e9f, min_z = 1e9f, max_z = -1e9f;
+            for (const Particle& p : ps->particles) {
+                const float rx = std::round(p.position.x);
+                const float rz = std::round(p.position.z);
+                if (!near(p.position.x, rx, 1e-4f) || !near(p.position.y, 0.0f, 1e-4f) ||
+                    !near(p.position.z, rz, 1e-4f) || rx < -5.0f || rx > 5.0f || rz < -5.0f || rz > 5.0f) {
+                    all_on_vertex = false;
+                }
+                if (!near(p.velocity.x, 0.0f, 1e-4f) || !near(p.velocity.y, 4.0f, 1e-4f) ||
+                    !near(p.velocity.z, 0.0f, 1e-4f)) {
+                    all_vel_up = false;
+                }
+                min_x = std::min(min_x, p.position.x);
+                max_x = std::max(max_x, p.position.x);
+                min_z = std::min(min_z, p.position.z);
+                max_z = std::max(max_z, p.position.z);
+            }
+            expect(all_on_vertex && min_x <= -4.0f && max_x >= 4.0f && min_z <= -4.0f && max_z >= 4.0f,
+                   "mesh Vertex mode spawns across all 10x10 plane vertices");
+            expect(all_vel_up, "mesh Vertex mode emits along vertex normals");
+        }
+
+        // 2. kMesh Edge mode (placementMode = 1) across 10x10 plane.
+        {
+            ParticleSystem* ps = make_system("mesh-edge");
+            auto& c = ps->edit();
+            c.main.auto_random_seed = false;
+            c.main.random_seed = 1002u;
+            c.main.max_particles = 1000;
+            c.shape.enabled = true;
+            c.shape.type = kMesh;
+            c.shape.mesh_id = plane->instance_id;
+            c.shape.mesh_shape_type = 1;  // Edge
+            emit(ps, 500);
+            expect_count(ps, 500, "mesh Edge mode emits 500 particles");
+            bool all_on_edge = true;
+            int interior_edge_pts = 0;
+            float min_x = 1e9f, max_x = -1e9f, min_z = 1e9f, max_z = -1e9f;
+            for (const Particle& p : ps->particles) {
+                if (p.position.x < -5.001f || p.position.x > 5.001f || p.position.z < -5.001f ||
+                    p.position.z > 5.001f || !near(p.position.y, 0.0f, 1e-4f)) {
+                    all_on_edge = false;
+                }
+                const float fx = std::fabs(p.position.x - std::round(p.position.x));
+                const float fz = std::fabs(p.position.z - std::round(p.position.z));
+                // Diagonal of each unit cell is (x - floor(x)) == (z - floor(z)) -> x - z is integer.
+                const float fd = std::fabs((p.position.x - p.position.z) - std::round(p.position.x - p.position.z));
+                if (fx > 1e-3f && fz > 1e-3f && fd > 1e-3f) all_on_edge = false;
+                if (fx > 0.05f || fz > 0.05f) interior_edge_pts++;
+                min_x = std::min(min_x, p.position.x);
+                max_x = std::max(max_x, p.position.x);
+                min_z = std::min(min_z, p.position.z);
+                max_z = std::max(max_z, p.position.z);
+            }
+            expect(all_on_edge && interior_edge_pts > 400 && min_x <= -4.0f && max_x >= 4.0f &&
+                       min_z <= -4.0f && max_z >= 4.0f,
+                   "mesh Edge mode spawns strictly along triangle edges across full 10x10 plane");
+        }
+
+        // 3. kMesh Triangle mode (placementMode = 2) across 10x10 plane + determinism + area weighting.
+        {
+            auto emit_tri = [&](const char* name) {
+                ParticleSystem* ps = make_system(name);
+                auto& c = ps->edit();
+                c.main.auto_random_seed = false;
+                c.main.random_seed = 1003u;
+                c.main.max_particles = 1000;
+                c.shape.enabled = true;
+                c.shape.type = kMesh;
+                c.shape.mesh_id = plane->instance_id;
+                c.shape.mesh_shape_type = 2;  // Triangle
+                emit(ps, 500);
+                return ps;
+            };
+            ParticleSystem* ps_a = emit_tri("mesh-tri-a");
+            ParticleSystem* ps_b = emit_tri("mesh-tri-b");
+            expect_count(ps_a, 500, "mesh Triangle mode emits 500 particles");
+            bool all_in_plane = true;
+            bool det_match = ps_a->particles.size() == ps_b->particles.size();
+            int interior_tri_pts = 0;
+            float min_x = 1e9f, max_x = -1e9f, min_z = 1e9f, max_z = -1e9f;
+            for (size_t i = 0; i < ps_a->particles.size(); ++i) {
+                const Particle& p = ps_a->particles[i];
+                const Particle& q = ps_b->particles[i];
+                if (p.position.x != q.position.x || p.position.y != q.position.y || p.position.z != q.position.z ||
+                    p.velocity.x != q.velocity.x || p.velocity.y != q.velocity.y || p.velocity.z != q.velocity.z) {
+                    det_match = false;
+                }
+                if (p.position.x < -5.001f || p.position.x > 5.001f || p.position.z < -5.001f ||
+                    p.position.z > 5.001f || !near(p.position.y, 0.0f, 1e-4f)) {
+                    all_in_plane = false;
+                }
+                const float fx = std::fabs(p.position.x - std::round(p.position.x));
+                const float fz = std::fabs(p.position.z - std::round(p.position.z));
+                const float fd = std::fabs((p.position.x - p.position.z) - std::round(p.position.x - p.position.z));
+                if (fx > 0.05f && fz > 0.05f && fd > 0.05f) interior_tri_pts++;
+                min_x = std::min(min_x, p.position.x);
+                max_x = std::max(max_x, p.position.x);
+                min_z = std::min(min_z, p.position.z);
+                max_z = std::max(max_z, p.position.z);
+            }
+            expect(all_in_plane && interior_tri_pts > 200 && min_x <= -4.0f && max_x >= 4.0f &&
+                       min_z <= -4.0f && max_z >= 4.0f,
+                   "mesh Triangle mode distributes interior points across full 10x10 plane");
+            expect(det_match, "mesh Triangle mode is bit-deterministic for identical fixed seeds");
+
+            // Area weighting: 2 triangles, one area=50 (x in [0,10]), one area=0.5 (x in [100,101]).
+            auto* area_mesh = new render::Mesh();
+            const Vector3 av[6] = {
+                {0, 0, 0}, {0, 0, 10}, {10, 0, 0},
+                {100, 0, 0}, {100, 0, 1}, {101, 0, 0},
+            };
+            const uint32_t ai[6] = {0, 1, 2, 3, 4, 5};
+            area_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(av), 6, true);
+            area_mesh->set_indices(0, 0, ai, 6, true, 0);
+            ParticleSystem* ps_area = make_system("mesh-area");
+            auto& ac = ps_area->edit();
+            ac.main.auto_random_seed = false;
+            ac.main.random_seed = 4444u;
+            ac.main.max_particles = 1000;
+            ac.shape.enabled = true;
+            ac.shape.type = kMesh;
+            ac.shape.mesh_id = area_mesh->instance_id;
+            ac.shape.mesh_shape_type = 2;
+            emit(ps_area, 1000);
+            int in_big = 0;
+            for (const Particle& p : ps_area->particles)
+                if (p.position.x < 50.0f) in_big++;
+            expect(in_big > 950, "mesh Triangle mode samples triangles proportional to area");
+        }
+
+        // 4. Normal offset, normal emission direction, face-normal fallback (no vertex normals), and randomDirection.
+        {
+            auto* sloped = new render::Mesh();
+            // Triangle on plane 0.6*x + 0.8*y = 0, normal = (0.6, 0.8, 0).
+            const Vector3 sv[3] = {{0, 0, 0}, {-0.8f, 0.6f, 0}, {0, 0, 1}};
+            const Vector3 sn[3] = {{0.6f, 0.8f, 0}, {0.6f, 0.8f, 0}, {0.6f, 0.8f, 0}};
+            const uint32_t si[3] = {0, 1, 2};
+            sloped->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(sv), 3, true);
+            sloped->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(sn), 3);
+            sloped->set_indices(0, 0, si, 3, true, 0);
+
+            ParticleSystem* ps = make_system("mesh-normal-offset");
+            auto& c = ps->edit();
+            c.main.auto_random_seed = false;
+            c.main.random_seed = 2001u;
+            c.main.start_speed = MinMaxCurve(5.0f);
+            c.shape.enabled = true;
+            c.shape.type = kMesh;
+            c.shape.mesh_id = sloped->instance_id;
+            c.shape.mesh_shape_type = 2;
+            c.shape.mesh_normal_offset = 2.0f;
+            emit(ps, 100);
+            bool offset_ok = true, vel_ok = true;
+            for (const Particle& p : ps->particles) {
+                const float plane_dist = p.position.x * 0.6f + p.position.y * 0.8f;
+                if (!near(plane_dist, 2.0f, 1e-3f)) offset_ok = false;
+                if (!near(p.velocity.x, 3.0f, 1e-3f) || !near(p.velocity.y, 4.0f, 1e-3f) ||
+                    !near(p.velocity.z, 0.0f, 1e-3f)) {
+                    vel_ok = false;
+                }
+            }
+            expect(offset_ok && vel_ok, "mesh normalOffset offsets along normal and emits velocity along normal");
+
+            // Without vertex normals: Triangle mode uses triangle face normal (+Y for build_plane_10x10(false)).
+            render::Mesh* no_norm_plane = build_plane_10x10(false);
+            ParticleSystem* ps_fn = make_system("mesh-face-normal");
+            auto& fc = ps_fn->edit();
+            fc.main.auto_random_seed = false;
+            fc.main.random_seed = 2002u;
+            fc.main.start_speed = MinMaxCurve(3.0f);
+            fc.shape.enabled = true;
+            fc.shape.type = kMesh;
+            fc.shape.mesh_id = no_norm_plane->instance_id;
+            fc.shape.mesh_shape_type = 2;
+            fc.shape.mesh_normal_offset = 1.5f;
+            emit(ps_fn, 50);
+            bool fn_ok = ps_fn->particle_count() == 50;
+            for (const Particle& p : ps_fn->particles) {
+                if (!near(p.position.y, 1.5f, 1e-3f) || !near(p.velocity.y, 3.0f, 1e-3f)) fn_ok = false;
+            }
+            expect(fn_ok, "mesh without vertex normals derives face normal in Triangle mode");
+
+            // randomDirectionAmount blends away from normal.
+            ParticleSystem* ps_rd = make_system("mesh-rand-dir");
+            auto& rc = ps_rd->edit();
+            rc.main.auto_random_seed = false;
+            rc.main.random_seed = 2003u;
+            rc.main.start_speed = MinMaxCurve(5.0f);
+            rc.shape.enabled = true;
+            rc.shape.type = kMesh;
+            rc.shape.mesh_id = sloped->instance_id;
+            rc.shape.mesh_shape_type = 2;
+            rc.shape.random_direction = 1.0f;
+            emit(ps_rd, 50);
+            int deviated = 0;
+            for (const Particle& p : ps_rd->particles) {
+                if (std::fabs(p.velocity.z) > 0.5f) deviated++;
+            }
+            expect(deviated > 20, "mesh shape respects randomDirectionAmount");
+        }
+
+        // 5. Submesh filtering (use_mesh_material_index / mesh_material_index) & vertex colors (use_mesh_colors).
+        {
+            auto* multi = new render::Mesh();
+            const Vector3 mv[6] = {
+                {-10, 0, 0}, {-10, 0, 2}, {-8, 0, 0},  // submesh 0: x in [-10, -8], red
+                {8, 0, 0},   {8, 0, 2},   {10, 0, 0},  // submesh 1: x in [8, 10], blue alpha 0.5
+            };
+            const uint8_t mc[6 * 4] = {
+                255, 0, 0, 255,  255, 0, 0, 255,  255, 0, 0, 255,
+                0, 0, 255, 128,  0, 0, 255, 128,  0, 0, 255, 128,
+            };
+            const uint32_t s0[3] = {0, 1, 2};
+            const uint32_t s1[3] = {3, 4, 5};
+            multi->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(mv), 6, true);
+            multi->set_channel(3, gfx::AttribFormat::UNorm8, 4, mc, 6);
+            multi->set_submesh_count(2);
+            multi->set_indices(0, 0, s0, 3, false, 0);
+            multi->set_indices(1, 0, s1, 3, true, 0);
+
+            for (int mode = 0; mode <= 2; ++mode) {
+                ParticleSystem* ps = make_system("mesh-sub1");
+                auto& c = ps->edit();
+                c.main.auto_random_seed = false;
+                c.main.random_seed = 3000u + uint32_t(mode);
+                c.main.start_color.mode = kColor;
+                c.main.start_color.max_color = {1.0f, 1.0f, 0.5f, 1.0f};
+                c.shape.enabled = true;
+                c.shape.type = kMesh;
+                c.shape.mesh_id = multi->instance_id;
+                c.shape.mesh_shape_type = mode;
+                c.shape.use_mesh_material_index = true;
+                c.shape.mesh_material_index = 1;
+                c.shape.use_mesh_colors = true;
+                emit(ps, 60);
+                bool sub_ok = ps->particle_count() == 60;
+                bool col_ok = true;
+                for (const Particle& p : ps->particles) {
+                    if (p.position.x < 7.99f || p.position.x > 10.01f) sub_ok = false;
+                    const uint32_t r8 = p.start_color & 255u;
+                    const uint32_t g8 = (p.start_color >> 8) & 255u;
+                    const uint32_t b8 = (p.start_color >> 16) & 255u;
+                    const uint32_t a8 = (p.start_color >> 24) & 255u;
+                    // Blue (0, 0, 1, 128/255) * start_color (1, 1, 0.5, 1) -> (0, 0, ~128, ~128).
+                    if (r8 != 0 || g8 != 0 || b8 < 126 || b8 > 130 || a8 < 126 || a8 > 130) col_ok = false;
+                }
+                expect(sub_ok, "useMeshMaterialIndex filters submesh across Vertex/Edge/Triangle modes");
+                expect(col_ok, "useMeshColors tints startColor by vertex color");
+            }
+
+            // useMeshColors = false leaves startColor untinted.
+            {
+                ParticleSystem* ps = make_system("mesh-no-colors");
+                auto& c = ps->edit();
+                c.main.auto_random_seed = false;
+                c.main.random_seed = 3010u;
+                c.main.start_color.mode = kColor;
+                c.main.start_color.max_color = {0.5f, 1.0f, 1.0f, 1.0f};
+                c.shape.enabled = true;
+                c.shape.type = kMesh;
+                c.shape.mesh_id = multi->instance_id;
+                c.shape.mesh_shape_type = 2;
+                c.shape.use_mesh_material_index = true;
+                c.shape.mesh_material_index = 1;
+                c.shape.use_mesh_colors = false;
+                emit(ps, 10);
+                bool ok = ps->particle_count() == 10;
+                for (const Particle& p : ps->particles) {
+                    const uint32_t r8 = p.start_color & 255u;
+                    const uint32_t g8 = (p.start_color >> 8) & 255u;
+                    const uint32_t b8 = (p.start_color >> 16) & 255u;
+                    const uint32_t a8 = (p.start_color >> 24) & 255u;
+                    if (r8 < 126 || r8 > 130 || g8 != 255 || b8 != 255 || a8 != 255) ok = false;
+                }
+                expect(ok, "useMeshColors=false leaves startColor untinted");
+            }
+
+            // Out-of-bounds meshMaterialIndex falls back cleanly to origin.
+            {
+                ParticleSystem* ps = make_system("mesh-oob-sub");
+                auto& c = ps->edit();
+                c.shape.enabled = true;
+                c.shape.type = kMesh;
+                c.shape.mesh_id = multi->instance_id;
+                c.shape.mesh_shape_type = 2;
+                c.shape.use_mesh_material_index = true;
+                c.shape.mesh_material_index = 9;
+                emit(ps, 5);
+                bool ok = ps->particle_count() == 5;
+                for (const Particle& p : ps->particles)
+                    if (!near(p.position.x, 0) || !near(p.position.y, 0) || !near(p.position.z, 0)) ok = false;
+                expect(ok, "out-of-range meshMaterialIndex falls back to origin without crashing");
+            }
+        }
+
+        // 6. kMeshRenderer and kSkinnedMeshRenderer (same GO and separate transformed GO).
+        {
+            // Separate GameObject MeshRenderer at (20, 10, -5), rotated 90 deg around Z (+Y normal -> -X), scale (2,2,2).
+            GameObject* mr_go = make_go("MRSource", {20.0f, 10.0f, -5.0f});
+            mr_go->transform()->local_rotation = {0.0f, 0.0f, std::sin(3.14159265f * 0.25f),
+                                                  std::cos(3.14159265f * 0.25f)};
+            mr_go->transform()->local_scale = {2.0f, 2.0f, 2.0f};
+            auto* mf = new render::MeshFilter();
+            mf->shared_mesh = plane;
+            auto* mr = new render::MeshRenderer();
+            mr_go->add_component(mf);
+            mr_go->add_component(mr);
+
+            ParticleSystem* ps_mr = make_system("ps-mesh-renderer", {0, 0, 0});
+            auto& mc = ps_mr->edit();
+            mc.main.auto_random_seed = false;
+            mc.main.random_seed = 4001u;
+            mc.main.simulation_space = 1;  // World
+            mc.main.start_speed = MinMaxCurve(6.0f);
+            mc.shape.enabled = true;
+            mc.shape.type = kMeshRenderer;
+            mc.shape.mesh_renderer_id = mr->instance_id;
+            mc.shape.mesh_shape_type = 2;  // Triangle
+            emit(ps_mr, 200);
+            bool mr_pos_ok = ps_mr->particle_count() == 200;
+            bool mr_vel_ok = true;
+            float min_y = 1e9f, max_y = -1e9f, min_z = 1e9f, max_z = -1e9f;
+            for (const Particle& p : ps_mr->particles) {
+                // Plane local (x in [-5,5], y=0, z in [-5,5]) * scale 2 -> ([-10,10], 0, [-10,10])
+                // Rotated +90 deg around Z: (x', y', z') = (-y, x, z) = (0, [-10,10], [-10,10])
+                // Translated by (20, 10, -5): x=20, y in [0, 20], z in [-15, 5].
+                if (!near(p.position.x, 20.0f, 1e-2f) || p.position.y < -0.01f || p.position.y > 20.01f ||
+                    p.position.z < -15.01f || p.position.z > 5.01f) {
+                    mr_pos_ok = false;
+                }
+                // Local normal (0, 1, 0) rotated +90 deg around Z -> (-1, 0, 0), speed 6 -> (-6, 0, 0).
+                if (!near(p.velocity.x, -6.0f, 1e-2f) || !near(p.velocity.y, 0.0f, 1e-2f) ||
+                    !near(p.velocity.z, 0.0f, 1e-2f)) {
+                    mr_vel_ok = false;
+                }
+                min_y = std::min(min_y, p.position.y);
+                max_y = std::max(max_y, p.position.y);
+                min_z = std::min(min_z, p.position.z);
+                max_z = std::max(max_z, p.position.z);
+            }
+            expect(mr_pos_ok && min_y < 2.0f && max_y > 18.0f && min_z < -13.0f && max_z > 3.0f,
+                   "kMeshRenderer transforms sampled positions from referenced renderer's Transform");
+            expect(mr_vel_ok, "kMeshRenderer transforms sampled normals from referenced renderer's Transform");
+
+            // SkinnedMeshRenderer on a separate GameObject at (-15, 3, 7).
+            GameObject* smr_go = make_go("SMRSource", {-15.0f, 3.0f, 7.0f});
+            auto* smr = new render::SkinnedMeshRenderer();
+            smr->mesh_id = plane->instance_id;
+            smr_go->add_component(smr);
+
+            ParticleSystem* ps_smr = make_system("ps-skinned-mesh-renderer", {0, 0, 0});
+            auto& sc = ps_smr->edit();
+            sc.main.auto_random_seed = false;
+            sc.main.random_seed = 4002u;
+            sc.main.simulation_space = 1;  // World
+            sc.main.start_speed = MinMaxCurve(2.0f);
+            sc.shape.enabled = true;
+            sc.shape.type = kSkinnedMeshRenderer;
+            sc.shape.skinned_mesh_renderer_id = smr->instance_id;
+            sc.shape.mesh_shape_type = 0;  // Vertex
+            emit(ps_smr, 200);
+            bool smr_ok = ps_smr->particle_count() == 200;
+            float smin_x = 1e9f, smax_x = -1e9f;
+            for (const Particle& p : ps_smr->particles) {
+                if (p.position.x < -20.01f || p.position.x > -9.99f || !near(p.position.y, 3.0f, 1e-3f) ||
+                    p.position.z < 1.99f || p.position.z > 12.01f || !near(p.velocity.y, 2.0f, 1e-3f)) {
+                    smr_ok = false;
+                }
+                smin_x = std::min(smin_x, p.position.x);
+                smax_x = std::max(smax_x, p.position.x);
+            }
+            expect(smr_ok && smin_x <= -19.0f && smax_x >= -11.0f,
+                   "kSkinnedMeshRenderer samples shared_mesh in renderer Transform space");
+        }
+
+        // 7. Null, empty, vertex-only, and retired meshes fall back gracefully without crashing.
+        {
+            ParticleSystem* ps_null = make_system("mesh-null");
+            auto& nc = ps_null->edit();
+            nc.shape.enabled = true;
+            nc.shape.type = kMesh;
+            nc.shape.mesh_id = 0;
+            nc.shape.mesh_shape_type = 2;
+            emit(ps_null, 5);
+            expect(ps_null->particle_count() == 5 && near(ps_null->particles[0].position.x, 0.0f) &&
+                       near(ps_null->particles[0].position.y, 0.0f) && near(ps_null->particles[0].position.z, 0.0f),
+                   "null kMesh falls back cleanly to origin");
+
+            auto* empty_m = new render::Mesh();
+            ParticleSystem* ps_empty = make_system("mesh-empty");
+            auto& ec = ps_empty->edit();
+            ec.shape.enabled = true;
+            ec.shape.type = kMesh;
+            ec.shape.mesh_id = empty_m->instance_id;
+            ec.shape.mesh_shape_type = 2;
+            emit(ps_empty, 5);
+            expect(ps_empty->particle_count() == 5 && near(ps_empty->particles[0].position.x, 0.0f),
+                   "empty kMesh falls back cleanly to origin");
+
+            auto* vonly = new render::Mesh();
+            const Vector3 vv[2] = {{3, 0, 0}, {-3, 0, 0}};
+            vonly->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(vv), 2, true);
+            ParticleSystem* ps_vo = make_system("mesh-vonly");
+            auto& vc = ps_vo->edit();
+            vc.shape.enabled = true;
+            vc.shape.type = kMesh;
+            vc.shape.mesh_id = vonly->instance_id;
+            vc.shape.mesh_shape_type = 2;  // Triangle on 0-triangle mesh -> origin
+            emit(ps_vo, 4);
+            const bool tri_fallback = ps_vo->particle_count() == 4 && near(ps_vo->particles[0].position.x, 0.0f);
+            clear(ps_vo);
+            ps_vo->edit().shape.mesh_shape_type = 0;  // Vertex on vertex-only mesh -> samples {+-3, 0, 0}
+            emit(ps_vo, 10);
+            bool vert_ok = ps_vo->particle_count() == 10;
+            for (const Particle& p : ps_vo->particles)
+                if (!near(std::fabs(p.position.x), 3.0f, 1e-4f)) vert_ok = false;
+            expect(tri_fallback && vert_ok, "vertex-only mesh falls back in Triangle mode and samples in Vertex mode");
+
+            // Retire mesh -> cache invalidated and subsequent emit falls back to origin.
+            retire_object(vonly);
+            clear(ps_vo);
+            emit(ps_vo, 3);
+            expect(ps_vo->particle_count() == 3 && near(ps_vo->particles[0].position.x, 0.0f),
+                   "retired mesh clears shape cache and falls back cleanly to origin");
+        }
+
+        // 8. Managed ShapeModule icall bindings (Unity 6 + Unity 2020 _Injected and direct forms).
+        {
+            using Obj = Il2CppObject*;
+            auto get_mst = test::test_icall<int32_t (*)(Obj*)>(
+                "UnityEngine.ParticleSystem/ShapeModule::get_meshShapeType()");
+            auto set_mst = test::test_icall<void (*)(Obj*, int32_t)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_meshShapeType(UnityEngine.ParticleSystemMeshShapeType)");
+            auto get_mst_inj = test::test_icall<int32_t (*)(Obj*)>(
+                "UnityEngine.ParticleSystem/ShapeModule::get_meshShapeType_Injected(UnityEngine.ParticleSystem/ShapeModule&)");
+            auto set_mst_inj = test::test_icall<void (*)(Obj*, int32_t)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_meshShapeType_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.ParticleSystemMeshShapeType)");
+            auto get_no = test::test_icall<float (*)(Obj*)>(
+                "UnityEngine.ParticleSystem/ShapeModule::get_normalOffset()");
+            auto set_no = test::test_icall<void (*)(Obj*, float)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_normalOffset(System.Single)");
+            auto get_umi = test::test_icall<bool (*)(Obj*)>(
+                "UnityEngine.ParticleSystem/ShapeModule::get_useMeshMaterialIndex()");
+            auto set_umi = test::test_icall<void (*)(Obj*, bool)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_useMeshMaterialIndex(System.Boolean)");
+            auto get_mmi = test::test_icall<int32_t (*)(Obj*)>(
+                "UnityEngine.ParticleSystem/ShapeModule::get_meshMaterialIndex()");
+            auto set_mmi = test::test_icall<void (*)(Obj*, int32_t)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_meshMaterialIndex(System.Int32)");
+            auto get_umc = test::test_icall<bool (*)(Obj*)>(
+                "UnityEngine.ParticleSystem/ShapeModule::get_useMeshColors()");
+            auto set_umc = test::test_icall<void (*)(Obj*, bool)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_useMeshColors(System.Boolean)");
+            auto set_mesh_inj = test::test_icall<void (*)(Obj*, intptr_t)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_mesh_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)");
+            auto set_mr_inj = test::test_icall<void (*)(Obj*, intptr_t)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_meshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)");
+            auto set_smr_inj = test::test_icall<void (*)(Obj*, intptr_t)>(
+                "UnityEngine.ParticleSystem/ShapeModule::set_skinnedMeshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)");
+            const bool all_reg = get_mst && set_mst && get_mst_inj && set_mst_inj && get_no && set_no && get_umi &&
+                                 set_umi && get_mmi && set_mmi && get_umc && set_umc && set_mesh_inj && set_mr_inj &&
+                                 set_smr_inj;
+            expect(all_reg, "ShapeModule mesh icalls are registered");
+            if (all_reg) {
+                ParticleSystem* ps_ic = make_system("shape-icalls");
+                intptr_t cached = reinterpret_cast<intptr_t>(ps_ic);
+                Obj self = reinterpret_cast<Obj>(&cached);
+                expect(get_umc(&self) == true, "ShapeModule.useMeshColors defaults to true");
+                set_mst(&self, 2);
+                set_no(&self, 1.25f);
+                set_umi(&self, true);
+                set_mmi(&self, 3);
+                set_umc(&self, false);
+                set_mesh_inj(&self, reinterpret_cast<intptr_t>(plane));
+                expect(get_mst(&self) == 2 && get_mst_inj(&self) == 2 && near(get_no(&self), 1.25f) &&
+                           get_umi(&self) && get_mmi(&self) == 3 && !get_umc(&self) &&
+                           ps_ic->cfg().shape.mesh_id == plane->instance_id,
+                       "ShapeModule mesh icalls read and write config cleanly");
+                set_mst_inj(&self, 1);
+                expect(get_mst(&self) == 1, "ShapeModule _Injected meshShapeType updates config");
+            }
+        }
+
+        // 9. Instantiate cloning preserves mesh shape config and remaps renderer refs; UnloadUnusedAssets keeps m_Mesh alive.
+        {
+            GameObject* prefab_root = make_go("MeshEmitterPrefab");
+            auto* pmf = new render::MeshFilter();
+            pmf->shared_mesh = plane;
+            auto* pmr = new render::MeshRenderer();
+            auto* psmr = new render::SkinnedMeshRenderer();
+            psmr->mesh_id = plane->instance_id;
+            auto* pps = new ParticleSystem();
+            prefab_root->add_component(pmf);
+            prefab_root->add_component(pmr);
+            prefab_root->add_component(psmr);
+            prefab_root->add_component(pps);
+            {
+                auto& pc = pps->edit();
+                pc.main.play_on_awake = false;
+                pc.shape.enabled = true;
+                pc.shape.type = kMeshRenderer;
+                pc.shape.mesh_id = plane->instance_id;
+                pc.shape.mesh_renderer_id = pmr->instance_id;
+                pc.shape.skinned_mesh_renderer_id = psmr->instance_id;
+                pc.shape.mesh_shape_type = 2;
+                pc.shape.mesh_normal_offset = 0.75f;
+                pc.shape.use_mesh_material_index = true;
+                pc.shape.mesh_material_index = 0;
+                pc.shape.use_mesh_colors = false;
+            }
+            auto* clone_go = fast_object_cast<GameObject>(player::instantiate(prefab_root));
+            expect(clone_go != nullptr, "Instantiate clones GameObject with mesh ParticleSystem");
+            if (clone_go) {
+                ParticleSystem* cps = nullptr;
+                render::MeshRenderer* cmr = nullptr;
+                render::SkinnedMeshRenderer* csmr = nullptr;
+                for (Component* comp : clone_go->components) {
+                    if (comp->class_id == ClassID::ParticleSystem) cps = static_cast<ParticleSystem*>(comp);
+                    else if (comp->class_id == ClassID::MeshRenderer) cmr = static_cast<render::MeshRenderer*>(comp);
+                    else if (comp->class_id == ClassID::SkinnedMeshRenderer)
+                        csmr = static_cast<render::SkinnedMeshRenderer*>(comp);
+                }
+                expect(cps && cmr && csmr && cps->cfg().shape.mesh_id == plane->instance_id &&
+                           cps->cfg().shape.mesh_renderer_id == cmr->instance_id && cmr->instance_id != pmr->instance_id &&
+                           cps->cfg().shape.skinned_mesh_renderer_id == csmr->instance_id &&
+                           csmr->instance_id != psmr->instance_id && cps->cfg().shape.mesh_shape_type == 2 &&
+                           near(cps->cfg().shape.mesh_normal_offset, 0.75f) && cps->cfg().shape.use_mesh_material_index &&
+                           !cps->cfg().shape.use_mesh_colors,
+                       "Instantiate preserves mesh shape settings and remaps MeshRenderer/SkinnedMeshRenderer refs");
+            }
+
+            // UnloadUnusedAssets keeps a Mesh referenced only by ParticleSystem.shape.mesh_id alive,
+            // while unloading an unreferenced Mesh.
+            render::Mesh* kept_mesh = build_plane_10x10(true);
+            render::Mesh* unused_mesh = build_plane_10x10(true);
+            const int32_t kept_id = kept_mesh->instance_id;
+            const int32_t unused_id = unused_mesh->instance_id;
+            ParticleSystem* ps_hold = make_system("mesh-gc-holder");
+            {
+                auto& hc = ps_hold->edit();
+                hc.shape.enabled = true;
+                hc.shape.type = kMesh;
+                hc.shape.mesh_id = kept_id;
+                hc.shape.mesh_shape_type = 2;
+            }
+            player::unload_unused_assets("particles-mesh-shape-keep");
+            expect(find_object(kept_id) != nullptr && !kept_mesh->is_destroyed() && find_object(unused_id) == nullptr,
+                   "UnloadUnusedAssets keeps ShapeModule.m_Mesh alive and collects unreferenced mesh");
+            player::destroy_immediate(ps_hold->game_object);
+            player::unload_unused_assets("particles-mesh-shape-release");
+            expect(find_object(kept_id) == nullptr,
+                   "UnloadUnusedAssets collects ShapeModule.m_Mesh after ParticleSystem is destroyed");
+        }
+
+        // 10. Cross-GO MeshRenderer cofactor normal normalization across tiny (0.0005) and negative ({-1, 1, 1}) scales.
+        {
+            auto* sloped = new render::Mesh();
+            const Vector3 sv[3] = {{0, 0, 0}, {-0.8f, 0.6f, 0}, {0, 0, 1}};
+            const Vector3 sn[3] = {{0.6f, 0.8f, 0}, {0.6f, 0.8f, 0}, {0.6f, 0.8f, 0}};
+            const uint32_t si[3] = {0, 1, 2};
+            sloped->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(sv), 3, true);
+            sloped->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(sn), 3);
+            sloped->set_indices(0, 0, si, 3, true, 0);
+
+            auto check_mr_scale = [&](const char* label, Vector3 scale, Vector3 want_vel) {
+                GameObject* mr_go = make_go(label, {1.0f, 2.0f, 3.0f});
+                mr_go->transform()->local_scale = scale;
+                auto* mf = new render::MeshFilter();
+                mf->shared_mesh = sloped;
+                auto* mr = new render::MeshRenderer();
+                mr_go->add_component(mf);
+                mr_go->add_component(mr);
+
+                ParticleSystem* ps = make_system(label, {0, 0, 0});
+                auto& c = ps->edit();
+                c.main.auto_random_seed = false;
+                c.main.random_seed = 5001u;
+                c.main.simulation_space = 1;  // World
+                c.main.start_speed = MinMaxCurve(5.0f);
+                c.shape.enabled = true;
+                c.shape.type = kMeshRenderer;
+                c.shape.mesh_renderer_id = mr->instance_id;
+                c.shape.mesh_shape_type = 2;
+                emit(ps, 32);
+                bool ok = ps->particle_count() == 32;
+                for (const Particle& p : ps->particles) {
+                    if (!near(p.velocity.x, want_vel.x, 1e-3f) || !near(p.velocity.y, want_vel.y, 1e-3f) ||
+                        !near(p.velocity.z, want_vel.z, 1e-3f)) {
+                        ok = false;
+                    }
+                }
+                expect(ok, label);
+            };
+
+            // Tiny scale 0.0005: cofactor entries would be ~2.5e-7 without normalization and collapse to (0, 1, 0).
+            check_mr_scale("cross-GO MeshRenderer tiny scale (0.0005) preserves exact normal direction",
+                           {0.0005f, 0.0005f, 0.0005f}, {3.0f, 4.0f, 0.0f});
+            // Negative scale {-1, 1, 1}: mirrors normal X component to (-0.6, 0.8, 0) * 5 = (-3, 4, 0).
+            check_mr_scale("cross-GO MeshRenderer negative scale (-1, 1, 1) mirrors normal direction cleanly",
+                           {-1.0f, 1.0f, 1.0f}, {-3.0f, 4.0f, 0.0f});
+        }
+
+        // 11. MeshShapeCache lazy tri_indices in unfiltered Vertex mode + LRU byte-budget eviction.
+        {
+            clear_mesh_shape_cache_for_test();
+            set_mesh_shape_cache_budget_for_test(0);
+
+            // Positions-only 10x10 plane: 121 vertices (1452 bytes) and 200 triangles (600 indices = 2400 bytes).
+            render::Mesh* lazy_m = build_plane_10x10(false);
+            ParticleSystem* ps_lazy = make_system("mesh-lazy-tri");
+            auto& lc = ps_lazy->edit();
+            lc.main.auto_random_seed = false;
+            lc.main.random_seed = 6001u;
+            lc.shape.enabled = true;
+            lc.shape.type = kMesh;
+            lc.shape.mesh_id = lazy_m->instance_id;
+            lc.shape.mesh_shape_type = 0;  // Unfiltered Vertex mode
+            emit(ps_lazy, 20);
+            const size_t vert_only_bytes = mesh_shape_cache_memory().requested;
+            const size_t expected_pos_bytes = size_t(lazy_m->vertex_count()) * sizeof(Vector3);
+            expect(vert_only_bytes == expected_pos_bytes,
+                   "unfiltered Vertex mode skips tri_indices and CDF allocation in MeshShapeCache");
+
+            clear(ps_lazy);
+            ps_lazy->edit().shape.mesh_shape_type = 2;  // Switch same mesh to Triangle mode -> lazy tri_indices + CDF
+            emit(ps_lazy, 20);
+            const size_t tri_bytes = mesh_shape_cache_memory().requested;
+            expect(tri_bytes >= expected_pos_bytes + 600u * sizeof(uint32_t) + 200u * sizeof(float),
+                   "switching cached mesh to Triangle mode builds tri_indices and tri_area_cdf lazily");
+
+            // LRU byte-budget eviction keeps total cached bytes bounded while retaining a single large mesh.
+            clear_mesh_shape_cache_for_test();
+            const size_t cap_bytes = expected_pos_bytes * 2 + 128;  // Fits at most 2 planes
+            set_mesh_shape_cache_budget_for_test(cap_bytes);
+            bool bounded_ok = true;
+            for (int i = 0; i < 5; ++i) {
+                render::Mesh* bm = build_plane_10x10(false);
+                ParticleSystem* bps = make_system("mesh-budget-evict");
+                auto& bc = bps->edit();
+                bc.shape.enabled = true;
+                bc.shape.type = kMesh;
+                bc.shape.mesh_id = bm->instance_id;
+                bc.shape.mesh_shape_type = 0;
+                emit(bps, 4);
+                const size_t used = mesh_shape_cache_memory().requested;
+                if (bps->particle_count() != 4 || used == 0 || used > cap_bytes) bounded_ok = false;
+            }
+            expect(bounded_ok && mesh_shape_cache_memory().requested == expected_pos_bytes * 2,
+                   "MeshShapeCache LRU eviction bounds total memory to configured byte budget");
+
+            // Single mesh exceeding cap_bytes still works and evicts all older slots.
+            auto* big_m = new render::Mesh();
+            std::vector<Vector3> big_v(500, Vector3{7.0f, 0.0f, 0.0f});
+            big_m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(big_v.data()),
+                               int(big_v.size()), true);
+            ParticleSystem* ps_big = make_system("mesh-over-budget");
+            auto& bigc = ps_big->edit();
+            bigc.shape.enabled = true;
+            bigc.shape.type = kMesh;
+            bigc.shape.mesh_id = big_m->instance_id;
+            bigc.shape.mesh_shape_type = 0;
+            emit(ps_big, 5);
+            expect(ps_big->particle_count() == 5 && near(ps_big->particles[0].position.x, 7.0f) &&
+                       mesh_shape_cache_memory().requested == big_v.size() * sizeof(Vector3),
+                   "MeshShapeCache retains active slot when a single mesh exceeds the byte budget");
+
+            set_mesh_shape_cache_budget_for_test(0);
+            clear_mesh_shape_cache_for_test();
+        }
+
+        // 12. Leading degenerate zero-area triangles and zero-length edges are never selected (even at u == 0.0f).
+        {
+            // Triangle 0: degenerate zero-area (and zero-length edges) at x = -100.
+            // Triangle 1: degenerate collinear zero-area at x = -50.
+            // Triangle 2: valid right triangle at x in [10, 20].
+            auto* degen_tri = new render::Mesh();
+            const Vector3 dtv[9] = {
+                {-100, 0, 0}, {-100, 0, 0}, {-100, 0, 0},
+                {-50, 0, 0},  {-49, 0, 0},  {-48, 0, 0},
+                {10, 0, 0},   {10, 0, 10},  {20, 0, 0},
+            };
+            const uint32_t dti[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+            degen_tri->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(dtv), 9, true);
+            degen_tri->set_indices(0, 0, dti, 9, true, 0);
+
+            ParticleSystem* ps_dt = make_system("mesh-degen-tri");
+            auto& dtc = ps_dt->edit();
+            dtc.main.auto_random_seed = false;
+            dtc.main.random_seed = 7001u;
+            dtc.main.max_particles = 1000;
+            dtc.shape.enabled = true;
+            dtc.shape.type = kMesh;
+            dtc.shape.mesh_id = degen_tri->instance_id;
+            dtc.shape.mesh_shape_type = 2;  // Triangle
+
+            // Force exact u == 0.0f on the first CDF lookup via EmitParams (no RNG draws before sample_shape).
+            EmitParams ep{};
+            ep.random_seed_set = true;
+            ep.particle.seed = 1u;
+            ep.start_lifetime_set = true;
+            ep.particle.start_lifetime = 5.0f;
+            ps_dt->rng_seeded = true;
+            ps_dt->rng = {0u, 1u, 1u, 0u};  // First r.next() returns 0 -> r.value() == 0.0f.
+            emit(ps_dt, ep, 1);
+            emit(ps_dt, 500);
+            bool dt_ok = ps_dt->particle_count() == 501;
+            for (const Particle& p : ps_dt->particles) {
+                if (p.position.x < 9.99f || p.position.x > 20.01f) dt_ok = false;
+            }
+            expect(dt_ok, "Triangle CDF uses upper_bound so leading degenerate zero-area triangles are never sampled");
+
+            // Leading degenerate zero-length edges (all 3 edges of triangle 0 have length 0 at x = -100),
+            // followed by a valid triangle at x in [10, 20].
+            auto* degen_edge = new render::Mesh();
+            const Vector3 dev[6] = {
+                {-100, 0, 0}, {-100, 0, 0}, {-100, 0, 0},
+                {10, 0, 0},   {10, 0, 10},  {20, 0, 0},
+            };
+            const uint32_t dei[6] = {0, 1, 2, 3, 4, 5};
+            degen_edge->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(dev), 6, true);
+            degen_edge->set_indices(0, 0, dei, 6, true, 0);
+
+            ParticleSystem* ps_de = make_system("mesh-degen-edge");
+            auto& dec = ps_de->edit();
+            dec.main.auto_random_seed = false;
+            dec.main.random_seed = 7002u;
+            dec.main.max_particles = 1000;
+            dec.shape.enabled = true;
+            dec.shape.type = kMesh;
+            dec.shape.mesh_id = degen_edge->instance_id;
+            dec.shape.mesh_shape_type = 1;  // Edge
+            ps_de->rng_seeded = true;
+            ps_de->rng = {0u, 1u, 1u, 0u};  // Exact u == 0.0f on first CDF lookup.
+            emit(ps_de, ep, 1);
+            emit(ps_de, 500);
+            bool de_ok = ps_de->particle_count() == 501;
+            for (const Particle& p : ps_de->particles) {
+                if (p.position.x < 9.99f || p.position.x > 20.01f) de_ok = false;
+            }
+            expect(de_ok, "Edge CDF uses upper_bound so leading degenerate zero-length edges are never sampled");
+        }
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }
