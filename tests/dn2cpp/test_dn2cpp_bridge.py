@@ -107,7 +107,9 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
     # 2b. The generated code dirties a reference store's destination BEFORE the store (dn2cpp_gc_write_barrier): a
     # world stop between the two then finds the value still in its temp. A field store into `tN` followed by
     # `dn2cpp_gc_write_barrier((void*)(tN))` is the old order.
-    store_re = re.compile(r"\(\s*(t\d+)\s*\)\)->f_\w+ = [^;]+;\s*$")
+    store_re = re.compile(
+        r"(?:dn2cpp_store_release\(&\(\(\([^)]*\)\s*(t\d+)\)->f_\w+\),\s*[^;]+\)|\(\s*(t\d+)\s*\)\)->f_\w+ = [^;]+);\s*$"
+    )
     barrier_re = re.compile(r"^\s*dn2cpp_gc_write_barrier(?:_if_heap)?\(\(void\*\)\((t\d+)\)\);")
     after = before = 0
     for src in sorted(gen_dir.glob("generated*.cpp")):
@@ -116,11 +118,11 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
             b = barrier_re.match(lines[i])
             if b:
                 s_prev = store_re.search(lines[i - 1])
-                if s_prev and s_prev.group(1) == b.group(1):
+                if s_prev and (s_prev.group(1) or s_prev.group(2)) == b.group(1):
                     after += 1
                 if i + 1 < len(lines):
                     s_next = store_re.search(lines[i + 1])
-                    if s_next and s_next.group(1) == b.group(1):
+                    if s_next and (s_next.group(1) or s_next.group(2)) == b.group(1):
                         before += 1
     if after or not before:
         sys.exit(f"FAIL: {after} field store(s) barriered after the store, {before} before (want 0 and some)")

@@ -490,7 +490,7 @@ def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
             print(f"{'PASS' if ok else 'FAIL'}: [{mode}] Game.GrassTile.{method} is defined")
             failures += 0 if ok else 1
         # A castclass to a CoreLib type the mscorlib facade doesn't forward (internal) checks against that type.
-        ok = bool(re.search(r"dn2cpp_castclass\([^;]*&ti_System_OrdinalCaseSensitiveComparer\)", gen + "\n" + header))
+        ok = bool(re.search(r"dn2cpp_castclass(?:_sealed|_class)?\([^;]*&ti_System_OrdinalCaseSensitiveComparer\)", gen + "\n" + header))
         print(f"{'PASS' if ok else 'FAIL'}: [{mode}] castclass [mscorlib]System.OrdinalCaseSensitiveComparer has its type")
         failures += 0 if ok else 1
         # Zero-arg void instance methods on reference types store their body pointer directly (direct_void0=1)

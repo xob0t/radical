@@ -65,7 +65,6 @@ void dn2cpp_set_diag_sink(void (*)(int32_t, const char*)) {}
 void dn2cpp_gc_publish_pending_finalizers() {}
 void dn2cpp_register_finalizer(Dn2CppObject*) {}
 void dn2cpp_gc_write_barrier(void*) {}
-void dn2cpp_gc_write_barrier_if_heap(void*) {}
 int64_t dn2cpp_gc_heap_size_bytes() { return 0; }
 int64_t dn2cpp_gc_free_bytes() { return 0; }
 
@@ -83,7 +82,7 @@ Dn2CppString* dn2cpp_string_from_chars(const char16_t* chars, int32_t len) {
     auto* s = static_cast<Dn2CppString*>(dn2cpp_alloc(sizeof(Dn2CppString)));
     auto* buf = static_cast<char16_t*>(dn2cpp_alloc(size_t(len + 1) * sizeof(char16_t)));
     s->type = &dn2cpp_string_type;
-    s->length = len;
+    s->length = static_cast<Dn2CppLength>(len);
     if (chars && len > 0) std::memcpy(buf, chars, size_t(len) * sizeof(char16_t));
     buf[len] = 0;
     s->chars = buf;
@@ -92,7 +91,7 @@ Dn2CppString* dn2cpp_string_from_chars(const char16_t* chars, int32_t len) {
 
 Dn2CppString* dn2cpp_string_literal(const char16_t* chars, int32_t len) {
     if (len == 0) {
-        static Dn2CppString empty_lit{&dn2cpp_string_type, 0, u""};
+        static Dn2CppString empty_lit{&dn2cpp_string_type, static_cast<Dn2CppLength>(0), u""};
         return &empty_lit;
     }
     return dn2cpp_string_from_chars(chars, len);

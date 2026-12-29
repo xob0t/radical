@@ -56,14 +56,14 @@ def check_codegen(gen_dir):
     funcs = extract_functions(gen_dir)
     failures = []
 
-    # 1. dn2cpp_elem_addr_t<T> emitted for typed primitive & struct arrays, with ZERO duplicate dn2cpp_bounds_check
+    # 1. dn2cpp_elem_addr<sizeof(T)> emitted for typed primitive & struct arrays, with ZERO duplicate dn2cpp_bounds_check
     elem_cases = [
-        ("Probe_SumFloatArray", "dn2cpp_elem_addr_t<float>("),
-        ("Probe_SumDoubleArray", "dn2cpp_elem_addr_t<double>("),
-        ("Probe_SumByteArray", "dn2cpp_elem_addr_t<uint8_t>("),
-        ("Probe_SumShortArray", "dn2cpp_elem_addr_t<int16_t>("),
-        ("Probe_SumLongArray", "dn2cpp_elem_addr_t<int64_t>("),
-        ("Probe_SumVec3Array", "dn2cpp_elem_addr_t<"),
+        ("Probe_SumFloatArray", "dn2cpp_elem_addr<sizeof(float)>("),
+        ("Probe_SumDoubleArray", "dn2cpp_elem_addr<sizeof(double)>("),
+        ("Probe_SumByteArray", "dn2cpp_elem_addr<sizeof(uint8_t)>("),
+        ("Probe_SumShortArray", "dn2cpp_elem_addr<sizeof(int16_t)>("),
+        ("Probe_SumLongArray", "dn2cpp_elem_addr<sizeof(int64_t)>("),
+        ("Probe_SumVec3Array", "dn2cpp_elem_addr<sizeof("),
     ]
     for fn_name, want_call in elem_cases:
         sig, body = find_func(funcs, fn_name)
@@ -74,17 +74,18 @@ def check_codegen(gen_dir):
         if "dn2cpp_bounds_check(" in body:
             failures.append(f"{fn_name}: unexpected duplicate dn2cpp_bounds_check() in:\n{body}")
 
-    # 2. Pointer-free boxing emits dn2cpp_no_gc_refs; ref-containing struct boxing MUST NOT
+    # 2. Pointer-free boxing emits 2-arg dn2cpp_box(ti, &v) (routing to atomic dn2cpp_box_fixed/dn2cpp_box_large_no_refs);
+    #    ref-containing struct boxing MUST emit 3-arg dn2cpp_box(ti, &v, sizeof(...))
     for fn_name in ("Probe_BoxInt", "Probe_BoxVec3", "Probe_BoxNullableVec3"):
         _, body = find_func(funcs, fn_name)
-        if "dn2cpp_no_gc_refs" not in body:
-            failures.append(f"{fn_name}: missing dn2cpp_no_gc_refs atomic box tag")
+        if "dn2cpp_box(" not in body:
+            failures.append(f"{fn_name}: missing dn2cpp_box() in:\n{body}")
+        if "sizeof(" in body and "dn2cpp_box(" in body:
+            failures.append(f"{fn_name}: expected 2-arg ref-free dn2cpp_box(ti, &v), got sizeof() in:\n{body}")
     for fn_name in ("Probe_BoxNamedVec", "Probe_BoxNestedRef"):
         _, body = find_func(funcs, fn_name)
-        if "dn2cpp_box(" not in body:
-            failures.append(f"{fn_name}: missing dn2cpp_box()")
-        if "dn2cpp_no_gc_refs" in body:
-            failures.append(f"{fn_name}: MUST NOT use dn2cpp_no_gc_refs for ref-containing struct!")
+        if "dn2cpp_box(" not in body or "sizeof(" not in body:
+            failures.append(f"{fn_name}: MUST use 3-arg scanned dn2cpp_box(ti, &v, sizeof(...)) for ref-containing struct!\n{body}")
 
     # 3. Pointer-free class newobj emits dn2cpp_alloc_atomic_zero; ref/finalizable classes MUST use dn2cpp_alloc
     for fn_name in ("Probe_MakeScalarNode", "Probe_MakeDerivedScalar"):

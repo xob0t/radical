@@ -75,14 +75,11 @@ void dn2cpp_register_finalizer(Dn2CppObject*) {}
 static std::vector<void*> barriers;
 void dn2cpp_gc_write_barrier(void* slot) {
     void* base = GC_base(slot);
-    if (!base) std::abort();  // the unconditional barrier requires a heap address
+    if (!base) return;  // upstream dn2cpp_gc_write_barrier_if_heap delegates non-heap addresses here
     const size_t remaining = GC_size(base) - (reinterpret_cast<uintptr_t>(slot) - reinterpret_cast<uintptr_t>(base));
     uintptr_t old = 0;
     std::memcpy(&old, slot, std::min(remaining, sizeof(old)));
     if (!old) barriers.push_back(slot);
-}
-void dn2cpp_gc_write_barrier_if_heap(void* slot) {
-    if (GC_base(slot)) dn2cpp_gc_write_barrier(slot);
 }
 static bool dirtied_before(void* slot) {
     return std::find(barriers.begin(), barriers.end(), slot) != barriers.end();
@@ -110,7 +107,7 @@ Dn2CppString* dn2cpp_string_from_chars(const char16_t* chars, int32_t len) {
     auto* s = static_cast<Dn2CppString*>(dn2cpp_alloc(sizeof(Dn2CppString)));
     auto* buf = static_cast<char16_t*>(dn2cpp_alloc(size_t(len + 1) * sizeof(char16_t)));
     s->type = &dn2cpp_string_type;
-    s->length = len;
+    s->length = static_cast<Dn2CppLength>(len);
     if (chars && len > 0) std::memcpy(buf, chars, size_t(len) * sizeof(char16_t));
     buf[len] = 0;
     s->chars = buf;
@@ -119,7 +116,7 @@ Dn2CppString* dn2cpp_string_from_chars(const char16_t* chars, int32_t len) {
 
 Dn2CppString* dn2cpp_string_literal(const char16_t* chars, int32_t len) {
     if (len == 0) {
-        static Dn2CppString empty_lit{&dn2cpp_string_type, 0, u""};
+        static Dn2CppString empty_lit{&dn2cpp_string_type, static_cast<Dn2CppLength>(0), u""};
         return &empty_lit;
     }
     return dn2cpp_string_from_chars(chars, len);
@@ -155,7 +152,7 @@ Dn2CppArrayRef* dn2cpp_newarr_ref_t(int32_t len, const Dn2CppTypeInfo* ti) {
     g_newarr_ref_calls++;
     auto* a = static_cast<Dn2CppArrayRef*>(dn2cpp_alloc(sizeof(Dn2CppArrayRef)));
     a->type = ti;
-    a->length = len;
+    a->length = static_cast<Dn2CppLength>(len);
     return a;
 }
 
@@ -163,7 +160,7 @@ Dn2CppArrayI4* dn2cpp_newarr_i4_t(int32_t len, const Dn2CppTypeInfo* ti) {
     g_newarr_i4_calls++;
     auto* a = static_cast<Dn2CppArrayI4*>(dn2cpp_alloc(sizeof(Dn2CppArrayI4)));
     a->type = ti;
-    a->length = len;
+    a->length = static_cast<Dn2CppLength>(len);
     return a;
 }
 
@@ -172,7 +169,7 @@ Dn2CppArrayN* dn2cpp_newarr_n_t(int32_t len, int32_t elem_size, const Dn2CppType
     g_last_newarr_elem_size = elem_size;
     auto* a = static_cast<Dn2CppArrayN*>(dn2cpp_alloc(sizeof(Dn2CppArrayN)));
     a->type = ti;
-    a->length = len;
+    a->length = static_cast<Dn2CppLength>(len);
     a->elemSize = elem_size;
     return a;
 }
@@ -182,7 +179,7 @@ Dn2CppArrayN* dn2cpp_newarr_n_atomic_t(int32_t len, int32_t elem_size, const Dn2
     g_last_newarr_elem_size = elem_size;
     auto* a = static_cast<Dn2CppArrayN*>(dn2cpp_alloc(sizeof(Dn2CppArrayN)));
     a->type = ti;
-    a->length = len;
+    a->length = static_cast<Dn2CppLength>(len);
     a->elemSize = elem_size;
     return a;
 }
@@ -192,7 +189,7 @@ Dn2CppObject* dn2cpp_array_create_instance(Dn2CppType* t, const int32_t* lengths
     if (!t || !lengths || rank != 1 || lengths[0] < 0) return nullptr;
     auto* a = static_cast<Dn2CppArrayRef*>(dn2cpp_alloc(sizeof(Dn2CppArrayRef)));
     a->type = g_next_arr_ti;
-    a->length = lengths[0];
+    a->length = static_cast<Dn2CppLength>(lengths[0]);
     return reinterpret_cast<Dn2CppObject*>(a);
 }
 int32_t dn2cpp_array_length_dyn(Dn2CppObject* o) {
