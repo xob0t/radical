@@ -1552,6 +1552,51 @@ def dn2cpp_pc_outputs(p):
     return DN2CPP_LINUX_OUTPUTS if p.linux else DN2CPP_PC_OUTPUTS
 
 
+def _data_scan_fingerprint(data_dir):
+    """Cheap fingerprint over scanner sources + the data folder's loose serialized files, data.unity3d,
+    and StreamingAssets bundles (path, size, mtime_ns)."""
+    import unityfs
+    h = hashlib.sha256()
+    h.update(b"data-scan-v1\n")
+    for src in (HERE / "unityfs.py", HERE / "engine_classes.py", HERE / "persistent_calls.py"):
+        h.update(f"src:{src.name}:{sha256(src)}\n".encode("utf-8"))
+    data_dir = Path(data_dir)
+    entries = []
+    if data_dir.is_dir():
+        for child in sorted(data_dir.iterdir(), key=lambda x: x.name.lower()):
+            if child.is_file() and (unityfs.is_serialized_name(child.name) or child.name.lower() == "data.unity3d"):
+                entries.append(child)
+        entries.extend(unityfs.streaming_bundles(data_dir))
+    for path in entries:
+        try:
+            st = path.stat()
+            rel = path.relative_to(data_dir).as_posix().lower()
+            h.update(f"f:{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+        except OSError:
+            pass
+    return h.hexdigest()
+
+
+def _load_data_scan_cache(p):
+    cache_path = p.arch_dir / "data-scan-cache.json"
+    if not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_data_scan_cache(p, cache):
+    try:
+        p.arch_dir.mkdir(parents=True, exist_ok=True)
+        (p.arch_dir / "data-scan-cache.json").write_text(
+            json.dumps(cache, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def persistent_calls_list(p):
     """The targets of the game's UnityEvent persistent calls (persistent_calls.py), written to
     <arch>/persistent-calls.tsv for RadicalDn2Cpp's --persistent-calls: {"path", "sha256", "targets"}. None when the
@@ -1565,14 +1610,25 @@ def persistent_calls_list(p):
     if not data.is_dir():
         log(f"  persistent calls: no {data}; none kept by name")
         return None
-    targets, unresolved = persistent_calls.scan(data)
     out = p.arch_dir / "persistent-calls.tsv"
+    fp = _data_scan_fingerprint(data)
+    cache = _load_data_scan_cache(p)
+    hit = cache.get("persistent_calls")
+    if (isinstance(hit, dict) and hit.get("fingerprint") == fp and out.is_file()
+            and sha256(out) == hit.get("sha256") and isinstance(hit.get("targets"), int)):
+        log(f"  persistent calls: reusing cached {out.name} ({hit['targets']} methods)")
+        return {"path": out.as_posix(), "sha256": hit["sha256"], "targets": hit["targets"]}
+    targets, unresolved = persistent_calls.scan(data)
+    p.arch_dir.mkdir(parents=True, exist_ok=True)
     persistent_calls.write_tsv(targets, out)
     for name, at, method, why in unresolved:
         log(f"  persistent calls: {name} at {at}: {method} not kept ({why})")
     log(f"  persistent calls: {len(targets)} methods on their targets' types, from "
         f"{sum(e['count'] for e in targets.values())} calls in {data.name}")
-    return {"path": out.as_posix(), "sha256": sha256(out), "targets": len(targets)}
+    digest = sha256(out)
+    cache["persistent_calls"] = {"fingerprint": fp, "sha256": digest, "targets": len(targets)}
+    _save_data_scan_cache(p, cache)
+    return {"path": out.as_posix(), "sha256": digest, "targets": len(targets)}
 
 
 def engine_classes_list(p):
@@ -1588,13 +1644,24 @@ def engine_classes_list(p):
     if not data.is_dir():
         log(f"  engine classes: no {data}; only the IL's")
         return None
+    out = p.arch_dir / "engine-classes.txt"
+    fp = _data_scan_fingerprint(data)
+    cache = _load_data_scan_cache(p)
+    hit = cache.get("engine_classes")
+    if (isinstance(hit, dict) and hit.get("fingerprint") == fp and out.is_file()
+            and sha256(out) == hit.get("sha256") and isinstance(hit.get("classes"), int)):
+        log(f"  engine classes: reusing cached {out.name} ({hit['classes']} classes)")
+        return {"path": out.as_posix(), "sha256": hit["sha256"], "classes": hit["classes"]}
     names, unreadable = engine_classes.scan(data)
     for name, why in unreadable:
         log(f"  engine classes: {name} unreadable ({why})")
-    out = p.arch_dir / "engine-classes.txt"
+    p.arch_dir.mkdir(parents=True, exist_ok=True)
     engine_classes.write_list(names, out)
     log(f"  engine classes: {len(names)} in {data.name}'s class tables")
-    return {"path": out.as_posix(), "sha256": sha256(out), "classes": len(names)}
+    digest = sha256(out)
+    cache["engine_classes"] = {"fingerprint": fp, "sha256": digest, "classes": len(names)}
+    _save_data_scan_cache(p, cache)
+    return {"path": out.as_posix(), "sha256": digest, "classes": len(names)}
 
 
 def _explicit_keep_ui_toolkit(p, a):
@@ -1609,8 +1676,17 @@ def _data_ui_toolkit_hit(p):
     data = Path(game) / p.pack.data
     if not data.is_dir():
         return None
+    fp = _data_scan_fingerprint(data)
+    cache = _load_data_scan_cache(p)
+    hit = cache.get("ui_toolkit")
+    if isinstance(hit, dict) and hit.get("fingerprint") == fp and "result" in hit:
+        val = hit["result"]
+        return tuple(val) if isinstance(val, list) and len(val) == 2 else None
     import persistent_calls
-    return persistent_calls.uses_ui_toolkit(data)
+    res = persistent_calls.uses_ui_toolkit(data)
+    cache["ui_toolkit"] = {"fingerprint": fp, "result": list(res) if res is not None else None}
+    _save_data_scan_cache(p, cache)
+    return res
 
 
 def _float_semantics(a):

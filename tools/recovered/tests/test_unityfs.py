@@ -5,10 +5,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+import build  # noqa: E402
 import engine_classes as ec  # noqa: E402
 import persistent_calls as pc  # noqa: E402
 import unityfs  # noqa: E402
@@ -45,11 +47,16 @@ def _lzma_compress_unity(data):
 
 def make_unityfs(entries, *, fmt=7, block_size=256, block_comp=0, header_comp=0,
                  info_at_end=False, pad_start=False):
-    """Build a synthetic UnityFS bundle from [(entry_path, bytes), ...]."""
+    """Build a synthetic UnityFS bundle from [(entry_path, bytes[, flags]), ...]."""
     stream = bytearray()
     meta_entries = []
-    for path, payload in entries:
-        meta_entries.append((len(stream), len(payload), 4, path))
+    for item in entries:
+        if len(item) == 3:
+            path, payload, eflags = item
+        else:
+            path, payload = item
+            eflags = 4
+        meta_entries.append((len(stream), len(payload), eflags, path))
         stream.extend(payload)
     stream_bytes = bytes(stream)
 
@@ -352,6 +359,311 @@ class UnityFSTests(unittest.TestCase):
         struct.pack_into("<I", huge_dict, 1, 256 << 20)
         with self.assertRaises(unityfs.UnityFSError):
             unityfs._lzma_decompress_block(bytes(huge_dict), 6)
+
+    def test_large_uncompressed_block_over_64mib_direct_seek(self):
+        """Uncompressed (method == 0) blocks > 64 MiB are valid and read_slice() seeks directly without caching."""
+        big_size = (64 << 20) + 4096
+        head_magic = b"HEAD_SENTINEL_01"
+        tail_offset = (64 << 20) + 2048
+        tail_magic = b"TAIL_PAST_64MIB!"
+        info = bytearray(b"\0" * 16)
+        info.extend(struct.pack(">i", 1))
+        info.extend(struct.pack(">IIH", big_size, big_size, 0))  # uncompressed > 64 MiB
+        info.extend(struct.pack(">i", 1))
+        info.extend(struct.pack(">QQI", 0, big_size, 4))
+        info.extend(b"CAB-big\0")
+        info_bytes = bytes(info)
+
+        prefix = b"UnityFS\0" + struct.pack(">I", 7) + b"5.x.x\0" + b"6000.0.60f1\0"
+        hdr_end = len(prefix) + 20
+        hdr_pad = (-hdr_end) % 16
+        data_at = hdr_end + hdr_pad + len(info_bytes)
+        total = data_at + big_size
+        header = prefix + struct.pack(">QIII", total, len(info_bytes), len(info_bytes), 0) + b"\0" * hdr_pad + info_bytes
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "huge.bundle"
+            with open(p, "wb") as f:
+                f.write(header)
+                f.seek(data_at)
+                f.write(head_magic)
+                f.seek(data_at + tail_offset)
+                f.write(tail_magic)
+                f.seek(total - 1)
+                f.write(b"\0")
+
+            with unityfs.UnityFS(p) as fs:
+                entries = fs.serialized_entries()
+                self.assertEqual([e.path for e in entries], ["CAB-big"])
+                entry = entries[0]
+                self.assertEqual(fs.read_slice(entry, 0, len(head_magic)), head_magic)
+                self.assertEqual(fs.read_slice(entry, tail_offset, len(tail_magic)), tail_magic)
+                # Direct seek must never cache uncompressed blocks in the LRU cache.
+                self.assertEqual(len(fs._cache), 0)
+
+            # Uncompressed block with comp != uncomp must still be rejected.
+            bad_uncomp = bytearray(header)
+            # Patch comp field of the single block inside info_bytes.
+            blk_pos = hdr_end + hdr_pad + 16 + 4
+            struct.pack_into(">IIH", bad_uncomp, blk_pos, big_size, big_size - 1, 0)
+            p_bad1 = Path(td) / "bad_uncomp.bundle"
+            with open(p_bad1, "wb") as f:
+                f.write(bad_uncomp)
+                f.seek(total - 1)
+                f.write(b"\0")
+            with self.assertRaises(unityfs.UnityFSError):
+                unityfs.UnityFS(p_bad1)
+
+            # Compressed (LZ4) block with uncomp > 64 MiB must still be rejected.
+            bad_lz4 = bytearray(header)
+            struct.pack_into(">IIH", bad_lz4, blk_pos, big_size, 16, 2)
+            p_bad2 = Path(td) / "bad_lz4.bundle"
+            with open(p_bad2, "wb") as f:
+                f.write(bad_lz4)
+                f.seek(total - 1)
+                f.write(b"\0")
+            with self.assertRaises(unityfs.UnityFSError):
+                unityfs.UnityFS(p_bad2)
+
+    def test_serialized_entries_flags_4_cab_and_skip_non_serialized(self):
+        """serialized_entries() discovers AssetBundle CAB-* / BuildPlayer-* entries via flags & 4 while
+        skipping .resS / .resource sidecars and unflagged non-serialized blobs."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "assetbundle.bundle"
+            p.write_bytes(make_unityfs([
+                ("CAB-a1b2c3d4", b"cab", 4),
+                ("CAB-a1b2c3d4.sharedAssets", b"shared", 4),
+                ("BuildPlayer-MainMenu", b"scene", 4),
+                ("CAB-a1b2c3d4.resS", b"stream", 0),
+                ("CAB-a1b2c3d4.resource", b"audio", 0),
+                ("flagged.resS", b"stream2", 4),
+                ("raw-blob", b"blob", 0),
+                ("level0", b"legacy", 0),
+            ]))
+            with unityfs.UnityFS(p) as fs:
+                got = [e.path for e in fs.serialized_entries()]
+                self.assertEqual(got, [
+                    "BuildPlayer-MainMenu",
+                    "CAB-a1b2c3d4",
+                    "CAB-a1b2c3d4.sharedAssets",
+                    "level0",
+                ])
+
+    def test_addressables_streaming_assets_engine_classes_and_persistent_calls(self):
+        """Addressables .bundle files under StreamingAssets/** (including stripped '0.0.0' versions,
+        embedded TypeTrees, cross-bundle MonoScripts, Object-mode arg_types, >4 parallel bundles, and
+        large uncompressed texture bundles without class 114) are scanned accurately and deterministically."""
+
+        def make_bundle_serialized(objects, externals=(), *, unity_version="0.0.0", type_trees=True):
+            classes = sorted({c for _, c, _ in objects})
+            meta = unity_version.encode("utf-8") + b"\0" + struct.pack("<I", 19) + (b"\1" if type_trees else b"\0")
+            meta += struct.pack("<i", len(classes))
+            for c in classes:
+                meta += struct.pack("<ib", c, 0) + struct.pack("<h", 0 if c == pc.MONO_BEHAVIOUR else -1)
+                if c == pc.MONO_BEHAVIOUR:
+                    meta += b"\x11" * 16
+                meta += b"\x22" * 16
+                if type_trees:
+                    # 1 format-22 node (32 bytes) + 4-byte string table + 1 dependency int32.
+                    meta += struct.pack("<ii", 1, 4) + b"\0" * 32 + b"abc\0" + struct.pack("<ii", 1, 42)
+            meta += struct.pack("<i", len(objects))
+            data, starts = b"", []
+            for _, _, body in objects:
+                data += b"\0" * ((-len(data)) % 8)
+                starts.append(len(data))
+                data += body
+            for (path_id, class_id, body), start in zip(objects, starts):
+                meta += b"\0" * ((-(48 + len(meta))) % 4)
+                meta += struct.pack("<qqIi", path_id, start, len(body), classes.index(class_id))
+            meta += struct.pack("<i", 0)  # script types
+            meta += struct.pack("<i", len(externals))
+            for name in externals:
+                meta += b"\0" + b"\0" * 16 + struct.pack("<i", 0) + name.encode("utf-8") + b"\0"
+            meta += struct.pack("<i", 0) + b"\0"  # ref types, user info
+            data_offset = 48 + len(meta)
+            data_offset += (-data_offset) % 16
+            header = struct.pack(">IIII", 0, 0, 22, 0) + b"\0\0\0\0" + struct.pack(
+                ">IQQQ", len(meta), data_offset + len(data), data_offset, 0)
+            return (header + meta).ljust(data_offset, b"\0") + data
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Minimal bootstrap root (like a Unity 6 Addressables build).
+            (d / "globalgamemanagers.assets").write_bytes(serialized_file([
+                (5, pc.MONO_SCRIPT, monoscript("LooseScript", "Game", "Assembly-CSharp.dll")),
+            ]))
+            (d / "level0").write_bytes(serialized_file([(1, 1, b"\0" * 8)]))
+
+            aa_dir = d / "StreamingAssets" / "aa" / "StandaloneWindows64"
+            aa_dir.mkdir(parents=True)
+
+            # 1. Dedicated MonoScript bundle (stripped 0.0.0 + embedded TypeTrees).
+            cab_mono = make_bundle_serialized([
+                (100, 142, b"\0" * 8),  # AssetBundle
+                (101, pc.MONO_SCRIPT, monoscript("DoorController", "Game.World", "Assembly-CSharp.dll")),
+                (102, pc.MONO_SCRIPT, monoscript("AudioCue", "Game.Audio", "Assembly-CSharp.dll")),
+            ])
+            (aa_dir / "monoscripts_all.bundle").write_bytes(make_unityfs([
+                ("CAB-1111mono", cab_mono, 4),
+            ], block_comp=2, header_comp=3, pad_start=True))
+
+            # 2. Prefab bundle referencing CAB-1111mono + engine classes absent from bootstrap scene.
+            cab_prefab = make_bundle_serialized([
+                (200, 142, b"\0" * 8),   # AssetBundle
+                (201, 66, b"\0" * 8),    # CompositeCollider2D
+                (202, 231, b"\0" * 8),   # SpringJoint2D
+                (203, 165, b"\0" * 8),   # AudioHighPassFilter
+                (204, 221, b"\0" * 8),   # AnimatorOverrideController
+                (210, pc.MONO_BEHAVIOUR, monobehaviour((1, 101))),  # DoorController in CAB-1111mono
+            ], externals=["archive:/CAB-1111mono/CAB-1111mono"])
+            (aa_dir / "prefabs_all.bundle").write_bytes(make_unityfs([
+                ("CAB-2222prefab", cab_prefab, 4),
+                ("CAB-2222prefab.resS", b"\xaa" * 128, 0),
+            ], block_comp=3, header_comp=2, info_at_end=True))
+
+            # 3. Scene bundle with cross-bundle calls, intra-bundle calls, loose MonoScript, and Object arg_types.
+            cab_scene_shared = make_bundle_serialized([
+                (301, pc.MONO_BEHAVIOUR, monobehaviour((1, 102))),  # AudioCue in CAB-1111mono
+                (302, pc.MONO_BEHAVIOUR, monobehaviour((2, 5))),    # LooseScript in globalgamemanagers.assets
+            ], externals=["archive:/CAB-1111mono/CAB-1111mono", "globalgamemanagers.assets"])
+
+            ev = struct.pack("<i", 4)
+            # Cross-bundle target (CAB-2222prefab -> CAB-1111mono) with Object-mode AudioClip arg_type.
+            ev += call((1, 210), "UnityEngine.MonoBehaviour, UnityEngine.CoreModule", "PlayDoorSound", mode=2,
+                       arg_type="UnityEngine.AudioClip, UnityEngine.AudioModule")
+            # Intra-bundle target (CAB-3333scene.sharedAssets -> CAB-1111mono) with Object-mode Sprite arg_type.
+            ev += call((2, 301), "Game.Audio.AudioCue, Assembly-CSharp", "SetIcon", mode=2,
+                       arg_type="UnityEngine.Sprite, UnityEngine.CoreModule")
+            # Target whose MonoScript lives in loose globalgamemanagers.assets.
+            ev += call((2, 302), "", "OnLooseTrigger", mode=1)
+            # Legacy call (empty type) targeting cross-bundle DoorController.
+            ev += call((1, 210), "", "UnlockLegacy", mode=6)
+            cab_scene = make_bundle_serialized([
+                (310, pc.MONO_BEHAVIOUR, monobehaviour((3, 101), ev)),
+            ], externals=[
+                "archive:/CAB-2222prefab/CAB-2222prefab",
+                "archive:/CAB-3333scene/CAB-3333scene.sharedAssets",
+                "archive:/CAB-1111mono/CAB-1111mono",
+            ])
+            (aa_dir / "scene_main.bundle").write_bytes(make_unityfs([
+                ("CAB-3333scene", cab_scene, 4),
+                ("CAB-3333scene.sharedAssets", cab_scene_shared, 4),
+                ("CAB-3333scene.resS", b"\xbb" * 64, 0),
+            ], block_comp=0))
+
+            # 4. Uncompressed texture-only bundle (no class 114/115) with decoy call bytes inside Texture2D payload.
+            decoy_tex = b"\0" * 32 + call((0, 0), "Fake.NeverScanned, Assembly-CSharp", "BogusMethod", mode=1)
+            cab_tex = make_bundle_serialized([
+                (400, 28, decoy_tex),  # Texture2D (not class 114 -> payload skipped!)
+            ])
+            (aa_dir / "textures_uncompressed.bundle").write_bytes(make_unityfs([
+                ("CAB-4444tex", cab_tex, 4),
+            ], block_comp=0))
+
+            # 5. Extra bundle to ensure >= 4 bundles (exercises ThreadPoolExecutor path) + non-bundle sidecar ignored.
+            cab_extra = make_bundle_serialized([(500, 210, b"\0" * 8)])  # SortingGroup
+            (aa_dir / "extra_sorting.bundle").write_bytes(make_unityfs([
+                ("CAB-5555extra", cab_extra, 4),
+            ], block_comp=2))
+            (aa_dir / "catalog.json").write_text("{}", encoding="utf-8")
+
+            names, unreadable = ec.scan(d)
+            self.assertEqual(unreadable, [])
+            for expected in (
+                "UnityEngine.AnimatorOverrideController",
+                "UnityEngine.AssetBundle",
+                "UnityEngine.AudioHighPassFilter",
+                "UnityEngine.CompositeCollider2D",
+                "UnityEngine.GameObject",
+                "UnityEngine.MonoBehaviour",
+                "UnityEngine.MonoScript",
+                "UnityEngine.Rendering.SortingGroup",
+                "UnityEngine.SpringJoint2D",
+                "UnityEngine.Texture2D",
+            ):
+                self.assertIn(expected, names)
+
+            targets, unresolved = pc.scan(d)
+            self.assertEqual(unresolved, [])
+            self.assertEqual(sorted(targets), [
+                ("Assembly-CSharp", "Game.Audio.AudioCue", "SetIcon"),
+                ("Assembly-CSharp", "Game.LooseScript", "OnLooseTrigger"),
+                ("Assembly-CSharp", "Game.World.DoorController", "PlayDoorSound"),
+                ("Assembly-CSharp", "Game.World.DoorController", "UnlockLegacy"),
+                ("UnityEngine.CoreModule", "UnityEngine.MonoBehaviour", "PlayDoorSound"),
+            ])
+            self.assertEqual(
+                targets[("Assembly-CSharp", "Game.World.DoorController", "PlayDoorSound")]["arg_types"],
+                {"UnityEngine.AudioClip, UnityEngine.AudioModule"},
+            )
+            self.assertEqual(
+                targets[("Assembly-CSharp", "Game.Audio.AudioCue", "SetIcon")]["arg_types"],
+                {"UnityEngine.Sprite, UnityEngine.CoreModule"},
+            )
+            tsv_path = d / "persistent-calls.tsv"
+            pc.write_tsv(targets, tsv_path)
+            tsv_1 = tsv_path.read_text(encoding="utf-8")
+            self.assertIn("UnityEngine.AudioClip, UnityEngine.AudioModule", tsv_1)
+            self.assertIn("UnityEngine.Sprite, UnityEngine.CoreModule", tsv_1)
+            # Re-scanning produces byte-for-byte identical deterministic TSV.
+            targets2, unresolved2 = pc.scan(d)
+            self.assertEqual(unresolved2, [])
+            pc.write_tsv(targets2, tsv_path)
+            self.assertEqual(tsv_path.read_text(encoding="utf-8"), tsv_1)
+
+            # UI Toolkit absent before adding a UIDocument bundle, detected once one exists in StreamingAssets.
+            self.assertIsNone(pc.uses_ui_toolkit(d))
+            cab_ui = make_bundle_serialized([
+                (600, pc.MONO_SCRIPT, monoscript("UIDocument", "UnityEngine.UIElements",
+                                                 "UnityEngine.UIElementsModule.dll")),
+            ])
+            (aa_dir / "ui_toolkit.bundle").write_bytes(make_unityfs([("CAB-6666ui", cab_ui, 4)], block_comp=2))
+            self.assertEqual(pc.uses_ui_toolkit(d), ("UnityEngine.UIElements.UIDocument", "UnityEngine.UIElementsModule"))
+
+    def test_build_data_scan_cache_hit_and_invalidation(self):
+        """build.py's data-scan cache reuses outputs when data is unchanged and invalidates when a bundle changes."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game = root / "game"
+            data = game / "Game_Data"
+            aa = data / "StreamingAssets" / "aa"
+            aa.mkdir(parents=True)
+            cab1 = serialized_file([
+                (10, pc.MONO_SCRIPT, monoscript("Door", "", "Assembly-CSharp.dll")),
+                (11, 66, b"\0" * 8),  # CompositeCollider2D
+                (12, pc.MONO_BEHAVIOUR, monobehaviour(
+                    (0, 10), struct.pack("<i", 1) + call((0, 12), "Door, Assembly-CSharp", "Open"))),
+            ])
+            (aa / "a.bundle").write_bytes(make_unityfs([("CAB-a", cab1, 4)]))
+
+            arch_dir = root / "arch"
+            p = mock.Mock(game=game, pack=mock.Mock(data="Game_Data"), arch_dir=arch_dir)
+            r1_pc = build.persistent_calls_list(p)
+            r1_ec = build.engine_classes_list(p)
+            self.assertEqual(r1_pc["targets"], 1)
+            self.assertIn("UnityEngine.CompositeCollider2D", Path(r1_ec["path"]).read_text(encoding="utf-8"))
+            self.assertIsNone(build._data_ui_toolkit_hit(p))
+
+            # Second call with unchanged data hits the cache without invoking the scanners.
+            with mock.patch.object(pc, "scan", side_effect=AssertionError("expected cache hit")), \
+                 mock.patch.object(ec, "scan", side_effect=AssertionError("expected cache hit")), \
+                 mock.patch.object(pc, "uses_ui_toolkit", side_effect=AssertionError("expected cache hit")):
+                self.assertEqual(build.persistent_calls_list(p), r1_pc)
+                self.assertEqual(build.engine_classes_list(p), r1_ec)
+                self.assertIsNone(build._data_ui_toolkit_hit(p))
+
+            # Adding a new bundle under StreamingAssets invalidates all three cached results.
+            cab2 = serialized_file([
+                (20, 231, b"\0" * 8),  # SpringJoint2D
+                (21, pc.MONO_SCRIPT, monoscript("UIDocument", "UnityEngine.UIElements",
+                                                "UnityEngine.UIElementsModule.dll")),
+            ])
+            (aa / "b.bundle").write_bytes(make_unityfs([("CAB-b", cab2, 4)]))
+            r2_ec = build.engine_classes_list(p)
+            self.assertNotEqual(r2_ec["sha256"], r1_ec["sha256"])
+            self.assertIn("UnityEngine.SpringJoint2D", Path(r2_ec["path"]).read_text(encoding="utf-8"))
+            self.assertEqual(build._data_ui_toolkit_hit(p),
+                             ("UnityEngine.UIElements.UIDocument", "UnityEngine.UIElementsModule"))
 
 
 if __name__ == "__main__":

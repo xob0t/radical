@@ -132,8 +132,10 @@ List<(string Assembly, string Type)>? persistentCallArgTypes = null;
 if (persistentCalls is not null)
 {
     if (PersistentCalls.WriteLinkXml(persistentCalls, references.Prepend(input), outDir) is { } persistentLinkXml)
+    {
         linkXml.Add(persistentLinkXml);
-    persistentCallArgTypes = PersistentCalls.ReadArgTypes(persistentCalls);
+        persistentCallArgTypes = PersistentCalls.ReadArgTypes(persistentCalls);
+    }
 }
 
 int splitBytes = 1 << 20;

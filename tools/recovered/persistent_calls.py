@@ -22,6 +22,8 @@ class, an engine object's is its class, named by the type name the call stores o
     python -I persistent_calls.py <Data folder> [--schema <typetrees>/<version>.bin] [--tsv out.tsv]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 import struct
 import sys
@@ -58,89 +60,126 @@ def serialized_files(data_dir):
 
 # ---- a serialized file's object table (format 14 and later, little-endian metadata) ----
 
+_MAX_META_SIZE = 256 << 20
+
+
+def _parse_meta(name, read_slice):
+    """Parse a serialized file's header, type table, object table, and externals using only header + metadata reads."""
+    head = read_slice(0, 48)
+    if len(head) < 20:
+        raise Unreadable(f"{name}: too small")
+    version = struct.unpack_from(">I", head, 8)[0]
+    if not 14 <= version <= 23:
+        raise Unreadable(f"{name}: format {version}")
+    if head[16] != 0:
+        raise Unreadable(f"{name}: big-endian metadata")
+    if version >= 22:
+        if len(head) < 48:
+            raise Unreadable(f"{name}: truncated format-22 header")
+        meta_size, _, data_offset = struct.unpack_from(">IQQ", head, 20)
+        header_size = 48
+    else:
+        meta_size, _, _, data_offset = struct.unpack_from(">IIII", head, 0)
+        header_size = 20
+    if meta_size > _MAX_META_SIZE:
+        raise Unreadable(f"{name}: metadata size {meta_size} out of range")
+    # Read from offset 0 so 4-byte alignment matches absolute file offsets, like Unity's.
+    d = read_slice(0, header_size + meta_size)
+    if len(d) < header_size + meta_size:
+        raise Unreadable(f"{name}: truncated metadata")
+    p = header_size
+
+    def cstr():
+        nonlocal p
+        end = d.index(b"\0", p)
+        s = d[p:end].decode("utf-8", "replace")
+        p = end + 1
+        return s
+
+    def i32():
+        nonlocal p
+        v = struct.unpack_from("<i", d, p)[0]
+        p += 4
+        return v
+
+    unity_version = cstr()
+    p += 4  # platform
+    type_trees = d[p] != 0
+    p += 1
+    type_count = i32()
+    if type_count < 0:
+        raise Unreadable(f"{name}: invalid type count {type_count}")
+    class_ids = []
+    for _ in range(type_count):
+        class_id, p = engine_classes.type_entry(d, p, version, type_trees)
+        class_ids.append(class_id)
+    obj_count = i32()
+    if obj_count < 0:
+        raise Unreadable(f"{name}: invalid object count {obj_count}")
+    objects = {}
+    for _ in range(obj_count):
+        p += (-p) % 4
+        path_id = struct.unpack_from("<q", d, p)[0]
+        p += 8
+        if version >= 22:
+            start = struct.unpack_from("<Q", d, p)[0]
+            p += 8
+        else:
+            start = struct.unpack_from("<I", d, p)[0]
+            p += 4
+        size, type_index = struct.unpack_from("<Ii", d, p)
+        p += 8
+        if version < 16:
+            # The type is named by its class ID (a script's own negative one); the object's class follows.
+            class_id = struct.unpack_from("<H", d, p)[0]
+            p += 2
+        else:
+            if not 0 <= type_index < len(class_ids):
+                raise Unreadable(f"{name}: object type index {type_index} out of range")
+            class_id = class_ids[type_index]
+        if version < 17:
+            p += 2  # script type index
+        if version in (15, 16):
+            p += 1  # stripped
+        objects[path_id] = (data_offset + start, size, class_id)
+    script_count = i32()
+    if script_count < 0:
+        raise Unreadable(f"{name}: invalid script count {script_count}")
+    for _ in range(script_count):  # script types
+        p += 4
+        p += (-p) % 4
+        p += 8
+    ext_count = i32()
+    if ext_count < 0:
+        raise Unreadable(f"{name}: invalid externals count {ext_count}")
+    externals = []
+    for _ in range(ext_count):
+        cstr()
+        p += 20  # guid, type
+        ext = cstr().replace("\\", "/")
+        low = ext.lower()
+        if low.startswith("archive:/"):
+            ext = ext.rsplit("/", 1)[-1]
+        else:
+            ext = ext.lstrip("/")
+        externals.append(ext)
+    return version, data_offset, unity_version, class_ids, objects, externals
+
+
 class SerializedFile:
     def __init__(self, path, data=None):
         self.name = Path(path).name if data is None else str(path)
         self.data = Path(path).read_bytes() if data is None else data
         d = self.data
-        if len(d) < 20:
-            raise Unreadable(f"{self.name}: too small")
-        self.version = struct.unpack_from(">I", d, 8)[0]
-        if not 14 <= self.version <= 23:
-            raise Unreadable(f"{self.name}: format {self.version}")
-        if self.version >= 22:
-            meta_size, _, data_offset = struct.unpack_from(">IQQ", d, 20)
-            p = 48
-        else:
-            meta_size, _, _, data_offset = struct.unpack_from(">IIII", d, 0)
-            p = 20
-        if d[16] != 0:
-            raise Unreadable(f"{self.name}: big-endian metadata")
-        self.data_offset = data_offset
-        self.p = p
-        self.unity_version = self._cstr()
-        self.p += 4  # platform
-        type_trees = self._u8() != 0
-        self.class_ids = []
-        for _ in range(self._i32()):
-            class_id, self.p = engine_classes.type_entry(d, self.p, self.version, type_trees)
-            self.class_ids.append(class_id)
-        self.objects = {}
-        for _ in range(self._i32()):
-            self.p += (-self.p) % 4
-            path_id = struct.unpack_from("<q", d, self.p)[0]
-            self.p += 8
-            if self.version >= 22:
-                start = struct.unpack_from("<q", d, self.p)[0]
-                self.p += 8
-            else:
-                start = struct.unpack_from("<I", d, self.p)[0]
-                self.p += 4
-            size, type_index = struct.unpack_from("<Ii", d, self.p)
-            self.p += 8
-            if self.version < 16:
-                # The type is named by its class ID (a script's own negative one); the object's class follows.
-                class_id = struct.unpack_from("<H", d, self.p)[0]
-                self.p += 2
-            else:
-                class_id = self.class_ids[type_index]
-            if self.version < 17:
-                self.p += 2  # script type index
-            if self.version in (15, 16):
-                self.p += 1  # stripped
-            self.objects[path_id] = (data_offset + start, size, class_id)
-        for _ in range(self._i32()):  # script types
-            self.p += 4
-            self.p += (-self.p) % 4
-            self.p += 8
-        self.externals = []
-        for _ in range(self._i32()):
-            self._cstr()
-            self.p += 20  # guid, type
-            ext = self._cstr().replace("\\", "/")
-            low = ext.lower()
-            if low.startswith("archive:/"):
-                ext = ext.rsplit("/", 1)[-1]
-            else:
-                ext = ext.lstrip("/")
-            self.externals.append(ext)
+        (
+            self.version,
+            self.data_offset,
+            self.unity_version,
+            self.class_ids,
+            self.objects,
+            self.externals,
+        ) = _parse_meta(self.name, lambda off, size: d[off:off + size])
         self.p = 0
-
-    def _u8(self):
-        v = self.data[self.p]
-        self.p += 1
-        return v
-
-    def _i32(self):
-        v = struct.unpack_from("<i", self.data, self.p)[0]
-        self.p += 4
-        return v
-
-    def _cstr(self):
-        end = self.data.index(b"\0", self.p)
-        s = self.data[self.p:end].decode("utf-8", "replace")
-        self.p = end + 1
-        return s
 
     def object_at(self, offset):
         """(path id, start, size, class id) of the object holding `offset`, or None."""
@@ -148,6 +187,317 @@ class SerializedFile:
             if start <= offset < start + size:
                 return path_id, start, size, class_id
         return None
+
+
+def _file_reader(f):
+    def _read(off, size):
+        f.seek(off)
+        return f.read(size)
+    return _read
+
+
+def _read_object_ranges(read_slice, items, max_gap=8192, max_chunk=1 << 20):
+    """Yield (path_id, start, size, bytes) for sorted (path_id, start, size) items, coalescing nearby ranges
+    so uncompressed bundles avoid thousands of tiny seeks while skipping large non-script assets completely."""
+    groups = []
+    cur_start = 0
+    cur_end = 0
+    cur_items = []
+    for path_id, start, size in items:
+        if size <= 0:
+            continue
+        end = start + size
+        if not cur_items:
+            cur_start, cur_end, cur_items = start, end, [(path_id, start, size)]
+        elif start >= cur_start and start - cur_end <= max_gap and max(cur_end, end) - cur_start <= max_chunk:
+            cur_end = max(cur_end, end)
+            cur_items.append((path_id, start, size))
+        else:
+            groups.append((cur_start, cur_end, cur_items))
+            cur_start, cur_end, cur_items = start, end, [(path_id, start, size)]
+    if cur_items:
+        groups.append((cur_start, cur_end, cur_items))
+
+    for chunk_start, chunk_end, group in groups:
+        buf = read_slice(chunk_start, chunk_end - chunk_start)
+        for path_id, start, size in group:
+            rel = start - chunk_start
+            yield path_id, start, size, buf[rel:rel + size]
+
+
+class _ScannedFile:
+    __slots__ = ("name", "bundle_key", "norm_path", "base_name", "externals",
+                 "object_classes", "monoscripts", "mb_scripts", "calls")
+
+    def __init__(self, name, bundle_key, norm_path, externals, object_classes, monoscripts, mb_scripts, calls):
+        self.name = name
+        self.bundle_key = bundle_key
+        self.norm_path = norm_path
+        self.base_name = norm_path.rsplit("/", 1)[-1]
+        self.externals = externals
+        self.object_classes = object_classes
+        self.monoscripts = monoscripts
+        self.mb_scripts = mb_scripts
+        self.calls = calls
+
+
+def _scan_serialized_entry(name, norm_path, bundle_key, read_slice, *, scan_calls=True, read_mb_scripts=True):
+    """Parse metadata and read only class-115 (MonoScript) and class-114 (MonoBehaviour) object byte ranges."""
+    _version, _data_offset, _unity_version, class_ids, objects, externals = _parse_meta(name, read_slice)
+    object_classes = {pid: cid for pid, (_start, _size, cid) in objects.items()}
+    class_set = set(class_ids)
+    monoscripts = {}
+    if MONO_SCRIPT in class_set:
+        ms_items = sorted(
+            ((pid, start, size) for pid, (start, size, cid) in objects.items() if cid == MONO_SCRIPT),
+            key=lambda x: x[1],
+        )
+        for pid, _start, _size, obj_data in _read_object_ranges(read_slice, ms_items):
+            hit = _monoscript_type_bytes(obj_data, 0, len(obj_data))
+            if hit is not None:
+                monoscripts[pid] = hit
+
+    mb_scripts = {}
+    calls = []
+    if MONO_BEHAVIOUR in class_set:
+        if scan_calls:
+            mb_items = sorted(
+                ((pid, start, size) for pid, (start, size, cid) in objects.items() if cid == MONO_BEHAVIOUR),
+                key=lambda x: x[1],
+            )
+            for pid, start, _size, obj_data in _read_object_ranges(read_slice, mb_items):
+                script = _pptr(obj_data, 16)
+                if script is not None:
+                    mb_scripts[pid] = script
+                obj_calls = scan_bytes(obj_data, 0, len(obj_data))
+                if obj_calls:
+                    by_off = dict(obj_calls)
+                    for at, c in obj_calls:
+                        is_arr = False if c["type"] else in_call_array(by_off, at, obj_data)
+                        calls.append((start + at, c, is_arr))
+        elif read_mb_scripts:
+            mb_items = sorted(
+                ((pid, start, min(size, 28)) for pid, (start, size, cid) in objects.items()
+                 if cid == MONO_BEHAVIOUR and size >= 28),
+                key=lambda x: x[1],
+            )
+            for pid, _start, _size, obj_data in _read_object_ranges(read_slice, mb_items):
+                script = _pptr(obj_data, 16)
+                if script is not None:
+                    mb_scripts[pid] = script
+
+    return _ScannedFile(name, bundle_key, norm_path, externals, object_classes, monoscripts, mb_scripts, calls)
+
+
+def _scan_loose_path(path, name, norm_path, *, scan_calls=True, read_mb_scripts=True):
+    with open(path, "rb") as f:
+        return _scan_serialized_entry(
+            name, norm_path, None, _file_reader(f), scan_calls=scan_calls, read_mb_scripts=read_mb_scripts,
+        )
+
+
+def _scan_streaming_bundle(data_dir, bundle_path, *, scan_calls=True, read_mb_scripts=True):
+    """Scan all serialized entries inside one StreamingAssets bundle and close its FD immediately."""
+    rel = bundle_path.relative_to(data_dir).as_posix()
+    local_files = []
+    local_errors = []
+    try:
+        with unityfs.UnityFS(bundle_path) as fs:
+            for entry in fs.serialized_entries():
+                label = f"{rel}:{entry.path}"
+                norm = unityfs.normalize_path(entry.path)
+                try:
+                    sf = _scan_serialized_entry(
+                        label, norm, rel,
+                        lambda off, size, _e=entry: fs.read_slice(_e, off, size),
+                        scan_calls=scan_calls, read_mb_scripts=read_mb_scripts,
+                    )
+                    local_files.append(sf)
+                except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError) as e:
+                    local_errors.append((label, str(e)))
+    except (unityfs.UnityFSError, OSError, struct.error, ValueError) as e:
+        local_errors.append((rel, str(e)))
+    return rel, local_files, local_errors
+
+
+class _Index:
+    """In-memory index over all serialized files (loose, data.unity3d, and StreamingAssets bundles) with zero
+    open bundle FDs retained after construction."""
+
+    def __init__(self, data_dir, *, scan_calls=True, read_mb_scripts=True):
+        self.dir = Path(data_dir)
+        self.ordered_files = []
+        self.errors = []
+        self._loose_by_path = {}
+        self._loose_miss = set()
+        self._data_bundle_by_path = {}
+        self._data_bundle_by_base = {}
+        self._by_bundle = {}
+        self._by_bundle_base = {}
+        self._streaming_by_path = {}
+        self._streaming_by_base = {}
+
+        seen_root = set()
+        if self.dir.is_dir():
+            for p in serialized_files(self.dir):
+                norm = p.name.lower()
+                seen_root.add(norm)
+                try:
+                    sf = _scan_loose_path(p, p.name, norm, scan_calls=scan_calls, read_mb_scripts=read_mb_scripts)
+                except (Unreadable, OSError, struct.error, ValueError, IndexError):
+                    self._loose_miss.add(norm)
+                    continue
+                self._loose_by_path[norm] = sf
+                self.ordered_files.append(sf)
+
+        data_bundle = unityfs.find_loose_file(self.dir, "data.unity3d")
+        if data_bundle is not None:
+            try:
+                with unityfs.UnityFS(data_bundle) as fs:
+                    for entry in fs.serialized_entries():
+                        norm = unityfs.normalize_path(entry.path)
+                        if norm in seen_root:
+                            continue
+                        seen_root.add(norm)
+                        loose = unityfs.find_loose_file(self.dir, entry.path)
+                        if loose is not None:
+                            try:
+                                sf = _scan_loose_path(
+                                    loose, entry.path, norm, scan_calls=scan_calls, read_mb_scripts=read_mb_scripts,
+                                )
+                            except (Unreadable, OSError, struct.error, ValueError, IndexError):
+                                self._loose_miss.add(norm)
+                                continue
+                            self._loose_by_path[norm] = sf
+                            self.ordered_files.append(sf)
+                        else:
+                            try:
+                                sf = _scan_serialized_entry(
+                                    entry.path, norm, "data.unity3d",
+                                    lambda off, size, _e=entry: fs.read_slice(_e, off, size),
+                                    scan_calls=scan_calls, read_mb_scripts=read_mb_scripts,
+                                )
+                            except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError) as e:
+                                self.errors.append((entry.path, str(e)))
+                                continue
+                            self._data_bundle_by_path[norm] = sf
+                            self._data_bundle_by_base.setdefault(sf.base_name, sf)
+                            self.ordered_files.append(sf)
+            except (unityfs.UnityFSError, OSError, struct.error, ValueError) as e:
+                self.errors.append((data_bundle.name, str(e)))
+
+        bundles = unityfs.streaming_bundles(self.dir)
+        if len(bundles) >= 4:
+            workers = min(8, os.cpu_count() or 4)
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(
+                    lambda b: _scan_streaming_bundle(
+                        self.dir, b, scan_calls=scan_calls, read_mb_scripts=read_mb_scripts),
+                    bundles,
+                ))
+        else:
+            results = [
+                _scan_streaming_bundle(self.dir, b, scan_calls=scan_calls, read_mb_scripts=read_mb_scripts)
+                for b in bundles
+            ]
+        for rel, local_files, local_errors in results:
+            self.errors.extend(local_errors)
+            if not local_files:
+                continue
+            bmap = self._by_bundle.setdefault(rel, {})
+            bbase = self._by_bundle_base.setdefault(rel, {})
+            for sf in local_files:
+                self.ordered_files.append(sf)
+                bmap[sf.norm_path] = sf
+                bbase.setdefault(sf.base_name, sf)
+                self._streaming_by_path.setdefault(sf.norm_path, []).append(sf)
+                self._streaming_by_base.setdefault(sf.base_name, []).append(sf)
+
+    def _get_loose(self, ext, norm):
+        sf = self._loose_by_path.get(norm)
+        if sf is not None or norm in self._loose_miss:
+            return sf
+        loose = unityfs.find_loose_file(self.dir, ext)
+        if loose is None:
+            self._loose_miss.add(norm)
+            return None
+        try:
+            sf = _scan_loose_path(loose, ext, norm, scan_calls=False, read_mb_scripts=True)
+        except (Unreadable, OSError, struct.error, ValueError, IndexError):
+            self._loose_miss.add(norm)
+            return None
+        self._loose_by_path[norm] = sf
+        return sf
+
+    def resolve_object(self, sf, file_id, path_id):
+        """(target_file, class_id) a PPtr in scanned file `sf` names, or None."""
+        if file_id == 0:
+            cid = sf.object_classes.get(path_id)
+            return (sf, cid) if cid is not None else None
+        if not (0 < file_id <= len(sf.externals)):
+            return None
+        ext = sf.externals[file_id - 1]
+        norm = unityfs.normalize_path(ext)
+        base = norm.rsplit("/", 1)[-1]
+        seen = set()
+
+        def try_file(cand):
+            if cand is None or id(cand) in seen:
+                return None
+            seen.add(id(cand))
+            cid = cand.object_classes.get(path_id)
+            return (cand, cid) if cid is not None else None
+
+        # 1. Intra-bundle external inside the same StreamingAssets bundle.
+        if sf.bundle_key in self._by_bundle:
+            hit = try_file(self._by_bundle[sf.bundle_key].get(norm))
+            if hit is not None:
+                return hit
+            hit = try_file(self._by_bundle_base[sf.bundle_key].get(base))
+            if hit is not None:
+                return hit
+
+        # 2. Exact loose file path in data_dir (no basename fallback for nested paths).
+        hit = try_file(self._get_loose(ext, norm))
+        if hit is not None:
+            return hit
+
+        # 3. data.unity3d (exact normalized path, or basename if ext has no '/').
+        hit = try_file(self._data_bundle_by_path.get(norm))
+        if hit is not None:
+            return hit
+        if "/" not in norm:
+            hit = try_file(self._data_bundle_by_base.get(base))
+            if hit is not None:
+                return hit
+
+        # 4. Cross-bundle StreamingAssets entries (e.g. CAB-* monoscript or shared asset bundles).
+        for cand in self._streaming_by_path.get(norm, ()):
+            hit = try_file(cand)
+            if hit is not None:
+                return hit
+        for cand in self._streaming_by_base.get(base, ()):
+            hit = try_file(cand)
+            if hit is not None:
+                return hit
+        return None
+
+    def target_type(self, sf, target, class_names):
+        """("Namespace.Type", "Assembly") of the object a call targets, or None."""
+        hit = self.resolve_object(sf, target[0], target[1])
+        if hit is None:
+            return None
+        tf, class_id = hit
+        if class_id != MONO_BEHAVIOUR:
+            name = class_names.get(class_id)
+            return (f"UnityEngine.{name}", None) if name else ("#" + str(class_id), None)
+        script = tf.mb_scripts.get(target[1])
+        if script is None:
+            return None
+        sh = self.resolve_object(tf, script[0], script[1])
+        if sh is None or sh[1] != MONO_SCRIPT:
+            return None
+        return sh[0].monoscripts.get(script[1])
 
 
 class Files:
@@ -339,9 +689,9 @@ def scan_bytes(data, start=0, end=None):
     return sorted(found.items())
 
 
-def monoscript_type(f, start, size):
-    """("Namespace.Class", "Assembly") of the MonoScript at `start`, or None."""
-    d = f.data
+def _monoscript_type_bytes(d, start=0, size=None):
+    """("Namespace.Class", "Assembly") of the MonoScript bytes at `start`, or None."""
+    end = len(d) if size is None else min(len(d), start + size)
     s = _string(d, start, 1024)  # m_Name
     if not s:
         return None
@@ -349,11 +699,16 @@ def monoscript_type(f, start, size):
     cls = _string(d, p, 1024)
     ns = cls and _string(d, cls[1], 1024)
     asm = ns and _string(d, ns[1], 1024)
-    if not asm or asm[1] > start + size:
+    if not asm or asm[1] > end:
         return None
     name = f"{ns[0]}.{cls[0]}" if ns[0] else cls[0]
     assembly = asm[0][:-4] if asm[0].lower().endswith(".dll") else asm[0]
     return name, assembly
+
+
+def monoscript_type(f, start, size):
+    """("Namespace.Class", "Assembly") of the MonoScript at `start`, or None."""
+    return _monoscript_type_bytes(f.data, start, size)
 
 
 def target_type(files, f, target, class_names):
@@ -424,26 +779,18 @@ def uses_ui_toolkit(data_dir):
     WorldDocumentRaycaster) for every UGUI game even when nothing instantiates them, so we keep UI Toolkit if:
       1. any MonoScript names UnityEngine.UIElementsModule (e.g. UIDocument, PanelSettings), or
       2. any serialized MonoBehaviour actually references a UnityEngine.UIElements* MonoScript."""
-    with Files(data_dir) as files:
-        for name in files.names():
-            f = files.get(name)
-            if f is None:
+    idx = _Index(data_dir, scan_calls=False, read_mb_scripts=True)
+    for sf in idx.ordered_files:
+        for hit in sf.monoscripts.values():
+            if hit[1].lower() == "unityengine.uielementsmodule":
+                return hit
+        for script in sf.mb_scripts.values():
+            sh = idx.resolve_object(sf, script[0], script[1])
+            if sh is None or sh[1] != MONO_SCRIPT:
                 continue
-            for start, size, class_id in f.objects.values():
-                if class_id == MONO_SCRIPT:
-                    hit = monoscript_type(f, start, size)
-                    if hit and hit[1].lower() == "unityengine.uielementsmodule":
-                        return hit
-                elif class_id == MONO_BEHAVIOUR:
-                    script = _pptr(f.data, start + 16)
-                    if script is None:
-                        continue
-                    sh = files.resolve(f, *script)
-                    if sh is None or sh[1][2] != MONO_SCRIPT:
-                        continue
-                    hit = monoscript_type(sh[0], sh[1][0], sh[1][1])
-                    if hit and _is_ui_toolkit_script(hit[0], hit[1]):
-                        return hit
+            hit = sh[0].monoscripts.get(script[1])
+            if hit and _is_ui_toolkit_script(hit[0], hit[1]):
+                return hit
     return None
 
 
@@ -470,55 +817,50 @@ def scan(data_dir, class_names=None):
             e["arg_types"].add(call["arg_type"])
         e["count"] += 1
 
-    with Files(data_dir) as files:
-        for name in files.names():
-            f = files.get(name)
-            if f is None:
+    idx = _Index(data_dir, scan_calls=True, read_mb_scripts=True)
+    for sf in idx.ordered_files:
+        for at, c, is_arr in sf.calls:
+            if not c["type"]:
+                # The editor writes the type name of every call it serializes (PersistentCall.OnBeforeSerialize), but
+                # data upgraded from a Unity older than the field (2020.2) keeps the calls it never reserialized
+                # without one. Such a call counts only when its target is an object whose type is read here; bytes of
+                # another structure that look like a call point at nothing (or at no object of a readable type), and
+                # aren't a whole m_Calls array (its count, then that many calls back to back): strings after a PPtr
+                # (an FMOD emitter's event name, PreloadData's asset list) can pass for one call, not for an array.
+                # An engine object's EventDefined (mode 0) call is still too weak a shape, and isn't taken.
+                if c["target"] == (0, 0) or not is_arr:
+                    continue
+                t = idx.target_type(sf, c["target"], class_names)
+                if not t or t[0].startswith("#") or (t[1] is None and c["mode"] == "EventDefined"):
+                    continue
+                add(t[1] or "", t[0], c)
                 continue
-            calls = scan_bytes(f.data, f.data_offset)
-            by_offset = dict(calls)
-            for at, c in calls:
-                if not c["type"]:
-                    # The editor writes the type name of every call it serializes (PersistentCall.OnBeforeSerialize), but
-                    # data upgraded from a Unity older than the field (2020.2) keeps the calls it never reserialized
-                    # without one. Such a call counts only when its target is an object whose type is read here; bytes of
-                    # another structure that look like a call point at nothing (or at no object of a readable type), and
-                    # aren't a whole m_Calls array (its count, then that many calls back to back): strings after a PPtr
-                    # (an FMOD emitter's event name, PreloadData's asset list) can pass for one call, not for an array.
-                    # An engine object's EventDefined (mode 0) call is still too weak a shape, and isn't taken.
-                    if c["target"] == (0, 0) or not in_call_array(by_offset, at, f.data):
-                        continue
-                    t = target_type(files, f, c["target"], class_names)
-                    if not t or t[0].startswith("#") or (t[1] is None and c["mode"] == "EventDefined"):
-                        continue
-                    add(t[1] or "", t[0], c)
-                    continue
-                named = split_type(c["type"])
-                # A cut-short generic name ("Base`1[[Arg, mscorlib") names no type.
-                if "[[" in named[0] and not named[0].endswith("]]"):
-                    named = None
-                if c["target"] == (0, 0):
-                    if named:
-                        add(named[1], named[0], c)
-                    else:
-                        unresolved.append((name, at, c["method"], "no target, and a generic type name cut short"))
-                    continue
-                t = target_type(files, f, c["target"], class_names)
-                if t and not t[0].startswith("#"):
-                    add(t[1] or (named[1] if named else ""), t[0], c)
-                elif named:
+            named = split_type(c["type"])
+            # A cut-short generic name ("Base`1[[Arg, mscorlib") names no type.
+            if "[[" in named[0] and not named[0].endswith("]]"):
+                named = None
+            if c["target"] == (0, 0):
+                if named:
                     add(named[1], named[0], c)
-                elif t:
-                    unresolved.append((name, at, c["method"], f"engine class {t[0][1:]}, and no schema names it"))
-                    continue
                 else:
-                    # Neither a type name nor an object it points at: bytes of another structure that look like a call
-                    # (or a call whose target is gone, which Unity can't make either).
-                    continue
-                if named and t and not t[0].startswith("#") and named[0] != t[0]:
-                    add(named[1], named[0], c)
-        for err_name, why in files.errors:
-            unresolved.append((err_name, 0, "<bundle>", why))
+                    unresolved.append((sf.name, at, c["method"], "no target, and a generic type name cut short"))
+                continue
+            t = idx.target_type(sf, c["target"], class_names)
+            if t and not t[0].startswith("#"):
+                add(t[1] or (named[1] if named else ""), t[0], c)
+            elif named:
+                add(named[1], named[0], c)
+            elif t:
+                unresolved.append((sf.name, at, c["method"], f"engine class {t[0][1:]}, and no schema names it"))
+                continue
+            else:
+                # Neither a type name nor an object it points at: bytes of another structure that look like a call
+                # (or a call whose target is gone, which Unity can't make either).
+                continue
+            if named and t and not t[0].startswith("#") and named[0] != t[0]:
+                add(named[1], named[0], c)
+    for err_name, why in idx.errors:
+        unresolved.append((err_name, 0, "<bundle>", why))
     return targets, unresolved
 
 
