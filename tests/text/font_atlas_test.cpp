@@ -7,6 +7,7 @@
 // - layout through the font: missing characters, line metrics from the font file;
 // - populate: a second label growing the texture during the first's populate (Font.textureRebuilt) doesn't leave
 //   the first with stale texture coordinates; best fit renders only the size it picks; corrupt padding is clamped.
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -72,9 +73,10 @@ int main() {
     player::state.frame_count = 1;
 
     check(font->dynamic() && font->has_character('A') && !font->has_character('Z'), "dynamic, HasCharacter");
-    float asc, desc, lh;
-    font->line_metrics(20, asc, desc, lh);
-    check(asc == 16 && desc == -4 && lh == 20, "line metrics from the font file (hhea) without asset metrics");
+    float asc, desc, lh, la;
+    font->line_metrics(20, asc, desc, lh, la);
+    check(asc == 16 && desc == -4 && lh == 20 && la == 20,
+          "line metrics from the font file (hhea) without asset metrics");
 
     GlyphQuad q;
     check(font->glyph('A', 21, 0, q) && q.found, "a glyph renders");
@@ -239,6 +241,94 @@ int main() {
         if (render::Texture2D* t2 = primary2->texture()) player::destroy_immediate(t2);
         player::destroy_immediate(primary);
         player::destroy_immediate(primary2);
+        flush_graveyard();
+    }
+    // Font::line_metrics with positive lineGap: serialized Unity Font asset, dynamic FontFace (hhea), and
+    // custom font fallback (ascent == descent == 0).
+    {
+        auto near = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+
+        // 1. Serialized Unity Font asset with positive lineGap (TrajanPro metrics: 16 pt, ascent 12, descent -4,
+        //    lineSpacing 19.2 => lineGap 3.2).
+        Font* asset_font = new_font();
+        asset_font->font_size = 16.0f;
+        asset_font->ascent = 12.0f;
+        asset_font->descent = -4.0f;
+        asset_font->line_spacing = 19.2f;
+        float a = 0, d = 0, h = 0, adv = 0;
+        asset_font->line_metrics(42, a, d, h, adv);
+        check(near(a, 31.5f) && near(d, -10.5f) && near(h, 42.0f) && near(adv, 50.4f),
+              "serialized Font with positive lineGap at 42pt: asc=%g desc=%g h=%g adv=%g", a, d, h, adv);
+        asset_font->line_metrics(36, a, d, h, adv);
+        check(near(a, 27.0f) && near(d, -9.0f) && near(h, 36.0f) && near(adv, 43.2f),
+              "serialized Font with positive lineGap at 36pt: asc=%g desc=%g h=%g adv=%g", a, d, h, adv);
+
+        TextSettings s = big_text(42);
+        s.extents_x = 500;
+        s.extents_y = 0;
+        TextLayout l;
+        layout_text(*asset_font, u"ABC", s, l);
+        check(near(l.extents[3], 42.0f) && l.lines.size() == 1 && l.lines[0].height == 42 &&
+                  near(l.lines[0].leading, 8.4f),
+              "serialized Font 1-line preferredHeight at 42pt is 42.0 (got %g)", l.extents[3]);
+
+        TextSettings trunc = big_text(36);
+        trunc.extents_x = 500;
+        trunc.extents_y = 41.151f;
+        trunc.vertical_overflow = 0;  // Truncate
+        layout_text(*asset_font, u"ABC", trunc, l);
+        check(l.lines.size() == 1 && l.verts.size() == 12 && near(l.extents[3], 36.0f),
+              "serialized Font 36pt Truncate in 41.151px rect keeps 1 line (%zu verts)", l.verts.size());
+
+        // 2. Dynamic TTF FontFace without serialized asset metrics (hhea ascender=750, descender=-250, lineGap=200):
+        //    must match serialized Font asset identically.
+        auto make_linegap_ttf = []() {
+            using namespace test_fonts;
+            std::vector<std::vector<uint8_t>> glyphs(3);
+            glyphs[1] = simple_glyph({{{0, 0}, {0, 700}, {500, 700}, {500, 0}}});
+            glyphs[2] = simple_glyph({{{0, 0}, {0, 700}, {500, 700}, {500, 0}}});
+            Buf glyf, loca;
+            for (auto& g : glyphs) {
+                loca.u32(uint32_t(glyf.b.size()));
+                glyf.bytes(g);
+                glyf.pad4();
+            }
+            loca.u32(uint32_t(glyf.b.size()));
+            return sfnt(0x00010000, {{"cmap", common_cmap({{'A', 1}, {'B', 2}})},
+                                     {"glyf", glyf.b},
+                                     {"head", common_head(true)},
+                                     {"hhea", common_hhea(3, 750, -250, 200)},
+                                     {"hmtx", common_hmtx(3, -1)},
+                                     {"loca", loca.b},
+                                     {"maxp", common_maxp(3, false)}});
+        };
+        auto* face_font = new Font();
+        face_font->name = "face_linegap";
+        face_font->data_bytes = make_linegap_ttf();
+        face_font->line_metrics(42, a, d, h, adv);
+        check(near(a, 31.5f) && near(d, -10.5f) && near(h, 42.0f) && near(adv, 50.4f),
+              "dynamic FontFace with positive hhea.lineGap at 42pt: asc=%g desc=%g h=%g adv=%g", a, d, h, adv);
+        layout_text(*face_font, u"AB", s, l);
+        check(near(l.extents[3], 42.0f) && l.lines.size() == 1 && near(l.lines[0].leading, 8.4f),
+              "dynamic FontFace 1-line preferredHeight matches serialized Font (got %g)", l.extents[3]);
+        layout_text(*face_font, u"A\nB", s, l);
+        check(near(l.extents[3], 92.4f) && l.lines.size() == 2,
+              "dynamic FontFace 2-line height uses line_advance (42 + 50.4 = 92.4, got %g)", l.extents[3]);
+
+        // 3. Custom font with ascent == descent == 0 falls back to line_spacing for single-line height.
+        auto* custom_font = new Font();
+        custom_font->name = "custom_no_ascent";
+        custom_font->font_size = 16.0f;
+        custom_font->line_spacing = 20.0f;
+        custom_font->line_metrics(16, a, d, h, adv);
+        check(a == 0.0f && d == 0.0f && h == 20.0f && adv == 20.0f,
+              "custom Font with zero ascent/descent falls back to line_spacing for line_height");
+
+        if (render::Texture2D* t = asset_font->texture()) player::destroy_immediate(t);
+        if (render::Texture2D* t = face_font->texture()) player::destroy_immediate(t);
+        player::destroy_immediate(asset_font);
+        player::destroy_immediate(face_font);
+        player::destroy_immediate(custom_font);
         flush_graveyard();
     }
     return test::summary("font_atlas");

@@ -101,7 +101,7 @@ public:
     // GlyphSource.
     bool dynamic() const override { return has_font_data(); }
     int base_size() const override { return std::max(1, int(font_size + 0.5f)); }
-    void line_metrics(int size, float& asc, float& desc, float& line_height) override;
+    void line_metrics(int size, float& asc, float& desc, float& line_height, float& line_advance) override;
     bool glyph(uint32_t codepoint, int size, int style, GlyphQuad& out) override;
     bool measure(uint32_t codepoint, int size, int style, GlyphQuad& out) override;
     float kerning(uint32_t left, uint32_t right, int size) override;

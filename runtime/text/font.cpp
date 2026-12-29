@@ -133,12 +133,14 @@ FontFace* Font::face() {
     return face_.get();
 }
 
-void Font::line_metrics(int size, float& asc, float& desc, float& line_height) {
+void Font::line_metrics(int size, float& asc, float& desc, float& line_height, float& line_advance) {
     if (line_spacing > 0 && font_size > 0) {  // the asset's own metrics, at its size
         const float k = float(size) / font_size;
         asc = ascent * k;
         desc = descent * k;
-        line_height = line_spacing * k;
+        line_advance = line_spacing * k;
+        const float span = asc - desc;
+        line_height = span > 0.0f ? span : line_advance;
         return;
     }
     if (FontFace* f = face()) {
@@ -146,12 +148,16 @@ void Font::line_metrics(int size, float& asc, float& desc, float& line_height) {
         const float k = float(size) / float(m.units_per_em);
         asc = m.ascender * k;
         desc = m.descender * k;
-        line_height = float(m.ascender - m.descender + m.line_gap) * k;
+        const float span = asc - desc;
+        const float step = float(m.ascender - m.descender + m.line_gap) * k;
+        line_height = span > 0.0f ? span : (step > 0.0f ? step : float(size));
+        line_advance = step > 0.0f ? step : line_height;
         return;
     }
     asc = float(size);
     desc = 0;
     line_height = float(size);
+    line_advance = float(size);
 }
 
 const Font::CharacterRect* Font::rect_of(uint32_t cp) const {
