@@ -77,7 +77,12 @@ struct AsyncOpState {
     int32_t pending_scene_handle = 0;  // Load: pre-registered pending Scene handle
     bool must_complete_next_frame = false;
     std::shared_ptr<void> payload;
+    // Instance IDs of native Objects retained while this AsyncOperation exists (keeps pending & completed
+    // AssetBundleRequest / ResourceRequest results alive across UnloadUnusedAssets until finalized).
+    std::vector<int32_t> retained_object_ids;
 };
+
+AsyncOpCompletedObserver g_async_op_completed_observer = nullptr;
 
 struct ResolvedSceneTarget {
     int32_t build_index = -1;
@@ -114,6 +119,7 @@ void drain_async_op_handles() {
 
 
 void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
+    if (g_async_op_completed_observer && op) g_async_op_completed_observer(op->id);
     void* weak_h = nullptr;
     void* strong_h = nullptr;
     {
@@ -169,46 +175,67 @@ void finish_scene_op(const std::shared_ptr<AsyncOpState>& op, const std::string&
 
 void tick_async_scene_ops(const std::string& where, bool startup) {
     drain_async_op_handles();
-    if (g_pending_scene_ops.empty()) return;
-    // Only operations requested before this tick run now: ones queued by the Awake/sceneLoaded of a
-    // load below wait for the next frame. A mustCompleteNextFrame operation forces itself and every
-    // operation before it through, past allowSceneActivation.
-    const size_t requested = g_pending_scene_ops.size();
+    // Snapshot the exact pending operations present at the start of this tick by identity (not queue
+    // length): if a callback synchronously completes another queued op via async_op_complete_now() or
+    // enqueues new ops, already-completed ops are skipped and newly enqueued ops always wait for the
+    // next frame. A mustCompleteNextFrame operation forces itself and every earlier op in this snapshot
+    // through, past allowSceneActivation.
+    std::vector<std::shared_ptr<AsyncOpState>> batch;
     size_t forced = 0;
     {
         std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-        for (size_t i = 0; i < requested; i++)
-            if (g_pending_scene_ops[i]->must_complete_next_frame) forced = i + 1;
+        if (g_pending_scene_ops.empty()) return;
+        batch.assign(g_pending_scene_ops.begin(), g_pending_scene_ops.end());
+        for (size_t i = 0; i < batch.size(); ++i)
+            if (batch[i]->must_complete_next_frame) forced = i + 1;
     }
-    for (size_t processed = 0; processed < requested && !g_pending_scene_ops.empty(); processed++) {
-        std::shared_ptr<AsyncOpState> op = g_pending_scene_ops.front();
-        // At boot, only the initial run of resource requests is eligible. Do not activate
-        // a queued scene early or let requests behind it skip the queue.
-        if (startup && op->kind != SceneOpKind::Resource) break;
-        const bool force = processed < forced;
-        SceneOpKind kind;
-        std::string name_or_path;
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const std::shared_ptr<AsyncOpState>& op = batch[i];
+        const bool force = i < forced;
+        SceneOpKind kind = SceneOpKind::None;
         ResolvedSceneTarget target;
-        int32_t load_mode, handle, pending_handle;
+        int32_t load_mode = 0, handle = 0, pending_handle = 0;
+        bool already_handled = false;
+        bool should_break = false;
         {
             std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-            if (op->kind == SceneOpKind::Load && !force) {
-                if (!op->reached_head) {
-                    op->reached_head = true;
-                    op->progress = 0.9f;
+            if (op->done || g_pending_scene_ops.empty()) {
+                already_handled = true;
+            } else {
+                auto pit = std::find_if(g_pending_scene_ops.begin(), g_pending_scene_ops.end(),
+                                        [&](const std::shared_ptr<AsyncOpState>& q) { return q.get() == op.get(); });
+                if (pit == g_pending_scene_ops.end()) {
+                    already_handled = true;
+                } else if (pit != g_pending_scene_ops.begin()) {
+                    // Earlier operation still blocks the head of the queue.
+                    should_break = true;
+                } else if (startup && op->kind != SceneOpKind::Resource) {
+                    // At boot, only the initial run of resource requests is eligible. Do not activate
+                    // a queued scene early or let requests behind it skip the queue.
+                    should_break = true;
+                } else if (op->kind == SceneOpKind::Load && !force) {
+                    if (!op->reached_head) {
+                        op->reached_head = true;
+                        op->progress = 0.9f;
+                    }
+                    if (!op->allow_scene_activation) {
+                        should_break = true;  // held at 0.9: blocks every later operation
+                    }
                 }
-                if (!op->allow_scene_activation) break;  // held at 0.9: blocks every later operation
+                if (!already_handled && !should_break) {
+                    kind = op->kind;
+                    target.build_index = op->scene_build_index;
+                    target.scene_path = op->scene_path;
+                    target.file_name = op->scene_file_name;
+                    load_mode = op->scene_load_mode;
+                    handle = op->scene_handle;
+                    pending_handle = op->pending_scene_handle;
+                    g_pending_scene_ops.pop_front();
+                }
             }
-            kind = op->kind;
-            name_or_path = op->scene_name_or_path;
-            target.build_index = op->scene_build_index;
-            target.scene_path = op->scene_path;
-            target.file_name = op->scene_file_name;
-            load_mode = op->scene_load_mode;
-            handle = op->scene_handle;
-            pending_handle = op->pending_scene_handle;
         }
-        g_pending_scene_ops.pop_front();
+        if (already_handled) continue;
+        if (should_break) break;
         if (kind == SceneOpKind::Load) load_resolved_scene(target, load_mode, pending_handle);
         else if (kind == SceneOpKind::Unload) unload_scene_runtime(handle);
         {
@@ -218,6 +245,29 @@ void tick_async_scene_ops(const std::string& where, bool startup) {
         }
         finish_scene_op(op, where);
     }
+}
+
+void collect_async_op_roots(std::vector<Object*>& out) {
+    std::vector<int32_t> ids;
+    {
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
+        for (const auto& [op_id, op] : g_async_ops) {
+            (void)op_id;
+            if (!op || op->retained_object_ids.empty()) continue;
+            ids.insert(ids.end(), op->retained_object_ids.begin(), op->retained_object_ids.end());
+        }
+    }
+    for (int32_t id : ids) {
+        if (Object* o = find_object(id)) out.push_back(o);
+    }
+}
+
+void tick_async_scene_ops_for_test(const std::string& where, bool startup) {
+    tick_async_scene_ops(where, startup);
+}
+
+void set_async_op_completed_observer_for_test(AsyncOpCompletedObserver observer) {
+    g_async_op_completed_observer = observer;
 }
 
 namespace {
@@ -1157,19 +1207,22 @@ intptr_t create_completed_async_op() {
     return register_async_op(std::make_shared<AsyncOpState>());
 }
 
-intptr_t queue_resource_request() {
+intptr_t queue_resource_request(int32_t retained_object_id) {
     auto op = std::make_shared<AsyncOpState>();
     op->kind = SceneOpKind::Resource;
     op->done = false;
+    if (retained_object_id != 0) op->retained_object_ids.push_back(retained_object_id);
     // Decoding has finished (progress 1), but the main thread hasn't published completion.
     return register_async_op(op);
 }
 
-intptr_t queue_async_op_with_payload(std::shared_ptr<void> payload) {
+intptr_t queue_async_op_with_payload(std::shared_ptr<void> payload,
+                                     std::vector<int32_t> retained_object_ids) {
     auto op = std::make_shared<AsyncOpState>();
     op->kind = SceneOpKind::Resource;
     op->done = false;
     op->payload = std::move(payload);
+    op->retained_object_ids = std::move(retained_object_ids);
     return register_async_op(op);
 }
 

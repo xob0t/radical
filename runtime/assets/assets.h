@@ -102,6 +102,9 @@ bool has_handle(const Object* o);
 void forget_object(const Object* o);
 // Batch variant of forget_object() for UnloadUnusedAssets: removes all entries in one linear pass over g_loaded.
 void forget_objects_batch(const std::vector<Object*>& objs);
+// Purges all remaining asset cache, origin, and retired-persistent-id entries backed by closed
+// SerializedFiles (called by AssetBundle.Unload(true) right before AssetDatabase frees the files).
+void purge_closed_files(const std::vector<serialize::SerializedFile*>& files);
 // Replaces a cached serialized object with a newly created replacement (e.g. Transform -> RectTransform upgrade).
 void replace_object(const Object* old_obj, Object* new_obj);
 

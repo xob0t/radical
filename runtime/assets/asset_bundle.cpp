@@ -3,9 +3,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#ifndef __vita__
+#include <filesystem>
+#endif
 #include <mutex>
 #include <unordered_set>
 
+#include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/mutex.h"
@@ -76,6 +80,61 @@ std::string normalize_fs_path(const std::string& raw) {
     return p;
 }
 
+std::string lexical_canonical_path(const std::string& raw) {
+    std::string s = raw;
+    for (char& c : s)
+        if (c == '\\') c = '/';
+    std::string prefix;
+    size_t pos = 0;
+    if (s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':') {
+        prefix = s.substr(0, 2);
+        pos = 2;
+        if (pos < s.size() && s[pos] == '/') {
+            prefix.push_back('/');
+            ++pos;
+        }
+    } else if (!s.empty() && s[0] == '/') {
+        prefix = "/";
+        pos = 1;
+    }
+    std::vector<std::string> parts;
+    while (pos < s.size()) {
+        while (pos < s.size() && s[pos] == '/') ++pos;
+        if (pos >= s.size()) break;
+        size_t end = s.find('/', pos);
+        if (end == std::string::npos) end = s.size();
+        std::string seg = s.substr(pos, end - pos);
+        pos = end;
+        if (seg == ".") continue;
+        if (seg == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else if (prefix.empty()) parts.push_back("..");
+        } else {
+            parts.push_back(std::move(seg));
+        }
+    }
+    std::string out = prefix;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out.push_back('/');
+        out += parts[i];
+    }
+#if defined(_WIN32) || defined(__vita__)
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+#endif
+    return out;
+}
+
+std::string canonical_bundle_path(const std::string& path) {
+    if (path.empty()) return {};
+#ifndef __vita__
+    std::error_code ec;
+    auto can = std::filesystem::weakly_canonical(std::filesystem::u8path(path), ec);
+    if (!ec) return lexical_canonical_path(can.u8string());
+#endif
+    return lexical_canonical_path(path);
+}
+
 // Offset wrapper for AssetBundle.LoadFromFile(path, crc, offset) with offset > 0.
 class SliceFile final : public serialize::IFile {
 public:
@@ -111,44 +170,84 @@ bool is_stream_entry(const std::string& entry_path) {
 }
 
 // Resolves a streamed scene path inside `bundle` to its scene SerializedFile entry name.
+// Requires an unambiguous match (never silently picks candidates[0] when multiple scenes exist).
 std::string resolve_bundle_scene_file(const serialize::Bundle& bundle,
                                       const serialize::unity::AssetBundle& meta,
                                       const std::string& manifest_file_name,
+                                      const std::string& bundle_label,
+                                      size_t total_scenes_in_bundle,
                                       const std::string& scene_path,
                                       const std::string& lower_scene_path,
                                       const std::string& short_name,
                                       const std::string& lower_short_name) {
+    const std::string lower_scene_no_ext = strip_unity_ext(lower_scene_path);
+
     // 1. Check m_SceneHashes (Unity 5.5+ / Unity 6 maps scene path or BuildPlayer-<name> -> CAB hash).
-    for (const auto& sh : meta.scene_hashes) {
-        const std::string k = strip_leading_slashes(normalize_slash_lower(sh.path));
-        if (k == lower_scene_path || k == lower_short_name || k == ("buildplayer-" + lower_short_name) ||
-            strip_unity_ext(k) == strip_unity_ext(lower_scene_path)) {
-            if (const auto* e = bundle.find_entry(sh.hash)) return e->path;
-            if (const auto* e = bundle.find_entry("CAB-" + sh.hash)) return e->path;
+    // Pass 0: exact path match (with or without .unity); Pass 1: short name / BuildPlayer-<name>.
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<std::string> matches;
+        for (const auto& sh : meta.scene_hashes) {
+            const std::string k = strip_leading_slashes(normalize_slash_lower(sh.path));
+            const bool hit = (pass == 0)
+                                 ? (k == lower_scene_path || strip_unity_ext(k) == lower_scene_no_ext)
+                                 : (k == lower_short_name || k == ("buildplayer-" + lower_short_name));
+            if (!hit) continue;
+            const serialize::Bundle::Entry* e = bundle.find_entry(sh.hash);
+            if (!e) e = bundle.find_entry("CAB-" + sh.hash);
+            if (e && std::find(matches.begin(), matches.end(), e->path) == matches.end())
+                matches.push_back(e->path);
+        }
+        if (matches.size() == 1) return matches[0];
+        if (matches.size() > 1) {
+            RERROR("assetbundle",
+                   "streamed scene '%s' in bundle '%s' matches %zu distinct m_SceneHashes entries ambiguously",
+                   scene_path.c_str(), bundle_label.c_str(), matches.size());
+            return {};
         }
     }
-    // 2. Classic Unity naming: BuildPlayer-<SceneName> or <SceneName>.
+
+    // 2. Classic Unity exact entry naming: exact scene path, BuildPlayer-<SceneName>, or <SceneName>.
+    if (const auto* e = bundle.find_entry(scene_path)) return e->path;
     if (const auto* e = bundle.find_entry("BuildPlayer-" + short_name)) return e->path;
     if (const auto* e = bundle.find_entry(short_name)) return e->path;
-    if (const auto* e = bundle.find_entry(scene_path)) return e->path;
 
     // 3. Fallback: inspect serialized entries (flags & 4) other than the manifest CAB and .sharedAssets.
     const std::string lower_manifest = normalize_slash_lower(file_base_name(manifest_file_name));
-    std::vector<std::string> candidates;
+    std::vector<std::string> flagged_candidates;
+    std::vector<std::string> unflagged_candidates;
     for (const serialize::Bundle::Entry& e : bundle.entries()) {
         if (is_stream_entry(e.path) || is_shared_assets_entry(e.path)) continue;
         if (normalize_slash_lower(file_base_name(e.path)) == lower_manifest) continue;
-        if ((e.flags & 4u) != 0u || candidates.empty()) candidates.push_back(e.path);
+        if ((e.flags & 4u) != 0u) flagged_candidates.push_back(e.path);
+        else unflagged_candidates.push_back(e.path);
     }
-    if (candidates.size() == 1) return candidates[0];
+    const std::vector<std::string>& candidates =
+        !flagged_candidates.empty() ? flagged_candidates : unflagged_candidates;
+    if (candidates.size() == 1 && total_scenes_in_bundle <= 1) return candidates[0];
+
+    // Require a unique exact basename or '/' path-boundary suffix match; never silently pick candidates[0].
+    std::vector<std::string> suffix_matches;
     for (const std::string& c : candidates) {
-        const std::string lc = normalize_slash_lower(file_base_name(c));
-        if (lc == lower_short_name || lc == ("buildplayer-" + lower_short_name) ||
-            lc.find(lower_short_name) != std::string::npos) {
-            return c;
-        }
+        const std::string lc_full = strip_leading_slashes(normalize_slash_lower(c));
+        const std::string lc_base = file_base_name(lc_full);
+        const std::string lc_no_ext = strip_unity_ext(lc_full);
+        const bool exact_base = (lc_base == lower_short_name || lc_base == ("buildplayer-" + lower_short_name));
+        const bool path_suffix =
+            (lc_full == lower_scene_path || lc_no_ext == lower_scene_no_ext ||
+             (lc_full.size() > lower_scene_path.size() &&
+              lc_full[lc_full.size() - lower_scene_path.size() - 1] == '/' &&
+              ends_with_str(lc_full, lower_scene_path)) ||
+             (lc_no_ext.size() > lower_scene_no_ext.size() &&
+              lc_no_ext[lc_no_ext.size() - lower_scene_no_ext.size() - 1] == '/' &&
+              ends_with_str(lc_no_ext, lower_scene_no_ext)));
+        if (exact_base || path_suffix) suffix_matches.push_back(c);
     }
-    return candidates.empty() ? std::string() : candidates[0];
+    if (suffix_matches.size() == 1) return suffix_matches[0];
+
+    RERROR("assetbundle",
+           "streamed scene '%s' in bundle '%s' could not be resolved unambiguously (%zu candidate files, %zu matches)",
+           scene_path.c_str(), bundle_label.c_str(), candidates.size(), suffix_matches.size());
+    return {};
 }
 
 void boost_io_cache_for_handle(const serialize::ObjectHandle& h) {
@@ -159,39 +258,64 @@ void boost_io_cache_for_handle(const serialize::ObjectHandle& h) {
 }  // namespace
 
 bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, serialize::AssetDatabase& db,
-                                   const std::string& source_path) {
+                                   const std::string& source_path, uint64_t source_offset,
+                                   const std::string& canonical_path) {
     if (!bundle) return false;
+    const std::string label = !source_path.empty() ? source_path : "<memory>";
+
+    // Match Unity: fail cleanly if this Bundle instance or any of its archive member names (CAB-*)
+    // are already actively mounted in AssetDatabase, so two AssetBundles never alias main_file_.
+    if (db.is_bundle_mounted(bundle.get())) {
+        RERROR("assetbundle",
+               "The AssetBundle '%s' can't be loaded because another AssetBundle with the same files is already loaded.",
+               label.c_str());
+        return false;
+    }
+    std::string conflict;
+    if (!db.mount_bundle(bundle, &conflict)) {
+        RERROR("assetbundle",
+               "The AssetBundle '%s' can't be loaded because another AssetBundle with the same files is already loaded.",
+               label.c_str());
+        return false;
+    }
+
     file_path_ = source_path;
+    canonical_path_ = canonical_path;
+    file_offset_ = source_offset;
     bundle_ = std::move(bundle);
     db_ = &db;
     hide_flags |= kDontUnloadUnusedAsset;
 
-    db.mount_bundle(bundle_);
-
     // Locate the SerializedFile inside the bundle that contains the AssetBundle metadata object (class 142).
-    serialize::SerializedFile* fallback_sf = nullptr;
     const serialize::ObjectInfo* ab_info = nullptr;
-    for (const serialize::Bundle::Entry& e : bundle_->entries()) {
-        if (is_stream_entry(e.path)) continue;
-        // Entries with flags & 4 are serialized files; also probe unmarked entries if no flagged one matched.
-        if ((e.flags & 4u) == 0u && fallback_sf != nullptr) continue;
-        serialize::SerializedFile* sf = db.file(e.path);
-        if (!sf) continue;
-        if (!fallback_sf) fallback_sf = sf;
-        for (const serialize::ObjectInfo& o : sf->objects()) {
-            if (sf->object_class_id(o) == serialize::unity::AssetBundle::kClassId) {
-                main_file_ = sf;
-                ab_info = &o;
-                break;
+    bool probed_flagged = false;
+    for (int pass = 0; pass < 2 && !ab_info; ++pass) {
+        if (pass == 1 && probed_flagged) break;
+        for (const serialize::Bundle::Entry& e : bundle_->entries()) {
+            if (is_stream_entry(e.path)) continue;
+            const bool flagged = (e.flags & 4u) != 0u;
+            if (pass == 0 && !flagged) continue;
+            if (pass == 1 && flagged) continue;
+            if (flagged) probed_flagged = true;
+            serialize::SerializedFile* sf = db.file(e.path);
+            if (!sf) continue;
+            for (const serialize::ObjectInfo& o : sf->objects()) {
+                if (sf->object_class_id(o) == serialize::unity::AssetBundle::kClassId) {
+                    main_file_ = sf;
+                    ab_info = &o;
+                    break;
+                }
             }
+            if (ab_info) break;
         }
-        if (ab_info) break;
     }
-    if (!main_file_) main_file_ = fallback_sf;
 
     meta_ = serialize::unity::AssetBundle{};
-    if (main_file_ && ab_info) {
-        db.load(serialize::ObjectHandle{main_file_, ab_info}, meta_);
+    if (!main_file_ || !ab_info || !db.load(serialize::ObjectHandle{main_file_, ab_info}, meta_)) {
+        RERROR("assetbundle", "Failed to load AssetBundle manifest (class 142) from '%s'", label.c_str());
+        db.unmount_bundle(bundle_, /*close_files=*/true);
+        detach_bundle();
+        return false;
     }
 
     if (!meta_.name.empty()) name = meta_.name;
@@ -218,6 +342,14 @@ bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, se
     }
 
     std::unordered_set<std::string> seen_scenes;
+    size_t unique_scene_count = 0;
+    if (is_streamed_scene_) {
+        std::unordered_set<std::string> count_seen;
+        for (const auto& ce : meta_.container) {
+            std::string lower = strip_leading_slashes(normalize_slash_lower(ce.path));
+            if (!lower.empty() && count_seen.insert(lower).second) ++unique_scene_count;
+        }
+    }
     const std::string manifest_name = main_file_ ? main_file_->name() : std::string();
     for (const auto& ce : meta_.container) {
         std::string lower = strip_leading_slashes(normalize_slash_lower(ce.path));
@@ -228,8 +360,9 @@ bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, se
                 se.lower_path = lower;
                 se.name = scene_short_name(ce.path);
                 se.lower_name = normalize_slash_lower(se.name);
-                se.file_name = resolve_bundle_scene_file(*bundle_, meta_, manifest_name, se.path, se.lower_path,
-                                                         se.name, se.lower_name);
+                se.file_name = resolve_bundle_scene_file(*bundle_, meta_, manifest_name, name.str(),
+                                                         unique_scene_count, se.path, se.lower_path, se.name,
+                                                         se.lower_name);
                 scenes_.push_back(std::move(se));
             }
         } else {
@@ -426,10 +559,11 @@ std::vector<Object*> AssetBundle::load_asset_with_sub_assets(const std::string& 
 namespace assets {
 
 AssetBundle* mount_asset_bundle(std::shared_ptr<serialize::Bundle> bundle, serialize::AssetDatabase& db,
-                                const std::string& source_path) {
+                                const std::string& source_path, uint64_t source_offset,
+                                const std::string& canonical_path) {
     if (!bundle) return nullptr;
     auto* ab = new AssetBundle();
-    if (!ab->init_from_bundle(std::move(bundle), db, source_path)) {
+    if (!ab->init_from_bundle(std::move(bundle), db, source_path, source_offset, canonical_path)) {
         player::destroy_immediate(ab);
         return nullptr;
     }
@@ -440,31 +574,38 @@ AssetBundle* mount_asset_bundle(std::shared_ptr<serialize::Bundle> bundle, seria
     return ab;
 }
 
-AssetBundle* load_asset_bundle_from_file(const std::string& raw_path, uint32_t /*crc*/, uint64_t offset) {
+AssetBundle* load_asset_bundle_from_file(const std::string& raw_path, uint32_t crc, uint64_t offset) {
     if (raw_path.empty()) return nullptr;
     const std::string path = normalize_fs_path(raw_path);
-    const std::string norm_key = normalize_slash_lower(path);
-
-    // Check if an identical bundle file is already mounted (Unity refuses duplicate mounts of the same bundle).
-    {
-        std::lock_guard<platform::Mutex> lock(g_bundles_mutex);
-        for (AssetBundle* existing : g_loaded_bundles) {
-            if (existing && !existing->is_destroyed() && normalize_slash_lower(existing->file_path()) == norm_key) {
-                RWARN("assetbundle", "AssetBundle '%s' is already loaded; returning existing instance", path.c_str());
-                return existing;
-            }
-        }
-    }
 
     serialize::AssetDatabase& database = db();
-    std::unique_ptr<serialize::IFile> f = database.file_system().open(path);
+    std::string resolved_path = path;
+    std::unique_ptr<serialize::IFile> f = database.file_system().open(resolved_path);
     if (!f && !database.data_dir().empty()) {
-        f = database.file_system().open(serialize::join_path(database.data_dir(), path));
+        resolved_path = serialize::join_path(database.data_dir(), path);
+        f = database.file_system().open(resolved_path);
     }
     if (!f) {
         RERROR("assetbundle", "LoadFromFile('%s'): file not found", path.c_str());
         return nullptr;
     }
+
+    const std::string canon_key = canonical_bundle_path(resolved_path);
+    // Reject duplicate mounts of the exact same (canonical_path, offset) cleanly (matching Unity).
+    // Different offsets in the same container file proceed to open and are checked for CAB-* conflicts.
+    {
+        std::lock_guard<platform::Mutex> lock(g_bundles_mutex);
+        for (AssetBundle* existing : g_loaded_bundles) {
+            if (existing && !existing->is_destroyed() && !existing->canonical_path().empty() &&
+                existing->canonical_path() == canon_key && existing->file_offset() == offset) {
+                RERROR("assetbundle",
+                       "The AssetBundle '%s' can't be loaded because another AssetBundle with the same files is already loaded.",
+                       path.c_str());
+                return nullptr;
+            }
+        }
+    }
+
     if (offset > 0) {
         if (offset >= f->size()) {
             RERROR("assetbundle", "LoadFromFile('%s'): offset %llu exceeds file size %llu", path.c_str(),
@@ -474,15 +615,24 @@ AssetBundle* load_asset_bundle_from_file(const std::string& raw_path, uint32_t /
         f = std::make_unique<SliceFile>(std::move(f), offset);
     }
     std::string error;
-    std::shared_ptr<serialize::Bundle> bundle = serialize::Bundle::open(std::shared_ptr<serialize::IFile>(std::move(f)), &error);
+    std::shared_ptr<serialize::Bundle> bundle =
+        serialize::Bundle::open(std::shared_ptr<serialize::IFile>(std::move(f)), &error);
     if (!bundle) {
         RERROR("assetbundle", "LoadFromFile('%s'): %s", path.c_str(), error.c_str());
         return nullptr;
     }
-    return mount_asset_bundle(std::move(bundle), database, path);
+    if (crc != 0) {
+        uint32_t actual = 0;
+        if (!bundle->compute_uncompressed_crc32(actual) || actual != crc) {
+            RERROR("assetbundle", "CRC Mismatch. Provided %x, calculated %x from data. Will not load AssetBundle '%s'",
+                   crc, actual, path.c_str());
+            return nullptr;
+        }
+    }
+    return mount_asset_bundle(std::move(bundle), database, resolved_path, offset, canon_key);
 }
 
-AssetBundle* load_asset_bundle_from_memory(const uint8_t* data, size_t size, uint32_t /*crc*/) {
+AssetBundle* load_asset_bundle_from_memory(const uint8_t* data, size_t size, uint32_t crc) {
     if (!data || size == 0) return nullptr;
     auto mem = std::make_shared<serialize::MemoryFile>(std::vector<uint8_t>(data, data + size));
     std::string error;
@@ -490,6 +640,14 @@ AssetBundle* load_asset_bundle_from_memory(const uint8_t* data, size_t size, uin
     if (!bundle) {
         RERROR("assetbundle", "LoadFromMemory(%zu bytes): %s", size, error.c_str());
         return nullptr;
+    }
+    if (crc != 0) {
+        uint32_t actual = 0;
+        if (!bundle->compute_uncompressed_crc32(actual) || actual != crc) {
+            RERROR("assetbundle", "CRC Mismatch. Provided %x, calculated %x from data. Will not load AssetBundle '<memory>'",
+                   crc, actual);
+            return nullptr;
+        }
     }
     return mount_asset_bundle(std::move(bundle), db(), "<memory>");
 }
@@ -509,20 +667,26 @@ void unload_asset_bundle(AssetBundle* ab, bool unload_all_loaded_objects, serial
             std::vector<serialize::SerializedFile*> owned = database->files_from_bundle(bundle.get());
             if (!owned.empty()) {
                 std::unordered_set<const serialize::SerializedFile*> owned_set(owned.begin(), owned.end());
-                std::vector<int32_t> doomed_ids;
+                std::vector<Object*> doomed;
                 for (Object* o : loaded()) {
                     if (!o || o->is_destroyed() || o == ab) continue;
                     serialize::ObjectHandle h = handle_of(o);
-                    if (h && owned_set.count(h.file)) doomed_ids.push_back(o->instance_id);
+                    const bool backed =
+                        (h && owned_set.count(h.file) != 0) ||
+                        (o->class_id == ClassID::TextAsset &&
+                         owned_set.count(static_cast<const TextAsset*>(o)->lazy_file) != 0);
+                    if (backed) doomed.push_back(o);
                 }
-                for (int32_t id : doomed_ids) {
-                    if (Object* o = find_object(id)) player::destroy_immediate(o);
-                }
+                // Retire all persistent assets backed by this bundle BEFORE closing its SerializedFiles
+                // (player::destroy_immediate refuses persistent_asset objects).
+                player::retire_assets_batch(std::move(doomed));
+                purge_closed_files(owned);
             }
             database->unmount_bundle(bundle, /*close_files=*/true);
         } else {
-            // Keep open SerializedFiles alive if loaded objects still hold lazy references into them,
-            // while removing the bundle from mounted_bundles_ so new lookups no longer see it.
+            // Remove the bundle and its CAB-* entries from all active lookup maps immediately, moving
+            // its opened SerializedFiles/streams into retired backing storage so existing loaded
+            // assets do not UAF while reloading the same CAB-* resolves fresh bytes.
             database->unmount_bundle(bundle, /*close_files=*/false);
         }
     }

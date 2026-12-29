@@ -761,6 +761,29 @@ std::unique_ptr<IFile> Bundle::open_entry(const Entry& e) {
     return std::unique_ptr<IFile>(new EntryFile(shared_from_this(), e.offset, e.size));
 }
 
+bool Bundle::compute_uncompressed_crc32(uint32_t& out_crc) {
+    static const uint32_t* table = [] {
+        static uint32_t t[256];
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFu;
+    std::vector<uint8_t> buf(65536);
+    uint64_t off = 0;
+    while (off < stream_size_) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(buf.size(), stream_size_ - off));
+        if (!read_stream(off, buf.data(), chunk)) return false;
+        for (size_t i = 0; i < chunk; ++i) crc = table[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
+        off += chunk;
+    }
+    out_crc = crc ^ 0xFFFFFFFFu;
+    return true;
+}
+
 void Bundle::set_cache_budget(size_t max_bytes) {
     std::lock_guard<platform::Mutex> lock(mutex_);
     steady_budget_ = max_bytes;

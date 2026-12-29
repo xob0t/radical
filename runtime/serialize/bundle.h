@@ -90,6 +90,7 @@ public:
     const std::string& engine_version() const { return engine_version_; }
     const std::string& revision() const { return revision_; }
     uint32_t format() const { return format_; }
+    uint64_t stream_size() const { return stream_size_; }
     const std::vector<Block>& blocks() const { return blocks_; }
     const std::vector<Entry>& entries() const { return entries_; }
 
@@ -99,6 +100,8 @@ public:
     std::unique_ptr<IFile> open_entry(const Entry& e);
     // Reads len bytes of the uncompressed block stream at offset (thread-safe).
     bool read_stream(uint64_t offset, void* dst, size_t len);
+    // Computes Unity's IEEE 802.3 CRC32 (poly 0xEDB88320) over the concatenated uncompressed block stream.
+    bool compute_uncompressed_crc32(uint32_t& out_crc);
 
     // Adjusts the decompressed-block LRU cache byte budget (at least 1 block is still kept if larger than the cap).
     void set_cache_budget(size_t max_bytes);

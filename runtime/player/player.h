@@ -152,6 +152,10 @@ Object* instantiate(Object* original, Transform* parent = nullptr, bool world_po
 // Object.Destroy / Object.DestroyImmediate.
 void destroy(Object* obj, float delay = 0.0f);
 void destroy_immediate(Object* obj);
+// Internal bulk retirement for persistent assets (e.g. AssetBundle.Unload(true)), bypassing
+// destroy_immediate's persistent_asset guard. Sorts holders before leaf assets, forgets asset
+// cache/origin entries, runs subsystem forget batches, retires objects, and flushes graveyard when safe.
+void retire_assets_batch(std::vector<Object*> doomed);
 
 // ScriptableObject.CreateInstance(type).
 Object* create_scriptable_object(Il2CppClass* klass);
@@ -305,8 +309,9 @@ bool merge_scenes(int32_t source, int32_t destination);
 
 // AsyncOperation native handles (owned by the player; safe across GC finalizer calls).
 intptr_t create_completed_async_op();
-intptr_t queue_resource_request();
-intptr_t queue_async_op_with_payload(std::shared_ptr<void> payload);
+intptr_t queue_resource_request(int32_t retained_object_id = 0);
+intptr_t queue_async_op_with_payload(std::shared_ptr<void> payload,
+                                     std::vector<int32_t> retained_object_ids = {});
 std::shared_ptr<void> async_op_payload(intptr_t op_id);
 // Synchronously completes a pending non-scene AsyncOperation (e.g. AssetBundleCreateRequest.assetBundle,
 // AssetBundleRequest.asset / allAssets, AssetBundleUnloadOperation.WaitForCompletion), marking isDone = true,
@@ -314,6 +319,10 @@ std::shared_ptr<void> async_op_payload(intptr_t op_id);
 void async_op_complete_now(intptr_t op_id);
 void async_op_set_managed(intptr_t op_id, Il2CppObject* self);
 void async_op_destroy(intptr_t op_id);
+// TEST-ONLY seams for AsyncOperation queue & streamed-scene activation tests.
+void tick_async_scene_ops_for_test(const std::string& where = "test", bool startup = false);
+using AsyncOpCompletedObserver = void (*)(intptr_t op_id);
+void set_async_op_completed_observer_for_test(AsyncOpCompletedObserver observer);
 bool async_op_is_done(intptr_t op_id);
 // Start-up's managed engine init: whether the method of this UnityEngine class (ClassLibraryInitializer,
 // UnitySynchronizationContext) is skipped. Only ClassLibraryInitializer.Init, and only in a build that couldn't

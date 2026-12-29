@@ -42,6 +42,8 @@ public:
     ~AssetBundle() override { begin_destroy(); }
 
     const std::string& file_path() const { return file_path_; }
+    const std::string& canonical_path() const { return canonical_path_; }
+    uint64_t file_offset() const { return file_offset_; }
     const std::shared_ptr<serialize::Bundle>& bundle() const { return bundle_; }
     serialize::SerializedFile* main_file() const { return main_file_; }
     bool is_streamed_scene() const { return is_streamed_scene_; }
@@ -65,13 +67,16 @@ public:
 
     // Populates metadata from `bundle` mounted in `db`. Exposed for both runtime loading and unit tests.
     bool init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, serialize::AssetDatabase& db,
-                          const std::string& source_path);
+                          const std::string& source_path, uint64_t source_offset = 0,
+                          const std::string& canonical_path = {});
 
     // Releases bundle references; called by assets::unload_asset_bundle().
     void detach_bundle() {
         bundle_.reset();
         db_ = nullptr;
         main_file_ = nullptr;
+        file_offset_ = 0;
+        canonical_path_.clear();
         container_.clear();
         scenes_.clear();
         by_path_.clear();
@@ -82,6 +87,8 @@ public:
 
 private:
     std::string file_path_;
+    std::string canonical_path_;
+    uint64_t file_offset_ = 0;
     std::shared_ptr<serialize::Bundle> bundle_;
     serialize::AssetDatabase* db_ = nullptr;
     serialize::SerializedFile* main_file_ = nullptr;
@@ -110,7 +117,8 @@ AssetBundle* load_asset_bundle_from_file(const std::string& path, uint32_t crc =
 AssetBundle* load_asset_bundle_from_memory(const uint8_t* data, size_t size, uint32_t crc = 0);
 // Mounts an already-opened Bundle into `db` and registers a native AssetBundle object.
 AssetBundle* mount_asset_bundle(std::shared_ptr<serialize::Bundle> bundle, serialize::AssetDatabase& db,
-                                const std::string& source_path = {});
+                                const std::string& source_path = {}, uint64_t source_offset = 0,
+                                const std::string& canonical_path = {});
 // Unloads an AssetBundle, unmounting it from AssetDatabase (and destroying loaded assets from it when
 // `unload_all_loaded_objects` is true). Destroys `ab`.
 void unload_asset_bundle(AssetBundle* ab, bool unload_all_loaded_objects, serialize::AssetDatabase* db_override = nullptr);

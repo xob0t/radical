@@ -32,11 +32,19 @@ public:
 
     // Mounts a runtime UnityFS Bundle (e.g. from AssetBundle.LoadFromFile) alongside data.unity3d
     // and loose files so its members (CAB-* serialized files and .resS/.resource streams) resolve
-    // in file(), has_file(), external(), and open_stream(). Idempotent if already mounted.
-    void mount_bundle(std::shared_ptr<Bundle> bundle);
-    // Unmounts a runtime Bundle. When `close_files` is true (default), closes SerializedFiles and
-    // streams opened from this bundle, clears external_cache_ links to them, and evicts their cached
-    // structs and embedded-tree programs. Callers using assets::load() must forget those files' objects first.
+    // in file(), has_file(), external(), and open_stream(). Rejects the mount (returning false
+    // without modifying active maps) if any member path or basename conflicts with an actively
+    // mounted bundle, open SerializedFile, or open stream. Idempotent for the exact same Bundle*.
+    bool mount_bundle(std::shared_ptr<Bundle> bundle, std::string* conflict_entry = nullptr);
+    bool is_bundle_mounted(const Bundle* bundle) const;
+    // Unmounts a runtime Bundle. Always removes the bundle and its files/streams from ALL active
+    // lookup maps (mounted_bundles_, files_, streams_, order_, and incoming external_cache_ slots)
+    // immediately so subsequent loads or reloads of the same CAB-* resolve fresh data.
+    // - When `close_files` is true (Unload(true)): destroys the bundle's SerializedFiles/streams and
+    //   evicts cached structs and embedded-tree programs. Callers must retire loaded objects first.
+    // - When `close_files` is false (Unload(false)): moves the Bundle and any opened SerializedFiles
+    //   and streams into retired backing storage (never consulted by active lookups) so raw pointers
+    //   held by existing loaded objects remain valid without UAF.
     void unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool close_files = true);
     const std::vector<std::shared_ptr<Bundle>>& mounted_bundles() const { return mounted_bundles_; }
     // All currently open SerializedFiles that were opened from `bundle`.
@@ -247,13 +255,16 @@ private:
     std::string data_dir_;
     std::string overlay_dir_;
     SchemaSet schemas_;
-    // Declared before files_ and streams_ so any EntryFile backed by data.unity3d or a mounted bundle is destroyed first.
+    // Declared before files_, streams_, and retired_* so EntryFiles backed by data.unity3d, mounted,
+    // or retired bundles are destroyed before the bundles themselves.
     std::shared_ptr<Bundle> data_bundle_;
     bool data_bundle_probed_ = false;
     std::vector<std::shared_ptr<Bundle>> mounted_bundles_;
+    std::vector<std::shared_ptr<Bundle>> retired_bundles_;
     std::string game_unity_version_;
     bool probing_ggm_ = false;
     std::unordered_map<std::string, std::unique_ptr<SerializedFile>> files_;  // by lower-case name
+    std::vector<std::unique_ptr<SerializedFile>> retired_files_;
     std::unordered_map<const SerializedFile*, const Bundle*> file_bundle_;
     std::unordered_map<std::string, bool> missing_;
     std::vector<SerializedFile*> order_;
@@ -265,6 +276,7 @@ private:
     std::unordered_map<const ObjectInfo*, Cached> cache_;
     std::map<std::pair<const void*, const void*>, std::unique_ptr<Program>> programs_;
     std::unordered_map<std::string, std::unique_ptr<IFile>> streams_;
+    std::vector<std::unique_ptr<IFile>> retired_streams_;
     std::unordered_map<std::string, const Bundle*> stream_bundle_;
     std::unordered_map<std::string, std::vector<std::pair<SerializedFile*, unity::PPtr>>> resource_index_;
     bool resource_index_built_ = false;

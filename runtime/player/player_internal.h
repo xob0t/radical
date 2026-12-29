@@ -77,6 +77,9 @@ extern std::unordered_set<int32_t> g_unloading_scenes;
 extern std::unordered_map<int32_t, std::vector<int32_t>> g_scene_standalone_ids;
 
 void tick_async_scene_ops(const std::string& where, bool startup = false);
+// Collects native Objects retained by live AsyncOperations (e.g. AssetBundleRequest / ResourceRequest)
+// so UnloadUnusedAssets keeps them alive until the AsyncOperation is finalized/destroyed.
+void collect_async_op_roots(std::vector<Object*>& out);
 void record_scene_standalone(int32_t handle, const std::vector<Object*>& objects,
                              const std::vector<GameObject*>& game_objects = {});
 std::string scene_name_from_path(const std::string& path);

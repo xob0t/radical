@@ -12,7 +12,9 @@
 #include <vector>
 
 #include "assets/asset_bundle.h"
+#include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "core/object.h"
 #include "lz4.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
@@ -138,6 +140,101 @@ TypeTree make_text_asset_tree() {
     t.add_node(3, "char", "data", 1, 0, 1, 0);
     expect(t.finish(), "make_text_asset_tree finish()", false);
     return t;
+}
+
+TypeTree make_game_object_tree() {
+    TypeTree t;
+    t.class_id = unity::GameObject::kClassId;
+    t.add_node(0, "GameObject", "Base", -1, 0, 1, 0);
+    t.add_node(1, "vector", "m_Component", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, 0, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "ComponentPair", "data", 12, 0, 1, 0);
+    t.add_node(4, "PPtr<Component>", "component", 12, 0, 1, 0);
+    t.add_node(5, "int", "m_FileID", 4, 0, 1, 0);
+    t.add_node(5, "SInt64", "m_PathID", 8, 0, 1, 0);
+    t.add_node(1, "unsigned int", "m_Layer", 4, 0, 1, 0);
+    t.add_node(1, "string", "m_Name", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "char", "data", 1, 0, 1, 0);
+    t.add_node(1, "UInt16", "m_Tag", 2, 0, 1, 0);
+    t.add_node(1, "bool", "m_IsActive", 1, kAlignFlag, 1, 0);
+    expect(t.finish(), "make_game_object_tree finish()", false);
+    return t;
+}
+
+TypeTree make_transform_tree() {
+    TypeTree t;
+    t.class_id = unity::Transform::kClassId;
+    t.add_node(0, "Transform", "Base", -1, 0, 1, 0);
+    t.add_node(1, "PPtr<GameObject>", "m_GameObject", 12, 0, 1, 0);
+    t.add_node(2, "int", "m_FileID", 4, 0, 1, 0);
+    t.add_node(2, "SInt64", "m_PathID", 8, 0, 1, 0);
+    t.add_node(1, "Quaternionf", "m_LocalRotation", 16, 0, 1, 0);
+    t.add_node(2, "float", "x", 4, 0, 1, 0);
+    t.add_node(2, "float", "y", 4, 0, 1, 0);
+    t.add_node(2, "float", "z", 4, 0, 1, 0);
+    t.add_node(2, "float", "w", 4, 0, 1, 0);
+    t.add_node(1, "Vector3f", "m_LocalPosition", 12, 0, 1, 0);
+    t.add_node(2, "float", "x", 4, 0, 1, 0);
+    t.add_node(2, "float", "y", 4, 0, 1, 0);
+    t.add_node(2, "float", "z", 4, 0, 1, 0);
+    t.add_node(1, "Vector3f", "m_LocalScale", 12, 0, 1, 0);
+    t.add_node(2, "float", "x", 4, 0, 1, 0);
+    t.add_node(2, "float", "y", 4, 0, 1, 0);
+    t.add_node(2, "float", "z", 4, 0, 1, 0);
+    t.add_node(1, "vector", "m_Children", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, 0, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "PPtr<Transform>", "data", 12, 0, 1, 0);
+    t.add_node(4, "int", "m_FileID", 4, 0, 1, 0);
+    t.add_node(4, "SInt64", "m_PathID", 8, 0, 1, 0);
+    t.add_node(1, "PPtr<Transform>", "m_Father", 12, 0, 1, 0);
+    t.add_node(2, "int", "m_FileID", 4, 0, 1, 0);
+    t.add_node(2, "SInt64", "m_PathID", 8, 0, 1, 0);
+    expect(t.finish(), "make_transform_tree finish()", false);
+    return t;
+}
+
+std::vector<uint8_t> encode_game_object(const std::string& name, int64_t transform_path_id) {
+    ByteWriter w(false);
+    w.i32(1);
+    w.i32(0);
+    w.i64(transform_path_id);
+    w.u32(0);
+    w.aligned_string(name);
+    w.u16(0);
+    w.boolean(true);
+    w.align(4);
+    return w.buf;
+}
+
+std::vector<uint8_t> encode_transform(int64_t go_path_id) {
+    ByteWriter w(false);
+    auto f32 = [&](float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        w.u32(bits);
+    };
+    w.i32(0);
+    w.i64(go_path_id);
+    f32(0.0f); f32(0.0f); f32(0.0f); f32(1.0f);
+    f32(0.0f); f32(0.0f); f32(0.0f);
+    f32(1.0f); f32(1.0f); f32(1.0f);
+    w.i32(0);  // m_Children
+    w.i32(0);
+    w.i64(0);  // m_Father
+    return w.buf;
+}
+
+uint32_t compute_ieee_crc32(const std::vector<uint8_t>& data) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint8_t b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+    }
+    return crc ^ 0xFFFFFFFFu;
 }
 
 TypeTree make_asset_bundle_tree() {
@@ -320,6 +417,14 @@ std::vector<uint8_t> build_v22_file(const std::string& unity_version, bool embed
     hdr.u64(0);
     std::memcpy(meta.buf.data(), hdr.buf.data(), 48);
     return meta.buf;
+}
+
+std::vector<uint8_t> build_scene_serialized_file(const std::string& root_go_name) {
+    TypeTree t_go = make_game_object_tree();
+    TypeTree t_tr = make_transform_tree();
+    return build_v22_file("6000.0.61f1", true, {t_go, t_tr},
+                          {{1000, 0, encode_game_object(root_go_name, 1001)},
+                           {1001, 1, encode_transform(1000)}});
 }
 
 std::vector<uint8_t> lz4_compress(const uint8_t* src, size_t len) {
@@ -514,6 +619,13 @@ void test_multi_bundle_cross_externals_and_streams() {
     expect(db.external(sfa1, 1) == nullptr, "external_cache_ cleared after unmounting Bundle B");
     expect(db.open_stream("archive:/CAB-bbb/CAB-bbb.resS") == nullptr, "unmounted Bundle B stream no longer resolves");
     expect(db.file("CAB-aaa") == sfa1, "Bundle A remains mounted and readable after unmounting Bundle B");
+
+    // Duplicate CAB mount rejection on AssetDatabase::mount_bundle.
+    auto dup_a = Bundle::open(std::make_shared<MemoryFile>(
+        build_unityfs_bundle({{"CAB-aaa", 4, sf_a_bytes}})));
+    std::string conflict;
+    expect(!db.mount_bundle(dup_a, &conflict) && conflict == "CAB-aaa",
+           "AssetDatabase::mount_bundle rejects duplicate CAB-* entry before mutating active maps");
 }
 
 void test_stripped_version_0_0_0_fallback() {
@@ -669,34 +781,427 @@ void test_assetbundle_lookup_and_streamed_scene() {
     player::async_op_complete_now(rop);  // idempotent
     player::async_op_destroy(rop);
 
-    // 5. Temp-file LoadFromFile with byte offset > 0.
-    namespace stdfs = std::filesystem;
-    const stdfs::path tmp_path = stdfs::temp_directory_path() / "radical_assetbundle_offset_test.bundle";
+    // 5. Failed mount (missing class 142 AssetBundle manifest) leaves AssetDatabase clean.
     {
-        std::vector<uint8_t> raw_bundle = build_unityfs_bundle({{"CAB-off", 4, sf_assets}});
-        std::ofstream out(tmp_path, std::ios::binary);
-        const uint8_t pad[32] = {0xAA};
-        out.write(reinterpret_cast<const char*>(pad), sizeof(pad));
-        out.write(reinterpret_cast<const char*>(raw_bundle.data()), static_cast<std::streamsize>(raw_bundle.size()));
+        std::vector<uint8_t> sf_no_manifest = build_v22_file(
+            "6000.0.61f1", true, {t_text}, {{77, 0, encode_text_asset("Orphan", "no manifest")}});
+        auto b_no_manifest = Bundle::open(std::make_shared<MemoryFile>(
+            build_unityfs_bundle({{"CAB-nomanifest", 4, sf_no_manifest}})));
+        AssetBundle* failed = assets::mount_asset_bundle(b_no_manifest, db, "no_manifest.bundle");
+        expect(failed == nullptr, "bundle without class 142 manifest fails mount cleanly");
+        expect(!db.has_file("CAB-nomanifest") && db.file("CAB-nomanifest") == nullptr,
+               "failed manifest mount unmounts cleanly from AssetDatabase");
     }
-    AssetBundle* off_ab = assets::load_asset_bundle_from_file(tmp_path.string(), 0, 32);
-    expect(off_ab != nullptr && off_ab->contains("Assets/UI/Atlas.png"),
-           "load_asset_bundle_from_file reads bundle at non-zero offset");
-    assets::unload_asset_bundle(off_ab, true);
-    std::error_code ec;
-    stdfs::remove(tmp_path, ec);
 
-    // Cleanup mounted test bundles.
+    // 6. Ambiguous multi-scene bundle without m_SceneHashes refuses to silently pick candidates[0].
+    {
+        unity::AssetBundle amb_meta;
+        amb_meta.name = "ambiguous_scenes";
+        amb_meta.is_streamed_scene = true;
+        amb_meta.container.push_back({"Assets/Scenes/Alpha.unity", {0, 0, {0, 0}}});
+        amb_meta.container.push_back({"Assets/Scenes/Beta.unity", {0, 0, {0, 0}}});
+        std::vector<uint8_t> sf_amb_manifest = build_v22_file(
+            "6000.0.61f1", true, {t_ab}, {{1, 0, encode_asset_bundle(amb_meta)}});
+        std::vector<uint8_t> sf_empty = build_v22_file("6000.0.61f1", true, {}, {});
+        auto b_amb = Bundle::open(std::make_shared<MemoryFile>(
+            build_unityfs_bundle({{"CAB-amb-m", 4, sf_amb_manifest},
+                                  {"CAB-hash-1", 4, sf_empty},
+                                  {"CAB-hash-2", 4, sf_empty}})));
+        AssetBundle* amb_ab = assets::mount_asset_bundle(b_amb, db, "ambiguous.bundle");
+        expect(amb_ab != nullptr, "ambiguous streamed-scene bundle mounts manifest");
+        if (amb_ab) {
+            expect_eq(amb_ab->scenes().size(), size_t(2), "ambiguous bundle records 2 declared scene entries");
+            expect(amb_ab->scenes()[0].file_name.empty() && amb_ab->scenes()[1].file_name.empty(),
+                   "ambiguous multi-scene bundle leaves unresolved file_name empty instead of picking candidates[0]");
+            assets::StreamedSceneMatch am;
+            expect(!assets::find_streamed_scene("Alpha", am) && !assets::find_streamed_scene("Beta", am),
+                   "ambiguous scenes are not resolved by find_streamed_scene");
+            assets::unload_asset_bundle(amb_ab, true, &db);
+        }
+    }
+
+    // Cleanup mounted test bundles and pending op before runtime-opened tests.
     assets::unload_asset_bundle(sab, true, &db);
     assets::unload_asset_bundle(ab, true, &db);
     expect(!assets::find_streamed_scene("DeepDock", m), "unloaded streamed-scene bundle no longer resolves");
+    // Drain the pending scene op cleanly (now that its bundle is unloaded, activation fails and removes the pending SceneRecord).
+    player::async_op_set_allow_activation(op, true);
+    player::tick_async_scene_ops_for_test("cleanup_failed_pending");
+    expect(player::async_op_is_done(op), "failed pending scene op completes on tick");
+    expect_eq(player::scene_count(), before_count,
+              "failed streamed-scene activation removes pre-registered pending SceneRecord");
+    expect(player::find_scene(pending_handle) == nullptr,
+           "failed streamed-scene activation leaves no dangling SceneRecord");
     player::async_op_destroy(op);
+}
+
+// Helper to open global assets::db() against a tiny synthetic temp folder once so end-to-end
+// runtime tests (assets::load, Unload(true)/(false), UnloadUnusedAssets, LoadSceneAsync activation)
+// exercise the exact production AssetDatabase + Player pipeline.
+struct TempRuntimeData {
+    std::filesystem::path root;
+    bool ok = false;
+
+    TempRuntimeData() {
+        namespace stdfs = std::filesystem;
+        root = stdfs::temp_directory_path() / "radical_assetbundle_rt_test";
+        std::error_code ec;
+        stdfs::remove_all(root, ec);
+        stdfs::create_directories(root / "data", ec);
+        stdfs::create_directories(root / "schemas", ec);
+
+        std::vector<uint8_t> ggm = build_v22_file("6000.0.61f1", true, {}, {});
+        std::ofstream f_ggm(root / "data" / "globalgamemanagers", std::ios::binary);
+        f_ggm.write(reinterpret_cast<const char*>(ggm.data()), static_cast<std::streamsize>(ggm.size()));
+        f_ggm.close();
+
+        std::vector<uint8_t> schema = build_rtts_schema("6000.0.61f1", {make_text_asset_tree(), make_asset_bundle_tree()});
+        std::ofstream f_sch(root / "schemas" / "6000.0.61f1.bin", std::ios::binary);
+        f_sch.write(reinterpret_cast<const char*>(schema.data()), static_cast<std::streamsize>(schema.size()));
+        f_sch.close();
+
+        ok = assets::open((root / "data").string(), (root / "schemas").string());
+    }
+    ~TempRuntimeData() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+};
+
+void test_unload_true_false_duplicates_crc_and_retention(const std::filesystem::path& tmp_dir) {
+    TypeTree t_text = make_text_asset_tree();
+    TypeTree t_ab = make_asset_bundle_tree();
+
+    // 1. Unload(true) actually retires persistent assets (including lazy >64 KiB TextAssets) BEFORE
+    //    closing SerializedFiles, leaving no dangling handles or UAF.
+    const std::string big_old(70 * 1024, 'A');
+    unity::AssetBundle meta_u;
+    meta_u.name = "retire_test";
+    meta_u.container.push_back({"Assets/Text/Small.txt", {0, 1, {0, 101}}});
+    meta_u.container.push_back({"Assets/Text/BigLazy.txt", {1, 1, {0, 102}}});
+    std::vector<uint8_t> sf_u = build_v22_file(
+        "6000.0.61f1", true, {t_text, t_ab},
+        {{101, 0, encode_text_asset("Small", "tiny payload")},
+         {102, 0, encode_text_asset("BigLazy", big_old)},
+         {1, 1, encode_asset_bundle(meta_u)}});
+    std::vector<uint8_t> bytes_u = build_unityfs_bundle({{"CAB-retire", 4, sf_u}});
+
+    AssetBundle* ab_u = assets::load_asset_bundle_from_memory(bytes_u.data(), bytes_u.size());
+    expect(ab_u != nullptr, "Unload(true) test bundle loads from memory");
+    if (!ab_u) return;
+
+    Object* small_obj = ab_u->load_asset("Small", nullptr);
+    Object* big_obj = ab_u->load_asset("BigLazy", nullptr);
+    expect(small_obj != nullptr && small_obj->persistent_asset, "Small TextAsset loaded as persistent_asset");
+    expect(big_obj != nullptr && big_obj->persistent_asset && big_obj->class_id == ClassID::TextAsset,
+           "BigLazy TextAsset loaded as persistent_asset");
+    if (big_obj && big_obj->class_id == ClassID::TextAsset) {
+        auto* ta = static_cast<TextAsset*>(big_obj);
+        expect(ta->lazy_file != nullptr && ta->byte_size() == big_old.size(),
+               "BigLazy TextAsset uses lazy_file backed by bundle SerializedFile");
+    }
+    const int32_t small_id = small_obj ? small_obj->instance_id : 0;
+    const int32_t big_id = big_obj ? big_obj->instance_id : 0;
+    expect(assets::has_handle(small_obj) && assets::has_handle(big_obj), "loaded bundle assets have origin handles");
+
+    assets::unload_asset_bundle(ab_u, /*unload_all_loaded_objects=*/true);
+    expect(find_object(small_id) == nullptr && find_object(big_id) == nullptr,
+           "Unload(true) retires persistent assets loaded from the bundle");
+    expect(assets::db().file("CAB-retire") == nullptr && !assets::db().has_file("CAB-retire"),
+           "Unload(true) unmounts and closes bundle SerializedFile");
+
+    // 2. Duplicate mount rejection:
+    //    - identical bytes via LoadFromMemory fails cleanly (nullptr)
+    //    - same file path & offset fails cleanly (nullptr), does NOT return existing instance
+    //    - different file path with identical CAB-* fails cleanly (nullptr)
+    //    - same file path with different offset: distinct CAB-* succeeds, identical CAB-* fails!
+    AssetBundle* mem1 = assets::load_asset_bundle_from_memory(bytes_u.data(), bytes_u.size());
+    expect(mem1 != nullptr, "first LoadFromMemory succeeds after previous Unload(true)");
+    AssetBundle* mem2 = assets::load_asset_bundle_from_memory(bytes_u.data(), bytes_u.size());
+    expect(mem2 == nullptr, "duplicate LoadFromMemory with identical CAB-* fails cleanly (returns nullptr)");
+    assets::unload_asset_bundle(mem1, true);
+
+    namespace stdfs = std::filesystem;
+    const stdfs::path p_file_a = tmp_dir / "dup_a.bundle";
+    const stdfs::path p_file_b = tmp_dir / "dup_b.bundle";
+    const stdfs::path p_multi_off = tmp_dir / "multi_offset.bundle";
+    {
+        std::ofstream fa(p_file_a, std::ios::binary);
+        fa.write(reinterpret_cast<const char*>(bytes_u.data()), static_cast<std::streamsize>(bytes_u.size()));
+        std::ofstream fb(p_file_b, std::ios::binary);
+        fb.write(reinterpret_cast<const char*>(bytes_u.data()), static_cast<std::streamsize>(bytes_u.size()));
+    }
+    // Pack two bundles in one file: offset 32 = CAB-off1, offset 32 + len1 + 16 = CAB-off2 (distinct CAB),
+    // and offset 32 + len1 + 16 + len2 + 16 = CAB-off1 (duplicate CAB at a different offset!).
+    std::vector<uint8_t> bytes_off1 = build_unityfs_bundle({{"CAB-off1", 4, sf_u}});
+    std::vector<uint8_t> bytes_off2 = build_unityfs_bundle({{"CAB-off2", 4, sf_u}});
+    const uint64_t off1 = 32;
+    const uint64_t off2 = off1 + bytes_off1.size() + 16;
+    const uint64_t off3 = off2 + bytes_off2.size() + 16;
+    {
+        std::ofstream fm(p_multi_off, std::ios::binary);
+        std::vector<uint8_t> zeros(32, 0xAA);
+        fm.write(reinterpret_cast<const char*>(zeros.data()), 32);
+        fm.write(reinterpret_cast<const char*>(bytes_off1.data()), static_cast<std::streamsize>(bytes_off1.size()));
+        fm.write(reinterpret_cast<const char*>(zeros.data()), 16);
+        fm.write(reinterpret_cast<const char*>(bytes_off2.data()), static_cast<std::streamsize>(bytes_off2.size()));
+        fm.write(reinterpret_cast<const char*>(zeros.data()), 16);
+        fm.write(reinterpret_cast<const char*>(bytes_off1.data()), static_cast<std::streamsize>(bytes_off1.size()));
+    }
+
+    AssetBundle* f_a1 = assets::load_asset_bundle_from_file(p_file_a.string(), 0, 0);
+    expect(f_a1 != nullptr, "first LoadFromFile(dup_a) succeeds");
+    AssetBundle* f_a2 = assets::load_asset_bundle_from_file(p_file_a.string(), 0, 0);
+    expect(f_a2 == nullptr, "second LoadFromFile(dup_a, same offset) returns nullptr (not existing)");
+    AssetBundle* f_b = assets::load_asset_bundle_from_file(p_file_b.string(), 0, 0);
+    expect(f_b == nullptr, "LoadFromFile(dup_b, different path with same CAB-*) returns nullptr");
+    assets::unload_asset_bundle(f_a1, true);
+
+    AssetBundle* mo1 = assets::load_asset_bundle_from_file(p_multi_off.string(), 0, off1);
+    expect(mo1 != nullptr, "LoadFromFile(multi_offset, off1) loads CAB-off1");
+    AssetBundle* mo2 = assets::load_asset_bundle_from_file(p_multi_off.string(), 0, off2);
+    expect(mo2 != nullptr && mo2 != mo1, "LoadFromFile(multi_offset, off2) with distinct CAB-off2 succeeds");
+    AssetBundle* mo3 = assets::load_asset_bundle_from_file(p_multi_off.string(), 0, off3);
+    expect(mo3 == nullptr, "LoadFromFile(multi_offset, off3) with duplicate CAB-off1 fails cleanly");
+    assets::unload_asset_bundle(mo1, true);
+    assets::unload_asset_bundle(mo2, true);
+
+    // 3. CRC32 check: matching uncompressed-stream CRC succeeds; mismatched CRC fails without mounting.
+    {
+        const uint32_t expected_crc = compute_ieee_crc32(sf_u);
+        expect(expected_crc != 0, "synthetic bundle CRC32 is nonzero");
+        AssetBundle* bad_crc = assets::load_asset_bundle_from_memory(bytes_u.data(), bytes_u.size(), expected_crc ^ 1u);
+        expect(bad_crc == nullptr, "LoadFromMemory rejects mismatched CRC32");
+        expect(!assets::db().has_file("CAB-retire"), "CRC32 rejection leaves AssetDatabase unmounted");
+        AssetBundle* good_crc = assets::load_asset_bundle_from_memory(bytes_u.data(), bytes_u.size(), expected_crc);
+        expect(good_crc != nullptr, "LoadFromMemory accepts matching uncompressed-stream CRC32");
+        assets::unload_asset_bundle(good_crc, true);
+    }
+
+    // 4. Unload(false) removes CAB-* from all active lookup maps immediately while retaining backing
+    //    storage for already-loaded objects, so reloading the same CAB-* sees the NEW bytes without UAF!
+    {
+        const std::string v1_big(70 * 1024, 'V');
+        const std::string v2_big(70 * 1024, 'W');
+        unity::AssetBundle meta_v1;
+        meta_v1.name = "reload_v1";
+        meta_v1.container.push_back({"Assets/Text/Payload.txt", {0, 1, {0, 201}}});
+        std::vector<uint8_t> sf_v1 = build_v22_file(
+            "6000.0.61f1", true, {t_text, t_ab},
+            {{201, 0, encode_text_asset("Payload", v1_big)}, {1, 1, encode_asset_bundle(meta_v1)}});
+        std::vector<uint8_t> ress_v1 = {1, 2, 3, 4};
+        std::vector<uint8_t> b_v1 = build_unityfs_bundle({{"CAB-reload", 4, sf_v1}, {"CAB-reload.resS", 0, ress_v1}});
+
+        unity::AssetBundle meta_v2;
+        meta_v2.name = "reload_v2";
+        meta_v2.container.push_back({"Assets/Text/Payload.txt", {0, 1, {0, 201}}});
+        std::vector<uint8_t> sf_v2 = build_v22_file(
+            "6000.0.61f1", true, {t_text, t_ab},
+            {{201, 0, encode_text_asset("Payload", v2_big)}, {1, 1, encode_asset_bundle(meta_v2)}});
+        std::vector<uint8_t> ress_v2 = {9, 8, 7, 6, 5};
+        std::vector<uint8_t> b_v2 = build_unityfs_bundle({{"CAB-reload", 4, sf_v2}, {"CAB-reload.resS", 0, ress_v2}});
+
+        AssetBundle* ab1 = assets::load_asset_bundle_from_memory(b_v1.data(), b_v1.size());
+        expect(ab1 != nullptr, "Unload(false) v1 bundle mounts");
+        auto* ta1 = fast_object_cast<TextAsset>(ab1 ? ab1->load_asset("Payload", nullptr) : nullptr);
+        expect(ta1 != nullptr && ta1->lazy_file != nullptr, "v1 lazy TextAsset loaded");
+        const int32_t ta1_id = ta1 ? ta1->instance_id : 0;
+
+        // Open the stream once so streams_ is populated before Unload(false).
+        std::vector<uint8_t> sbuf;
+        expect(assets::db().read_stream({"archive:/CAB-reload/CAB-reload.resS", 0, 4}, sbuf) && sbuf == ress_v1,
+               "v1 stream reads cleanly before Unload(false)");
+
+        assets::unload_asset_bundle(ab1, /*unload_all_loaded_objects=*/false);
+        expect(!assets::db().has_file("CAB-reload") && assets::db().file("CAB-reload") == nullptr,
+               "Unload(false) removes CAB-reload from active file()/has_file() immediately");
+        expect(assets::db().open_stream("archive:/CAB-reload/CAB-reload.resS") == nullptr,
+               "Unload(false) removes CAB-reload.resS from active open_stream() immediately");
+        expect(find_object(ta1_id) == ta1 && ta1 && !ta1->is_destroyed(),
+               "Unload(false) keeps existing loaded TextAsset alive");
+        char probe1[4] = {};
+        expect(ta1 && ta1->read_slice(0, probe1, 4) && std::memcmp(probe1, "VVVV", 4) == 0,
+               "existing lazy TextAsset still reads v1 bytes cleanly after Unload(false)");
+
+        // Reload the SAME CAB-reload with NEW bytes!
+        AssetBundle* ab2 = assets::load_asset_bundle_from_memory(b_v2.data(), b_v2.size());
+        expect(ab2 != nullptr, "reloading same CAB-reload after Unload(false) mounts cleanly");
+        auto* ta2 = fast_object_cast<TextAsset>(ab2 ? ab2->load_asset("Payload", nullptr) : nullptr);
+        expect(ta2 != nullptr && ta2 != ta1, "reloaded bundle loads distinct TextAsset object");
+        char probe2[4] = {};
+        expect(ta2 && ta2->read_slice(0, probe2, 4) && std::memcmp(probe2, "WWWW", 4) == 0,
+               "reloaded bundle reads NEW v2 bytes");
+        expect(ta1 && ta1->read_slice(0, probe1, 4) && std::memcmp(probe1, "VVVV", 4) == 0,
+               "old v1 lazy TextAsset still reads OLD v1 bytes alongside reloaded v2");
+        expect(assets::db().read_stream({"archive:/CAB-reload/CAB-reload.resS", 0, 5}, sbuf) && sbuf == ress_v2,
+               "reloaded bundle stream resolves NEW v2 .resS bytes");
+
+        assets::unload_asset_bundle(ab2, true);
+        if (Object* leftover = find_object(ta1_id)) player::retire_assets_batch({leftover});
+    }
+
+    // 5. AsyncOperation loaded-asset retention across UnloadUnusedAssets!
+    {
+        AssetBundle* ab_r = assets::load_asset_bundle_from_memory(bytes_u.data(), bytes_u.size());
+        expect(ab_r != nullptr, "retention test bundle loads");
+        Object* asset = ab_r ? ab_r->load_asset("Small", nullptr) : nullptr;
+        expect(asset != nullptr && asset->persistent_asset, "retention target loaded as persistent_asset");
+        const int32_t asset_id = asset ? asset->instance_id : 0;
+
+        auto payload = std::make_shared<int>(asset_id);
+        intptr_t op = player::queue_async_op_with_payload(payload, {asset_id});
+        player::unload_unused_assets("assetbundle_test_pending");
+        expect(find_object(asset_id) == asset && !asset->is_destroyed(),
+               "pending AsyncOperation retains loaded asset across UnloadUnusedAssets");
+
+        player::async_op_complete_now(op);
+        player::unload_unused_assets("assetbundle_test_completed");
+        expect(find_object(asset_id) == asset && !asset->is_destroyed(),
+               "completed (not-yet-finalized) AsyncOperation retains loaded asset across UnloadUnusedAssets");
+
+        player::async_op_destroy(op);
+        player::unload_unused_assets("assetbundle_test_destroyed");
+        expect(find_object(asset_id) == nullptr,
+               "after AsyncOperation is destroyed, unreferenced asset is reclaimed by UnloadUnusedAssets");
+
+        assets::unload_asset_bundle(ab_r, true);
+    }
+}
+
+// Reentrant AsyncOperation completion observer state.
+struct ReentrantTestState {
+    intptr_t op_a = 0;
+    intptr_t op_b = 0;
+    intptr_t op_c = 0;
+    std::vector<intptr_t> order;
+};
+ReentrantTestState g_reentrant;
+
+void reentrant_completed_observer(intptr_t op_id) {
+    g_reentrant.order.push_back(op_id);
+    if (op_id == g_reentrant.op_a) {
+        // Synchronously complete op_b AND enqueue a brand-new op_c inside op_a's completed callback!
+        player::async_op_complete_now(g_reentrant.op_b);
+        g_reentrant.op_c = player::queue_resource_request();
+    }
+}
+
+void test_streamed_scene_activation_and_reentrant_async_ops() {
+    TypeTree t_ab = make_asset_bundle_tree();
+
+    // Build two streamed-scene AssetBundles with real GameObjects inside their scene SerializedFiles.
+    unity::AssetBundle sc1_meta;
+    sc1_meta.name = "scene_moss";
+    sc1_meta.is_streamed_scene = true;
+    sc1_meta.container.push_back({"Assets/Scenes/MossGrotto.unity", {0, 0, {0, 0}}});
+    sc1_meta.scene_hashes.push_back({"Assets/Scenes/MossGrotto.unity", "CAB-moss-scene"});
+    std::vector<uint8_t> sf_sc1_m = build_v22_file("6000.0.61f1", true, {t_ab}, {{1, 0, encode_asset_bundle(sc1_meta)}});
+    std::vector<uint8_t> sf_sc1_s = build_scene_serialized_file("MossRoot");
+    std::vector<uint8_t> b_sc1 = build_unityfs_bundle({{"CAB-moss-m", 4, sf_sc1_m}, {"CAB-moss-scene", 4, sf_sc1_s}});
+
+    unity::AssetBundle sc2_meta;
+    sc2_meta.name = "scene_bell";
+    sc2_meta.is_streamed_scene = true;
+    sc2_meta.container.push_back({"Assets/Scenes/Bellhart.unity", {0, 0, {0, 0}}});
+    sc2_meta.scene_hashes.push_back({"Assets/Scenes/Bellhart.unity", "CAB-bell-scene"});
+    std::vector<uint8_t> sf_sc2_m = build_v22_file("6000.0.61f1", true, {t_ab}, {{1, 0, encode_asset_bundle(sc2_meta)}});
+    std::vector<uint8_t> sf_sc2_s = build_scene_serialized_file("BellRoot");
+    std::vector<uint8_t> b_sc2 = build_unityfs_bundle({{"CAB-bell-m", 4, sf_sc2_m}, {"CAB-bell-scene", 4, sf_sc2_s}});
+
+    AssetBundle* ab1 = assets::load_asset_bundle_from_memory(b_sc1.data(), b_sc1.size());
+    AssetBundle* ab2 = assets::load_asset_bundle_from_memory(b_sc2.data(), b_sc2.size());
+    expect(ab1 != nullptr && ab2 != nullptr, "streamed-scene bundles MossGrotto and Bellhart mount");
+    if (!ab1 || !ab2) return;
+
+    // 1. Seed a boot scene, then Additive LoadSceneAsync with allowSceneActivation = false -> true,
+    //    verifying in-place promotion of the pre-registered pending Scene handle!
+    const int32_t boot_handle = player::add_empty_scene_for_test("BootScene");
+    expect(player::scene_is_loaded(boot_handle), "BootScene is loaded");
+
+    const int32_t count_before = player::scene_count();
+    intptr_t op1 = player::queue_load_scene_async("MossGrotto", -1, /*Additive=*/1, false);
+    expect(op1 != 0, "queue_load_scene_async(MossGrotto, Additive) succeeds");
+    player::async_op_set_allow_activation(op1, false);
+    expect_eq(player::scene_count(), count_before + 1, "pending MossGrotto increments scene_count immediately");
+    const int32_t moss_handle = player::scene_at(player::scene_count() - 1);
+    expect(moss_handle > 0 && moss_handle != boot_handle, "captured pending MossGrotto handle");
+
+    // First tick with allowSceneActivation = false: held at 0.9, still loading=true, loaded=false.
+    player::tick_async_scene_ops_for_test("hold_at_0_9");
+    expect(!player::async_op_is_done(op1), "op1 remains pending while allowSceneActivation == false");
+    expect_near(player::async_op_progress(op1), 0.9, 1e-5, "op1 reaches progress 0.9 when held at head");
+    const player::SceneRecord* held = player::find_scene(moss_handle);
+    expect(held != nullptr && !held->loaded && held->loading, "pending SceneRecord stays loading while held");
+
+    // Enable activation -> next tick promotes `moss_handle` IN PLACE!
+    player::async_op_set_allow_activation(op1, true);
+    player::tick_async_scene_ops_for_test("activate_moss");
+    expect(player::async_op_is_done(op1), "op1 completes on activation tick");
+    expect_near(player::async_op_progress(op1), 1.0, 1e-5, "op1 progress reaches 1.0");
+    expect_eq(player::scene_count(), count_before + 1, "in-place promotion does not duplicate SceneRecord");
+    const player::SceneRecord* promoted = player::find_scene(moss_handle);
+    expect(promoted != nullptr && promoted->loaded && !promoted->loading && promoted->name == "MossGrotto",
+           "captured pending handle promoted in place to loaded=true, loading=false");
+    auto moss_roots = player::scene_root_game_objects(moss_handle);
+    expect(moss_roots.size() == 1 && moss_roots[0]->name == "MossRoot",
+           "activated streamed scene populated its GameObjects under the promoted handle");
+    expect(player::scene_is_loaded(boot_handle), "Additive transition keeps BootScene loaded");
+    player::async_op_destroy(op1);
+
+    // 2. Single transition to Bellhart: unloads BootScene & MossGrotto, promotes Bellhart handle,
+    //    and makes Bellhart the active scene!
+    intptr_t op2 = player::queue_load_scene_async("Assets/Scenes/Bellhart.unity", -1, /*Single=*/0, false);
+    expect(op2 != 0, "queue_load_scene_async(Bellhart, Single) succeeds");
+    const int32_t bell_handle = player::scene_at(player::scene_count() - 1);
+    player::tick_async_scene_ops_for_test("activate_bell_single");
+    expect(player::async_op_is_done(op2), "Single streamed-scene op completes");
+    expect(!player::scene_is_loaded(boot_handle) && !player::scene_is_loaded(moss_handle),
+           "Single transition unloads previous scenes");
+    expect(player::scene_is_loaded(bell_handle) && player::active_scene_handle() == bell_handle,
+           "Single transition promotes Bellhart handle and makes it active");
+    auto bell_roots = player::scene_root_game_objects(bell_handle);
+    expect(bell_roots.size() == 1 && bell_roots[0]->name == "BellRoot",
+           "Single streamed scene populated BellRoot GameObject");
+    player::async_op_destroy(op2);
+
+    // Cleanup Bellhart scene & bundles.
+    player::unload_scene_runtime(bell_handle);
+    assets::unload_asset_bundle(ab1, true);
+    assets::unload_asset_bundle(ab2, true);
+
+    // 3. Reentrant AsyncOperation completion callback:
+    //    Queue opA and opB; opA's completed callback synchronously completes opB AND enqueues opC.
+    //    Verify opC does NOT run in the same tick (waits for the next tick)!
+    g_reentrant = {};
+    g_reentrant.op_a = player::queue_resource_request();
+    g_reentrant.op_b = player::queue_resource_request();
+    player::set_async_op_completed_observer_for_test(reentrant_completed_observer);
+    player::tick_async_scene_ops_for_test("reentrant_tick_1");
+    expect(player::async_op_is_done(g_reentrant.op_a), "reentrant tick 1 completes opA");
+    expect(player::async_op_is_done(g_reentrant.op_b), "reentrant tick 1 completes opB synchronously inside opA");
+    expect(g_reentrant.op_c != 0 && !player::async_op_is_done(g_reentrant.op_c),
+           "opC enqueued inside opA's completed callback waits for next tick");
+    expect(g_reentrant.order.size() == 2 && g_reentrant.order[0] == g_reentrant.op_a &&
+               g_reentrant.order[1] == g_reentrant.op_b,
+           "completion order is strictly [opA, opB] in tick 1");
+
+    player::tick_async_scene_ops_for_test("reentrant_tick_2");
+    expect(player::async_op_is_done(g_reentrant.op_c), "opC completes cleanly on tick 2");
+    expect(g_reentrant.order.size() == 3 && g_reentrant.order[2] == g_reentrant.op_c,
+           "opC completed exactly once on tick 2");
+
+    player::set_async_op_completed_observer_for_test(nullptr);
+    player::async_op_destroy(g_reentrant.op_a);
+    player::async_op_destroy(g_reentrant.op_b);
+    player::async_op_destroy(g_reentrant.op_c);
 }
 
 void test_icalls_registered() {
     const char* required[] = {
         "UnityEngine.AssetBundle::LoadFromFile_Internal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.UInt32,System.UInt64)",
         "UnityEngine.AssetBundle::LoadFromFileAsync_Internal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.UInt32,System.UInt64)",
+        "UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[],System.UInt32)",
+        "UnityEngine.AssetBundle::LoadFromMemoryAsync_Internal(System.Byte[],System.UInt32)",
         "UnityEngine.AssetBundle::LoadAsset_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
         "UnityEngine.AssetBundle::LoadAssetAsync_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
         "UnityEngine.AssetBundle::LoadAssetWithSubAssets_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
@@ -715,11 +1220,26 @@ void test_icalls_registered() {
         "UnityEngine.Caching::get_currentCacheForWriting_Injected(UnityEngine.Cache&)",
         "UnityEngine.Caching::set_currentCacheForWriting_Injected(UnityEngine.Cache&)",
         "UnityEngine.Caching::GetCacheByPath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Cache&)",
+        "UnityEngine.Caching::GetCacheByPath_Injected(System.String,UnityEngine.Cache&)",
+        "UnityEngine.Caching::GetCacheByPath(System.String)",
         "UnityEngine.Caching::AddCache_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean,UnityEngine.Cache&)",
+        "UnityEngine.Caching::AddCache_Injected(System.String,System.Boolean,UnityEngine.Cache&)",
+        "UnityEngine.Caching::AddCache(System.String)",
         "UnityEngine.Caching::IsVersionCached_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Hash128&)",
+        "UnityEngine.Caching::IsVersionCached_Injected(System.String,UnityEngine.Hash128&)",
+        "UnityEngine.Caching::IsVersionCached(System.String,UnityEngine.Hash128)",
+        "UnityEngine.Caching::MarkAsUsed_Injected(System.String,UnityEngine.Hash128&)",
+        "UnityEngine.Caching::MarkAsUsed(System.String,UnityEngine.Hash128)",
+        "UnityEngine.Caching::ClearCachedVersionInternal_Injected(System.String,UnityEngine.Hash128&)",
+        "UnityEngine.Caching::ClearCachedVersionInternal(System.String,UnityEngine.Hash128)",
         "UnityEngine.Caching::ClearCachedVersions_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Hash128&,System.Boolean)",
+        "UnityEngine.Caching::ClearCachedVersions_Injected(System.String,UnityEngine.Hash128&,System.Boolean)",
+        "UnityEngine.Caching::ClearCachedVersions(System.String,UnityEngine.Hash128,System.Boolean)",
+        "UnityEngine.Caching::GetCachedVersions(System.String)",
+        "UnityEngine.Caching::GetCachedVersions(System.String,System.Collections.Generic.List`1<UnityEngine.Hash128>)",
         "UnityEngine.Cache::Cache_IsValid(System.Int32)",
         "UnityEngine.Cache::Cache_GetPath_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
+        "UnityEngine.Cache::Cache_GetPath(System.Int32)",
         "UnityEngine.Cache::Cache_SetExpirationDelay(System.Int32,System.Int32)",
         "UnityEngine.Cache::Cache_SetMaximumDiskSpaceAvailable(System.Int32,System.Int64)",
         "UnityEngine.Application::CanStreamedLevelBeLoaded_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
@@ -745,7 +1265,15 @@ void test_icalls_registered() {
 int main() {
     test_multi_bundle_cross_externals_and_streams();
     test_stripped_version_0_0_0_fallback();
-    test_assetbundle_lookup_and_streamed_scene();
+    {
+        TempRuntimeData rt;
+        expect(rt.ok, "synthetic global assets::open() succeeds");
+        test_assetbundle_lookup_and_streamed_scene();
+        if (rt.ok) {
+            test_unload_true_false_duplicates_crc_and_retention(rt.root);
+            test_streamed_scene_activation_and_reentrant_async_ops();
+        }
+    }
     test_icalls_registered();
     return summary("assetbundle");
 }

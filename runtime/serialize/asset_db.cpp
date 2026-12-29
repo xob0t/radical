@@ -89,10 +89,51 @@ Bundle* AssetDatabase::ensure_data_bundle() {
     return data_bundle_.get();
 }
 
-void AssetDatabase::mount_bundle(std::shared_ptr<Bundle> bundle) {
-    if (!bundle) return;
+bool AssetDatabase::is_bundle_mounted(const Bundle* bundle) const {
+    if (!bundle) return false;
     for (const auto& existing : mounted_bundles_)
-        if (existing.get() == bundle.get()) return;
+        if (existing.get() == bundle) return true;
+    return false;
+}
+
+bool AssetDatabase::mount_bundle(std::shared_ptr<Bundle> bundle, std::string* conflict_entry) {
+    if (!bundle) return false;
+    if (is_bundle_mounted(bundle.get())) return true;
+
+    // Reject duplicate archive member names BEFORE modifying active maps so two bundles never
+    // alias the same SerializedFile* or stream in files_ / streams_ (which would UAF on unload).
+    for (const Bundle::Entry& e : bundle->entries()) {
+        std::string norm = to_lower(e.path);
+        for (char& c : norm)
+            if (c == '\\') c = '/';
+        size_t lead = 0;
+        while (lead < norm.size() && norm[lead] == '/') ++lead;
+        if (lead) norm.erase(0, lead);
+        const std::string base = base_name(norm);
+
+        for (const auto& existing : mounted_bundles_) {
+            if (existing->find_entry(e.path) != nullptr ||
+                (!base.empty() && existing->find_entry(base) != nullptr)) {
+                if (conflict_entry) *conflict_entry = e.path;
+                return false;
+            }
+        }
+        if (files_.count(norm) != 0 || (!base.empty() && files_.count(base) != 0)) {
+            if (conflict_entry) *conflict_entry = e.path;
+            return false;
+        }
+        if (auto it = streams_.find(norm); it != streams_.end() && it->second != nullptr) {
+            if (conflict_entry) *conflict_entry = e.path;
+            return false;
+        }
+        if (!base.empty()) {
+            if (auto it = streams_.find(base); it != streams_.end() && it->second != nullptr) {
+                if (conflict_entry) *conflict_entry = e.path;
+                return false;
+            }
+        }
+    }
+
     mounted_bundles_.push_back(std::move(bundle));
     // Clear negative lookups so previously missing cross-bundle externals and streams now resolve.
     missing_.clear();
@@ -105,6 +146,7 @@ void AssetDatabase::mount_bundle(std::shared_ptr<Bundle> bundle) {
         if (!it->second) it = streams_.erase(it);
         else ++it;
     }
+    return true;
 }
 
 std::vector<SerializedFile*> AssetDatabase::files_from_bundle(const Bundle* bundle) const {
@@ -153,46 +195,57 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
     mounted_bundles_.erase(std::remove_if(mounted_bundles_.begin(), mounted_bundles_.end(),
                                           [target](const std::shared_ptr<Bundle>& b) { return b.get() == target; }),
                            mounted_bundles_.end());
-    if (!close_files) return;
 
-    std::unordered_set<SerializedFile*> dead_files;
+    std::unordered_set<SerializedFile*> owned_files;
     for (auto it = file_bundle_.begin(); it != file_bundle_.end();) {
         if (it->second == target) {
-            dead_files.insert(const_cast<SerializedFile*>(it->first));
+            owned_files.insert(const_cast<SerializedFile*>(it->first));
             it = file_bundle_.erase(it);
         } else {
             ++it;
         }
     }
-    if (!dead_files.empty()) {
-        for (SerializedFile* sf : dead_files) {
-            evict_file_caches(sf);
-            external_cache_.erase(sf);
+    if (!owned_files.empty()) {
+        if (close_files) {
+            for (SerializedFile* sf : owned_files) {
+                evict_file_caches(sf);
+                external_cache_.erase(sf);
+            }
         }
+        // Clear incoming external links from other files in BOTH close_files modes so active files
+        // never stay bound to an unmounted/retired SerializedFile when a replacement bundle mounts.
         for (auto& kv : external_cache_) {
             for (ExternalSlot& slot : kv.second) {
-                if (slot.target && dead_files.count(slot.target)) {
+                if (slot.target && owned_files.count(slot.target)) {
                     slot.target = nullptr;
                     slot.resolved = false;
                 }
             }
         }
         order_.erase(std::remove_if(order_.begin(), order_.end(),
-                                    [&](SerializedFile* sf) { return dead_files.count(sf) != 0; }),
+                                    [&](SerializedFile* sf) { return owned_files.count(sf) != 0; }),
                      order_.end());
         for (auto it = files_.begin(); it != files_.end();) {
-            if (dead_files.count(it->second.get())) it = files_.erase(it);
-            else ++it;
+            if (owned_files.count(it->second.get())) {
+                if (!close_files) retired_files_.push_back(std::move(it->second));
+                it = files_.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
     for (auto it = stream_bundle_.begin(); it != stream_bundle_.end();) {
         if (it->second == target) {
-            streams_.erase(it->first);
+            if (auto sit = streams_.find(it->first); sit != streams_.end()) {
+                if (!close_files && sit->second) retired_streams_.push_back(std::move(sit->second));
+                streams_.erase(sit);
+            }
             it = stream_bundle_.erase(it);
         } else {
             ++it;
         }
     }
+    if (!close_files) retired_bundles_.push_back(bundle);
     missing_.clear();
 }
 
@@ -627,6 +680,8 @@ AssetDatabase::MemoryStats AssetDatabase::memory_stats() const {
     SerializedFile::shared_read_cache_memory(m.file_read_caches, m.read_cache_files);
     if (data_bundle_) m.data_bundle = data_bundle_->memory_bytes();
     for (const std::shared_ptr<Bundle>& b : mounted_bundles_)
+        if (b) m.data_bundle.add(b->memory_bytes());
+    for (const std::shared_ptr<Bundle>& b : retired_bundles_)
         if (b) m.data_bundle.add(b->memory_bytes());
     m.schemas = schemas_.memory_bytes();
 

@@ -527,10 +527,11 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::Load_Injected(UnityEngine.Bindi
 }
 
 static intptr_t load_resource_async(const std::string& path, Il2CppReflectionType* type) {
-    // Decode now so ResourceRequest.asset can find the object through Resources.Load.
+    // Decode now so ResourceRequest.asset can find the object through Resources.Load, and retain
+    // its instance_id on the AsyncOperation so UnloadUnusedAssets keeps it alive until finalized.
     // Even a cache hit or a miss completes through the async queue, after subscription.
-    load_resource(path, class_of(type));
-    return player::queue_resource_request();
+    Object* loaded = load_resource(path, class_of(type));
+    return player::queue_resource_request(loaded ? loaded->instance_id : 0);
 }
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",

@@ -83,15 +83,23 @@ struct BundleRequestOpPayload {
 intptr_t start_load_from_file_async(const std::string& path, uint32_t crc, uint64_t offset) {
     AssetBundle* ab = assets::load_asset_bundle_from_file(path, crc, offset);
     auto payload = std::make_shared<BundleCreateOpPayload>();
-    payload->bundle_instance_id = ab ? ab->instance_id : 0;
-    return player::queue_async_op_with_payload(std::move(payload));
+    std::vector<int32_t> roots;
+    if (ab) {
+        payload->bundle_instance_id = ab->instance_id;
+        roots.push_back(ab->instance_id);
+    }
+    return player::queue_async_op_with_payload(std::move(payload), std::move(roots));
 }
 
 intptr_t start_load_from_memory_async(const uint8_t* data, size_t size, uint32_t crc) {
     AssetBundle* ab = assets::load_asset_bundle_from_memory(data, size, crc);
     auto payload = std::make_shared<BundleCreateOpPayload>();
-    payload->bundle_instance_id = ab ? ab->instance_id : 0;
-    return player::queue_async_op_with_payload(std::move(payload));
+    std::vector<int32_t> roots;
+    if (ab) {
+        payload->bundle_instance_id = ab->instance_id;
+        roots.push_back(ab->instance_id);
+    }
+    return player::queue_async_op_with_payload(std::move(payload), std::move(roots));
 }
 
 intptr_t start_load_asset_async(AssetBundle* ab, const std::string& name, Il2CppClass* type, bool with_sub_assets) {
@@ -106,7 +114,8 @@ intptr_t start_load_asset_async(AssetBundle* ab, const std::string& name, Il2Cpp
             if (Object* o = ab->load_asset(name, type)) payload->asset_instance_ids.push_back(o->instance_id);
         }
     }
-    return player::queue_async_op_with_payload(std::move(payload));
+    std::vector<int32_t> roots = payload->asset_instance_ids;
+    return player::queue_async_op_with_payload(std::move(payload), std::move(roots));
 }
 
 Object* complete_and_get_bundle(intptr_t op_id) {
@@ -152,6 +161,7 @@ struct CacheRecord {
     std::string path;
     int32_t expiration_delay = 150 * 24 * 3600;  // Unity default: 150 days
     int64_t max_bytes = int64_t(4) << 30;        // 4 GiB default
+    bool is_readonly = false;
     bool valid = true;
 };
 
@@ -184,6 +194,32 @@ CacheRecord* find_cache_locked(int32_t handle) {
     for (CacheRecord& c : g_caches)
         if (c.valid && c.handle == handle) return &c;
     return nullptr;
+}
+
+int32_t get_cache_by_path_impl(const std::string& raw_path) {
+    const std::string want = normalize_cache_path(raw_path);
+    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+    ensure_default_cache_locked();
+    for (const CacheRecord& c : g_caches) {
+        if (c.valid && normalize_cache_path(c.path) == want) return c.handle;
+    }
+    return -1;
+}
+
+int32_t add_cache_impl(const std::string& raw_path, bool is_readonly) {
+    const std::string want = normalize_cache_path(raw_path);
+    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+    ensure_default_cache_locked();
+    for (const CacheRecord& c : g_caches) {
+        if (c.valid && normalize_cache_path(c.path) == want) return c.handle;
+    }
+    CacheRecord rec;
+    rec.handle = int32_t(g_caches.size());
+    rec.path = raw_path;
+    rec.is_readonly = is_readonly;
+    rec.valid = true;
+    g_caches.push_back(std::move(rec));
+    return g_caches.back().handle;
 }
 
 int32_t cache_index_locked(int32_t handle) {
@@ -237,11 +273,29 @@ RADICAL_ICALL("UnityEngine.AssetBundle::LoadFromMemory_Internal_Injected(UnityEn
         assets::load_asset_bundle_from_memory(static_cast<const uint8_t*>(binary->begin), size_t(binary->length), crc));
 }
 
+RADICAL_ICALL("UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[],System.UInt32)", Il2CppObject*,
+              assetbundle_load_from_memory_direct, (Il2CppArray* binary, uint32_t crc)) {
+    if (!binary) return nullptr;
+    const size_t len = il2cpp::il2cpp_array_length(binary);
+    const auto* ptr = static_cast<const uint8_t*>(managed::array_data(binary));
+    if (!ptr || len == 0) return nullptr;
+    return assets::managed(assets::load_asset_bundle_from_memory(ptr, len, crc));
+}
+
 RADICAL_ICALL("UnityEngine.AssetBundle::LoadFromMemoryAsync_Internal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.UInt32)",
               intptr_t, assetbundle_load_from_memory_async, (ManagedSpanWrapper* binary, uint32_t crc)) {
     const uint8_t* ptr = (binary && binary->begin && binary->length > 0) ? static_cast<const uint8_t*>(binary->begin) : nullptr;
     const size_t len = ptr ? size_t(binary->length) : 0;
     return start_load_from_memory_async(ptr, len, crc);
+}
+
+RADICAL_ICALL("UnityEngine.AssetBundle::LoadFromMemoryAsync_Internal(System.Byte[],System.UInt32)", Il2CppObject*,
+              assetbundle_load_from_memory_async_direct, (Il2CppArray* binary, uint32_t crc)) {
+    return make_operation_wrapper("AssetBundleCreateRequest", [&] {
+        const size_t len = binary ? il2cpp::il2cpp_array_length(binary) : 0;
+        const auto* ptr = (binary && len > 0) ? static_cast<const uint8_t*>(managed::array_data(binary)) : nullptr;
+        return start_load_from_memory_async(ptr, len, crc);
+    });
 }
 
 RADICAL_ICALL("UnityEngine.AssetBundle::LoadAsset_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
@@ -412,6 +466,12 @@ RADICAL_ICALL("UnityEngine.AssetBundleCreateRequest::get_assetBundle()", Il2CppO
     return assets::managed(complete_and_get_bundle(operation_id_of(self)));
 }
 
+RADICAL_ICALL("UnityEngine.AssetBundleCreateRequest::SetEnableCompatibilityChecks_Injected(System.IntPtr,System.Boolean)",
+              void, assetbundle_create_request_set_compat, (intptr_t /*self*/, bool /*value*/)) {}
+
+RADICAL_ICALL("UnityEngine.AssetBundleCreateRequest::SetEnableCompatibilityChecks(System.Boolean)", void,
+              assetbundle_create_request_set_compat_direct, (Il2CppObject* /*self*/, bool /*value*/)) {}
+
 RADICAL_ICALL("UnityEngine.AssetBundleRequest::GetResult_Injected(System.IntPtr)", intptr_t,
               assetbundle_request_get_result, (intptr_t self)) {
     return managed::return_object(complete_and_get_first_asset(self));
@@ -474,6 +534,30 @@ RADICAL_ICALL("UnityEngine.Caching::get_spaceFree()", int64_t, caching_get_space
 
 RADICAL_ICALL("UnityEngine.Caching::get_spaceOccupied()", int64_t, caching_get_space_occupied, ()) { return 0; }
 
+RADICAL_ICALL("UnityEngine.Caching::get_maximumAvailableDiskSpace()", int64_t, caching_get_max_disk_space, ()) {
+    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+    CacheRecord* c = find_cache_locked(g_current_write_cache);
+    return c ? c->max_bytes : (int64_t(4) << 30);
+}
+
+RADICAL_ICALL("UnityEngine.Caching::set_maximumAvailableDiskSpace(System.Int64)", void, caching_set_max_disk_space,
+              (int64_t value)) {
+    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+    if (CacheRecord* c = find_cache_locked(g_current_write_cache)) c->max_bytes = std::max<int64_t>(0, value);
+}
+
+RADICAL_ICALL("UnityEngine.Caching::get_expirationDelay()", int32_t, caching_get_expiration_delay, ()) {
+    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+    CacheRecord* c = find_cache_locked(g_current_write_cache);
+    return c ? c->expiration_delay : 150 * 24 * 3600;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::set_expirationDelay(System.Int32)", void, caching_set_expiration_delay,
+              (int32_t value)) {
+    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+    if (CacheRecord* c = find_cache_locked(g_current_write_cache)) c->expiration_delay = std::max<int32_t>(0, value);
+}
+
 RADICAL_ICALL("UnityEngine.Caching::get_defaultCache_Injected(UnityEngine.Cache&)", void, caching_get_default_cache,
               (UnityCache* ret)) {
     if (!ret) return;
@@ -516,38 +600,37 @@ RADICAL_ICALL("UnityEngine.Caching::GetCacheAt_Injected(System.Int32,UnityEngine
 
 RADICAL_ICALL("UnityEngine.Caching::GetCacheByPath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Cache&)",
               void, caching_get_cache_by_path, (ManagedSpanWrapper* cache_path, UnityCache* ret)) {
-    if (!ret) return;
-    const std::string want = normalize_cache_path(managed::to_utf8(cache_path));
-    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
-    ensure_default_cache_locked();
-    for (const CacheRecord& c : g_caches) {
-        if (c.valid && normalize_cache_path(c.path) == want) {
-            ret->handle = c.handle;
-            return;
-        }
-    }
-    ret->handle = -1;
+    if (ret) ret->handle = get_cache_by_path_impl(managed::to_utf8(cache_path));
+}
+
+RADICAL_ICALL("UnityEngine.Caching::GetCacheByPath_Injected(System.String,UnityEngine.Cache&)", void,
+              caching_get_cache_by_path_legacy_injected, (Il2CppString* cache_path, UnityCache* ret)) {
+    if (ret) ret->handle = get_cache_by_path_impl(managed::to_utf8(cache_path));
+}
+
+RADICAL_ICALL("UnityEngine.Caching::GetCacheByPath(System.String)", UnityCache, caching_get_cache_by_path_direct,
+              (Il2CppString* cache_path)) {
+    return UnityCache{get_cache_by_path_impl(managed::to_utf8(cache_path))};
 }
 
 RADICAL_ICALL("UnityEngine.Caching::AddCache_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean,UnityEngine.Cache&)",
-              void, caching_add_cache, (ManagedSpanWrapper* cache_path, bool /*is_readonly*/, UnityCache* ret)) {
-    if (!ret) return;
-    const std::string raw = managed::to_utf8(cache_path);
-    const std::string want = normalize_cache_path(raw);
-    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
-    ensure_default_cache_locked();
-    for (const CacheRecord& c : g_caches) {
-        if (c.valid && normalize_cache_path(c.path) == want) {
-            ret->handle = c.handle;
-            return;
-        }
-    }
-    CacheRecord rec;
-    rec.handle = int32_t(g_caches.size());
-    rec.path = raw;
-    rec.valid = true;
-    g_caches.push_back(std::move(rec));
-    ret->handle = g_caches.back().handle;
+              void, caching_add_cache, (ManagedSpanWrapper* cache_path, bool is_readonly, UnityCache* ret)) {
+    if (ret) ret->handle = add_cache_impl(managed::to_utf8(cache_path), is_readonly);
+}
+
+RADICAL_ICALL("UnityEngine.Caching::AddCache_Injected(System.String,System.Boolean,UnityEngine.Cache&)", void,
+              caching_add_cache_legacy_ro_injected, (Il2CppString* cache_path, bool is_readonly, UnityCache* ret)) {
+    if (ret) ret->handle = add_cache_impl(managed::to_utf8(cache_path), is_readonly);
+}
+
+RADICAL_ICALL("UnityEngine.Caching::AddCache_Injected(System.String,UnityEngine.Cache&)", void,
+              caching_add_cache_legacy_injected, (Il2CppString* cache_path, UnityCache* ret)) {
+    if (ret) ret->handle = add_cache_impl(managed::to_utf8(cache_path), false);
+}
+
+RADICAL_ICALL("UnityEngine.Caching::AddCache(System.String)", UnityCache, caching_add_cache_direct,
+              (Il2CppString* cache_path)) {
+    return UnityCache{add_cache_impl(managed::to_utf8(cache_path), false)};
 }
 
 RADICAL_ICALL("UnityEngine.Caching::RemoveCache_Injected(UnityEngine.Cache&)", bool, caching_remove_cache,
@@ -581,9 +664,41 @@ RADICAL_ICALL("UnityEngine.Caching::IsVersionCached_Injected(UnityEngine.Binding
     return false;
 }
 
+RADICAL_ICALL("UnityEngine.Caching::IsVersionCached_Injected(System.String,System.String,UnityEngine.Hash128&)", bool,
+              caching_is_version_cached_legacy3,
+              (Il2CppString* /*url*/, Il2CppString* /*bundle_name*/, const UnityHash128* /*hash*/)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::IsVersionCached_Injected(System.String,UnityEngine.Hash128&)", bool,
+              caching_is_version_cached_legacy2, (Il2CppString* /*url*/, const UnityHash128* /*hash*/)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::IsVersionCached(System.String,UnityEngine.Hash128)", bool,
+              caching_is_version_cached_direct, (Il2CppString* /*url*/, UnityHash128 /*hash*/)) {
+    return false;
+}
+
 RADICAL_ICALL("UnityEngine.Caching::MarkAsUsed_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Hash128&)",
               bool, caching_mark_as_used,
               (ManagedSpanWrapper* /*url*/, ManagedSpanWrapper* /*bundle_name*/, const UnityHash128* /*hash*/)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::MarkAsUsed_Injected(System.String,System.String,UnityEngine.Hash128&)", bool,
+              caching_mark_as_used_legacy3,
+              (Il2CppString* /*url*/, Il2CppString* /*bundle_name*/, const UnityHash128* /*hash*/)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::MarkAsUsed_Injected(System.String,UnityEngine.Hash128&)", bool,
+              caching_mark_as_used_legacy2, (Il2CppString* /*url*/, const UnityHash128* /*hash*/)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::MarkAsUsed(System.String,UnityEngine.Hash128)", bool,
+              caching_mark_as_used_direct, (Il2CppString* /*url*/, UnityHash128 /*hash*/)) {
     return false;
 }
 
@@ -593,9 +708,33 @@ RADICAL_ICALL("UnityEngine.Caching::ClearCachedVersionInternal_Injected(UnityEng
     return true;
 }
 
+RADICAL_ICALL("UnityEngine.Caching::ClearCachedVersionInternal_Injected(System.String,UnityEngine.Hash128&)", bool,
+              caching_clear_cached_version_internal_legacy,
+              (Il2CppString* /*bundle_name*/, const UnityHash128* /*hash*/)) {
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::ClearCachedVersionInternal(System.String,UnityEngine.Hash128)", bool,
+              caching_clear_cached_version_internal_direct,
+              (Il2CppString* /*bundle_name*/, UnityHash128 /*hash*/)) {
+    return true;
+}
+
 RADICAL_ICALL("UnityEngine.Caching::ClearCachedVersions_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Hash128&,System.Boolean)",
               bool, caching_clear_cached_versions,
               (ManagedSpanWrapper* /*bundle_name*/, const UnityHash128* /*hash*/, bool /*keep_input_version*/)) {
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::ClearCachedVersions_Injected(System.String,UnityEngine.Hash128&,System.Boolean)",
+              bool, caching_clear_cached_versions_legacy,
+              (Il2CppString* /*bundle_name*/, const UnityHash128* /*hash*/, bool /*keep_input_version*/)) {
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::ClearCachedVersions(System.String,UnityEngine.Hash128,System.Boolean)", bool,
+              caching_clear_cached_versions_direct,
+              (Il2CppString* /*bundle_name*/, UnityHash128 /*hash*/, bool /*keep_input_version*/)) {
     return true;
 }
 
@@ -604,6 +743,16 @@ RADICAL_ICALL("UnityEngine.Caching::GetCachedVersions_Injected(UnityEngine.Bindi
               (ManagedSpanWrapper* /*bundle_name*/, BlittableArrayWrapper* out_hashes)) {
     bindings::fill_blittable_array(out_hashes, nullptr, 0, sizeof(UnityHash128));
 }
+
+RADICAL_ICALL("UnityEngine.Caching::GetCachedVersions(System.String)", Il2CppArray*,
+              caching_get_cached_versions_array, (Il2CppString* /*bundle_name*/)) {
+    Il2CppClass* hash_cls = managed::find_class("UnityEngine", "Hash128");
+    return hash_cls ? il2cpp::il2cpp_array_new(hash_cls, 0) : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Caching::GetCachedVersions(System.String,System.Collections.Generic.List`1<UnityEngine.Hash128>)",
+              void, caching_get_cached_versions_list,
+              (Il2CppString* /*bundle_name*/, Il2CppObject* /*out_hashes*/)) {}
 
 RADICAL_ICALL("UnityEngine.Cache::Cache_IsValid(System.Int32)", bool, cache_is_valid, (int32_t handle)) {
     std::lock_guard<platform::Mutex> lock(g_cache_mutex);
@@ -615,8 +764,10 @@ RADICAL_ICALL("UnityEngine.Cache::Cache_IsReady(System.Int32)", bool, cache_is_r
     return find_cache_locked(handle) != nullptr;
 }
 
-RADICAL_ICALL("UnityEngine.Cache::Cache_IsReadonly(System.Int32)", bool, cache_is_readonly, (int32_t /*handle*/)) {
-    return false;
+RADICAL_ICALL("UnityEngine.Cache::Cache_IsReadonly(System.Int32)", bool, cache_is_readonly, (int32_t handle)) {
+    std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+    CacheRecord* c = find_cache_locked(handle);
+    return c && c->is_readonly;
 }
 
 RADICAL_ICALL("UnityEngine.Cache::Cache_GetIndex(System.Int32)", int32_t, cache_get_index, (int32_t handle)) {
@@ -632,6 +783,16 @@ RADICAL_ICALL("UnityEngine.Cache::Cache_GetPath_Injected(System.Int32,UnityEngin
         if (CacheRecord* c = find_cache_locked(handle)) path = c->path;
     }
     managed::set_out_string(ret, path);
+}
+
+RADICAL_ICALL("UnityEngine.Cache::Cache_GetPath(System.Int32)", Il2CppString*, cache_get_path_direct,
+              (int32_t handle)) {
+    std::string path;
+    {
+        std::lock_guard<platform::Mutex> lock(g_cache_mutex);
+        if (CacheRecord* c = find_cache_locked(handle)) path = c->path;
+    }
+    return il2cpp::il2cpp_string_new_len(path.data(), uint32_t(path.size()));
 }
 
 RADICAL_ICALL("UnityEngine.Cache::Cache_GetSpaceFree(System.Int32)", int64_t, cache_get_space_free, (int32_t handle)) {

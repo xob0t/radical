@@ -4705,6 +4705,11 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             [](Object* obj, void* ctx) { static_cast<std::vector<Object*>*>(ctx)->push_back(obj); }, &queued_objs);
         for (Object* q : queued_objs) mark_alive(q);
     }
+    {
+        std::vector<Object*> async_roots;
+        collect_async_op_roots(async_roots);
+        for (Object* r : async_roots) mark_alive(r);
+    }
 
     assets::ManagedRefScanSession ref_scan_session;
     auto drain_work = [&]() {
@@ -4884,6 +4889,46 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
          stats.gc_probed ? " [gc]" : "", all.size(), t_classify, t_mark, t_probe, t_retire);
     return stats;
+}
+
+void retire_assets_batch(std::vector<Object*> doomed) {
+    if (doomed.empty()) return;
+    std::unordered_set<Object*> seen;
+    seen.reserve(doomed.size());
+    std::vector<Object*> clean;
+    clean.reserve(doomed.size());
+    auto add = [&](Object* o) {
+        if (o && !o->destroying && !o->destroyed && seen.insert(o).second) clean.push_back(o);
+    };
+    for (Object* o : doomed) {
+        if (!o || o->destroying || o->destroyed) continue;
+        if (o->class_id == ClassID::GameObject) {
+            std::vector<GameObject*> tree;
+            collect_hierarchy(static_cast<GameObject*>(o), tree);
+            for (GameObject* g : tree) {
+                add(g);
+                if (g) {
+                    for (Component* c : g->components) add(c);
+                }
+            }
+        } else {
+            add(o);
+        }
+    }
+    if (clean.empty()) return;
+    std::stable_sort(clean.begin(), clean.end(),
+                     [](const Object* a, const Object* b) { return unload_retire_tier(a) < unload_retire_tier(b); });
+    assets::forget_objects_batch(clean);
+    {
+        const bool batch = clean.size() > 1;
+        render::RenderForgetBatch render_forget_batch(batch);
+        AnimationForgetBatch anim_forget_batch(batch);
+        audio::ClipForgetBatch audio_forget_batch(batch);
+        for (Object* o : clean) {
+            if (!o->destroying && !o->destroyed) retire_object(o);
+        }
+    }
+    if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
 }
 
 namespace {

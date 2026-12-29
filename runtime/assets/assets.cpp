@@ -105,6 +105,29 @@ struct AssetCache {
         slots[i] = Slot{};
         used--;
     }
+    void erase_by_files(const std::unordered_set<const ser::SerializedFile*>& dead_files) {
+        if (slots.empty() || dead_files.empty()) return;
+        std::vector<Slot> kept;
+        kept.reserve(used);
+        bool removed = false;
+        for (const Slot& s : slots) {
+            if (!s.file) continue;
+            if (dead_files.count(s.file)) {
+                removed = true;
+                continue;
+            }
+            kept.push_back(s);
+        }
+        if (!removed) return;
+        std::fill(slots.begin(), slots.end(), Slot{});
+        used = 0;
+        for (const Slot& s : kept) {
+            size_t i = hash(s.file, s.path_id) & mask();
+            while (slots[i].file) i = (i + 1) & mask();
+            slots[i] = s;
+            used++;
+        }
+    }
     HeapBytes memory_bytes() const {
         HeapBytes h;
         h.add(slots.capacity() * sizeof(Slot));
@@ -177,6 +200,31 @@ struct OriginTable {
         slots[i] = Slot{};
         used--;
         return true;
+    }
+    void erase_by_files(const std::unordered_set<const ser::SerializedFile*>& dead_files,
+                        std::vector<const Object*>& removed_objs) {
+        if (slots.empty() || dead_files.empty()) return;
+        std::vector<Slot> kept;
+        kept.reserve(used);
+        bool removed = false;
+        for (const Slot& s : slots) {
+            if (!s.obj) continue;
+            if (dead_files.count(s.handle.file)) {
+                removed = true;
+                removed_objs.push_back(s.obj);
+                continue;
+            }
+            kept.push_back(s);
+        }
+        if (!removed) return;
+        std::fill(slots.begin(), slots.end(), Slot{});
+        used = 0;
+        for (const Slot& s : kept) {
+            size_t i = hash(s.obj) & mask();
+            while (slots[i].obj) i = (i + 1) & mask();
+            slots[i] = s;
+            used++;
+        }
     }
     HeapBytes memory_bytes() const {
         HeapBytes h;
@@ -851,6 +899,26 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
     }
     if (!drop_list.empty()) {
         for (const Object* o : drop_list) loaded_remove(o);
+    }
+}
+
+void purge_closed_files(const std::vector<ser::SerializedFile*>& files) {
+    if (files.empty()) return;
+    std::unordered_set<const ser::SerializedFile*> dead(files.begin(), files.end());
+    std::vector<const Object*> orphaned;
+    {
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
+        g_origin.erase_by_files(dead, orphaned);
+        for (const Object* o : orphaned) const_cast<Object*>(o)->has_asset_origin = false;
+    }
+    g_cache.erase_by_files(dead);
+    for (const Object* o : orphaned) {
+        loaded_remove(o);
+        forget_scene_metadata(o);
+    }
+    for (auto it = g_retired_persistent_ids.begin(); it != g_retired_persistent_ids.end();) {
+        if (dead.count(it->first.file)) it = g_retired_persistent_ids.erase(it);
+        else ++it;
     }
 }
 
