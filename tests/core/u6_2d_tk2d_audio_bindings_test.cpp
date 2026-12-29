@@ -625,6 +625,56 @@ void test_mesh_lowlevel_edge_cases_and_safety() {
         ManagedSpanWrapper empty_span{nullptr, 0};
         set_vb_params(mp, 4, &empty_span);
         expect_eq(m.vertex_count(), 64, "empty VertexAttributeDesc with vertex_count>0 rejected without mutating mesh");
+
+        // Regression 1: custom submesh bounds (DontRecalculateBounds) preserved when updating a sibling submesh
+        // Regression 2: DontRecalculateBounds (flag 8) preserves caller-supplied firstVertex/vertexCount
+        // Regression 3: SetIndexBufferParams resets subMeshCount to 1
+        {
+            Mesh bm;
+            const intptr_t bmp = reinterpret_cast<intptr_t>(&bm);
+            Vector3 pts[4] = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}, {4, 4, 0}};
+            bm.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pts), 4, true);
+            set_ib_params(bmp, 6, 0);
+            uint16_t bidx[6] = {0, 1, 2, 1, 2, 3};
+            FakeArray bidx_arr{bidx, 6};
+            set_ib_data_arr(bmp, bidx_arr.managed(), 0, 0, 6, sizeof(uint16_t), 0);
+
+            SubMeshDescriptor sm1{};
+            sm1.bounds.center = {10.0f, 20.0f, 30.0f};
+            sm1.bounds.extents = {5.0f, 6.0f, 7.0f};
+            sm1.index_start = 3;
+            sm1.index_count = 3;
+            sm1.first_vertex = 0;
+            sm1.vertex_count = 4;  // explicitly supplied with DontRecalculateBounds (8)
+            set_submesh(bmp, 1, &sm1, 8);
+
+            SubMeshDescriptor got_sm1{};
+            get_submesh(bmp, 1, &got_sm1);
+            expect_eq(got_sm1.first_vertex, 0, "DontRecalculateBounds preserves supplied firstVertex");
+            expect_eq(got_sm1.vertex_count, 4, "DontRecalculateBounds preserves supplied vertexCount (not overwritten to 3)");
+            expect_near(got_sm1.bounds.center.x, 10.0f, 1e-5f, "DontRecalculateBounds stores custom bounds center.x");
+
+            // Now update sibling submesh 0 WITH default bounds recalculation (flags=0).
+            // Submesh 1's custom bounds must remain untouched!
+            SubMeshDescriptor sm0{};
+            sm0.index_start = 0;
+            sm0.index_count = 3;
+            set_submesh(bmp, 0, &sm0, 0);
+
+            SubMeshDescriptor got_sm0{};
+            get_submesh(bmp, 0, &got_sm0);
+            get_submesh(bmp, 1, &got_sm1);
+            expect_near(got_sm0.bounds.center.x, 1.0f, 1e-5f, "sibling submesh 0 recalculated its own bounds");
+            expect_near(got_sm1.bounds.center.x, 10.0f, 1e-5f,
+                        "updating sibling submesh 0 preserves submesh 1 custom bounds center.x");
+            expect_near(got_sm1.bounds.extents.z, 7.0f, 1e-5f,
+                        "updating sibling submesh 0 preserves submesh 1 custom bounds extents.z");
+            expect_eq(bm.submesh_count(), 2, "two-submesh mesh before SetIndexBufferParams reset");
+
+            // Reinitializing the index buffer with SetIndexBufferParams must reset subMeshCount to 1.
+            set_ib_params(bmp, 3, 0);
+            expect_eq(bm.submesh_count(), 1, "SetIndexBufferParams resets subMeshCount to 1");
+        }
     }
 }
 

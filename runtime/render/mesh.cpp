@@ -1545,16 +1545,17 @@ void Mesh::set_index_buffer_params(int32_t index_count, int32_t index_format) {
     rb.index_format = fmt;
     rb.index_data.assign(total_bytes, 0);
     // Invalidate previous submesh descriptors and rendered indices so stale submeshes cannot be resurrected.
+    // Unity resets subMeshCount to 1 when SetIndexBufferParams reinitializes the index buffer.
     rb.submesh_descs.clear();
     rb.submesh_desc_valid.clear();
+    if (extra_) extra_->submesh_bounds.clear();
     release_packed_ib();
-    for (int i = 0; i < submesh_count_; ++i) {
-        if (SubMesh* s = sub(i)) {
-            unref(s->indices);
-            s->indices = nullptr;
-            s->index_count = 0;
-            s->base_vertex = 0;
-        }
+    set_submesh_count(1);
+    if (SubMesh* s0 = sub(0)) {
+        unref(s0->indices);
+        s0->indices = nullptr;
+        s0->index_count = 0;
+        s0->base_vertex = 0;
     }
     ++index_revision_;
     changed();
@@ -1585,18 +1586,36 @@ bool Mesh::apply_raw_submesh(int32_t index, int32_t update_flags) {
     if (size_t(index) >= rb.submesh_descs.size() || !rb.submesh_desc_valid[size_t(index)]) return false;
     SubMeshDesc& d = rb.submesh_descs[size_t(index)];
     const bool recalc_bounds = !(update_flags & 8);
-    const bool validate_indices = !(update_flags & 1);
+    const bool has_custom_submesh_bounds = extra_ && !extra_->submesh_bounds.empty();
 
-    if (d.index_count == 0) {
-        d.first_vertex = 0;
-        d.vertex_count = 0;
-        set_indices_internal(index, d.topology, nullptr, 0, recalc_bounds, d.base_vertex, /*from_raw_ib=*/true);
+    auto update_bounds_for_submesh = [&]() {
         if (recalc_bounds) {
-            submesh_bounds(index, d.bounds_center, d.bounds_extents);
+            if (has_custom_submesh_bounds) {
+                Vector3 c{0, 0, 0}, e{0, 0, 0};
+                if (const SubMesh* s = sub(index); s && s->indices) {
+                    bounds_of(channel(0), vertex_count_, s->indices, s->base_vertex, c, e);
+                }
+                d.bounds_center = c;
+                d.bounds_extents = e;
+                set_submesh_bounds(index, c, e);
+                bounds_of(channel(0), vertex_count_, nullptr, 0, center, extents);
+            } else {
+                submesh_bounds(index, d.bounds_center, d.bounds_extents);
+            }
         } else {
             freeze_submesh_bounds();
             set_submesh_bounds(index, d.bounds_center, d.bounds_extents);
         }
+    };
+
+    if (d.index_count == 0) {
+        if (recalc_bounds) {
+            d.first_vertex = 0;
+            d.vertex_count = 0;
+        }
+        set_indices_internal(index, d.topology, nullptr, 0, recalc_bounds && !has_custom_submesh_bounds, d.base_vertex,
+                             /*from_raw_ib=*/true);
+        update_bounds_for_submesh();
         return true;
     }
 
@@ -1607,7 +1626,8 @@ bool Mesh::apply_raw_submesh(int32_t index, int32_t update_flags) {
         !checked_mul_size(size_t(d.index_start), elem_bytes, byte_off) ||
         !checked_mul_size(size_t(d.index_count), elem_bytes, byte_len) ||
         !checked_add_size(byte_off, byte_len, byte_end) || byte_end > rb.index_data.size()) {
-        set_indices_internal(index, d.topology, nullptr, 0, recalc_bounds, d.base_vertex, /*from_raw_ib=*/true);
+        set_indices_internal(index, d.topology, nullptr, 0, recalc_bounds && !has_custom_submesh_bounds, d.base_vertex,
+                             /*from_raw_ib=*/true);
         return false;
     }
 
@@ -1647,21 +1667,16 @@ bool Mesh::apply_raw_submesh(int32_t index, int32_t update_flags) {
         if (v > max_v) max_v = v;
     }
 
-    if (!set_indices_internal(index, d.topology, src32, d.index_count, recalc_bounds, d.base_vertex,
-                              /*from_raw_ib=*/true)) {
+    if (!set_indices_internal(index, d.topology, src32, d.index_count, recalc_bounds && !has_custom_submesh_bounds,
+                              d.base_vertex, /*from_raw_ib=*/true)) {
         return false;
     }
 
-    if (validate_indices || d.vertex_count <= 0) {
+    if (recalc_bounds || d.vertex_count <= 0) {
         d.first_vertex = int32_t(min_v);
         d.vertex_count = int32_t(max_v - min_v + 1);
     }
-    if (recalc_bounds) {
-        submesh_bounds(index, d.bounds_center, d.bounds_extents);
-    } else {
-        freeze_submesh_bounds();
-        set_submesh_bounds(index, d.bounds_center, d.bounds_extents);
-    }
+    update_bounds_for_submesh();
     return true;
 }
 
