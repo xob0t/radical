@@ -458,17 +458,14 @@ struct TextMeshState {
 };
 
 std::unordered_map<int32_t, TextMeshState>& text_meshes() {
-    static std::unordered_map<int32_t, TextMeshState> map;
-    return map;
+    static auto* map = new std::unordered_map<int32_t, TextMeshState>();
+    return *map;
 }
 
-void prune_destroyed_text_meshes() {
+void on_text_mesh_placeholder_retire(Placeholder* p) {
+    if (!p) return;
     auto& map = text_meshes();
-    for (auto it = map.begin(); it != map.end();) {
-        Object* o = find_object(it->first);
-        if (!o || o->is_destroyed()) it = map.erase(it);
-        else ++it;
-    }
+    if (!map.empty()) map.erase(p->instance_id);
 }
 
 TextMeshState* find_text_mesh_state(intptr_t self) {
@@ -482,11 +479,11 @@ TextMeshState* find_text_mesh_state(intptr_t self) {
 TextMeshState* edit_text_mesh_state(intptr_t self) {
     Object* o = object_from_ptr(self);
     if (!o) return nullptr;
-    prune_destroyed_text_meshes();
     return &text_meshes()[o->instance_id];
 }
 
 const bool g_text_mesh_registered = [] {
+    add_placeholder_retire_hook(on_text_mesh_placeholder_retire);
     player::register_component_maker(
         "UnityEngine.TextMesh",
         []() -> Component* {
@@ -509,6 +506,10 @@ const bool g_text_mesh_registered = [] {
 }();
 
 }  // namespace
+
+namespace radical::text {
+size_t text_mesh_live_count_for_test() { return text_meshes().size(); }
+}  // namespace radical::text
 
 RADICAL_ICALL("UnityEngine.TextMesh::get_text_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               text_mesh_get_text, (intptr_t self, ManagedSpanWrapper* ret)) {

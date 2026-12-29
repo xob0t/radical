@@ -784,7 +784,8 @@ struct SerializedClassIdSlot {
 class Placeholder final : public Component {
 public:
     Placeholder() : Component(ClassID::Placeholder, DeferRegister{}) { register_object(); }
-    ~Placeholder() override { begin_destroy(); }
+    ~Placeholder() override;
+    void on_retire() override;
     bool component = false;
     // A Behaviour's enabled state (m_Enabled in its data, then Behaviour.enabled's writes); -1 for an object that
     // isn't a Behaviour. Unity keeps it for engine components Radical doesn't model, and scripts read it back.
@@ -792,6 +793,9 @@ public:
     // Unity class id of the serialized object it stands for (0 when made at run time).
     SerializedClassIdSlot serialized_class_id{0};
 };
+
+using PlaceholderRetireHook = void (*)(Placeholder*);
+void add_placeholder_retire_hook(PlaceholderRetireHook hook);
 
 // Interned GameObject tag table (index 0 is always "Untagged").
 // Interned GameObject tag table (id 0 is always "Untagged"). Only set_tag / intern_tag inserts;

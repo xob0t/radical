@@ -6,8 +6,10 @@
 #include "bindings/direct.h"
 #include "bindings/marshal.h"
 #include "core/class_cache.h"
+#include "core/log.h"
 #include "core/object.h"
 #include "render/camera.h"
+#include "render/camera_blits.h"
 #include "render/renderer.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
@@ -148,7 +150,9 @@ void compute_frustum_corners(const Camera* c, const Rect& viewport, float z, Vec
 void release_camera_command_buffers(Camera* c) {
     if (!c) return;
     for (auto& ref : c->command_buffers) {
+        if (ref.handle) render::release_command_buffer(ref.handle);
         if (ref.gc_handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(ref.gc_handle);
+        ref.handle = 0;
         ref.gc_handle = nullptr;
         ref.fallback_obj = nullptr;
     }
@@ -895,9 +899,17 @@ RADICAL_ICALL(
     "UnityEngine.Camera::RenderWithShader_Injected(System.IntPtr,System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
     void, camera_render_with_shader,
     (intptr_t self, intptr_t shader, const managed::ManagedSpanWrapper* replacement_tag)) {
-    (void)shader;
-    (void)replacement_tag;
-    if (auto* c = object_cast<Camera>(self)) render::render_camera_scene(c);
+    Camera* c = object_cast<Camera>(self);
+    if (!c) return;
+    Object* s = object_from_ptr(shader);
+    if (s) RLOG_ONCE("camera", "Camera.RenderWithShader: shader replacement is not applied; rendering with original materials");
+    const int32_t prev_id = c->replacement_shader_id;
+    std::string prev_tag = c->replacement_tag;
+    c->replacement_shader_id = s ? s->instance_id : 0;
+    c->replacement_tag = managed::to_utf8(replacement_tag);
+    render::render_camera_scene(c);
+    c->replacement_shader_id = prev_id;
+    c->replacement_tag = std::move(prev_tag);
 }
 
 static void camera_set_target_buffers_mrt_impl(Camera* c, const CameraRenderBuffer* bufs, uint32_t count) {
@@ -930,7 +942,7 @@ RADICAL_ICALL("UnityEngine.Camera::AddCommandBufferImpl_Injected(System.IntPtr,U
               void, camera_add_command_buffer, (intptr_t self, int32_t evt, intptr_t buffer_handle)) {
     (void)g_camera_cmdbuf_hook_installed;
     Camera* c = object_cast<Camera>(self);
-    if (!c || !buffer_handle) return;
+    if (!c || !buffer_handle || !render::retain_command_buffer(buffer_handle)) return;
     Camera::CommandBufferRef ref{};
     ref.event = evt;
     ref.handle = buffer_handle;
@@ -946,6 +958,7 @@ RADICAL_ICALL(
     auto it = list.begin();
     while (it != list.end()) {
         if (it->event == evt && it->handle == buffer_handle) {
+            render::release_command_buffer(it->handle);
             if (it->gc_handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(it->gc_handle);
             it = list.erase(it);
         } else {
@@ -1022,9 +1035,17 @@ RADICAL_ICALL("UnityEngine.Camera::SetReplacementShader(UnityEngine.Shader,Syste
 RADICAL_ICALL("UnityEngine.Camera::RenderWithShader(UnityEngine.Shader,System.String)", void,
               camera_render_with_shader_direct,
               (Il2CppObject* self, Il2CppObject* shader, Il2CppString* replacement_tag)) {
-    (void)shader;
-    (void)replacement_tag;
-    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) render::render_camera_scene(c);
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    if (!c) return;
+    Object* s = object_from_ptr(managed::cached_ptr(shader));
+    if (s) RLOG_ONCE("camera", "Camera.RenderWithShader: shader replacement is not applied; rendering with original materials");
+    const int32_t prev_id = c->replacement_shader_id;
+    std::string prev_tag = c->replacement_tag;
+    c->replacement_shader_id = s ? s->instance_id : 0;
+    c->replacement_tag = managed::to_utf8(replacement_tag);
+    render::render_camera_scene(c);
+    c->replacement_shader_id = prev_id;
+    c->replacement_tag = std::move(prev_tag);
 }
 
 RADICAL_ICALL("UnityEngine.Camera::SetTargetBuffersMRTImpl_Injected(UnityEngine.RenderBuffer[],UnityEngine.RenderBuffer&)",
@@ -1045,7 +1066,7 @@ RADICAL_ICALL("UnityEngine.Camera::AddCommandBufferImpl(UnityEngine.Rendering.Ca
     const intptr_t handle = command_buffer_ptr_of(buffer);
     Camera::CommandBufferRef ref{};
     ref.event = evt;
-    ref.handle = handle;
+    if (handle != 0 && render::retain_command_buffer(handle)) ref.handle = handle;
     if (il2cpp::il2cpp_gchandle_new) ref.gc_handle = il2cpp::il2cpp_gchandle_new(buffer, false);
     else ref.fallback_obj = buffer;
     c->command_buffers.push_back(ref);
@@ -1070,6 +1091,7 @@ RADICAL_ICALL("UnityEngine.Camera::RemoveCommandBufferImpl(UnityEngine.Rendering
             same_buf = (existing == buffer);
         }
         if (same_event && same_buf) {
+            if (it->handle) render::release_command_buffer(it->handle);
             if (it->gc_handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(it->gc_handle);
             it = list.erase(it);
         } else {

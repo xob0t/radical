@@ -1684,6 +1684,15 @@ struct SortingGroupRegistry {
         }
     }
 
+    void erase(int32_t instance_id) {
+        auto it = by_id.find(instance_id);
+        if (it == by_id.end()) return;
+        const int32_t idx = it->second.index;
+        if (idx >= 0 && size_t(idx) < by_index.size() && by_index[size_t(idx)] == instance_id)
+            by_index[size_t(idx)] = 0;
+        by_id.erase(it);
+    }
+
     SortingGroupState& ensure(Object* obj) {
         auto it = by_id.find(obj->instance_id);
         if (it != by_id.end()) return it->second;
@@ -1720,8 +1729,14 @@ struct SortingGroupRegistry {
 };
 
 SortingGroupRegistry& sorting_groups() {
-    static SortingGroupRegistry reg;
-    return reg;
+    static auto* reg = new SortingGroupRegistry();
+    return *reg;
+}
+
+void on_sorting_group_placeholder_retire(Placeholder* p) {
+    if (!p) return;
+    auto& reg = sorting_groups();
+    if (!reg.by_id.empty()) reg.erase(p->instance_id);
 }
 
 uint32_t pack_sorting_key(int32_t layer_id, int32_t order) {
@@ -1744,6 +1759,7 @@ Placeholder* find_enclosing_sorting_group(const GameObject* go, const Object* sk
 }
 
 const bool g_sorting_group_registered = [] {
+    add_placeholder_retire_hook(on_sorting_group_placeholder_retire);
     player::register_component_maker(
         "UnityEngine.Rendering.SortingGroup",
         []() -> Component* {
@@ -1910,9 +1926,17 @@ struct LodGroupState {
 };
 
 std::unordered_map<int32_t, LodGroupState>& lod_groups() {
-    static std::unordered_map<int32_t, LodGroupState> map;
-    return map;
+    static auto* map = new std::unordered_map<int32_t, LodGroupState>();
+    return *map;
 }
+
+void on_lod_group_placeholder_retire(Placeholder* p) {
+    if (!p) return;
+    auto& map = lod_groups();
+    if (!map.empty()) map.erase(p->instance_id);
+}
+
+const bool g_lod_group_retire_hook = (add_placeholder_retire_hook(on_lod_group_placeholder_retire), true);
 
 void prune_destroyed_lod_groups() {
     auto& map = lod_groups();
@@ -1971,6 +1995,7 @@ RADICAL_ICALL("UnityEngine.LODGroup::GetLODs()", Il2CppArray*, lod_group_get_lod
 
 RADICAL_ICALL("UnityEngine.LODGroup::SetLODs(UnityEngine.LOD[])", void, lod_group_set_lods,
               (Il2CppObject* self, Il2CppArray* lods)) {
+    (void)g_lod_group_retire_hook;
     Object* obj = object_from_ptr(managed::cached_ptr(self));
     if (!obj) return;
     prune_destroyed_lod_groups();

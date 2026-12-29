@@ -482,6 +482,8 @@ std::atomic<uint16_t> g_activity_hook_masks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_activity_hook_count{0};
 std::atomic<ComponentAttachHook> g_component_attach_hooks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_component_attach_hook_count{0};
+std::atomic<PlaceholderRetireHook> g_placeholder_retire_hooks[kMaxActivityHooks] = {};
+std::atomic<size_t> g_placeholder_retire_hook_count{0};
 
 uint16_t activity_observer_bit(const Component* c) {
     if (!c) return 0;
@@ -532,6 +534,13 @@ void notify_component_attach(Component* c) {
     const size_t n = g_component_attach_hook_count.load(std::memory_order_acquire);
     for (size_t i = 0; i < n; i++) {
         if (ComponentAttachHook hook = g_component_attach_hooks[i].load(std::memory_order_relaxed)) hook(c);
+    }
+}
+
+void notify_placeholder_retire(Placeholder* p) {
+    const size_t n = g_placeholder_retire_hook_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
+        if (PlaceholderRetireHook hook = g_placeholder_retire_hooks[i].load(std::memory_order_relaxed)) hook(p);
     }
 }
 
@@ -977,6 +986,23 @@ void add_component_attach_hook(ComponentAttachHook hook) {
     } else {
         assert(false && "Component attach hook table full");
         RWARN_ONCE("object", "Component attach hook table full (limit %zu); ignoring extra registration",
+                   kMaxActivityHooks);
+    }
+}
+
+void add_placeholder_retire_hook(PlaceholderRetireHook hook) {
+    if (!hook) return;
+    std::lock_guard<platform::Mutex> lock(g_hooks_mutex);
+    const size_t n = g_placeholder_retire_hook_count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; i++) {
+        if (g_placeholder_retire_hooks[i].load(std::memory_order_relaxed) == hook) return;
+    }
+    if (n < kMaxActivityHooks) {
+        g_placeholder_retire_hooks[n].store(hook, std::memory_order_relaxed);
+        g_placeholder_retire_hook_count.store(n + 1, std::memory_order_release);
+    } else {
+        assert(false && "Placeholder retire hook table full");
+        RWARN_ONCE("object", "Placeholder retire hook table full (limit %zu); ignoring extra registration",
                    kMaxActivityHooks);
     }
 }
@@ -1520,6 +1546,16 @@ void Component::on_retire() { unlink_component(); }
 Component::~Component() {
     begin_destroy();
     if (!retired_) unlink_component();
+}
+
+Placeholder::~Placeholder() {
+    if (!retired_) notify_placeholder_retire(this);
+    begin_destroy();
+}
+
+void Placeholder::on_retire() {
+    notify_placeholder_retire(this);
+    Component::on_retire();
 }
 
 void Transform::unlink_transform() {

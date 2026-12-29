@@ -106,8 +106,9 @@ void set_active_target(RenderTexture* rt);      // also sets the viewport to the
 void unbind_render_target(RenderTexture* rt);   // unbinds if active or bound to the device
 Rect pixel_viewport();                          // the viewport, in Unity's pixel coordinates (origin bottom-left)
 bool set_pass(Material* m, int pass);           // Material.SetPass
-void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model);
+void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model, const PropertySheet* override_props = nullptr);
 void blit(Texture* src, RenderTexture* dst, Material* mat, int pass);  // mat null: Hidden/BlitCopy
+void blit(Texture* src, RenderTexture* dst, Material* mat, int pass, Vector2 scale, Vector2 offset);
 // Graphics.BlitMultiTap: every pass of `mat` into `dst`, TEXCOORDi = UV + offsets[i] source texels (renderer.cpp).
 void blit_multi_tap(Texture* src, RenderTexture* dst, Material* mat, const Vector2* offsets, int count);
 

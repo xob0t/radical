@@ -12,6 +12,7 @@
 // - AudioSource.{get_resource,GetCustomCurveHelper}_Injected
 // - TextMesh.{get/set_text,get/set_color,get/set_characterSize,set_fontSize}_Injected
 // - SortingGroup & Renderer.get_sortingGroup{ID,Order}_Injected
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -27,11 +28,14 @@
 #include "core/math.h"
 #include "core/object.h"
 #include "core/unity_math.h"
+#include "gfx/device.h"
 #include "particles/particles.h"
+#include "player/player.h"
 #include "render/camera.h"
 #include "render/matrix.h"
 #include "render/objects.h"
 #include "render/properties.h"
+#include "render/renderer.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
@@ -40,6 +44,9 @@
 
 namespace radical::bindings {
 void set_build_scenes_for_test(const std::vector<std::string>* scenes);
+}
+namespace radical::text {
+size_t text_mesh_live_count_for_test();
 }
 
 namespace {
@@ -338,6 +345,251 @@ void test_mesh_vertex_index_buffers_and_submeshes() {
            "UInt32 indices materialized when SetIndexBufferData runs after SetSubMesh");
 }
 
+void test_mesh_lowlevel_edge_cases_and_safety() {
+    auto set_vb_params = test_icall<void (*)(intptr_t, int32_t, const ManagedSpanWrapper*)>(
+        "UnityEngine.Mesh::SetVertexBufferParamsFromArray_Injected(System.IntPtr,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto set_vb_data_arr = test_icall<void (*)(intptr_t, int32_t, Il2CppArray*, int32_t, int32_t, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::InternalSetVertexBufferDataFromArray_Injected(System.IntPtr,System.Int32,System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
+    auto set_ib_params = test_icall<void (*)(intptr_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::SetIndexBufferParams_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.IndexFormat)");
+    auto set_ib_data_arr = test_icall<void (*)(intptr_t, Il2CppArray*, int32_t, int32_t, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::InternalSetIndexBufferDataFromArray_Injected(System.IntPtr,System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
+    auto set_submesh = test_icall<void (*)(intptr_t, int32_t, const SubMeshDescriptor*, int32_t)>(
+        "UnityEngine.Mesh::SetSubMesh_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.SubMeshDescriptor&,UnityEngine.Rendering.MeshUpdateFlags)");
+    auto get_submesh = test_icall<void (*)(intptr_t, int32_t, SubMeshDescriptor*)>(
+        "UnityEngine.Mesh::GetSubMesh_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.SubMeshDescriptor&)");
+    auto set_all_submeshes = test_icall<void (*)(intptr_t, const ManagedSpanWrapper*, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::SetAllSubMeshesAtOnceFromArray_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
+    if (radical::test::g_failures) return;
+
+    // 1. SNorm16 & UNorm16 vertex attribute decoding + nonzero baseVertex + firstVertex/vertexCount + bounds
+    {
+        struct Packed16Vertex {
+            float px, py, pz;
+            int16_t nx, ny, nz, nw;
+            uint16_t u, v;
+        };
+        static_assert(sizeof(Packed16Vertex) == 24, "Packed16Vertex size");
+
+        Mesh m;
+        const intptr_t mp = reinterpret_cast<intptr_t>(&m);
+        VertexAttributeDescriptor layout[] = {
+            {0, int32_t(gfx::AttribFormat::Float32), 3, 0},
+            {1, int32_t(gfx::AttribFormat::SNorm16), 4, 0},
+            {4, int32_t(gfx::AttribFormat::UNorm16), 2, 0},
+        };
+        ManagedSpanWrapper lspan{layout, 3};
+        set_vb_params(mp, 6, &lspan);
+
+        Packed16Vertex verts[6] = {
+            {0.f, 0.f, 0.f, 0, 0, 32767, 0, 0, 65535},
+            {1.f, 0.f, 0.f, 0, 32767, 0, 0, 32768, 0},
+            {0.f, 1.f, 0.f, -32768, 0, 0, 0, 65535, 32768},
+            // Vertices 3..5 used via baseVertex = 3
+            {10.f, 20.f, 0.f, 0, 0, -32767, 0, 16384, 49151},
+            {14.f, 20.f, 0.f, 32767, 0, 0, 0, 65535, 65535},
+            {10.f, 26.f, 0.f, 0, -32767, 0, 0, 0, 0},
+        };
+        FakeArray varr{verts, 6};
+        set_vb_data_arr(mp, 0, varr.managed(), 0, 0, 6, sizeof(Packed16Vertex), 0);
+
+        std::vector<uint8_t> nbuf, uvbuf;
+        expect(m.get_channel(1, gfx::AttribFormat::Float32, 3, nbuf) && nbuf.size() == 6 * 12, "SNorm16 normal decode");
+        Vector3 n0{}, n2{}, n3{};
+        std::memcpy(&n0, nbuf.data() + 0 * 12, 12);
+        std::memcpy(&n2, nbuf.data() + 2 * 12, 12);
+        std::memcpy(&n3, nbuf.data() + 3 * 12, 12);
+        expect_near(n0.z, 1.0f, 1e-4f, "SNorm16 +32767 -> +1.0");
+        expect_near(n2.x, -1.0f, 1e-4f, "SNorm16 -32768 clamped -> -1.0");
+        expect_near(n3.z, -1.0f, 1e-4f, "SNorm16 -32767 -> -1.0");
+
+        expect(m.get_channel(4, gfx::AttribFormat::Float32, 2, uvbuf) && uvbuf.size() == 6 * 8, "UNorm16 UV decode");
+        Vector2 uv0{}, uv3{};
+        std::memcpy(&uv0, uvbuf.data() + 0 * 8, 8);
+        std::memcpy(&uv3, uvbuf.data() + 3 * 8, 8);
+        expect_near(uv0.x, 0.0f, 1e-4f, "UNorm16 0 -> 0.0");
+        expect_near(uv0.y, 1.0f, 1e-4f, "UNorm16 65535 -> 1.0");
+        expect_near(uv3.x, 16384.0f / 65535.0f, 1e-4f, "UNorm16 quarter");
+        expect_near(uv3.y, 49151.0f / 65535.0f, 1e-4f, "UNorm16 three-quarters");
+
+        // Submesh 0: baseVertex = 0, indices {0, 1, 2}. Submesh 1: baseVertex = 3, indices {0, 1, 2}.
+        set_ib_params(mp, 6, 0);
+        uint16_t idx[6] = {0, 1, 2, 0, 1, 2};
+        FakeArray iarr{idx, 6};
+        set_ib_data_arr(mp, iarr.managed(), 0, 0, 6, sizeof(uint16_t), 0);
+
+        SubMeshDescriptor sm0{};
+        sm0.topology = 0;
+        sm0.index_start = 0;
+        sm0.index_count = 3;
+        sm0.base_vertex = 0;
+        set_submesh(mp, 0, &sm0, 0);
+
+        SubMeshDescriptor sm1{};
+        sm1.topology = 0;
+        sm1.index_start = 3;
+        sm1.index_count = 3;
+        sm1.base_vertex = 3;
+        set_submesh(mp, 1, &sm1, 0);  // recalc bounds -> bounds of vertices 3..5
+
+        SubMeshDescriptor got0{}, got1{};
+        get_submesh(mp, 0, &got0);
+        get_submesh(mp, 1, &got1);
+        expect_eq(got0.first_vertex, 0, "submesh 0 firstVertex");
+        expect_eq(got0.vertex_count, 3, "submesh 0 vertexCount");
+        expect_eq(got1.base_vertex, 3, "submesh 1 baseVertex");
+        expect_eq(got1.first_vertex, 3, "submesh 1 firstVertex includes baseVertex");
+        expect_eq(got1.vertex_count, 3, "submesh 1 vertexCount");
+        expect_near(got1.bounds.center.x, 12.0f, 1e-5f, "submesh 1 bounds center.x with baseVertex");
+        expect_near(got1.bounds.center.y, 23.0f, 1e-5f, "submesh 1 bounds center.y with baseVertex");
+        expect_near(got1.bounds.extents.x, 2.0f, 1e-5f, "submesh 1 bounds extents.x with baseVertex");
+        expect_near(got1.bounds.extents.y, 3.0f, 1e-5f, "submesh 1 bounds extents.y with baseVertex");
+
+        std::vector<uint32_t> i1_raw, i1_applied;
+        expect(m.get_indices(1, false, i1_raw) && i1_raw.size() == 3 && i1_raw[0] == 0 && i1_raw[2] == 2,
+               "baseVertex submesh raw indices");
+        expect(m.get_indices(1, true, i1_applied) && i1_applied.size() == 3 && i1_applied[0] == 3 && i1_applied[2] == 5,
+               "baseVertex submesh applied indices");
+    }
+
+    // 2. Invalid ranges & overflow rejection (index >= 65535, signed start+count overflow, out-of-range SetSubMesh)
+    {
+        Mesh m;
+        const intptr_t mp = reinterpret_cast<intptr_t>(&m);
+        VertexAttributeDescriptor pos_only[] = {{0, int32_t(gfx::AttribFormat::Float32), 3, 0}};
+        ManagedSpanWrapper pspan{pos_only, 1};
+        // Huge vertex count causing uint32_t byte-size overflow must be rejected without mutating mesh
+        set_vb_params(mp, 0x20000000, &pspan);
+        expect_eq(m.vertex_count(), 0, "SetVertexBufferParams rejects byte-size overflow");
+
+        set_vb_params(mp, 3, &pspan);
+        Vector3 pos[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+        FakeArray parr{pos, 3};
+        set_vb_data_arr(mp, 0, parr.managed(), 0, 0, 3, sizeof(Vector3), 0);
+
+        set_ib_params(mp, 0x70000000, 1);  // 4 * 0x70000000 overflows uint32_t
+        set_ib_params(mp, 3, 0);
+        uint16_t idx[3] = {0, 1, 2};
+        FakeArray iarr{idx, 3};
+        set_ib_data_arr(mp, iarr.managed(), 0, 0, 3, sizeof(uint16_t), 0);
+
+        SubMeshDescriptor valid_sm{};
+        valid_sm.topology = 0;
+        valid_sm.index_start = 0;
+        valid_sm.index_count = 3;
+        set_submesh(mp, 0, &valid_sm, 0);
+        expect_eq(m.submesh_count(), 1, "valid submesh 0 accepted");
+
+        // Submesh index >= 65535 and INT32_MAX must not crash or grow submesh_count
+        set_submesh(mp, 65535, &valid_sm, 0);
+        set_submesh(mp, INT32_MAX, &valid_sm, 0);
+        set_submesh(mp, -1, &valid_sm, 0);
+        expect_eq(m.submesh_count(), 1, "SetSubMesh rejects index >= 65535 / INT32_MAX / negative");
+
+        // Out-of-range indexStart + indexCount must be rejected cleanly without clobbering GetSubMesh(0)
+        SubMeshDescriptor oob_sm{};
+        oob_sm.topology = 0;
+        oob_sm.index_start = 2;
+        oob_sm.index_count = 4;  // 2 + 4 > 3
+        set_submesh(mp, 0, &oob_sm, 0);
+        SubMeshDescriptor got0{};
+        get_submesh(mp, 0, &got0);
+        expect_eq(got0.index_start, 0, "OOB SetSubMesh does not overwrite valid descriptor index_start");
+        expect_eq(got0.index_count, 3, "OOB SetSubMesh does not overwrite valid descriptor index_count");
+
+        // Out-of-range vertex via baseVertex must be rejected cleanly
+        SubMeshDescriptor bad_base = valid_sm;
+        bad_base.base_vertex = 10;
+        set_submesh(mp, 0, &bad_base, 0);
+        get_submesh(mp, 0, &got0);
+        expect_eq(got0.base_vertex, 0, "invalid baseVertex SetSubMesh rejected without mutating descriptor");
+
+        // Signed start + count overflow in SetAllSubMeshesAtOnceFromArray must be rejected cleanly
+        SubMeshDescriptor sm_arr[1] = {valid_sm};
+        ManagedSpanWrapper sm_span{sm_arr, 1};
+        set_all_submeshes(mp, &sm_span, INT32_MAX, 1, 0);
+        expect_eq(m.submesh_count(), 1, "SetAllSubMeshes rejects signed start+count overflow");
+
+        // Legacy set_indices with submesh >= 65535 must not null-deref
+        uint32_t tri[3] = {0, 1, 2};
+        m.set_indices(65535, 0, tri, 3, false, 0);
+        m.set_indices(INT32_MAX, 0, tri, 3, false, 0);
+        expect_eq(m.submesh_count(), 1, "legacy set_indices rejects submesh >= 65535");
+    }
+
+    // 3. Mixed legacy SetVertices / SetIndices + raw buffer mutations (no OOB, no stale submesh resurrection)
+    {
+        Mesh m;
+        const intptr_t mp = reinterpret_cast<intptr_t>(&m);
+        VertexAttributeDescriptor layout[] = {
+            {0, int32_t(gfx::AttribFormat::Float32), 3, 0},
+            {3, int32_t(gfx::AttribFormat::UNorm8), 4, 0},
+        };
+        ManagedSpanWrapper lspan{layout, 2};
+        set_vb_params(mp, 3, &lspan);
+
+        struct Vtx {
+            float x, y, z;
+            uint8_t r, g, b, a;
+        };
+        Vtx v3[3] = {{0, 0, 0, 255, 0, 0, 255}, {1, 0, 0, 0, 255, 0, 255}, {0, 1, 0, 0, 0, 255, 255}};
+        FakeArray v3_arr{v3, 3};
+        set_vb_data_arr(mp, 0, v3_arr.managed(), 0, 0, 3, sizeof(Vtx), 0);
+
+        // Grow vertex_count_ via legacy set_channel(0, ...) from 3 -> 64; subsequent SetVertexBufferData must NOT OOB
+        std::vector<Vector3> legacy_pos(64, Vector3{5.f, 6.f, 7.f});
+        m.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(legacy_pos.data()), 64, true);
+        expect_eq(m.vertex_count(), 64, "legacy set_channel grows vertex_count_ to 64");
+        // Previously this would read 64 * 16 bytes from a 3 * 16 byte raw stream buffer!
+        set_vb_data_arr(mp, 0, v3_arr.managed(), 0, 0, 3, sizeof(Vtx), 0);
+        std::vector<uint8_t> pos_out;
+        expect(m.get_channel(0, gfx::AttribFormat::Float32, 3, pos_out) && pos_out.size() == 64 * 12,
+               "post-legacy SetVertexBufferData does not corrupt or OOB-read vertices");
+        Vector3 p63{};
+        std::memcpy(&p63, pos_out.data() + 63 * 12, 12);
+        expect_near(p63.x, 5.0f, 1e-5f, "legacy vertex 63 untouched after invalidated raw VB write");
+
+        // Submesh shrinkage must truncate descriptors so removed submesh cannot be resurrected by SetIndexBufferData
+        set_ib_params(mp, 6, 0);
+        uint16_t idx6[6] = {0, 1, 2, 3, 4, 5};
+        FakeArray i6_arr{idx6, 6};
+        set_ib_data_arr(mp, i6_arr.managed(), 0, 0, 6, sizeof(uint16_t), 0);
+        SubMeshDescriptor s0{};
+        s0.index_start = 0;
+        s0.index_count = 3;
+        SubMeshDescriptor s1{};
+        s1.index_start = 3;
+        s1.index_count = 3;
+        set_submesh(mp, 0, &s0, 0);
+        set_submesh(mp, 1, &s1, 0);
+        expect_eq(m.submesh_count(), 2, "two submeshes set");
+
+        m.set_submesh_count(1);
+        expect_eq(m.submesh_count(), 1, "shrunk to 1 submesh");
+        // Rewriting raw index buffer must NOT resurrect submesh 1!
+        set_ib_data_arr(mp, i6_arr.managed(), 0, 0, 6, sizeof(uint16_t), 0);
+        expect_eq(m.submesh_count(), 1, "SetIndexBufferData does not resurrect truncated submesh");
+        // Growing back to 2 must leave submesh 1 empty (not stale descriptor from before shrinkage)
+        m.set_submesh_count(2);
+        SubMeshDescriptor got_new_s1{};
+        get_submesh(mp, 1, &got_new_s1);
+        expect_eq(got_new_s1.index_count, 0, "regrown submesh 1 has empty descriptor, not resurrected stale data");
+
+        // Legacy set_indices must invalidate raw submesh descriptors
+        uint32_t leg_idx[3] = {10, 11, 12};
+        m.set_indices(0, 0, leg_idx, 3, true, 0);
+        SubMeshDescriptor got_leg0{};
+        get_submesh(mp, 0, &got_leg0);
+        expect_eq(got_leg0.first_vertex, 10, "GetSubMesh reflects legacy set_indices firstVertex");
+        expect_eq(got_leg0.vertex_count, 3, "GetSubMesh reflects legacy set_indices vertexCount");
+        // Subsequent SetIndexBufferData after legacy set_indices must not resurrect old raw indices
+        set_ib_data_arr(mp, i6_arr.managed(), 0, 0, 6, sizeof(uint16_t), 0);
+        std::vector<uint32_t> check_leg;
+        expect(m.get_indices(0, false, check_leg) && check_leg.size() == 3 && check_leg[0] == 10,
+               "SetIndexBufferData does not clobber legacy set_indices after invalidation");
+    }
+}
+
 // --- Bounds.ClosestPoint, Hash128, ColorUtility, GeometryUtility --------------------------------
 
 void test_math_u6_icalls() {
@@ -561,28 +813,37 @@ void test_audio_textmesh_sorting_group() {
     destroy_animation_curve(c_zone);
     destroy_animation_curve(c_spread);
 
-    // TextMesh
-    Placeholder tm;
-    tm.serialized_class_id = 102;
-    const intptr_t tm_ptr = reinterpret_cast<intptr_t>(&tm);
-    std::u16string hello = u"Hello 2D";
-    ManagedSpanWrapper hello_span{hello.data(), int32_t(hello.size())};
-    tm_set_text(tm_ptr, &hello_span);
-    ManagedSpanWrapper got_text{};
-    tm_get_text(tm_ptr, &got_text);
-    expect_eq(consume_out_span(got_text), std::string("Hello 2D"), "TextMesh text round-trip");
+    // TextMesh + immediate teardown on retire / destruction
+    {
+        const size_t base_tm_count = text::text_mesh_live_count_for_test();
+        auto* tm = new Placeholder();
+        tm->serialized_class_id = 102;
+        const intptr_t tm_ptr = reinterpret_cast<intptr_t>(tm);
+        std::u16string hello = u"Hello 2D";
+        ManagedSpanWrapper hello_span{hello.data(), int32_t(hello.size())};
+        tm_set_text(tm_ptr, &hello_span);
+        ManagedSpanWrapper got_text{};
+        tm_get_text(tm_ptr, &got_text);
+        expect_eq(consume_out_span(got_text), std::string("Hello 2D"), "TextMesh text round-trip");
 
-    const Color want_col{0.2f, 0.4f, 0.6f, 0.8f};
-    tm_set_color(tm_ptr, &want_col);
-    Color got_col{};
-    tm_get_color(tm_ptr, &got_col);
-    expect_near(got_col.r, 0.2f, 1e-5f, "TextMesh color.r");
-    expect_near(got_col.a, 0.8f, 1e-5f, "TextMesh color.a");
+        const Color want_col{0.2f, 0.4f, 0.6f, 0.8f};
+        tm_set_color(tm_ptr, &want_col);
+        Color got_col{};
+        tm_get_color(tm_ptr, &got_col);
+        expect_near(got_col.r, 0.2f, 1e-5f, "TextMesh color.r");
+        expect_near(got_col.a, 0.8f, 1e-5f, "TextMesh color.a");
 
-    tm_set_cs(tm_ptr, 0.25f);
-    expect_near(tm_get_cs(tm_ptr), 0.25f, 1e-5f, "TextMesh characterSize round-trip");
-    tm_set_fs(tm_ptr, 24);
-    expect_eq(tm_get_fs(tm_ptr), 24, "TextMesh fontSize round-trip");
+        tm_set_cs(tm_ptr, 0.25f);
+        expect_near(tm_get_cs(tm_ptr), 0.25f, 1e-5f, "TextMesh characterSize round-trip");
+        tm_set_fs(tm_ptr, 24);
+        expect_eq(tm_get_fs(tm_ptr), 24, "TextMesh fontSize round-trip");
+        expect_eq(text::text_mesh_live_count_for_test(), base_tm_count + 1, "TextMesh entry live before retire");
+
+        retire_object(tm);
+        expect_eq(text::text_mesh_live_count_for_test(), base_tm_count,
+                  "TextMesh entry immediately removed on retire_object without subsequent edits");
+        flush_graveyard();
+    }
 
     // SortingGroup + Renderer hierarchy lookup
     expect_eq(sg_invalid(), 0, "SortingGroup.invalidSortingGroupID is 0");
@@ -616,6 +877,234 @@ void test_audio_textmesh_sorting_group() {
     const int32_t sr_sg_id = rend_sg_id(reinterpret_cast<intptr_t>(&sr));
     expect(sr_sg_id != sg_invalid() && sr_sg_id == idx + 1, "Renderer inherits enclosing SortingGroup ID");
     expect_eq(rend_sg_order(reinterpret_cast<intptr_t>(&sr)), 17, "Renderer sortingGroupOrder returns sorting_order");
+}
+
+void test_command_buffer_state_and_rt_resolution() {
+    auto cb_init = test_icall<intptr_t (*)()>("UnityEngine.Rendering.CommandBuffer::InitBuffer()");
+    auto cb_release = test_icall<void (*)(intptr_t)>("UnityEngine.Rendering.CommandBuffer::ReleaseBuffer_Injected(System.IntPtr)");
+    auto cb_clear = test_icall<void (*)(intptr_t)>("UnityEngine.Rendering.CommandBuffer::Clear_Injected(System.IntPtr)");
+    auto cb_set_float = test_icall<void (*)(intptr_t, int32_t, float)>(
+        "UnityEngine.Rendering.CommandBuffer::SetGlobalFloat_Injected(System.IntPtr,System.Int32,System.Single)");
+    auto cb_set_tex = test_icall<void (*)(intptr_t, int32_t, const RenderTargetIdentifier*, int32_t)>(
+        "UnityEngine.Rendering.CommandBuffer::SetGlobalTexture_Impl_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderTextureSubElement)");
+    auto cb_set_rt = test_icall<void (*)(intptr_t, const RenderTargetIdentifier*, int32_t, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Rendering.CommandBuffer::SetRenderTargetSingle_Internal_Injected(System.IntPtr,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction,UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction)");
+    auto cb_set_vp = test_icall<void (*)(intptr_t, const Rect*)>(
+        "UnityEngine.Rendering.CommandBuffer::SetViewport_Injected(System.IntPtr,UnityEngine.Rect&)");
+    auto cb_set_vp_mat = test_icall<void (*)(intptr_t, const Matrix4*, const Matrix4*)>(
+        "UnityEngine.Rendering.CommandBuffer::SetViewProjectionMatrices_Injected(System.IntPtr,UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)");
+    auto cb_get_temp = test_icall<void (*)(intptr_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+                                           bool, int32_t, bool, int32_t)>(
+        "UnityEngine.Rendering.CommandBuffer::GetTemporaryRT_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,UnityEngine.FilterMode,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.GraphicsFormat,System.Int32,System.Boolean,UnityEngine.RenderTextureMemoryless,System.Boolean,UnityEngine.Rendering.ShadowSamplingMode)");
+    auto cb_rel_temp = test_icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.Rendering.CommandBuffer::ReleaseTemporaryRT_Injected(System.IntPtr,System.Int32)");
+    auto gfx_exec_cb = test_icall<void (*)(intptr_t)>("UnityEngine.Graphics::ExecuteCommandBuffer_Injected(System.IntPtr)");
+    auto cam_add_cb = test_icall<void (*)(intptr_t, int32_t, intptr_t)>(
+        "UnityEngine.Camera::AddCommandBufferImpl_Injected(System.IntPtr,UnityEngine.Rendering.CameraEvent,System.IntPtr)");
+    auto cam_rem_cb = test_icall<void (*)(intptr_t, int32_t, intptr_t)>(
+        "UnityEngine.Camera::RemoveCommandBufferImpl_Injected(System.IntPtr,UnityEngine.Rendering.CameraEvent,System.IntPtr)");
+    if (radical::test::g_failures) return;
+
+    struct StubDevice final : gfx::Device {
+        int cur_w = 320, cur_h = 180;
+        std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+            auto t = std::make_unique<gfx::Texture>();
+            t->desc = d;
+            return t;
+        }
+        void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+        void generate_mips(gfx::Texture*) override {}
+        std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind k, size_t sz, const void*,
+                                                   gfx::BufferUsage u) override {
+            auto b = std::make_unique<gfx::Buffer>();
+            b->kind = k;
+            b->usage = u;
+            b->size = sz;
+            return b;
+        }
+        bool update_buffer(gfx::Buffer*, const void*, size_t) override { return true; }
+        bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return true; }
+        uint64_t insert_fence() override { return 1; }
+        bool fence_done(uint64_t) override { return true; }
+        std::unique_ptr<gfx::Program> create_program(gfx::Stage st, const void*, size_t,
+                                                     const gfx::ProgramLayout*) override {
+            auto p = std::make_unique<gfx::Program>();
+            p->stage = st;
+            return p;
+        }
+        void set_render_target(gfx::Texture* color, gfx::Texture*) override {
+            cur_w = color ? color->desc.width : 320;
+            cur_h = color ? color->desc.height : 180;
+        }
+        void target_size(int& w, int& h) const override { w = cur_w; h = cur_h; }
+        void set_viewport(const gfx::Viewport&) override {}
+        void set_scissor(const gfx::Viewport&) override {}
+        void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+        void set_constants(gfx::Stage, int, const void*, size_t) override {}
+        void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+        void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+        void draw(const gfx::DrawCall&) override {}
+        void backbuffer_size(int& w, int& h) const override { w = 320; h = 180; }
+        void resize(int, int) override {}
+        void present(int) override {}
+        bool pump_events() override { return true; }
+        bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+        void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+    } dev;
+
+    set_device_for_test(&dev);
+
+    RenderTexture orig_rt, explicit_rt;
+    orig_rt.width = 400;
+    orig_rt.height = 240;
+    explicit_rt.width = 128;
+    explicit_rt.height = 64;
+    Texture2D tex2d;
+    tex2d.width = 32;
+    tex2d.height = 32;
+
+    set_active_target(&orig_rt);
+    const Rect orig_vp{10.f, 20.f, 200.f, 100.f};
+    gl_viewport(orig_vp);
+    const Matrix4 orig_view = Matrix4::trs({1.f, 2.f, 3.f}, {0.f, 0.f, 0.f, 1.f}, {1.f, 1.f, 1.f});
+    const Matrix4 orig_proj = Matrix4::ortho(-5.f, 5.f, -5.f, 5.f, 0.1f, 50.f);
+    const Matrix4 orig_world = Matrix4::identity();
+    set_render_matrices(orig_view, orig_proj, orig_world);
+
+    const intptr_t cb = cb_init();
+    const int32_t pid_bindable = property_id("_TestBindableTex");
+    const int32_t pid_rt_explicit = property_id("_TestExplicitRT");
+    const int32_t pid_after_none = property_id("_TestAfterNone");
+    const int32_t pid_active_after_rt = property_id("_TestActiveAfterRT");
+    const int32_t pid_tmp = property_id("_TestTempRTProp");
+    const int32_t pid_tmp_cam = property_id("_TestTempRTCamRel");
+    const int32_t pid_active_after_rel = property_id("_TestActiveAfterRel");
+
+    // 1. BuiltinRenderTextureType enum values: BindableTexture (-1), RenderTexture (-2), None (0), CurrentActive (1)
+    const RenderTargetIdentifier rti_bindable{-1, 0, tex2d.instance_id, 0, 0, -1, 0};
+    const RenderTargetIdentifier rti_explicit_rt{-2, 0, explicit_rt.instance_id, 0, 0, -1, 0};
+    const RenderTargetIdentifier rti_none_with_id{0, 0, explicit_rt.instance_id, 0, 0, -1, 0};
+    const RenderTargetIdentifier rti_current{1, 0, 0, 0, 0, -1, 0};
+    const RenderTargetIdentifier rti_tmp{-4, pid_tmp, 0, 0, 0, -1, 0};
+
+    // SetGlobalTexture with BindableTexture (-1) and RenderTexture (-2)
+    cb_set_tex(cb, pid_bindable, &rti_bindable, 3);
+    cb_set_tex(cb, pid_rt_explicit, &rti_explicit_rt, 3);
+    // SetRenderTarget with RenderTexture (-2), capture CurrentActive, then SetRenderTarget with None (0) -> backbuffer
+    cb_set_rt(cb, &rti_explicit_rt, 0, 0, 0, 0);
+    cb_set_tex(cb, pid_active_after_rt, &rti_current, 3);
+    cb_set_rt(cb, &rti_none_with_id, 0, 0, 0, 0);
+    // BuiltinRenderTextureType.None (0) must NOT resolve instance_id; active_target is now nullptr (backbuffer)
+    global_properties().set_texture(pid_after_none, &tex2d);
+    cb_set_tex(cb, pid_after_none, &rti_none_with_id, 3);  // resolve_tex returns nullptr -> does not resolve explicit_rt
+
+    // Mutate viewport and view/proj matrices inside CommandBuffer
+    const Rect inner_vp{0.f, 0.f, 64.f, 64.f};
+    cb_set_vp(cb, &inner_vp);
+    const Matrix4 inner_view = Matrix4::trs({9.f, 8.f, 7.f}, {0.f, 0.f, 0.f, 1.f}, {1.f, 1.f, 1.f});
+    const Matrix4 inner_proj = Matrix4::ortho(-1.f, 1.f, -1.f, 1.f, 1.f, 10.f);
+    cb_set_vp_mat(cb, &inner_view, &inner_proj);
+
+    // 2. Camera-relative (-1, -1) temp RT uses active RT / screen dimensions (NOT hardcoded 256x256)
+    cb_set_rt(cb, &rti_explicit_rt, 0, 0, 0, 0);  // 128x64 active
+    cb_get_temp(cb, pid_tmp_cam, -1, -1, 1, 8, 0, 1, false, 0, false, 2);
+
+    // 3. Duplicate GetTemporaryRT under same property ID releases previous temp RT without leaking,
+    //    and ReleaseTemporaryRT while active unbinds cleanly before releasing!
+    cb_get_temp(cb, pid_tmp, 48, 32, 1, 8, 0, 1, false, 0, false, 2);
+    cb_set_rt(cb, &rti_tmp, 0, 0, 0, 0);
+    cb_get_temp(cb, pid_tmp, 48, 32, 1, 8, 0, 1, false, 0, false, 2);  // should release & reuse the first 48x32 RT!
+    cb_set_rt(cb, &rti_tmp, 0, 0, 0, 0);
+    cb_rel_temp(cb, pid_tmp);  // active_target was tmp -> must unbind to orig_rt before releasing!
+    cb_set_tex(cb, pid_active_after_rel, &rti_current, 3);
+
+    gfx_exec_cb(cb);
+
+    auto bound_tex = [](int32_t id) -> Texture* {
+        const PropValue* pv = global_properties().find(id);
+        return pv ? pv->texture() : nullptr;
+    };
+
+    expect(bound_tex(pid_bindable) == &tex2d, "BuiltinRenderTextureType.BindableTexture (-1) resolves Texture2D");
+    expect(bound_tex(pid_rt_explicit) == &explicit_rt,
+           "BuiltinRenderTextureType.RenderTexture (-2) resolves RenderTexture");
+    expect(bound_tex(pid_active_after_rt) == &explicit_rt,
+           "SetRenderTarget with RenderTexture (-2) binds explicit RenderTexture (not backbuffer)");
+    expect(bound_tex(pid_after_none) == &tex2d,
+           "BuiltinRenderTextureType.None (0) does not mistakenly resolve instance_id");
+
+    auto* cam_rel_rt = fast_object_cast<RenderTexture>(bound_tex(pid_tmp_cam));
+    expect(cam_rel_rt != nullptr && cam_rel_rt->width == 128 && cam_rel_rt->height == 64,
+           "GetTemporaryRT(-1, -1) uses active render target size (128x64), not hardcoded 256x256");
+    expect(cam_rel_rt != nullptr && !cam_rel_rt->temporary_in_use,
+           "CommandBuffer releases unreleased temporary RTs on exit");
+
+    auto* dup_tmp_rt = fast_object_cast<RenderTexture>(bound_tex(pid_tmp));
+    expect(dup_tmp_rt != nullptr && !dup_tmp_rt->temporary_in_use,
+           "duplicate GetTemporaryRT + ReleaseTemporaryRT returns temporary RT to pool");
+    expect(bound_tex(pid_active_after_rel) == &orig_rt,
+           "ReleaseTemporaryRT unbinds currently active temporary RT cleanly");
+
+    // Verify RAII restoration of active target, viewport, and matrices!
+    expect(active_target() == &orig_rt, "ExecuteCommandBuffer restores active render target");
+    const Rect restored_vp = pixel_viewport();
+    expect_near(restored_vp.x, orig_vp.x, 1e-4f, "ExecuteCommandBuffer restores viewport x");
+    expect_near(restored_vp.y, orig_vp.y, 1e-4f, "ExecuteCommandBuffer restores viewport y");
+    expect_near(restored_vp.width, orig_vp.width, 1e-4f, "ExecuteCommandBuffer restores viewport width");
+    expect_near(restored_vp.height, orig_vp.height, 1e-4f, "ExecuteCommandBuffer restores viewport height");
+    Matrix4 rv, rp, rw;
+    get_render_matrices(rv, rp, rw);
+    expect(std::memcmp(&rv, &orig_view, sizeof(Matrix4)) == 0, "ExecuteCommandBuffer restores view matrix");
+    expect(std::memcmp(&rp, &orig_proj, sizeof(Matrix4)) == 0, "ExecuteCommandBuffer restores projection matrix");
+
+    if (cam_rel_rt) retire_object(cam_rel_rt);
+    if (dup_tmp_rt && dup_tmp_rt != cam_rel_rt) retire_object(dup_tmp_rt);
+    cb_clear(cb);
+
+    // 4. Camera AddCommandBufferImpl_Injected keeps native CommandBuffer alive across ReleaseBuffer_Injected
+    {
+        auto* cam = new Camera();
+        const int32_t pid_life = property_id("_TestCamCBLife");
+        cb_set_float(cb, pid_life, 77.25f);
+        cam_add_cb(reinterpret_cast<intptr_t>(cam), 16, cb);
+        // Simulate GC finalizer releasing the managed CommandBuffer while camera still holds it.
+        cb_release(cb);
+        // Native CommandBuffer must still be alive and executable while camera holds a ref!
+        global_properties().set_float(pid_life, 0.0f);
+        gfx_exec_cb(cb);
+        const PropValue* pv = global_properties().find(pid_life);
+        expect(pv != nullptr && std::fabs(pv->as_float() - 77.25f) < 1e-5f,
+               "AddCommandBufferImpl_Injected keeps native CommandBuffer alive across ReleaseBuffer_Injected");
+
+        // Removing from camera releases the final ref and destroys the native buffer.
+        cam_rem_cb(reinterpret_cast<intptr_t>(cam), 16, cb);
+        global_properties().set_float(pid_life, 0.0f);
+        gfx_exec_cb(cb);
+        pv = global_properties().find(pid_life);
+        expect(pv != nullptr && std::fabs(pv->as_float() - 0.0f) < 1e-5f,
+               "RemoveCommandBufferImpl_Injected releases final ref and destroys native CommandBuffer");
+        retire_object(cam);
+    }
+
+    // Also test camera retirement releasing the CommandBuffer ref
+    {
+        const intptr_t cb2 = cb_init();
+        auto* cam2 = new Camera();
+        const int32_t pid_life2 = property_id("_TestCamCBLife2");
+        cb_set_float(cb2, pid_life2, 88.5f);
+        cam_add_cb(reinterpret_cast<intptr_t>(cam2), 16, cb2);
+        cb_release(cb2);
+        retire_object(cam2);
+        global_properties().set_float(pid_life2, 0.0f);
+        gfx_exec_cb(cb2);
+        const PropValue* pv = global_properties().find(pid_life2);
+        expect(pv != nullptr && std::fabs(pv->as_float() - 0.0f) < 1e-5f,
+               "Camera retire releases attached CommandBuffer ref and destroys native buffer");
+    }
+
+    set_active_target(nullptr);
+    set_device_for_test(nullptr);
+    flush_graveyard();
 }
 
 void test_all_target_icalls_registered() {
@@ -687,8 +1176,10 @@ int main() {
     setup_fake_il2cpp();
     test_all_target_icalls_registered();
     test_mesh_vertex_index_buffers_and_submeshes();
+    test_mesh_lowlevel_edge_cases_and_safety();
     test_math_u6_icalls();
     test_class2_wrappers();
     test_audio_textmesh_sorting_group();
+    test_command_buffer_state_and_rt_resolution();
     return radical::test::summary("u6_2d_tk2d_audio_bindings");
 }

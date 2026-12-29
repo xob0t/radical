@@ -2389,13 +2389,13 @@ bool set_pass(Material* m, int pass) {
     return true;
 }
 
-void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
+void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model, const PropertySheet* override_props) {
     render_counters().draw_mesh_now++;
     if (!g_pass.valid || !mesh || mesh->is_destroyed() || !device()) return;
     sync_deferred_blit_for_draw();
     const SubShader* sub = g_pass.shader->active();
     if (!sub) return;
-    Props p{nullptr, &g_pass.props, g_pass.shader.get()};
+    Props p{override_props, &g_pass.props, g_pass.shader.get()};
     // A texture pack's substitution, resolved at the draw from SetPass's properties.
     Item it;
     it.mesh = it.source = mesh;
@@ -2419,6 +2419,10 @@ void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool f
 }
 
 void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) { blit_quad(src, dst, mat, pass, false); }
+
+void blit(Texture* src, RenderTexture* dst, Material* mat, int pass, Vector2 scale, Vector2 offset) {
+    blit_quad_rect(src, dst, mat, pass, false, offset.x, offset.y, offset.x + scale.x, offset.y + scale.y, nullptr);
+}
 
 namespace {
 // Graphics.Blit's quad; flip_v samples the source upside down (a copy of the back buffer, which is stored the other

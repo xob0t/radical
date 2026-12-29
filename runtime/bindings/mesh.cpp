@@ -607,6 +607,8 @@ RADICAL_ICALL("UnityEngine.Mesh::GetBindposesNonAllocImpl_Injected(System.IntPtr
     bindings::fill_span(span, m->bind_poses());
 }
 
+inline bool checked_mul_size(size_t a, size_t b, size_t& out) { return !__builtin_mul_overflow(a, b, &out); }
+
 // --- Unity 6 low-level vertex/index buffer and submesh descriptor API ----------------------------
 
 RADICAL_ICALL(
@@ -640,10 +642,14 @@ RADICAL_ICALL(
     if (!m || !data || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
     const uint32_t arr_len = il2cpp::il2cpp_array_length(data);
     if (uint64_t(data_start) + uint64_t(count) > uint64_t(arr_len)) return;
+    size_t src_off = 0, dst_off = 0, byte_count = 0;
+    if (!checked_mul_size(size_t(data_start), size_t(elem_size), src_off) ||
+        !checked_mul_size(size_t(mesh_buffer_start), size_t(elem_size), dst_off) ||
+        !checked_mul_size(size_t(count), size_t(elem_size), byte_count))
+        return;
     const auto* base = static_cast<const uint8_t*>(managed::array_data(data));
     if (!base) return;
-    m->set_vertex_buffer_data(stream, base + size_t(data_start) * size_t(elem_size),
-                              size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+    m->set_vertex_buffer_data(stream, base + src_off, dst_off, byte_count, flags);
 }
 
 RADICAL_ICALL(
@@ -653,9 +659,13 @@ RADICAL_ICALL(
      int32_t elem_size, int32_t flags)) {
     auto* m = object_cast<Mesh>(self);
     if (!m || !data_ptr || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
+    size_t src_off = 0, dst_off = 0, byte_count = 0;
+    if (!checked_mul_size(size_t(data_start), size_t(elem_size), src_off) ||
+        !checked_mul_size(size_t(mesh_buffer_start), size_t(elem_size), dst_off) ||
+        !checked_mul_size(size_t(count), size_t(elem_size), byte_count))
+        return;
     const auto* base = reinterpret_cast<const uint8_t*>(data_ptr);
-    m->set_vertex_buffer_data(stream, base + size_t(data_start) * size_t(elem_size),
-                              size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+    m->set_vertex_buffer_data(stream, base + src_off, dst_off, byte_count, flags);
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::SetIndexBufferParams_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.IndexFormat)",
@@ -672,10 +682,14 @@ RADICAL_ICALL(
     if (!m || !data || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
     const uint32_t arr_len = il2cpp::il2cpp_array_length(data);
     if (uint64_t(data_start) + uint64_t(count) > uint64_t(arr_len)) return;
+    size_t src_off = 0, dst_off = 0, byte_count = 0;
+    if (!checked_mul_size(size_t(data_start), size_t(elem_size), src_off) ||
+        !checked_mul_size(size_t(mesh_buffer_start), size_t(elem_size), dst_off) ||
+        !checked_mul_size(size_t(count), size_t(elem_size), byte_count))
+        return;
     const auto* base = static_cast<const uint8_t*>(managed::array_data(data));
     if (!base) return;
-    m->set_index_buffer_data(base + size_t(data_start) * size_t(elem_size),
-                             size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+    m->set_index_buffer_data(base + src_off, dst_off, byte_count, flags);
 }
 
 RADICAL_ICALL(
@@ -685,9 +699,13 @@ RADICAL_ICALL(
      int32_t flags)) {
     auto* m = object_cast<Mesh>(self);
     if (!m || !data_ptr || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
+    size_t src_off = 0, dst_off = 0, byte_count = 0;
+    if (!checked_mul_size(size_t(data_start), size_t(elem_size), src_off) ||
+        !checked_mul_size(size_t(mesh_buffer_start), size_t(elem_size), dst_off) ||
+        !checked_mul_size(size_t(count), size_t(elem_size), byte_count))
+        return;
     const auto* base = reinterpret_cast<const uint8_t*>(data_ptr);
-    m->set_index_buffer_data(base + size_t(data_start) * size_t(elem_size),
-                             size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+    m->set_index_buffer_data(base + src_off, dst_off, byte_count, flags);
 }
 
 RADICAL_ICALL(
@@ -710,10 +728,13 @@ RADICAL_ICALL(
     void, mesh_set_all_submeshes_from_array,
     (intptr_t self, const ManagedSpanWrapper* descs, int32_t start, int32_t count, int32_t flags)) {
     auto* m = object_cast<Mesh>(self);
-    if (!m || !descs || !descs->begin || start < 0 || count < 0 || start + count > descs->length) return;
+    if (!m || !descs || start < 0 || count < 0 || descs->length < 0 || count > 0xffff ||
+        start > descs->length || count > descs->length - start)
+        return;
+    if (count > 0 && !descs->begin) return;
     m->set_submesh_count(count);
     const auto* src = static_cast<const SubMeshDescriptor*>(descs->begin);
-    for (int32_t i = 0; i < count; ++i) m->set_submesh(i, to_native_submesh_desc(src[start + i]), flags);
+    for (int32_t i = 0; i < count; ++i) m->set_submesh(i, to_native_submesh_desc(src[size_t(start) + size_t(i)]), flags);
 }
 
 RADICAL_ICALL(
@@ -721,10 +742,11 @@ RADICAL_ICALL(
     void, mesh_set_all_submeshes_from_ptr,
     (intptr_t self, intptr_t descs_ptr, int32_t start, int32_t count, int32_t flags)) {
     auto* m = object_cast<Mesh>(self);
-    if (!m || !descs_ptr || start < 0 || count < 0) return;
+    if (!m || start < 0 || count < 0 || count > 0xffff || start > INT32_MAX - count) return;
+    if (count > 0 && !descs_ptr) return;
     m->set_submesh_count(count);
     const auto* src = reinterpret_cast<const SubMeshDescriptor*>(descs_ptr);
-    for (int32_t i = 0; i < count; ++i) m->set_submesh(i, to_native_submesh_desc(src[start + i]), flags);
+    for (int32_t i = 0; i < count; ++i) m->set_submesh(i, to_native_submesh_desc(src[size_t(start) + size_t(i)]), flags);
 }
 
 RADICAL_ICALL(
@@ -732,13 +754,17 @@ RADICAL_ICALL(
     void, mesh_set_native_array_for_channel,
     (intptr_t self, int32_t channel, int32_t format, int32_t dim, intptr_t values, int32_t array_size, int32_t start,
      int32_t count, int32_t flags)) {
-    (void)array_size;
     auto* m = object_cast<Mesh>(self);
-    if (!m) return;
+    if (!m || start < 0 || count < 0 || dim < 0) return;
+    if (array_size >= 0 && (start > array_size || count > array_size - start)) return;
     const uint8_t* data = nullptr;
     if (values && count > 0) {
-        const size_t elem = gfx::attrib_format_bytes(gfx::AttribFormat(format)) * size_t(dim);
-        data = reinterpret_cast<const uint8_t*>(values) + size_t(start) * elem;
+        const size_t fmt_bytes = gfx::attrib_format_bytes(gfx::AttribFormat(format));
+        size_t elem = 0, byte_off = 0;
+        if (fmt_bytes == 0 || dim == 0 || !checked_mul_size(fmt_bytes, size_t(dim), elem) ||
+            !checked_mul_size(size_t(start), elem, byte_off))
+            return;
+        data = reinterpret_cast<const uint8_t*>(values) + byte_off;
     }
     m->set_channel(channel, gfx::AttribFormat(format), dim, data, values ? count : 0, !(flags & 8));
 }

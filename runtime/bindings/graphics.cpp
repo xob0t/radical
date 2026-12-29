@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -11,11 +12,13 @@
 #include "bindings/marshal.h"
 #include "core/log.h"
 #include "core/native_handle_table.h"
+#include "player/player.h"
 #include "render/camera.h"
 #include "render/camera_blits.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/sprite.h"
 #include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -599,13 +602,16 @@ struct CommandBufferData {
         Matrix4 mat1 = Matrix4::identity();
         RenderTargetIdentifier rt0{};
         RenderTargetIdentifier rt1{};
-        std::string text;
+        std::string text{};
+        std::shared_ptr<PropertySheet> override_props{};
         int filter = 1;
         bool supported = true;
     };
 
     std::string name;
     int32_t execution_flags = 0;
+    int32_t camera_refs = 0;
+    bool managed_released = false;
     std::vector<Cmd> commands;
 };
 
@@ -626,34 +632,162 @@ void execute_command_buffer_immediate(intptr_t handle) {
     auto* buffer = lookup_cmdbuf(handle);
     if (!buffer || buffer->commands.empty()) return;
     using Kind = CommandBufferData::CmdKind;
-    constexpr int kBindableTexture = 0, kCurrentActive = 1, kCameraTarget = 2, kPropertyName = -4;
+    // UnityEngine.Rendering.BuiltinRenderTextureType enum values (Unity 2020 / Unity 6):
+    constexpr int kPropertyName = -4;
+    constexpr int kBufferPtr = -3;
+    constexpr int kRenderTexture = -2;
+    constexpr int kBindableTexture = -1;
+    constexpr int kNone = 0;
+    constexpr int kCurrentActive = 1;
+    constexpr int kCameraTarget = 2;
+
+    struct ExecGuard {
+        RenderTexture* saved_rt = nullptr;
+        Rect saved_vp{};
+        Matrix4 saved_view = Matrix4::identity();
+        Matrix4 saved_proj = Matrix4::identity();
+        Matrix4 saved_world = Matrix4::identity();
+        bool rt_or_vp_dirty = false;
+        bool mat_dirty = false;
+        std::unordered_map<int, RenderTexture*> temps;
+
+        ExecGuard() {
+            saved_rt = active_target();
+            saved_vp = pixel_viewport();
+            get_render_matrices(saved_view, saved_proj, saved_world);
+        }
+
+        RenderTexture* live_saved_rt() const {
+            return (saved_rt && !saved_rt->is_destroyed()) ? saved_rt : nullptr;
+        }
+
+        void release_temp_rt(RenderTexture* rt) {
+            if (!rt) return;
+            if (active_target() == rt) {
+                set_active_target(live_saved_rt());
+                rt_or_vp_dirty = true;
+            }
+            flush_deferred_blit_for(rt);
+            release_temporary(rt);
+        }
+
+        ~ExecGuard() {
+            RenderTexture* restore_rt = live_saved_rt();
+            for (const auto& [id, rt] : temps) {
+                if (active_target() == rt) {
+                    set_active_target(restore_rt);
+                    rt_or_vp_dirty = true;
+                    break;
+                }
+            }
+            for (auto& [id, rt] : temps) {
+                flush_deferred_blit_for(rt);
+                release_temporary(rt);
+            }
+            if (rt_or_vp_dirty) {
+                set_active_target(restore_rt);
+                gl_viewport(saved_vp);
+            }
+            if (mat_dirty) {
+                set_render_matrices(saved_view, saved_proj, saved_world);
+            }
+        }
+    } guard;
+
     auto& gp = global_properties();
-    std::unordered_map<int, RenderTexture*> temps;
-    auto resolve_rt = [&](const RenderTargetIdentifier& id) -> RenderTexture* {
-        if (id.type == kPropertyName) {
-            auto it = temps.find(id.name_id);
-            return it != temps.end() ? it->second : nullptr;
+    auto& temps = guard.temps;
+
+    auto resolve_rt = [&](const RenderTargetIdentifier& id, RenderTexture*& out_rt) -> bool {
+        switch (id.type) {
+            case kPropertyName: {
+                auto it = temps.find(id.name_id);
+                if (it == temps.end()) return false;
+                out_rt = it->second;
+                return true;
+            }
+            case kBufferPtr: {
+                if (id.instance_id == 0) {
+                    out_rt = nullptr;
+                    return true;
+                }
+                auto* rt = fast_object_cast<RenderTexture>(find_object(id.instance_id));
+                if (!rt || rt->is_destroyed() || !rt->buffer_token) return false;
+                const uintptr_t tok = uintptr_t(id.buffer_pointer);
+                if (tok != rt->buffer_token && tok != (rt->buffer_token | 1)) return false;
+                out_rt = rt;
+                return true;
+            }
+            case kRenderTexture:
+            case kBindableTexture: {
+                if (id.instance_id == 0) {
+                    out_rt = nullptr;
+                    return true;
+                }
+                auto* rt = fast_object_cast<RenderTexture>(find_object(id.instance_id));
+                if (!rt || rt->is_destroyed()) return false;
+                out_rt = rt;
+                return true;
+            }
+            case kCurrentActive:
+                out_rt = active_target();
+                return true;
+            case kCameraTarget:
+            case kNone:
+                out_rt = nullptr;
+                return true;
+            default:
+                return false;
         }
-        if (id.type == kBindableTexture && id.instance_id != 0) {
-            auto* rt = fast_object_cast<RenderTexture>(find_object(id.instance_id));
-            return (rt && !rt->is_destroyed()) ? rt : nullptr;
-        }
-        if (id.type == kCurrentActive) return active_target();
-        if (id.type == kCameraTarget) return nullptr;
-        return nullptr;
     };
+
     auto resolve_tex = [&](const RenderTargetIdentifier& id) -> Texture* {
-        if (id.type == kPropertyName) {
-            auto it = temps.find(id.name_id);
-            return it != temps.end() ? static_cast<Texture*>(it->second) : nullptr;
+        switch (id.type) {
+            case kPropertyName: {
+                auto it = temps.find(id.name_id);
+                if (it != temps.end()) return it->second;
+                if (const PropValue* pv = gp.find(id.name_id)) {
+                    Texture* t = pv->texture();
+                    return (t && !t->is_destroyed()) ? t : nullptr;
+                }
+                return nullptr;
+            }
+            case kBufferPtr: {
+                if (id.instance_id == 0) return nullptr;
+                auto* rt = fast_object_cast<RenderTexture>(find_object(id.instance_id));
+                if (!rt || rt->is_destroyed() || !rt->buffer_token) return nullptr;
+                const uintptr_t tok = uintptr_t(id.buffer_pointer);
+                if (tok != rt->buffer_token && tok != (rt->buffer_token | 1)) return nullptr;
+                return rt;
+            }
+            case kRenderTexture:
+            case kBindableTexture: {
+                if (id.instance_id == 0) return nullptr;
+                auto* t = fast_object_cast<Texture>(find_object(id.instance_id));
+                return (t && !t->is_destroyed()) ? t : nullptr;
+            }
+            case kCurrentActive:
+                return active_target();
+            case kNone:
+            case kCameraTarget:
+            default:
+                return nullptr;
         }
-        if (id.type == kBindableTexture && id.instance_id != 0) {
-            auto* t = fast_object_cast<Texture>(find_object(id.instance_id));
-            return (t && !t->is_destroyed()) ? t : nullptr;
-        }
-        if (id.type == kCurrentActive) return active_target();
-        return nullptr;
     };
+
+    auto draw_mesh_passes = [](Mesh* mesh, Material* mat, int32_t submesh, int32_t pass, const Matrix4& matrix,
+                               const PropertySheet* override_props) {
+        if (!mesh || mesh->is_destroyed() || !mat || mat->is_destroyed()) return;
+        int32_t first_pass = pass >= 0 ? pass : 0;
+        int32_t last_pass = pass >= 0 ? (pass + 1) : 1;
+        if (pass < 0 && mat->shader && mat->shader->data) {
+            if (const SubShader* sub = mat->shader->data->active(); sub && !sub->passes.empty())
+                last_pass = int32_t(sub->passes.size());
+        }
+        for (int32_t p = first_pass; p < last_pass; ++p) {
+            if (set_pass(mat, p)) draw_mesh_now(mesh, submesh, matrix, override_props);
+        }
+    };
+
     for (const auto& c : buffer->commands) {
         switch (c.kind) {
             case Kind::SetGlobalFloat: gp.set_float(c.id0, c.fval); break;
@@ -668,8 +802,24 @@ void execute_command_buffer_immediate(intptr_t handle) {
             case Kind::EnableKeyword: enable_global_keyword(c.text); break;
             case Kind::DisableKeyword: disable_global_keyword(c.text); break;
             case Kind::GetTempRT: {
-                const int w = c.vval.x > 0 ? int(c.vval.x) : 256;
-                const int h = c.vval.y > 0 ? int(c.vval.y) : 256;
+                if (auto prev = temps.find(c.id0); prev != temps.end()) {
+                    guard.release_temp_rt(prev->second);
+                    temps.erase(prev);
+                }
+                int ref_w = 0, ref_h = 0;
+                if (RenderTexture* cur = active_target();
+                    cur && !cur->is_destroyed() && cur->width > 0 && cur->height > 0) {
+                    ref_w = cur->width;
+                    ref_h = cur->height;
+                } else if (Camera* cam = current_camera()) {
+                    camera_target_size(cam, ref_w, ref_h);
+                } else {
+                    ref_w = player::state.screen_width;
+                    ref_h = player::state.screen_height;
+                    if (gfx::Device* dev = device()) dev->backbuffer_size(ref_w, ref_h);
+                }
+                const int w = c.vval.x > 0 ? int(c.vval.x) : std::max(1, ref_w);
+                const int h = c.vval.y > 0 ? int(c.vval.y) : std::max(1, ref_h);
                 if (auto* rt = get_temporary(w, h, c.id1, 0, 1, 1, 0, 2, 1)) {
                     rt->filter = c.filter;
                     temps[c.id0] = rt;
@@ -680,65 +830,103 @@ void execute_command_buffer_immediate(intptr_t handle) {
             case Kind::ReleaseTempRT: {
                 auto it = temps.find(c.id0);
                 if (it != temps.end()) {
-                    flush_deferred_blit_for(it->second);
-                    release_temporary(it->second);
+                    guard.release_temp_rt(it->second);
                     temps.erase(it);
                 }
                 break;
             }
-            case Kind::SetRenderTarget:
-                set_active_target(resolve_rt(c.rt0));
+            case Kind::SetRenderTarget: {
+                RenderTexture* dst = nullptr;
+                if (resolve_rt(c.rt0, dst)) {
+                    set_active_target(dst);
+                    guard.rt_or_vp_dirty = true;
+                }
                 break;
+            }
             case Kind::ClearRenderTarget:
                 gl_clear((c.id0 & 1) != 0, (c.id0 & 2) != 0, {c.vval.x, c.vval.y, c.vval.z, c.vval.w}, c.fval);
                 break;
             case Kind::SetViewport:
                 gl_viewport({c.vval.x, c.vval.y, c.vval.z, c.vval.w});
+                guard.rt_or_vp_dirty = true;
                 break;
             case Kind::SetViewProjectionMatrices: {
                 Matrix4 view, proj, world;
                 get_render_matrices(view, proj, world);
                 set_render_matrices(c.mat0, c.mat1, world);
+                guard.mat_dirty = true;
                 break;
             }
             case Kind::BlitTexture: {
                 auto* src = c.id2 ? fast_object_cast<Texture>(find_object(c.id2)) : nullptr;
                 auto* mat = c.id1 ? fast_object_cast<Material>(find_object(c.id1)) : nullptr;
-                if (src && !src->is_destroyed()) blit(src, resolve_rt(c.rt0), mat, c.id0);
+                RenderTexture* dst = nullptr;
+                if (src && !src->is_destroyed() && resolve_rt(c.rt0, dst)) {
+                    blit(src, dst, mat, c.id0, {c.vval.x, c.vval.y}, {c.vval.z, c.vval.w});
+                    guard.rt_or_vp_dirty = true;
+                }
                 break;
             }
             case Kind::BlitIdentifier: {
                 Texture* src = resolve_tex(c.rt0);
-                RenderTexture* dst = resolve_rt(c.rt1);
+                RenderTexture* dst = nullptr;
                 auto* mat = c.id1 ? fast_object_cast<Material>(find_object(c.id1)) : nullptr;
-                if (src) blit(src, dst, mat, c.id0);
+                if (src && resolve_rt(c.rt1, dst)) {
+                    blit(src, dst, mat, c.id0, {c.vval.x, c.vval.y}, {c.vval.z, c.vval.w});
+                    guard.rt_or_vp_dirty = true;
+                }
                 break;
             }
             case Kind::DrawMesh: {
                 auto* mesh = c.id2 ? fast_object_cast<Mesh>(find_object(c.id2)) : nullptr;
                 auto* mat = c.id3 ? fast_object_cast<Material>(find_object(c.id3)) : nullptr;
-                if (!mesh || mesh->is_destroyed() || !mat || mat->is_destroyed()) break;
-                int32_t first_pass = c.id1 >= 0 ? c.id1 : 0;
-                int32_t last_pass = c.id1 >= 0 ? (c.id1 + 1) : 1;
-                if (c.id1 < 0 && mat->shader && mat->shader->data) {
-                    if (const SubShader* sub = mat->shader->data->active(); sub && !sub->passes.empty())
-                        last_pass = int32_t(sub->passes.size());
-                }
-                for (int32_t p = first_pass; p < last_pass; ++p) {
-                    if (set_pass(mat, p)) draw_mesh_now(mesh, c.id0, c.mat0);
-                }
+                draw_mesh_passes(mesh, mat, c.id0, c.id1, c.mat0, c.override_props.get());
+                break;
+            }
+            case Kind::DrawRenderer: {
+                auto* r = c.id2 ? fast_object_cast<Renderer>(find_object(c.id2)) : nullptr;
+                auto* mat = c.id3 ? fast_object_cast<Material>(find_object(c.id3)) : nullptr;
+                if (!r || r->is_destroyed() || !mat || mat->is_destroyed()) break;
+                Mesh* mesh = nullptr;
+                if (r->class_id == ClassID::MeshRenderer) mesh = static_cast<MeshRenderer*>(r)->active_mesh();
+                else if (r->class_id == ClassID::SkinnedMeshRenderer)
+                    mesh = static_cast<SkinnedMeshRenderer*>(r)->active_mesh();
+                if (!mesh || mesh->is_destroyed()) break;
+                Transform* tr = r->render_transform();
+                const Matrix4 world = tr ? transform_local_to_world(tr) : Matrix4::identity();
+                draw_mesh_passes(mesh, mat, c.id0, c.id1, world, r->property_block_if_any());
                 break;
             }
             default: break;
         }
     }
-    for (auto& [id, rt] : temps) {
-        flush_deferred_blit_for(rt);
-        release_temporary(rt);
-    }
 }
 
 }  // namespace
+
+namespace radical::render {
+
+bool retain_command_buffer(intptr_t handle) {
+    bool ok = false;
+    cmdbuf_table().with_handle(handle, [&](CommandBufferData& cb) {
+        if (!cb.managed_released) {
+            ++cb.camera_refs;
+            ok = true;
+        }
+    });
+    return ok;
+}
+
+void release_command_buffer(intptr_t handle) {
+    bool should_destroy = false;
+    cmdbuf_table().with_handle(handle, [&](CommandBufferData& cb) {
+        if (cb.camera_refs > 0) --cb.camera_refs;
+        should_destroy = (cb.managed_released && cb.camera_refs == 0);
+    });
+    if (should_destroy) cmdbuf_table().destroy(handle);
+}
+
+}  // namespace radical::render
 
 RADICAL_ICALL("UnityEngine.Graphics::ExecuteCommandBuffer_Injected(System.IntPtr)", void,
               graphics_execute_command_buffer, (intptr_t buffer)) {
@@ -756,7 +944,14 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::InitBuffer()", intptr_t, cmd
 
 RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::ReleaseBuffer_Injected(System.IntPtr)", void, cmdbuf_release_u6,
               (intptr_t self)) {
-    cmdbuf_table().destroy(self);
+    bool should_destroy = false;
+    cmdbuf_table().with_handle(self, [&](CommandBufferData& cb) {
+        if (!cb.managed_released) {
+            cb.managed_released = true;
+            should_destroy = (cb.camera_refs == 0);
+        }
+    });
+    if (should_destroy) cmdbuf_table().destroy(self);
 }
 
 RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::ReleaseBuffer()", void, cmdbuf_release, (Il2CppObject* self)) {
@@ -1038,8 +1233,6 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Blit_Texture_Injected(System
               void, cmdbuf_blit_texture_u6,
               (intptr_t self, intptr_t source, const RenderTargetIdentifier* dest, intptr_t mat, int32_t pass,
                const Vector2* scale, const Vector2* offset, int32_t src_depth_slice, int32_t dst_depth_slice)) {
-    (void)scale;
-    (void)offset;
     (void)src_depth_slice;
     (void)dst_depth_slice;
     if (auto* cb = lookup_cmdbuf(self)) {
@@ -1049,6 +1242,8 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Blit_Texture_Injected(System
         if (auto* m = object_cast<Material>(mat)) c.id1 = m->instance_id;
         if (auto* s = object_cast<Texture>(source)) c.id2 = s->instance_id;
         if (dest) c.rt0 = *dest;
+        c.vval = {scale ? scale->x : 1.0f, scale ? scale->y : 1.0f, offset ? offset->x : 0.0f,
+                  offset ? offset->y : 0.0f};
         cb->commands.push_back(std::move(c));
     }
 }
@@ -1076,6 +1271,8 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Blit_Identifier_Injected(Sys
         c.id0 = pass;
         if (source) c.rt0 = *source;
         if (dest) c.rt1 = *dest;
+        c.vval = {scale ? scale->x : 1.0f, scale ? scale->y : 1.0f, offset ? offset->x : 0.0f,
+                  offset ? offset->y : 0.0f};
         cb->commands.push_back(std::move(c));
     }
 }
@@ -1279,7 +1476,6 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawMesh_Injected(S
               void, cmdbuf_draw_mesh_u6,
               (intptr_t self, intptr_t mesh, const Matrix4* matrix, intptr_t mat, int32_t submesh, int32_t pass,
                intptr_t props)) {
-    (void)props;
     if (auto* cb = lookup_cmdbuf(self)) {
         CommandBufferData::Cmd c{};
         c.kind = CommandBufferData::CmdKind::DrawMesh;
@@ -1288,6 +1484,8 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawMesh_Injected(S
         if (auto* m = object_cast<Mesh>(mesh)) c.id2 = m->instance_id;
         if (auto* mt = object_cast<Material>(mat)) c.id3 = mt->instance_id;
         if (matrix) c.mat0 = *matrix;
+        if (MaterialPropertyBlock* mpb = property_block(props); mpb && !mpb->props.empty())
+            c.override_props = std::make_shared<PropertySheet>(mpb->props);
         cb->commands.push_back(std::move(c));
     }
 }
@@ -1303,13 +1501,13 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawMesh_Injected(U
 RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawRenderer_Injected(System.IntPtr,System.IntPtr,System.IntPtr,System.Int32,System.Int32)",
               void, cmdbuf_draw_renderer_u6,
               (intptr_t self, intptr_t renderer, intptr_t mat, int32_t submesh, int32_t pass)) {
-    (void)renderer;
-    (void)mat;
     if (auto* cb = lookup_cmdbuf(self)) {
         CommandBufferData::Cmd c{};
         c.kind = CommandBufferData::CmdKind::DrawRenderer;
         c.id0 = submesh;
         c.id1 = pass;
+        if (auto* r = object_cast<Renderer>(renderer)) c.id2 = r->instance_id;
+        if (auto* mt = object_cast<Material>(mat)) c.id3 = mt->instance_id;
         cb->commands.push_back(std::move(c));
     }
 }

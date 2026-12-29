@@ -574,7 +574,13 @@ private:
         std::unique_ptr<RawBuffers> raw_buffers;
     };
 
-    void apply_raw_submesh(int32_t index, int32_t update_flags);
+    void invalidate_raw_vertex_buffers();
+    void invalidate_raw_index_buffers();
+    void set_channel_internal(int ch, gfx::AttribFormat format, int dim, const uint8_t* data, int count,
+                              bool recalculate_bounds, bool from_raw_vb);
+    bool set_indices_internal(int submesh, int topology, const uint32_t* idx, int count, bool calc_bounds,
+                              int base_vertex, bool from_raw_ib);
+    bool apply_raw_submesh(int32_t index, int32_t update_flags);
 
     MeshBlob* const* channel_slot(int ch) const;
     void gather(MeshBlob* out[kChannels]) const;
