@@ -347,8 +347,11 @@ bool read_struct_field_offset(Il2CppClass* klass, const char* name, size_t hdr, 
     if (!klass || !il2cpp::il2cpp_class_get_field_from_name || !il2cpp::il2cpp_field_get_offset) return false;
     FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(klass, name);
     if (!f) return false;
+    if (il2cpp::il2cpp_field_get_flags && (il2cpp::il2cpp_field_get_flags(f) & (kFieldStatic | kFieldLiteral))) {
+        return false;
+    }
     const size_t raw = il2cpp::il2cpp_field_get_offset(f);
-    if (raw < hdr) return false;
+    if (raw == kNoField || raw < hdr) return false;
     const size_t rel = raw - hdr;
     if (rel > struct_size || field_size > struct_size - rel) return false;
     out_off = rel;
@@ -469,11 +472,13 @@ bool is_deferred_array_container(Il2CppClass* klass, Il2CppClass* deferred_attr_
     return false;
 }
 
-void collect_deferred_array_patches(Il2CppClass* klass, size_t base_offset, size_t hdr,
-                                    Il2CppClass* deferred_attr_class, std::vector<DeferredArrayPatch>& out, int depth) {
-    if (!klass || depth > 16 || !il2cpp::il2cpp_class_get_fields || !il2cpp::il2cpp_field_get_flags ||
-        !il2cpp::il2cpp_field_get_offset || !il2cpp::il2cpp_field_get_type || !il2cpp::il2cpp_type_get_type ||
-        !il2cpp::il2cpp_class_from_type) {
+void collect_deferred_array_patches(Il2CppClass* klass, size_t base_offset, size_t klass_size, size_t root_size,
+                                    size_t hdr, Il2CppClass* deferred_attr_class,
+                                    std::vector<DeferredArrayPatch>& out, int depth) {
+    if (!klass || depth > 16 || klass_size == 0 || base_offset > root_size || klass_size > root_size - base_offset ||
+        !il2cpp::il2cpp_class_get_fields || !il2cpp::il2cpp_field_get_flags || !il2cpp::il2cpp_field_get_offset ||
+        !il2cpp::il2cpp_field_get_type || !il2cpp::il2cpp_type_get_type || !il2cpp::il2cpp_class_from_type ||
+        !il2cpp::il2cpp_class_value_size) {
         return;
     }
     void* iter = nullptr;
@@ -481,8 +486,9 @@ void collect_deferred_array_patches(Il2CppClass* klass, size_t base_offset, size
         const int flags = il2cpp::il2cpp_field_get_flags(f);
         if (flags & (kFieldStatic | kFieldLiteral)) continue;
         const size_t raw = il2cpp::il2cpp_field_get_offset(f);
-        if (raw < hdr) continue;
-        const size_t field_off = base_offset + (raw - hdr);
+        if (raw == kNoField || raw < hdr) continue;
+        const size_t rel = raw - hdr;
+        if (rel >= klass_size) continue;
         const Il2CppType* ft = il2cpp::il2cpp_field_get_type(f);
         if (!ft) continue;
         const int et = il2cpp::il2cpp_type_get_type(ft);
@@ -491,24 +497,24 @@ void collect_deferred_array_patches(Il2CppClass* klass, size_t base_offset, size
         if (!fk) continue;
         if (il2cpp::il2cpp_class_is_valuetype && !il2cpp::il2cpp_class_is_valuetype(fk)) continue;
         if (il2cpp::il2cpp_class_is_enum && il2cpp::il2cpp_class_is_enum(fk)) continue;
+        const int32_t fk_sz_i = il2cpp::il2cpp_class_value_size(fk, nullptr);
+        if (fk_sz_i <= 0) continue;
+        const size_t fk_size = size_t(fk_sz_i);
+        if (fk_size > klass_size - rel) continue;
+        const size_t field_off = base_offset + rel;
 
         if (is_deferred_array_container(fk, deferred_attr_class)) {
-            if (il2cpp::il2cpp_class_get_field_from_name) {
-                FieldInfo* buf_f = il2cpp::il2cpp_class_get_field_from_name(fk, "m_Buffer");
-                FieldInfo* len_f = il2cpp::il2cpp_class_get_field_from_name(fk, "m_Length");
-                if (buf_f && len_f) {
-                    const size_t buf_raw = il2cpp::il2cpp_field_get_offset(buf_f);
-                    const size_t len_raw = il2cpp::il2cpp_field_get_offset(len_f);
-                    if (buf_raw >= hdr && len_raw >= hdr) {
-                        out.push_back(DeferredArrayPatch{
-                            field_off + (buf_raw - hdr),
-                            field_off + (len_raw - hdr),
-                        });
-                    }
-                }
+            size_t buf_rel = 0;
+            size_t len_rel = 0;
+            if (read_struct_field_offset(fk, "m_Buffer", hdr, sizeof(void*), fk_size, buf_rel) &&
+                read_struct_field_offset(fk, "m_Length", hdr, sizeof(int32_t), fk_size, len_rel)) {
+                out.push_back(DeferredArrayPatch{
+                    field_off + buf_rel,
+                    field_off + len_rel,
+                });
             }
         } else {
-            collect_deferred_array_patches(fk, field_off, hdr, deferred_attr_class, out, depth + 1);
+            collect_deferred_array_patches(fk, field_off, fk_size, root_size, hdr, deferred_attr_class, out, depth + 1);
         }
     }
 }
@@ -532,6 +538,12 @@ struct DeferredArrayPatchScope {
         if (!job_data_ptr || patches.empty()) return;
         job_bytes = static_cast<uint8_t*>(job_data_ptr);
         for (const DeferredArrayPatch& p : patches) {
+            int32_t old_len = 0;
+            std::memcpy(&old_len, job_bytes + p.length_offset, sizeof(old_len));
+            // Only NativeList.AsDeferredJobArray() has m_Length == 0 with LSB-tagged m_Buffer.
+            // Checking old_len == 0 first prevents mistaking a valid odd-aligned NativeArray<byte>
+            // subarray (m_Length > 0, odd m_Buffer) for a deferred UnsafeList header pointer.
+            if (old_len != 0) continue;
             uintptr_t raw_buf = 0;
             std::memcpy(&raw_buf, job_bytes + p.buffer_offset, sizeof(raw_buf));
             if ((raw_buf & uintptr_t(1)) == 0u) continue;
@@ -541,8 +553,6 @@ struct DeferredArrayPatchScope {
             int32_t actual_len = 0;
             std::memcpy(&actual_ptr, unsafe_list, sizeof(actual_ptr));
             std::memcpy(&actual_len, unsafe_list + sizeof(void*), sizeof(actual_len));
-            int32_t old_len = 0;
-            std::memcpy(&old_len, job_bytes + p.length_offset, sizeof(old_len));
             saved.push_back(Saved{p.buffer_offset, p.length_offset, raw_buf, old_len});
             std::memcpy(job_bytes + p.buffer_offset, &actual_ptr, sizeof(actual_ptr));
             std::memcpy(job_bytes + p.length_offset, &actual_len, sizeof(actual_len));
@@ -610,13 +620,18 @@ intptr_t create_job_reflection_data_impl(Il2CppReflectionType* wrapper_job_type,
     }
 
     Il2CppReflectionType* inspect_type = user_job_type ? user_job_type : wrapper_job_type;
-    if (inspect_type && il2cpp::il2cpp_class_from_system_type) {
+    if (inspect_type && il2cpp::il2cpp_class_from_system_type && il2cpp::il2cpp_class_value_size) {
         if (Il2CppClass* job_klass = il2cpp::il2cpp_class_from_system_type(inspect_type)) {
-            const Il2CppDomain* dom = il2cpp::il2cpp_domain_get ? il2cpp::il2cpp_domain_get() : nullptr;
-            const size_t hdr = domain_object_header_size(dom);
-            Il2CppClass* deferred_attr = find_class_in_domain(
-                dom, "Unity.Collections.LowLevel.Unsafe", "NativeContainerSupportsDeferredConvertListToArray");
-            collect_deferred_array_patches(job_klass, 0, hdr, deferred_attr, data->deferred_array_patches, 0);
+            const int32_t job_size_i = il2cpp::il2cpp_class_value_size(job_klass, nullptr);
+            if (job_size_i > 0) {
+                const size_t job_size = size_t(job_size_i);
+                const Il2CppDomain* dom = il2cpp::il2cpp_domain_get ? il2cpp::il2cpp_domain_get() : nullptr;
+                const size_t hdr = domain_object_header_size(dom);
+                Il2CppClass* deferred_attr = find_class_in_domain(
+                    dom, "Unity.Collections.LowLevel.Unsafe", "NativeContainerSupportsDeferredConvertListToArray");
+                collect_deferred_array_patches(job_klass, 0, job_size, job_size, hdr, deferred_attr,
+                                               data->deferred_array_patches, 0);
+            }
         }
     }
 
@@ -990,31 +1005,91 @@ RADICAL_ICALL(
     }
     auto* dst = static_cast<uint8_t*>(destination);
     const auto* src = static_cast<const uint8_t*>(source);
-    const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(destination);
-    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(source);
 
-    bool reverse = false;
-    if (destination_stride == source_stride) {
-        if (destination_stride > 0 && dst_addr > src_addr) {
-            const uint64_t span = uint64_t(count - 1) * uint64_t(destination_stride) + uint64_t(elem);
-            if (uint64_t(dst_addr - src_addr) < span) reverse = true;
-        } else if (destination_stride < 0 && dst_addr < src_addr) {
-            const uint64_t abs_stride = uint64_t(-int64_t(destination_stride));
-            const uint64_t span = uint64_t(count - 1) * abs_stride + uint64_t(elem);
-            if (uint64_t(src_addr - dst_addr) < span) reverse = true;
+    auto range_bounds = [&](const void* base, int32_t stride, uintptr_t& lo, uintptr_t& hi) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+        const int64_t end_off = (int64_t(count) - 1) * int64_t(stride);
+        if (end_off >= 0) {
+            lo = addr;
+            hi = addr + size_t(uint64_t(end_off) + uint64_t(elem));
+        } else {
+            lo = addr - size_t(uint64_t(-end_off));
+            hi = addr + elem;
         }
+    };
+
+    uintptr_t dst_lo = 0, dst_hi = 0, src_lo = 0, src_hi = 0;
+    range_bounds(destination, destination_stride, dst_lo, dst_hi);
+    range_bounds(source, source_stride, src_lo, src_hi);
+    const bool overlaps = (dst_lo < src_hi) && (src_lo < dst_hi);
+
+    if (!overlaps) {
+        for (int32_t i = 0; i < count; ++i) {
+            std::memcpy(dst + static_cast<ptrdiff_t>(i) * destination_stride,
+                        src + static_cast<ptrdiff_t>(i) * source_stride, elem);
+        }
+        return;
     }
 
-    if (reverse) {
-        for (int32_t i = count - 1; i >= 0; --i) {
-            std::memmove(dst + static_cast<ptrdiff_t>(i) * destination_stride,
-                         src + static_cast<ptrdiff_t>(i) * source_stride, elem);
+    // Overlapping source and destination: a direct forward/reverse loop is only safe when
+    // strides match and consecutive elements do not overlap each other (|stride| >= elem).
+    const uint64_t abs_dst_stride =
+        destination_stride >= 0 ? uint64_t(destination_stride) : uint64_t(-int64_t(destination_stride));
+    if (destination_stride == source_stride && abs_dst_stride >= uint64_t(elem)) {
+        const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(destination);
+        const uintptr_t src_addr = reinterpret_cast<uintptr_t>(source);
+        if (dst_addr == src_addr) return;
+        const bool reverse = (destination_stride > 0) ? (dst_addr > src_addr) : (dst_addr < src_addr);
+        if (reverse) {
+            for (int32_t i = count - 1; i >= 0; --i) {
+                std::memmove(dst + static_cast<ptrdiff_t>(i) * destination_stride,
+                             src + static_cast<ptrdiff_t>(i) * source_stride, elem);
+            }
+        } else {
+            for (int32_t i = 0; i < count; ++i) {
+                std::memmove(dst + static_cast<ptrdiff_t>(i) * destination_stride,
+                             src + static_cast<ptrdiff_t>(i) * source_stride, elem);
+            }
         }
-    } else {
+        return;
+    }
+
+    // Special case: zero source stride only reads one element, so snapshot just `elem` bytes.
+    if (source_stride == 0) {
+        uint8_t stack_buf[256];
+        std::vector<uint8_t> heap_buf;
+        uint8_t* snap = stack_buf;
+        if (elem > sizeof(stack_buf)) {
+            heap_buf.resize(elem);
+            snap = heap_buf.data();
+        }
+        std::memcpy(snap, src, elem);
         for (int32_t i = 0; i < count; ++i) {
-            std::memmove(dst + static_cast<ptrdiff_t>(i) * destination_stride,
-                         src + static_cast<ptrdiff_t>(i) * source_stride, elem);
+            std::memcpy(dst + static_cast<ptrdiff_t>(i) * destination_stride, snap, elem);
         }
+        return;
+    }
+
+    // General overlapping case (e.g. in-place reversal dstStride=+4, srcStride=-4, or
+    // differing/sub-element strides): snapshot all `count` source elements before writing.
+    const uint64_t total_u64 = uint64_t(elem) * uint64_t(count);
+    constexpr uint64_t kMaxSnap =
+        std::min<uint64_t>(uint64_t(std::numeric_limits<size_t>::max()),
+                           uint64_t(std::numeric_limits<ptrdiff_t>::max()));
+    if (total_u64 > kMaxSnap) return;
+    const size_t total = size_t(total_u64);
+    uint8_t stack_buf[256];
+    std::vector<uint8_t> heap_buf;
+    uint8_t* snap = stack_buf;
+    if (total > sizeof(stack_buf)) {
+        heap_buf.resize(total);
+        snap = heap_buf.data();
+    }
+    for (int32_t i = 0; i < count; ++i) {
+        std::memcpy(snap + size_t(i) * elem, src + static_cast<ptrdiff_t>(i) * source_stride, elem);
+    }
+    for (int32_t i = 0; i < count; ++i) {
+        std::memcpy(dst + static_cast<ptrdiff_t>(i) * destination_stride, snap + size_t(i) * elem, elem);
     }
 }
 

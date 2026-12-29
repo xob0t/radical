@@ -299,7 +299,7 @@ void test_unsafe_utility_helpers() {
             expect_eq(overlap_rows[i].canary, uint32_t((i + 1) * 0x1111u), "MemCpyStride overlapping preserves canary");
         }
 
-        // Negative stride (reverse order).
+        // Negative stride (reverse order, disjoint).
         int32_t rev_src[4] = {10, 20, 30, 40};
         int32_t rev_dst[4] = {};
         memcpy_stride(rev_dst, 4, &rev_src[3], -4, 4, 4);
@@ -307,6 +307,41 @@ void test_unsafe_utility_helpers() {
         expect_eq(rev_dst[1], 30, "MemCpyStride negative stride [1]");
         expect_eq(rev_dst[2], 20, "MemCpyStride negative stride [2]");
         expect_eq(rev_dst[3], 10, "MemCpyStride negative stride [3]");
+
+        // In-place reversal with differing strides (+4 vs -4): must snapshot so second half isn't clobbered.
+        int32_t inplace_rev[5] = {1, 2, 3, 4, 5};
+        memcpy_stride(inplace_rev, 4, &inplace_rev[4], -4, 4, 5);
+        expect_eq(inplace_rev[0], 5, "MemCpyStride in-place reversal [0]");
+        expect_eq(inplace_rev[1], 4, "MemCpyStride in-place reversal [1]");
+        expect_eq(inplace_rev[2], 3, "MemCpyStride in-place reversal [2]");
+        expect_eq(inplace_rev[3], 2, "MemCpyStride in-place reversal [3]");
+        expect_eq(inplace_rev[4], 1, "MemCpyStride in-place reversal [4]");
+
+        // Large (>256B heap snapshot) overlapping differing-stride copy.
+        std::vector<int32_t> big_rev(100);
+        for (int i = 0; i < 100; ++i) big_rev[size_t(i)] = i * 3 + 1;
+        memcpy_stride(big_rev.data(), 4, &big_rev[99], -4, 4, 100);
+        expect_eq(big_rev[0], 99 * 3 + 1, "MemCpyStride large in-place reversal [0]");
+        expect_eq(big_rev[49], 50 * 3 + 1, "MemCpyStride large in-place reversal [49]");
+        expect_eq(big_rev[99], 1, "MemCpyStride large in-place reversal [99]");
+
+        // Overlapping zero source stride (broadcast element from inside destination buffer).
+        uint8_t zero_src_buf[16];
+        for (size_t i = 0; i < sizeof(zero_src_buf); ++i) zero_src_buf[i] = uint8_t(0x10 + i);
+        memcpy_stride(zero_src_buf, 4, zero_src_buf + 2, 0, 4, 4);
+        const uint8_t expected_z[4] = {0x12, 0x13, 0x14, 0x15};
+        for (int i = 0; i < 4; ++i) {
+            expect(std::memcmp(zero_src_buf + i * 4, expected_z, 4) == 0,
+                   "MemCpyStride overlapping zero source stride broadcasts original bytes");
+        }
+
+        // Overlapping sub-element stride (|stride| < elem).
+        uint8_t sub_buf[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        // Snapshot elements: i=0 -> {1,2,3,4}, i=1 -> {3,4,5,6}, i=2 -> {5,6,7,8}; write at offset +1 stride 2.
+        memcpy_stride(sub_buf + 1, 2, sub_buf, 2, 4, 3);
+        const uint8_t expected_sub[9] = {1, 1, 2, 3, 4, 5, 6, 7, 8};
+        expect(std::memcmp(sub_buf, expected_sub, 9) == 0,
+               "MemCpyStride overlapping sub-element stride snapshots unread source");
 
         // Benign invalid/empty calls and address-space/overflow guards (must never dereference).
         uint32_t sentinel = 0x12345678u;
@@ -1140,6 +1175,65 @@ void test_jobs_deferred_array_patching() {
     expect_eq(job.observed_items_len, 8, "Schedule_Injected also patches deferred NativeArray");
     for (int i = 0; i < 8; ++i) {
         expect_eq(grown_backing[size_t(i)], i * 100 + 8, "Schedule_Injected modified deferred NativeArray elements");
+    }
+
+    // Regression: a valid NativeArray<byte> subarray at an odd address (m_Buffer & 1 == 1) with
+    // m_Length > 0 must NOT be treated as a deferred UnsafeList pointer!
+    alignas(8) uint8_t byte_backing[8] = {0xAA, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    void* odd_subarray_ptr = byte_backing + 1;
+    expect((reinterpret_cast<uintptr_t>(odd_subarray_ptr) & uintptr_t(1)) == 1u,
+           "odd_subarray_ptr has LSB set");
+    job.normal_items = {odd_subarray_ptr, 4, 2};
+    job.observed_normal_ptr = nullptr;
+    job.observed_normal_len = -1;
+    params.reflection_data = rd_defer;
+    schedule_defer(&params, 4, &list_hdr, nullptr, &handle);
+    expect(job.observed_normal_ptr == odd_subarray_ptr,
+           "odd-aligned NativeArray<byte> with m_Length>0 was NOT mispatched as deferred list");
+    expect_eq(job.observed_normal_len, 4, "odd-aligned NativeArray<byte> length preserved");
+
+    // Regression: unavailable dn2cpp field offsets (SIZE_MAX) and out-of-bounds field offsets
+    // must be rejected safely during CreateJobReflectionData without out-of-bounds reads/writes.
+    {
+        MockClass bad_na_cls{"Unity.Collections", "NativeArray`1", nullptr, int32_t(sizeof(MockNativeArray)),
+                             int32_t(hdr + sizeof(MockNativeArray)), true, false, {}};
+        bad_na_cls.fields.push_back({"m_Buffer", std::numeric_limits<size_t>::max(), 0, {IL2CPP_TYPE_PTR, nullptr}});
+        bad_na_cls.fields.push_back({"m_Length", hdr + offsetof(MockNativeArray, m_Length), 0, {IL2CPP_TYPE_I4, nullptr}});
+
+        MockClass bad_job_cls{"Test", "MockBadOffsetsJob", nullptr, int32_t(sizeof(MockDeferredJob)),
+                              int32_t(hdr + sizeof(MockDeferredJob)), true, false, {}};
+        // 1. Unavailable field offset (SIZE_MAX from dn2cpp)
+        bad_job_cls.fields.push_back(
+            {"unavail", std::numeric_limits<size_t>::max(), 0, {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
+        // 2. Out-of-bounds field offset past job struct size
+        bad_job_cls.fields.push_back(
+            {"oob", hdr + sizeof(MockDeferredJob) + 64, 0, {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
+        // 3. Valid field offset but NativeArray itself has unavailable m_Buffer (SIZE_MAX)
+        bad_job_cls.fields.push_back(
+            {"bad_inner", hdr + offsetof(MockDeferredJob, items), 0, {IL2CPP_TYPE_GENERICINST, &bad_na_cls}});
+        // 4. Valid deferred field at normal_items to prove valid siblings still work
+        bad_job_cls.fields.push_back({"good_field",
+                                      hdr + offsetof(MockDeferredJob, normal_items),
+                                      0,
+                                      {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
+
+        dom_state.classes.push_back(&bad_na_cls);
+        dom_state.classes.push_back(&bad_job_cls);
+
+        intptr_t rd_bad = create_rd5(nullptr, reinterpret_cast<Il2CppReflectionType*>(&bad_job_cls),
+                                     reinterpret_cast<Il2CppObject*>(&defer_del), nullptr, nullptr);
+        expect(rd_bad != 0, "CreateJobReflectionData ignores SIZE_MAX/OOB field offsets safely");
+
+        MockDeferredJob bad_job{};
+        bad_job.items = {tagged_list, 0, 0};         // bad_inner had SIZE_MAX m_Buffer -> not patched
+        bad_job.normal_items = {tagged_list, 0, 0};  // good_field is valid -> patched!
+        JobScheduleParameters bad_params{};
+        bad_params.reflection_data = rd_bad;
+        bad_params.job_data_ptr = reinterpret_cast<intptr_t>(&bad_job);
+        schedule_defer(&bad_params, 4, &list_hdr, nullptr, &handle);
+        expect_eq(bad_job.observed_items_len, 0, "field with SIZE_MAX inner m_Buffer was skipped safely");
+        expect_eq(bad_job.observed_normal_len, 8, "valid sibling field still patched when bad fields are skipped");
+        expect(bad_job.observed_normal_ptr == grown_backing.data(), "valid sibling field received UnsafeList.Ptr");
     }
 
     install_mock_reflection_api(nullptr);
