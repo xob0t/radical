@@ -136,6 +136,13 @@ public:
     uint64_t interp_written_version = 0;
     // Set by set_body_position / set_body_angle so step() writes back even Static bodies.
     bool body_pose_dirty = false;
+    // Per-step writeback tracking for nested Rigidbody2Ds (world.cpp's step()):
+    // step_driver_serial matches g_write_driver_serial when this awake non-static body wrote its Transform this step,
+    // driving simulated Kinematic children unless they applied MovePosition / MoveRotation this step.
+    bool step_moved_pos = false;
+    bool step_moved_rot = false;
+    bool step_held = false;
+    uint32_t step_driver_serial = 0;
     float inertia_override = -1;  // Rigidbody2D.inertia set by script (-1: from the shapes)
     bool center_of_mass_set = false;
     Vector2 center_of_mass{0, 0};
