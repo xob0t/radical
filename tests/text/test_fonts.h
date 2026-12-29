@@ -71,10 +71,10 @@ inline std::vector<uint8_t> common_head(bool long_loca) {
     return h.b;
 }
 
-inline std::vector<uint8_t> common_hhea(int nmetrics) {
+inline std::vector<uint8_t> common_hhea(int nmetrics, int ascender = 800, int descender = -200, int line_gap = 0) {
     Buf h;
     h.u32(0x00010000);
-    h.i16(800), h.i16(-200), h.i16(0);  // ascender, descender, lineGap
+    h.i16(ascender), h.i16(descender), h.i16(line_gap);  // ascender, descender, lineGap
     h.u16(600), h.i16(0), h.i16(0), h.i16(600), h.i16(1), h.i16(0), h.i16(0);
     for (int i = 0; i < 4; i++) h.i16(0);
     h.i16(0), h.u16(nmetrics);

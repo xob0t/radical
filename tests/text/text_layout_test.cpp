@@ -25,12 +25,14 @@ namespace {
 
 class FakeFont : public GlyphSource {
 public:
+    float line_gap_ratio = 0.0f;  // extra line gap as a fraction of size (e.g. 0.2 for TrajanPro's 3.2 / 16)
     bool dynamic() const override { return true; }
     int base_size() const override { return 16; }
-    void line_metrics(int size, float& asc, float& desc, float& lh) override {
+    void line_metrics(int size, float& asc, float& desc, float& lh, float& la) override {
         asc = size * 0.75f;
         desc = -size * 0.25f;
-        lh = float(size);
+        lh = asc - desc;
+        la = lh + size * line_gap_ratio;
     }
     bool glyph(uint32_t cp, int size, int style, GlyphQuad& out) override {
         out = GlyphQuad{};
@@ -93,8 +95,9 @@ int main() {
         check(at(l, 4, -41, 18), "the second glyph one advance on");
         check(l.chars.size() == 3 && l.chars[1].cursor_x == -42 && l.chars[1].char_width == 8 && l.chars[2].cursor_x == -34,
               "a UICharInfo per character plus the end");
-        check(l.lines.size() == 1 && l.lines[0].height == 16 && l.lines[0].top_y == 20 && l.lines[0].start_char_idx == 0,
-              "a UILineInfo: height, top");
+        check(l.lines.size() == 1 && l.lines[0].height == 16 && l.lines[0].top_y == 20 && l.lines[0].start_char_idx == 0 &&
+                  l.lines[0].leading == 0,
+              "a UILineInfo: height, top, leading");
         check(l.extents[0] == -50 && l.extents[1] == 4 && l.extents[2] == 16 && l.extents[3] == 16,
               "rect extents: the block (%g %g %g %g)", l.extents[0], l.extents[1], l.extents[2], l.extents[3]);
         check(l.verts[0].normal[2] == -1 && l.verts[0].tangent[0] == 1 && l.verts[0].tangent[3] == -1,
@@ -155,7 +158,209 @@ int main() {
         s = base();
         s.line_spacing = 2;
         l = run(u"A\nB", s);
-        check(at(l, 0, -49, 18) && at(l, 4, -49, 18 - 32), "lineSpacing 2: the next baseline two lines down");
+        check(at(l, 0, -49, 18) && at(l, 4, -49, 18 - 32) && l.lines[0].leading == 16,
+              "lineSpacing 2: the next baseline two lines down");
+    }
+
+    // Positive lineGap (e.g. TrajanPro: fontSize 16, ascent 12, descent -4, lineSpacing 19.2 => lineGap 3.2 = 0.2*size).
+    {
+        auto near = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+        FakeFont gap_font;
+        gap_font.line_gap_ratio = 0.2f;  // height = 1.0 * size, line_advance = 1.2 * size
+
+        // 1. Single-line preferredHeight / rectExtents.height is (ascent - descent) * scale, NOT lineSpacing * scale.
+        {
+            TextSettings s = base();
+            s.font_size = 42;
+            s.extents_x = 500;
+            s.extents_y = 0;
+            s.vertical_overflow = 1;  // Overflow (as TextGenerator.GetPreferredHeight sets)
+            TextLayout l = run(u"Are you sure?", s, &gap_font);
+            check(l.lines.size() == 1 && l.lines[0].height == 42 && near(l.lines[0].leading, 8.4f),
+                  "positive lineGap 1-line UILineInfo: height=42, leading=8.4 (%d, %g)",
+                  l.lines.empty() ? -1 : l.lines[0].height, l.lines.empty() ? -1.0f : l.lines[0].leading);
+            check(near(l.extents[3], 42.0f),
+                  "positive lineGap 1-line preferredHeight at 42pt is 42.0, not 50.4 (%g)", l.extents[3]);
+
+            // lineSpacing multiplier does not inflate a single line's height, only its leading to a following line.
+            s.line_spacing = 1.5f;
+            l = run(u"Are you sure?", s, &gap_font);
+            check(near(l.extents[3], 42.0f) && near(l.lines[0].leading, 33.6f),
+                  "positive lineGap 1-line with lineSpacing 1.5: height still 42.0, leading 33.6 (%g, %g)",
+                  l.extents[3], l.lines[0].leading);
+        }
+
+        // 2. Single-line VerticalWrapMode.Truncate inside a tight rect (41.151 px for 36 pt where height=36, advance=43.2).
+        {
+            TextSettings s = base();
+            s.font_size = 36;
+            s.extents_x = 200;
+            s.extents_y = 41.151f;
+            s.vertical_overflow = 0;  // Truncate
+            TextLayout l = run(u"Yes", s, &gap_font);
+            check(l.lines.size() == 1 && l.verts.size() == 12 && near(l.extents[3], 36.0f),
+                  "positive lineGap Truncate keeps 36pt line in 41.151px rect (%d lines, %d verts)",
+                  int(l.lines.size()), int(l.verts.size()));
+
+            // Still truncates when the rect is genuinely shorter than the single-line box (36 px).
+            s.extents_y = 35.0f;
+            l = run(u"Yes", s, &gap_font);
+            check(l.lines.empty() && l.verts.empty(),
+                  "positive lineGap Truncate drops 36pt line in 35px rect");
+        }
+
+        // 3. Multi-line layout uses line_advance * lineSpacing between consecutive lines.
+        {
+            TextSettings s = base();
+            s.font_size = 42;
+            s.extents_x = 500;
+            s.extents_y = 200;
+            s.vertical_overflow = 1;
+            TextLayout l = run(u"A\nB", s, &gap_font);
+            // top = 100; baseline 0 = 100 - 31.5 = 68.5 -> snap 68; baseline 1 = 68.5 - 50.4 = 18.1 -> snap 18.
+            // Glyph y0 = 0, so lower-left vertex y == snapped baseline.
+            check(l.lines.size() == 2 && near(l.extents[3], 92.4f),
+                  "positive lineGap 2 lines at 42pt: block height = 42 + 50.4 = 92.4 (%g)", l.extents[3]);
+            check(l.verts.size() == 8 && l.verts[3].position[1] == 68.0f && l.verts[7].position[1] == 18.0f,
+                  "positive lineGap 2 lines baselines: 68 and 18 (%g, %g)",
+                  l.verts[3].position[1], l.verts[7].position[1]);
+
+            l = run(u"A\nB\nC", s, &gap_font);
+            check(l.lines.size() == 3 && near(l.extents[3], 142.8f),
+                  "positive lineGap 3 lines at 42pt: block height = 42 + 2*50.4 = 142.8 (%g)", l.extents[3]);
+
+            s.line_spacing = 1.5f;
+            l = run(u"A\nB", s, &gap_font);
+            // baseline 0 = 68.5 -> 68; baseline 1 = 68.5 - 50.4 * 1.5 = -7.1 -> snap -8.
+            check(near(l.extents[3], 117.6f) && near(l.lines[0].leading, 33.6f) &&
+                      l.verts[3].position[1] == 68.0f && l.verts[7].position[1] == -8.0f,
+                  "positive lineGap 2 lines with lineSpacing 1.5: height 117.6, leading 33.6, baselines 68/-8 (%g, %g)",
+                  l.extents[3], l.verts[7].position[1]);
+
+            // Multi-line Truncate at 36 pt: 1 line = 36, 2 lines = 36 + 43.2 = 79.2.
+            s = base();
+            s.font_size = 36;
+            s.extents_x = 500;
+            s.extents_y = 75.0f;
+            s.vertical_overflow = 0;
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.size() == 1 && l.verts.size() == 4,
+                  "positive lineGap Truncate at 36pt keeps 1 of 2 lines in 75px rect");
+            s.extents_y = 79.2f;
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.size() == 2 && l.verts.size() == 8,
+                  "positive lineGap Truncate at 36pt keeps both lines in 79.2px rect");
+        }
+
+        // 4. Vertical alignment (Upper, Middle, Lower) with positive lineGap (no phantom gap below last line).
+        {
+            TextSettings s = base();
+            s.font_size = 40;  // ascent = 30, descent = -10, height = 40, advance = 48
+            s.extents_x = 100;
+            s.extents_y = 100;  // rect_bottom = -50, rect_top = 50
+            s.vertical_overflow = 1;
+
+            s.anchor = 0;  // UpperLeft: top = 50, baseline = 20
+            TextLayout l = run(u"A", s, &gap_font);
+            check(l.verts[3].position[1] == 20.0f && l.extents[1] == 10.0f && l.extents[3] == 40.0f,
+                  "positive lineGap Upper 1-line: baseline 20, extents y=10 h=40 (%g %g %g)",
+                  l.verts[3].position[1], l.extents[1], l.extents[3]);
+
+            s.anchor = 3;  // MiddleLeft: top = 0 + 20 = 20, baseline = -10 (centered on 40px, not 48px)
+            l = run(u"A", s, &gap_font);
+            check(l.verts[3].position[1] == -10.0f && l.extents[1] == -20.0f && l.extents[3] == 40.0f,
+                  "positive lineGap Middle 1-line: baseline -10, extents y=-20 h=40 (%g %g %g)",
+                  l.verts[3].position[1], l.extents[1], l.extents[3]);
+
+            s.anchor = 6;  // LowerLeft: top = -50 + 40 = -10, baseline = -40 (descent at -50 = rect_bottom)
+            l = run(u"A", s, &gap_font);
+            check(l.verts[3].position[1] == -40.0f && l.extents[1] == -50.0f && l.extents[3] == 40.0f,
+                  "positive lineGap Lower 1-line: baseline -40, extents y=-50 h=40 (%g %g %g)",
+                  l.verts[3].position[1], l.extents[1], l.extents[3]);
+
+            // Two lines (total = 40 + 48 = 88) in 100px rect:
+            s.anchor = 3;  // MiddleLeft: top = 44, baseline 0 = 14, baseline 1 = -34
+            l = run(u"A\nB", s, &gap_font);
+            check(l.verts[3].position[1] == 14.0f && l.verts[7].position[1] == -34.0f &&
+                      l.extents[1] == -44.0f && l.extents[3] == 88.0f,
+                  "positive lineGap Middle 2-line: baselines 14/-34, extents y=-44 h=88");
+
+            s.anchor = 6;  // LowerLeft: top = -50 + 88 = 38, baseline 0 = 8, baseline 1 = -40 (descent at -50)
+            l = run(u"A\nB", s, &gap_font);
+            check(l.verts[3].position[1] == 8.0f && l.verts[7].position[1] == -40.0f &&
+                      l.extents[1] == -50.0f && l.extents[3] == 88.0f,
+                  "positive lineGap Lower 2-line: baselines 8/-40, extents y=-50 h=88");
+        }
+
+        // 5. bestFit with positive lineGap (single-line uses line_height; multi-line uses line_height + (n-1)*advance).
+        {
+            TextSettings s = base();
+            s.best_fit = true;
+            s.min_size = 10;
+            s.max_size = 60;
+            s.extents_x = 1000;
+            s.extents_y = 40;
+            TextLayout l = run(u"AB", s, &gap_font);
+            check(l.font_size_used == 40,
+                  "positive lineGap bestFit 1-line in 40px rect picks 40, not 33 (%d)", l.font_size_used);
+
+            s.extents_y = 88;  // 40 + 48 = 88 fits; 41 + 49.2 = 90.2 does not
+            l = run(u"A\nB", s, &gap_font);
+            check(l.font_size_used == 40,
+                  "positive lineGap bestFit 2-line in 88px rect picks 40 (%d)", l.font_size_used);
+        }
+
+        // 6. Scale factor with positive lineGap (e.g. Vita 0.5x canvas scale on the tight Truncate case).
+        {
+            TextSettings s = base();
+            s.font_size = 36;
+            s.scale_factor = 0.5f;  // size = 18 px, height_ = 20.5755 px; line_height = 18 <= 20.5755
+            s.extents_x = 200;
+            s.extents_y = 41.151f;
+            s.vertical_overflow = 0;
+            TextLayout l = run(u"Yes", s, &gap_font);
+            check(l.lines.size() == 1 && l.verts.size() == 12 && near(l.extents[3], 18.0f),
+                  "positive lineGap Truncate at 0.5x scale keeps 1 line (%d lines, %g px)",
+                  int(l.lines.size()), l.extents[3]);
+        }
+
+        // 7. line_spacing == 0.0f: single line keeps its line_height, subsequent lines add 0 advance (overlap on the
+        //    same baseline), and leading is -line_height.
+        {
+            TextSettings s = base();
+            s.font_size = 42;
+            s.extents_x = 500;
+            s.extents_y = 200;
+            s.vertical_overflow = 1;
+            s.line_spacing = 0.0f;
+
+            TextLayout l = run(u"A", s, &gap_font);
+            check(l.lines.size() == 1 && l.lines[0].height == 42 && near(l.lines[0].leading, -42.0f) &&
+                      near(l.extents[3], 42.0f),
+                  "line_spacing==0 single line: height=42, leading=-42, extents.h=42 (%d, %g, %g)",
+                  l.lines.empty() ? -1 : l.lines[0].height, l.lines.empty() ? 0.0f : l.lines[0].leading,
+                  l.extents[3]);
+
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.size() == 2 && near(l.extents[3], 42.0f) && l.verts.size() == 8 &&
+                      l.verts[3].position[1] == 68.0f && l.verts[7].position[1] == 68.0f &&
+                      near(l.lines[0].leading, -42.0f) && near(l.lines[1].leading, -42.0f),
+                  "line_spacing==0 multi-line: baselines coincide at 68, extents.h=42, leading=-42 (%g, %g, %g)",
+                  l.verts.size() >= 8 ? l.verts[7].position[1] : -999.0f, l.extents[3],
+                  l.lines.size() >= 2 ? l.lines[1].leading : 0.0f);
+
+            s.vertical_overflow = 0;  // Truncate
+            s.extents_y = 42.0f;
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.size() == 2 && l.verts.size() == 8,
+                  "line_spacing==0 Truncate fits both lines when rect height == line_height (%d lines)",
+                  int(l.lines.size()));
+
+            s.extents_y = 41.0f;
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.empty() && l.verts.empty(),
+                  "line_spacing==0 Truncate drops all lines when rect height < line_height");
+        }
     }
 
     // Scale factor and best fit.

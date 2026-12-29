@@ -133,12 +133,21 @@ FontFace* Font::face() {
     return face_.get();
 }
 
-void Font::line_metrics(int size, float& asc, float& desc, float& line_height) {
+void Font::line_metrics(int size, float& asc, float& desc, float& line_height, float& line_advance) {
     if (line_spacing > 0 && font_size > 0) {  // the asset's own metrics, at its size
         const float k = float(size) / font_size;
         asc = ascent * k;
         desc = descent * k;
-        line_height = line_spacing * k;
+        line_advance = line_spacing * k;
+        // Unity's Custom Font inspector does not expose m_Descent, so custom bitmap fonts routinely serialize
+        // m_Ascent > 0 with m_Descent == 0 and m_LineSpacing > m_Ascent. Only treat asc - desc as the single-line
+        // height when descent is populated (< 0), or when a dynamic font's FontFace confirms descender == 0.
+        bool has_valid_descent = descent < 0.0f;
+        if (!has_valid_descent && descent == 0.0f && has_font_data()) {
+            if (FontFace* f = face(); f && f->metrics().descender == 0) has_valid_descent = true;
+        }
+        const float span = asc - desc;
+        line_height = (has_valid_descent && span > 0.0f) ? span : line_advance;
         return;
     }
     if (FontFace* f = face()) {
@@ -146,12 +155,16 @@ void Font::line_metrics(int size, float& asc, float& desc, float& line_height) {
         const float k = float(size) / float(m.units_per_em);
         asc = m.ascender * k;
         desc = m.descender * k;
-        line_height = float(m.ascender - m.descender + m.line_gap) * k;
+        const float span = asc - desc;
+        const float step = float(m.ascender - m.descender + m.line_gap) * k;
+        line_height = span > 0.0f ? span : (step > 0.0f ? step : float(size));
+        line_advance = step > 0.0f ? step : line_height;
         return;
     }
     asc = float(size);
     desc = 0;
     line_height = float(size);
+    line_advance = float(size);
 }
 
 const Font::CharacterRect* Font::rect_of(uint32_t cp) const {

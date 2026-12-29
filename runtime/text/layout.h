@@ -9,9 +9,10 @@
 // - pen: each glyph's advance (whole pixels for a dynamic font) plus the 'kern' pair adjustment;
 // - wrapping (HorizontalWrapMode.Wrap): at the last space before the line runs past the rect's width, the space
 //   dropped; a word longer than the line is broken between characters; '\n' always breaks;
-// - lines: first baseline one ascent below the block's top; then each line's height (ascent - descent + gap, the
-//   largest size on it) times lineSpacing; with VerticalWrapMode.Truncate, the lines that don't fit the rect's height
-//   are dropped; an empty last line (after a final '\n') takes no room when the block is aligned;
+// - lines: first baseline one ascent below the block's top; a line's own height is ascent - descent (the glyph box),
+//   and each subsequent baseline steps by the font's line advance (ascent - descent + line gap, for the largest size
+//   on that line) times lineSpacing; with VerticalWrapMode.Truncate, the lines that don't fit the rect's height are
+//   dropped; an empty last line (after a final '\n') takes no room when the block is aligned;
 // - alignment: each line by its advance width (alignByGeometry: by its glyphs' ink), the block by its height; line
 //   origins and baselines are floored to whole pixels (relative to the pivot);
 // - best fit: the largest size between the minimum and maximum that fits the rect;
@@ -45,8 +46,10 @@ public:
     virtual ~GlyphSource() = default;
     virtual bool dynamic() const = 0;
     virtual int base_size() const = 0;  // the font's own size
-    // The line's metrics at a pixel size: ascent (up from the baseline), descent (negative), line height.
-    virtual void line_metrics(int size, float& ascent, float& descent, float& line_height) = 0;
+    // The line's metrics at a pixel size: ascent (up from the baseline), descent (negative), single-line height
+    // (ascent - descent when descent is populated, or line_advance otherwise), and line advance (baseline-to-baseline
+    // step at lineSpacing == 1, including any line gap).
+    virtual void line_metrics(int size, float& ascent, float& descent, float& line_height, float& line_advance) = 0;
     // The glyph at a size and style, made ready to draw (a dynamic font renders and places it in its texture). Its
     // texture coordinates are valid until the next call that makes a glyph.
     virtual bool glyph(uint32_t codepoint, int size, int style, GlyphQuad& out) = 0;

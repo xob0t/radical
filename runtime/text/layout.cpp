@@ -149,7 +149,7 @@ struct Line {
     float width = 0;         // by advance
     float ink_left = 0, ink_right = 0;
     bool has_ink = false;
-    float ascent = 0, descent = 0, height = 0;
+    float ascent = 0, descent = 0, height = 0, advance = 0;
 };
 
 struct Placed {
@@ -340,13 +340,13 @@ private:
             }
         }
         if (!any) line_size = size;
-        font_.line_metrics(line_size, l.ascent, l.descent, l.height);
+        font_.line_metrics(line_size, l.ascent, l.descent, l.height, l.advance);
         return l;
     }
 
     float block_height(size_t count) const {
         float h = 0;
-        for (size_t i = 0; i < count; i++) h += i == 0 ? lines_[i].height : lines_[i].height * s_.line_spacing;
+        for (size_t i = 0; i < count; i++) h += i == 0 ? lines_[i].height : lines_[i].advance * s_.line_spacing;
         return h;
     }
 
@@ -407,8 +407,8 @@ private:
         for (size_t li = 0; li < lines_.size(); li++) {
             const Line& l = lines_[li];
             const bool shown = li < kept;
-            // Baselines: the first an ascent below the top, then each line's height times the spacing.
-            baseline = li == 0 ? top - l.ascent : baseline - l.height * s_.line_spacing;
+            // Baselines: the first an ascent below the top, then each line's advance times the spacing.
+            baseline = li == 0 ? top - l.ascent : baseline - l.advance * s_.line_spacing;
             const float base = snap_px(baseline);
             const float width = s_.align_by_geometry && l.has_ink ? l.ink_right - l.ink_left : l.width;
             float x = rect_left;
@@ -421,7 +421,7 @@ private:
                 out.lines.push_back(UILineInfo{l.first < int(items_.size()) ? items_[size_t(l.first)].src
                                                                             : int32_t(text_.size()),
                                                int32_t(std::floor(l.height + 0.5f)), line_top,
-                                               l.height * (s_.line_spacing - 1.0f)});
+                                               l.advance * s_.line_spacing - l.height});
                 const float lx = s_.align_by_geometry && l.has_ink ? x + l.ink_left : x;
                 block_left = any_line ? std::min(block_left, lx) : lx;
                 block_width = std::max(block_width, width);
