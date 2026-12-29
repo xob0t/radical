@@ -801,6 +801,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
   # Forward lighting: falloff, spherical harmonics, spot matrix, and pixel/vertex/SH light assignment.
   radical_add_test(lighting SOURCES tests/render/lighting_test.cpp RUNTIME)
+  # UnityPerFrame ambient uniform binding (unlit + lit passes, glstate_lightmodel_ambient * 0.5, plan invalidation).
+  radical_add_test(render_ambient_binding SOURCES tests/render/render_ambient_binding_test.cpp RUNTIME)
   if(WIN32)
     radical_add_test(legacy_prepass SOURCES tests/render/legacy_prepass_test.cpp RUNTIME BUILD_DIR GPU)
     set_tests_properties(legacy_prepass PROPERTIES SKIP_RETURN_CODE 77)

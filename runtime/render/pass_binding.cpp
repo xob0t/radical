@@ -69,7 +69,7 @@ struct LightIds {
     enum Kind : uint8_t {
         None = 0, LightPos0, LightColor0, WorldToLight, WorldToShadow, ShadowData, LightProjection, LightPositionRange,
         OcclusionMaskSelector, PosX, PosY, PosZ, Atten4, VertexColors,
-        SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC, AmbientSky, AmbientEquator, AmbientGround, LightModelAmbient,
+        SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC,
     };
     int32_t tex0, tex_b0, shadow_map;
     std::vector<uint8_t> kinds;
@@ -104,10 +104,6 @@ struct LightIds {
         reg("unity_SHBg", SHBg);
         reg("unity_SHBb", SHBb);
         reg("unity_SHC", SHC);
-        reg("unity_AmbientSky", AmbientSky);
-        reg("unity_AmbientEquator", AmbientEquator);
-        reg("unity_AmbientGround", AmbientGround);
-        reg("glstate_lightmodel_ambient", LightModelAmbient);
         tex0 = property_id("_LightTexture0");
         tex_b0 = property_id("_LightTextureB0");
     }
@@ -362,7 +358,7 @@ void ensure_param_meta(const ProgramVariant& v) {
             cp.builtin_kind = bk;
             cp.light_kind = light_ids().kind_of(cp.prop);
             if (cp.light_kind)
-                v.light_reads |= cp.light_kind >= LightIds::AmbientSky ? 8 : cp.light_kind >= LightIds::SHAr ? 2 : 1;
+                v.light_reads |= cp.light_kind >= LightIds::SHAr ? 2 : 1;
             if (bk == Builtins::None) {
                 const Derived& d = derived(cp.prop);
                 cp.derived_kind = uint8_t(d.kind);
@@ -546,6 +542,22 @@ inline const float* eval_cos_time(float t) {
     return c.cos_v;
 }
 
+inline bool is_ambient_builtin(uint8_t kind) {
+    return kind == Builtins::AmbientSky || kind == Builtins::AmbientEquator ||
+           kind == Builtins::AmbientGround || kind == Builtins::LightModelAmbient;
+}
+
+inline bool write_ambient_builtin(uint8_t kind, const CBParam& cp, const FrameAmbient& fa, uint8_t* buf, size_t size) {
+    if (cp.offset < 0 || size_t(cp.offset) >= size) return false;
+    switch (kind) {
+        case Builtins::AmbientSky: return write_fast_vec(cp, fa.sky, buf, size);
+        case Builtins::AmbientEquator: return write_fast_vec(cp, fa.equator, buf, size);
+        case Builtins::AmbientGround: return write_fast_vec(cp, fa.ground, buf, size);
+        case Builtins::LightModelAmbient: return write_fast_vec(cp, fa.lightmodel, buf, size);
+        default: return false;
+    }
+}
+
 inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& world, const CamEnv& cam,
                                 uint8_t* buf, size_t size, bool world_is_identity = false,
                                 DrawMatrixScratch* scratch = nullptr, const bool* precomputed_neg_det = nullptr,
@@ -669,6 +681,11 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
             const float v[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             return note(write_fast_vec(cp, v, buf, size));
         }
+        case Builtins::AmbientSky:
+        case Builtins::AmbientEquator:
+        case Builtins::AmbientGround:
+        case Builtins::LightModelAmbient:
+            return note(write_ambient_builtin(kind, cp, frame_ambient(), buf, size));
         default: return false;
     }
 }
@@ -711,10 +728,6 @@ bool write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uin
         case LightIds::SHAr: case LightIds::SHAg: case LightIds::SHAb: case LightIds::SHBr: case LightIds::SHBg:
         case LightIds::SHBb: case LightIds::SHC:
             return write_fast_vec(cp, b.sh[kind - LightIds::SHAr], buf, size);
-        case LightIds::AmbientSky: return write_fast_vec(cp, b.ambient_sky, buf, size);
-        case LightIds::AmbientEquator: return write_fast_vec(cp, b.ambient_equator, buf, size);
-        case LightIds::AmbientGround: return write_fast_vec(cp, b.ambient_ground, buf, size);
-        case LightIds::LightModelAmbient: return write_fast_vec(cp, b.lightmodel_ambient, buf, size);
         default: return false;
     }
 }
@@ -1696,9 +1709,9 @@ namespace {
 void note_lit_shader(const ShaderData& sd, const ShaderPass& pass, uint8_t reads) {
     static std::unordered_map<const ShaderData*, bool> seen;
     if (!seen.emplace(&sd, true).second) return;
-    RLOG("light", "%s: pass '%s' is lit (reads%s%s%s%s%s%s)", sd.name.c_str(), pass.name.c_str(),
+    RLOG("light", "%s: pass '%s' is lit (reads%s%s%s%s%s)", sd.name.c_str(), pass.name.c_str(),
          (reads & 1) ? " light uniforms" : "", (reads & 2) ? " ambient SH" : "", (reads & 4) ? " light textures" : "",
-         (reads & 8) ? " ambient colours" : "", (reads & 0x0f) ? "" : " no light input",
+         (reads & 0x07) ? "" : " no light input",
          (reads & kHasAddPass) ? "; has ForwardAdd" : "");
 }
 
@@ -2255,6 +2268,7 @@ struct Material::PassDrawPlan {
         uint64_t global_dep_bloom = 0;
         std::vector<EnvPatch> per_cam_env_patches;
         std::vector<EnvPatch> per_time_env_patches;
+        std::vector<EnvPatch> per_ambient_patches;  // UnityPerFrame ambient colors (all passes)
         std::vector<EnvPatch> per_draw_env_patches;
         std::vector<EnvPatch> per_light_patches;  // lit plans: the light uniforms, rewritten when the light block changes
         std::vector<MatPatch> mat_patches;
@@ -2301,6 +2315,7 @@ struct Material::PassDrawPlan {
     std::shared_ptr<const Layout> layout;
     std::vector<StageCB> cbs;
     std::vector<gfx::Device::BorrowedCB> borrowed_cbs;
+    uint64_t last_ambient_ver = 0;
     uint64_t last_light_ver = ~uint64_t(0);
 
     inline void bump_cb(size_t i, uint64_t v) {
@@ -2684,6 +2699,8 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                     } else if (bk == Builtins::Time || bk == Builtins::SinTime || bk == Builtins::CosTime ||
                                bk == Builtins::DeltaTime) {
                         lay.per_time_env_patches.push_back({cb_idx, &cp});
+                    } else if (is_ambient_builtin(bk)) {
+                        lay.per_ambient_patches.push_back({cb_idx, &cp});
                     } else {
                         lay.per_cam_env_patches.push_back({cb_idx, &cp});
                         if (bk == Builtins::CameraPos) {
@@ -3067,6 +3084,22 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
     }
 
     update_plan_per_draw_env(plan, cam, world, world_is_identity, kind, scratch);
+
+    if (!lay.per_ambient_patches.empty()) {
+        const FrameAmbient& fa = frame_ambient();
+        if (plan.last_ambient_ver != fa.version) {
+            uint32_t touched = 0;
+            for (const auto& ep : lay.per_ambient_patches) {
+                auto& cb = plan.cbs[ep.cb_idx];
+                if (write_ambient_builtin(ep.cp->builtin_kind, *ep.cp, fa, cb.bytes.data(), cb.bytes.size())) {
+                    if (ep.cb_idx < 32) touched |= (1u << ep.cb_idx);
+                    else plan.bump_cb(ep.cb_idx, next_cb_version());
+                }
+            }
+            if (touched) bump_touched(touched);
+            plan.last_ambient_ver = fa.version;
+        }
+    }
 
     if (!lay.per_light_patches.empty()) {
         const LightBlock& lb = g_lit_block ? *g_lit_block : kNoLights;
@@ -6490,6 +6523,17 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                 b.cam_pos = cp_pos;
             }
         }
+        if (!b.ambient_params.empty()) {
+            const FrameAmbient& fa = frame_ambient();
+            if (b.last_ambient_ver != fa.version) {
+                for (const auto& ep : b.ambient_params) {
+                    auto& cb = b.cbs[ep.cb_index];
+                    if (write_ambient_builtin(ep.kind, *ep.param, fa, cb.bytes.data(), cb.bytes.size()))
+                        cb.version = next_cb_version();
+                }
+                b.last_ambient_ver = fa.version;
+            }
+        }
 
         for (const auto& cb : b.cbs)
             dev->set_constants_versioned(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
@@ -6549,6 +6593,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                         b.time_params.push_back({cb_idx, &cp, kind});
                     } else if (kind == Builtins::CameraPos) {
                         b.cam_pos_params.push_back({cb_idx, &cp, kind});
+                    } else if (is_ambient_builtin(kind)) {
+                        b.ambient_params.push_back({cb_idx, &cp, kind});
                     } else {
                         b.env_params.push_back({cb_idx, &cp, kind});
                         if (kind == Builtins::ProjectionParams || kind == Builtins::ZBufferParams ||
@@ -6648,6 +6694,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     b.cam_pos = env.cam->camera_pos;
     b.last_shader_time = shader_time();
     b.last_delta_time = player::state.delta_time;
+    b.last_ambient_ver = b.ambient_params.empty() ? 0 : frame_ambient().version;
     b.valid = true;
 
     gfx::DrawCall geometry = call;

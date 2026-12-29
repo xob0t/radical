@@ -428,6 +428,7 @@ struct CachedDrawBinding {
     Vector3 cam_pos{0.0f, 0.0f, 0.0f};
     float last_shader_time = 0.0f;
     float last_delta_time = 0.0f;
+    uint64_t last_ambient_ver = 0;
 
     gfx::Program* vs = nullptr;
     gfx::Program* ps = nullptr;
@@ -436,6 +437,7 @@ struct CachedDrawBinding {
     std::vector<EnvParam> env_params;      // matrix / screen / camera-lens builtins
     std::vector<EnvParam> time_params;     // _Time / _SinTime / _CosTime / unity_DeltaTime
     std::vector<EnvParam> cam_pos_params;  // _WorldSpaceCameraPos
+    std::vector<EnvParam> ambient_params;  // unity_Ambient* / glstate_lightmodel_ambient
     std::vector<TexSlot> textures;
     std::vector<InlineSmp> inline_samplers;
     std::vector<TexelDep> texel_deps;
@@ -448,6 +450,7 @@ struct CachedDrawBinding {
         reads_camera_params = false;
         reads_world_or_view = false;
         reads_mvp = false;
+        last_ambient_ver = 0;
         tex_state_gen = 0;
         dev = nullptr;
         mat = nullptr;
@@ -459,6 +462,7 @@ struct CachedDrawBinding {
         env_params.clear();
         time_params.clear();
         cam_pos_params.clear();
+        ambient_params.clear();
         textures.clear();
         inline_samplers.clear();
         texel_deps.clear();

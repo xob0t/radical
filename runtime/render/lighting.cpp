@@ -283,11 +283,18 @@ Texture* Light::cookie() const {
 RenderSettings::RenderSettings() : Object(ClassID::RenderSettings, DeferRegister{}) {
     register_object();
     g_render_settings.push_back(this);
+    g_lights_generation++;
+}
+
+void RenderSettings::on_retire() {
+    g_lights_generation++;
+    Object::on_retire();
 }
 
 RenderSettings::~RenderSettings() {
     auto it = std::find(g_render_settings.begin(), g_render_settings.end(), this);
     if (it != g_render_settings.end()) g_render_settings.erase(it);
+    g_lights_generation++;
     begin_destroy();
 }
 
@@ -1636,10 +1643,10 @@ struct FrameLights {
     int frame = -1;
     const Camera* camera = nullptr;
     uint64_t generation = 0;
+    int32_t active_scene = -1;
     bool linear = false;
     gfx::Device* tex_dev = nullptr;
     bool sh_zero = true;      // the ambient SH (unity_SH*) is zero
-    bool colors_zero = true;  // the ambient colours (unity_Ambient*, glstate_lightmodel_ambient) are zero
     // Global/structural epoch: bumped on ambient/RenderSettings/color-space/device/directional/light-set changes.
     // Unchanged when only existing bounded local (Point/Spot) lights move or change properties in-place.
     uint64_t epoch = 0;
@@ -1668,6 +1675,40 @@ FrameLights g_frame;
 uint64_t g_epoch = 1;
 uint64_t g_content_epoch = 1;
 uint64_t g_camera_serial = 1;  // bumped as each camera render starts
+
+struct FrameAmbientCache {
+    uint64_t serial = 0;
+    int frame = -1;
+    uint64_t generation = 0;
+    int32_t active_scene = -1;
+    bool linear = false;
+    Color sky{}, equator{}, ground{};
+    FrameAmbient value{};
+};
+FrameAmbientCache g_ambient;
+uint64_t g_ambient_version = 1;
+
+void compute_ambient_colors(const RenderSettings& rs, bool lin, float sky[4], float equator[4], float ground[4],
+                            float lightmodel[4]) {
+    auto store = [&](const Color& c, float out[4]) {
+        if (lin) {
+            out[0] = srgb_to_linear(std::max(0.0f, c.r));
+            out[1] = srgb_to_linear(std::max(0.0f, c.g));
+            out[2] = srgb_to_linear(std::max(0.0f, c.b));
+        } else {
+            out[0] = c.r;
+            out[1] = c.g;
+            out[2] = c.b;
+        }
+        out[3] = c.a;
+    };
+    store(rs.ambient_sky, sky);
+    store(rs.ambient_equator, equator);
+    store(rs.ambient_ground, ground);
+    // Unity defines UNITY_LIGHTMODEL_AMBIENT as (glstate_lightmodel_ambient * 2), so the engine uploads
+    // half the ambient sky color and compiled shaders double it back.
+    for (int i = 0; i < 4; i++) lightmodel[i] = sky[i] * 0.5f;
+}
 
 struct DeviceTextures {
     gfx::Device* dev = nullptr;
@@ -1928,6 +1969,7 @@ void gather(const Camera* cam) {
     f.frame = frame_number();
     f.camera = cam;
     f.generation = g_lights_generation;
+    f.active_scene = player::active_scene_handle();
 
     if (in_place) {
         if (any_local_changed) {
@@ -1991,29 +2033,10 @@ void gather(const Camera* cam) {
             break;
         }
     }
-    auto store = [&](const Color& c, float out[4]) {
-        if (lin) {
-            lin3(c, 1.0f, out);
-        } else {
-            out[0] = c.r;
-            out[1] = c.g;
-            out[2] = c.b;
-        }
-        out[3] = c.a;
-    };
-    store(rs.ambient_sky, f.ambient_sky);
-    store(rs.ambient_equator, f.ambient_equator);
-    store(rs.ambient_ground, f.ambient_ground);
-    // UNITY_LIGHTMODEL_AMBIENT: the ambient as the legacy (non-SH) shaders read it, doubled as Unity sends it.
-    for (int i = 0; i < 3; i++) f.lightmodel[i] = f.ambient_sky[i] * 2.0f;
-    f.lightmodel[3] = 1.0f;
+    compute_ambient_colors(rs, lin, f.ambient_sky, f.ambient_equator, f.ambient_ground, f.lightmodel);
     f.sh_zero = true;
     for (int ch = 0; ch < 3; ch++)
         for (int i = 0; i < 9; i++) f.sh_zero = f.sh_zero && f.ambient.c[ch][i] == 0.0f;
-    f.colors_zero = true;
-    for (int i = 0; i < 3; i++)
-        f.colors_zero = f.colors_zero && f.ambient_sky[i] == 0.0f && f.ambient_equator[i] == 0.0f &&
-                        f.ambient_ground[i] == 0.0f;
     f.spot_cookie = cur_spot_cookie;
     f.spot_cookie_custom = cur_spot_cookie_custom;
     f.rs_snap.ambient_mode = rs.ambient_mode;
@@ -2039,7 +2062,7 @@ FrameLights& frame_lights() {
     // Gathered again for every camera render (lights may move, turn off or be disabled between two renders in a
     // frame: Camera.Render), and when a script changes a light or the ambient during one.
     if (g_frame.serial != g_camera_serial || g_frame.frame != frame_number() || g_frame.camera != cam ||
-        g_frame.generation != g_lights_generation)
+        g_frame.generation != g_lights_generation || g_frame.active_scene != player::active_scene_handle())
         gather(cam);
     return g_frame;
 }
@@ -2314,11 +2337,42 @@ void forward_shadow_lights(uint32_t camera_mask, std::vector<ForwardShadowLight>
 }
 #endif
 
+const FrameAmbient& frame_ambient() {
+    const int cur_frame = frame_number();
+    const int32_t cur_scene = player::active_scene_handle();
+    const bool lin = linear_space();
+    if (g_ambient.value.version != 0 && g_ambient.serial == g_camera_serial && g_ambient.frame == cur_frame &&
+        g_ambient.generation == g_lights_generation && g_ambient.active_scene == cur_scene &&
+        g_ambient.linear == lin) {
+        return g_ambient.value;
+    }
+    const RenderSettings& rs = active_render_settings();
+    const bool changed =
+        g_ambient.value.version == 0 || g_ambient.linear != lin ||
+        std::memcmp(&g_ambient.sky, &rs.ambient_sky, sizeof(Color)) != 0 ||
+        std::memcmp(&g_ambient.equator, &rs.ambient_equator, sizeof(Color)) != 0 ||
+        std::memcmp(&g_ambient.ground, &rs.ambient_ground, sizeof(Color)) != 0;
+    if (changed) {
+        compute_ambient_colors(rs, lin, g_ambient.value.sky, g_ambient.value.equator, g_ambient.value.ground,
+                               g_ambient.value.lightmodel);
+        g_ambient.sky = rs.ambient_sky;
+        g_ambient.equator = rs.ambient_equator;
+        g_ambient.ground = rs.ambient_ground;
+        g_ambient.value.version = ++g_ambient_version;
+    }
+    g_ambient.serial = g_camera_serial;
+    g_ambient.frame = cur_frame;
+    g_ambient.generation = g_lights_generation;
+    g_ambient.active_scene = cur_scene;
+    g_ambient.linear = lin;
+    return g_ambient.value;
+}
+
 bool lighting_matters(uint8_t reads) {
     const FrameLights& f = frame_lights();
     if (!f.lights.empty()) return true;
-    // Each ambient source matters only to a program that reads it: the SH (2), the colours (8).
-    return ((reads & 2) && !f.sh_zero) || ((reads & 8) && !f.colors_zero);
+    // Per-frame ambient colors are always bound via Builtins; only ambient SH (bit 2) needs a lit pass.
+    return (reads & 2) && !f.sh_zero;
 }
 
 bool layer_has_local_lights(int layer) {
