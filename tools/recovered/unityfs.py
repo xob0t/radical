@@ -8,6 +8,7 @@ installed), and reads only the blocks overlapping a requested entry or byte slic
 from bisect import bisect_right
 from collections import OrderedDict
 import lzma
+import os
 from pathlib import Path
 import struct
 
@@ -21,6 +22,9 @@ _BLOCKS_INFO_AT_END = 0x80
 _PADDING_AT_START = 0x200
 _MAX_INFO_SIZE = 64 << 20
 _MAX_BLOCK_UNCOMPRESSED = 64 << 20
+ENTRY_FLAG_SERIALIZED = 4
+
+BUNDLE_SUFFIXES = (".bundle", ".unity3d", ".ab")
 
 SERIALIZED_SKIP = (
     ".resS", ".resource", ".dll", ".json", ".txt", ".config", ".info", ".bank", ".mp4", ".bytes", ".bin",
@@ -81,6 +85,45 @@ def is_serialized_name(name):
         low.startswith(("level", "sharedassets", "resources.assets"))
         or low in ("globalgamemanagers", "globalgamemanagers.assets")
     )
+
+
+def is_serialized_entry(entry):
+    """Whether a UnityFS directory entry is a serialized file (Unity's flags & 4 for AssetBundle CAB-* /
+    scene entries or a standard loose serialized name), excluding known non-serialized resource/sidecar suffixes."""
+    base = entry.name
+    if not base or base.endswith(_SERIALIZED_SKIP_LOWER):
+        return False
+    return bool(entry.flags & ENTRY_FLAG_SERIALIZED) or is_serialized_name(base)
+
+
+def find_streaming_assets_dir(data_dir):
+    """Return the StreamingAssets directory under `data_dir` (case-insensitively), or None."""
+    data_dir = Path(data_dir)
+    direct = data_dir / "StreamingAssets"
+    if direct.is_dir():
+        return direct
+    if not data_dir.is_dir():
+        return None
+    for child in sorted(data_dir.iterdir()):
+        if child.is_dir() and child.name.lower() == "streamingassets":
+            return child
+    return None
+
+
+def streaming_bundles(data_dir):
+    """Deterministic sorted list of AssetBundle/Addressables bundle files under `<data_dir>/StreamingAssets/`."""
+    data_dir = Path(data_dir)
+    sa = find_streaming_assets_dir(data_dir)
+    if sa is None:
+        return []
+    out = []
+    for root, dirs, files in os.walk(sa):
+        dirs.sort(key=str.lower)
+        for fname in sorted(files, key=str.lower):
+            if fname.lower().endswith(BUNDLE_SUFFIXES):
+                out.append(Path(root) / fname)
+    out.sort(key=lambda p: p.relative_to(data_dir).as_posix().lower())
+    return out
 
 
 def lz4_decompress_block(src, uncompressed_size):
@@ -284,14 +327,19 @@ class UnityFS:
         for _ in range(nblocks):
             uncomp, comp, bflags = struct.unpack_from(">IIH", info, ip)
             ip += 10
-            if uncomp > _MAX_BLOCK_UNCOMPRESSED or comp > file_size:
-                raise UnityFSError(f"{self.path}: block size out of range")
-            self.blocks.append((stream_off, stream_off + uncomp, file_off, comp, uncomp, bflags & _COMPRESSION_MASK))
+            method = bflags & _COMPRESSION_MASK
+            if method == 0:
+                if comp != uncomp:
+                    raise UnityFSError(f"{self.path}: uncompressed block size mismatch")
+            else:
+                if uncomp > _MAX_BLOCK_UNCOMPRESSED:
+                    raise UnityFSError(f"{self.path}: block size out of range")
+            if file_off > data_limit or comp > data_limit - file_off:
+                raise UnityFSError(f"{self.path}: blocks run past end of data region")
+            self.blocks.append((stream_off, stream_off + uncomp, file_off, comp, uncomp, method))
             file_off += comp
             stream_off += uncomp
             self._block_ends.append(stream_off)
-        if file_off > data_limit:
-            raise UnityFSError(f"{self.path}: blocks run past end of data region")
         self.stream_size = stream_off
 
         if ip + 4 > len(info):
@@ -339,7 +387,7 @@ class UnityFS:
         out = []
         for entry in sorted(self.entries, key=lambda e: normalize_path(e.path)):
             norm = normalize_path(entry.path)
-            if is_serialized_name(entry.name) and norm not in seen:
+            if is_serialized_entry(entry) and norm not in seen:
                 seen.add(norm)
                 out.append(entry)
         return out
@@ -375,14 +423,22 @@ class UnityFS:
         idx = bisect_right(self._block_ends, start_off)
         parts = []
         while idx < len(self.blocks):
-            s0, s1 = self.blocks[idx][0], self.blocks[idx][1]
+            s0, s1, foff, _comp, uncomp, method = self.blocks[idx]
             if s0 >= end_off:
                 break
             if s1 > start_off:
-                dec = self._load_block(idx)
                 lo = max(0, start_off - s0)
-                hi = min(len(dec), end_off - s0)
-                parts.append(dec[lo:hi])
+                hi = min(uncomp, end_off - s0)
+                if method == 0:
+                    need = hi - lo
+                    self._f.seek(foff + lo)
+                    chunk = self._f.read(need)
+                    if len(chunk) != need:
+                        raise UnityFSError(f"{self.path}: truncated block {idx}")
+                    parts.append(chunk)
+                else:
+                    dec = self._load_block(idx)
+                    parts.append(dec[lo:hi])
             idx += 1
         return parts[0] if len(parts) == 1 else b"".join(parts)
 

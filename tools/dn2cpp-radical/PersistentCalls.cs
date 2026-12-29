@@ -20,16 +20,27 @@ internal static class PersistentCalls
     private sealed record TypeDef(MetadataReader Reader, TypeDefinitionHandle Handle, string Assembly, string FullName);
 
     // Reads object-mode argument types from column 5 (semicolon-separated "Namespace.Type, Assembly" entries).
-    // Empty when the TSV has no column 5 (older 4-column TSVs) or no Object-mode calls.
-    internal static List<(string Assembly, string Type)> ReadArgTypes(string listPath)
+    // Returns null when the TSV has no data rows (empty scan) or has an Object-mode row without column 5
+    // (older 4-column TSVs), so RadicalBackend falls back to ParameterScan instead of suppressing it.
+    internal static List<(string Assembly, string Type)>? ReadArgTypes(string listPath)
     {
         var result = new List<(string Assembly, string Type)>();
         var seen = new HashSet<(string, string)>();
+        bool hasRows = false;
+        bool missingObjectArgColumn = false;
         foreach (string raw in File.ReadLines(listPath))
         {
             if (raw.Length == 0 || raw[0] == '#') continue;
             string[] f = raw.Split('\t');
-            if (f.Length < 5 || f[4].Length == 0) continue;
+            if (f.Length < 3 || f[1].Length == 0 || f[2].Length == 0) continue;
+            hasRows = true;
+            if (f.Length < 5)
+            {
+                if (f.Length >= 4 && f[3].Split(',').Any(m => m.Trim().Equals("Object", StringComparison.Ordinal)))
+                    missingObjectArgColumn = true;
+                continue;
+            }
+            if (f[4].Length == 0) continue;
             foreach (string entry in f[4].Split(';'))
             {
                 string trimmed = entry.Trim();
@@ -44,7 +55,7 @@ internal static class PersistentCalls
                     result.Add((asmName, typeName));
             }
         }
-        return result;
+        return !hasRows || missingObjectArgColumn ? null : result;
     }
 
     // Writes <outDir>/persistent-calls.link.xml from the list; returns its path, or null when no target was found.
@@ -119,11 +130,14 @@ internal static class PersistentCalls
             }
             // Keep each Object-mode argument type's reflection entry so PersistentCall.GetObjectCall's
             // Type.GetType(m_ObjectArgumentAssemblyTypeName) resolves it under --trim-reflection.
-            foreach (var (asm, type) in argTypes)
+            if (argTypes is not null)
             {
-                var t = Find(byName, type, asm);
-                if (t is not null)
-                    Rule(t, null);
+                foreach (var (asm, type) in argTypes)
+                {
+                    var t = Find(byName, type, asm);
+                    if (t is not null)
+                        Rule(t, null);
+                }
             }
             if (rules.Count == 0) return null;
 

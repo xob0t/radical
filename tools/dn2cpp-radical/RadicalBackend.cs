@@ -617,10 +617,11 @@ internal sealed class RadicalBackend : IEmitBackend
         }
         if (template.IsNil) yield break;
 
-        // When --persistent-calls is supplied, instantiate CachedInvokableCall<T> for UnityEngine.Object
-        // (the fallback) plus every UnityEngine.Object argument type named in the game's serialized calls
-        // (regardless of which UnityEngine.*Module or game assembly declares it). Without --persistent-calls,
-        // fall back to scanning single-parameter method signatures on app and core classes.
+        // When --persistent-calls is supplied with a populated TSV (with column 5 arg_types), instantiate
+        // CachedInvokableCall<T> for UnityEngine.Object (the fallback) plus every UnityEngine.Object argument type
+        // named in the game's serialized calls (regardless of which UnityEngine.*Module or game assembly declares it).
+        // Without --persistent-calls, or when the TSV is empty / omits column 5 for Object-mode calls, fall back to
+        // scanning single-parameter method signatures on app and core classes.
         var argTypes = new List<ClassInfo>();
         var seen = new HashSet<ClassInfo>();
         if (c.FindClassByFullName("UnityEngine.Object") is { } unityObject && seen.Add(unityObject))

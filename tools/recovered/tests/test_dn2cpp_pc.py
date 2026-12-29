@@ -1309,9 +1309,11 @@ namespace Game {
         public void Reset() { _step = 0; }
         public int HelperMethod() { return _step + 9; }
     }
+    public class FallbackProbeAsset : UnityEngine.Object {}
     public class Runner : MonoBehaviour {
         public static ICanvasRaycastFilter Filter;
         public static int Value;
+        public void TakeProbe(FallbackProbeAsset asset) {}
         public IEnumerator Routine() {
             int captured = 5;
             Func<int> fn = () => captured + 1;
@@ -1357,6 +1359,14 @@ namespace Game {
             "UnityEngine.DirectorModule\tUnityEngine.Playables.PlayableDirector\tset_playableAsset\tObject\tUnityEngine.Playables.PlayableAsset, UnityEngine.CoreModule\n",
             encoding="utf-8",
         )
+        empty_pc_tsv = d / "empty-persistent-calls.tsv"
+        empty_pc_tsv.write_text("# assembly\ttype\tmethod\tmodes\targ_types\n", encoding="utf-8")
+        legacy_4col_tsv = d / "legacy-4col-persistent-calls.tsv"
+        legacy_4col_tsv.write_text(
+            "# assembly\ttype\tmethod\tmodes\n"
+            "UnityEngine.DirectorModule\tUnityEngine.Playables.PlayableDirector\tset_playableAsset\tObject\n",
+            encoding="utf-8",
+        )
 
         clean_env = {k: v for k, v in os.environ.items()
                      if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
@@ -1388,8 +1398,10 @@ namespace Game {
         self.assertRegex(gen1, r"CanvasGroup_IsRaycastLocationValid_m[0-9]+")
         self.assertNotIn("NonDispatchAsset_Dispose_m", gen1)
         self.assertNotIn("ti_UnityEngine_DisposableOnlyAsset", gen1)
-        # CachedInvokableCall<PlayableAsset> instantiated from persistent-calls column 5!
+        # CachedInvokableCall<PlayableAsset> instantiated from persistent-calls column 5, while fallback
+        # ParameterScan is suppressed when the TSV is populated (FallbackProbeAsset not instantiated).
         self.assertIn("ti_UnityEngine_Events_CachedInvokableCall_UnityEngine_Playables_PlayableAsset", gen1)
+        self.assertNotIn("ti_UnityEngine_Events_CachedInvokableCall_Game_FallbackProbeAsset", gen1)
         self.assertIn('<type fullname="UnityEngine.Playables.PlayableAsset" preserve="nothing" />',
                       (out1 / "persistent-calls.link.xml").read_text(encoding="utf-8"))
 
@@ -1433,6 +1445,15 @@ namespace Game {
         self.assertIn("could not inspect", r4.stderr)
         self.assertIn("keeping UI Toolkit", r4.stderr)
         self.assertNotIn("ui toolkit: stripping", r4.stderr)
+
+        # 5. Empty --persistent-calls TSV (header only, 0 rows) must NOT suppress fallback ParameterScan.
+        _r5, gen5, out5 = run_transpile("cpp-empty-tsv", game_no_ui_dll, ["--persistent-calls", str(empty_pc_tsv)])
+        self.assertFalse((out5 / "persistent-calls.link.xml").exists())
+        self.assertIn("ti_UnityEngine_Events_CachedInvokableCall_Game_FallbackProbeAsset", gen5)
+
+        # 6. Legacy 4-column TSV with an Object-mode row (no column 5) also falls back to ParameterScan.
+        _r6, gen6, _out6 = run_transpile("cpp-legacy-4col-tsv", game_no_ui_dll, ["--persistent-calls", str(legacy_4col_tsv)])
+        self.assertIn("ti_UnityEngine_Events_CachedInvokableCall_Game_FallbackProbeAsset", gen6)
 
     def test_trim_reflection_metadata_and_chunked_md_ptr_pool(self):
         """Under --trim-reflection:

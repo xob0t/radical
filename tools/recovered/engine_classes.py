@@ -13,6 +13,8 @@ managed names, for RadicalDn2Cpp's --engine-classes. ENGINE_CLASSES mirrors engi
 
     python -I engine_classes.py <Data folder>
 """
+from concurrent.futures import ThreadPoolExecutor
+import os
 import struct
 import sys
 from pathlib import Path
@@ -40,7 +42,8 @@ ENGINE_CLASSES = {
     114: "UnityEngine.MonoBehaviour",
     115: "UnityEngine.MonoScript", 117: "UnityEngine.Texture3D", 120: "UnityEngine.LineRenderer", 128: "UnityEngine.Font",
     134: "UnityEngine.PhysicsMaterial", 135: "UnityEngine.SphereCollider",
-    136: "UnityEngine.CapsuleCollider", 137: "UnityEngine.SkinnedMeshRenderer", 143: "UnityEngine.CharacterController",
+    136: "UnityEngine.CapsuleCollider", 137: "UnityEngine.SkinnedMeshRenderer", 142: "UnityEngine.AssetBundle",
+    143: "UnityEngine.CharacterController",
     144: "UnityEngine.CharacterJoint",
     165: "UnityEngine.AudioHighPassFilter", 169: "UnityEngine.AudioLowPassFilter",
     167: "UnityEngine.AudioReverbZone",
@@ -72,6 +75,8 @@ def _class_ids_from_reader(name, read_slice):
     if not 14 <= version <= 23:
         raise Unreadable(f"{name}: format {version}")
     if version >= 22:
+        if len(head) < 48:
+            raise Unreadable(f"{name}: truncated format-22 header")
         meta_size = struct.unpack_from(">I", head, 20)[0]
         start = 48
     else:
@@ -79,6 +84,8 @@ def _class_ids_from_reader(name, read_slice):
         start = 20
     if head[16] != 0:
         raise Unreadable(f"{name}: big-endian metadata")
+    if meta_size > (256 << 20):
+        raise Unreadable(f"{name}: metadata size {meta_size} out of range")
     d = read_slice(start, meta_size + 64)
     p = d.index(b"\0") + 1 + 4  # Unity version, platform
     type_trees = d[p] != 0
@@ -116,9 +123,13 @@ def type_entry(d, p, version, type_trees):
     p += 16  # old type hash
     if type_trees:
         nodes, strings = struct.unpack_from("<ii", d, p)
+        if nodes < 0 or strings < 0:
+            raise Unreadable("negative type tree counts")
         p += 8 + nodes * (32 if version >= 19 else 24) + strings
         if version >= 21:
             (deps,) = struct.unpack_from("<i", d, p)
+            if deps < 0:
+                raise Unreadable("negative type dependencies count")
             p += 4 + 4 * deps
     return (114 if cid < 0 else cid), p
 
@@ -133,6 +144,25 @@ def serialized_files(data_dir):
     return out
 
 
+def _scan_streaming_bundle(data_dir, bundle_path):
+    """Scan a single UnityFS AssetBundle's serialized headers; closes its FD before returning."""
+    rel = bundle_path.relative_to(data_dir).as_posix()
+    local_ids = set()
+    local_unreadable = []
+    try:
+        with unityfs.UnityFS(bundle_path) as fs:
+            for entry in fs.serialized_entries():
+                label = f"{rel}:{entry.path}"
+                try:
+                    local_ids.update(_class_ids_from_reader(
+                        label, lambda off, size, _e=entry: fs.read_slice(_e, off, size)))
+                except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError) as e:
+                    local_unreadable.append((label, str(e)))
+    except (unityfs.UnityFSError, OSError, struct.error, ValueError) as e:
+        local_unreadable.append((rel, str(e)))
+    return local_ids, local_unreadable
+
+
 def scan(data_dir):
     """(sorted managed names of the engine classes in the data, [(file, why) for files that couldn't be read])."""
     data_dir = Path(data_dir)
@@ -144,8 +174,8 @@ def scan(data_dir):
             ids.update(class_ids(f))
         except (Unreadable, struct.error, ValueError, IndexError) as e:
             unreadable.append((f.name, str(e)))
-    bundle = data_dir / "data.unity3d"
-    if bundle.is_file():
+    bundle = unityfs.find_loose_file(data_dir, "data.unity3d")
+    if bundle is not None:
         try:
             with unityfs.UnityFS(bundle) as fs:
                 for entry in fs.serialized_entries():
@@ -164,6 +194,16 @@ def scan(data_dir):
                         unreadable.append((entry.path, str(e)))
         except (unityfs.UnityFSError, OSError, struct.error, ValueError) as e:
             unreadable.append((bundle.name, str(e)))
+    bundles = unityfs.streaming_bundles(data_dir)
+    if len(bundles) >= 4:
+        workers = min(8, os.cpu_count() or 4)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(lambda b: _scan_streaming_bundle(data_dir, b), bundles))
+    else:
+        results = [_scan_streaming_bundle(data_dir, b) for b in bundles]
+    for local_ids, local_unreadable in results:
+        ids.update(local_ids)
+        unreadable.extend(local_unreadable)
     return sorted(ENGINE_CLASSES[i] for i in ids if i in ENGINE_CLASSES), unreadable
 
 
