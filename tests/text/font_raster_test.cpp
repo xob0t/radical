@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 #include "test_assert.h"
@@ -242,6 +243,268 @@ int main() {
         check(!otf->outline(4, p), "CFF charstring arithmetic overflowing to a huge value is refused");
     }
 
+    // --- CFF DICT precision, >16 MiB CID-keyed OTF, INDEX & Private validation -----------------------------------
+    {
+        // parse_cff_dict preserves exact 32-bit signed integers past float's 2^24 precision limit.
+        test_fonts::Buf dict;
+        test_fonts::dict_int(dict, 0x01000001);  // first odd int > 2^24
+        dict.u8(17);
+        test_fonts::dict_int(dict, 0x01447d83);  // exact odd FDArray offset from 22.6 MiB NotoSerifCJKsc
+        dict.u8(12), dict.u8(36);
+        test_fonts::dict_int(dict, 0x7fffffff);  // INT32_MAX
+        dict.u8(12), dict.u8(37);
+        test_fonts::dict_int(dict, -1);
+        test_fonts::dict_int(dict, int(0x80000000u));  // INT32_MIN
+        dict.u8(18);
+        // BCD real: -12.5E-3 -> nibbles: e 1 2 a 5 c 3 f
+        dict.u8(30), dict.u8(0xe1), dict.u8(0x2a), dict.u8(0x5c), dict.u8(0x3f), dict.u8(21);
+
+        std::vector<detail::CffDictEntry> entries;
+        check(detail::parse_cff_dict(dict.b.data(), uint32_t(dict.b.size()), entries) && entries.size() == 5,
+              "parse_cff_dict parses 32-bit int and BCD real operands");
+        if (entries.size() == 5) {
+            check(entries[0].op == 17 && entries[0].args[0] == double(0x01000001u),
+                  "parse_cff_dict preserves 0x01000001 exactly (got %.0f)", entries[0].args[0]);
+            check(entries[1].op == 1236 && entries[1].args[0] == double(0x01447d83u),
+                  "parse_cff_dict preserves 0x01447d83 exactly (got %.0f)", entries[1].args[0]);
+            check(entries[2].op == 1237 && entries[2].args[0] == double(0x7fffffffu),
+                  "parse_cff_dict preserves 0x7FFFFFFF exactly (got %.0f)", entries[2].args[0]);
+            check(entries[3].op == 18 && entries[3].args[0] == -1.0 && entries[3].args[1] == -2147483648.0,
+                  "parse_cff_dict preserves negative int32 operands");
+            check(entries[4].op == 21 && std::fabs(entries[4].args[0] - (-0.0125)) < 1e-12,
+                  "parse_cff_dict decodes BCD real in double");
+        }
+
+        // Malformed BCD reals (unterminated or reserved nibble 0xd) are rejected.
+        const uint8_t unterminated_real[] = {30, 0x12, 0x34};
+        const uint8_t reserved_nibble[] = {30, 0x1d, 0xff, 21};
+        entries.clear();
+        check(!detail::parse_cff_dict(unterminated_real, sizeof(unterminated_real), entries),
+              "parse_cff_dict rejects unterminated BCD real");
+        entries.clear();
+        check(!detail::parse_cff_dict(reserved_nibble, sizeof(reserved_nibble), entries),
+              "parse_cff_dict rejects reserved BCD real nibble 0xd");
+
+        // cff_dict_u32_in_range guards unsigned casts cleanly.
+        uint32_t out_u32 = 0;
+        check(detail::cff_dict_u32_in_range(double(0x01447d83u), 0x02000000u, out_u32) && out_u32 == 0x01447d83u,
+              "cff_dict_u32_in_range accepts exact odd offset > 2^24");
+        check(detail::cff_dict_u32_in_range(double(0x7fffffffu), 0x7fffffffu, out_u32) && out_u32 == 0x7fffffffu,
+              "cff_dict_u32_in_range accepts 0x7FFFFFFF");
+        check(!detail::cff_dict_u32_in_range(-1.0, 0x7fffffffu, out_u32), "negative offset rejected");
+        check(!detail::cff_dict_u32_in_range(-2147483648.0, 0x7fffffffu, out_u32), "INT32_MIN offset rejected");
+        check(!detail::cff_dict_u32_in_range(101.0, 100u, out_u32), "out-of-range offset rejected");
+        check(!detail::cff_dict_u32_in_range(12.5, 100u, out_u32), "fractional offset rejected");
+        check(!detail::cff_dict_u32_in_range(std::numeric_limits<double>::quiet_NaN(), 100u, out_u32), "NaN rejected");
+        check(!detail::cff_dict_u32_in_range(std::numeric_limits<double>::infinity(), 100u, out_u32), "+Inf rejected");
+        check(!detail::cff_dict_u32_in_range(-std::numeric_limits<double>::infinity(), 100u, out_u32), "-Inf rejected");
+    }
+
+    {
+        // Synthetic >16 MiB CID-keyed OTF with odd FDArray (0x01447d83) and odd FD Private offsets, using callsubr.
+        auto big_cid = FontFace::parse(test_fonts::make_large_cid_otf(0x01447d83u));
+        check(big_cid != nullptr && big_cid->is_cff(),
+              ">16 MiB CID-keyed OTF with odd FDArray/Private offsets parses");
+        if (big_cid) {
+            GlyphBitmap a = render(*big_cid, 'A', 21);
+            check(a.width == 11 && a.height == 15 &&
+                      max_diff(a, oracle({kSquareCcw}, 21, a.left, a.top, a.width, a.height)) == 0,
+                  ">16 MiB CID-keyed OTF glyph using callsubr rasterizes cleanly (%dx%d)", a.width, a.height);
+            GlyphBitmap b = render(*big_cid, 'B', 21);
+            check(b.width == 11 && b.height == 15 &&
+                      max_diff(b, oracle({kSquareCw}, 21, b.left, b.top, b.width, b.height)) == 0,
+                  "CID FD with absent Private DICT (ps == 0) rasterizes cleanly (%dx%d)", b.width, b.height);
+        }
+    }
+
+    {
+        // Helper to build a minimal valid CFF table with customizable Name INDEX / Top DICT / Private / Subrs.
+        auto make_custom_cff = [](std::vector<uint8_t> name_idx, bool include_private, bool corrupt_private,
+                                  bool oob_private, bool corrupt_subrs, bool neg_charstrings, bool neg_subrs,
+                                  bool dangling_fdarray) {
+            test_fonts::Buf square_b;
+            test_fonts::cff_num(square_b, 0), test_fonts::cff_num(square_b, 0), square_b.u8(21);
+            test_fonts::cff_num(square_b, 0), test_fonts::cff_num(square_b, 700), square_b.u8(5);
+            test_fonts::cff_num(square_b, 500), test_fonts::cff_num(square_b, 0), square_b.u8(5);
+            test_fonts::cff_num(square_b, 0), test_fonts::cff_num(square_b, -700), square_b.u8(5);
+            square_b.u8(14);
+            test_fonts::Buf notdef;
+            notdef.u8(14);
+            const std::vector<uint8_t> cs_idx =
+                test_fonts::cff_index({notdef.b, notdef.b, square_b.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b});
+            const std::vector<uint8_t> empty = test_fonts::cff_index({});
+
+            test_fonts::Buf priv;
+            if (corrupt_private) {
+                priv.u8(255);  // invalid DICT opcode
+            } else if (neg_subrs) {
+                test_fonts::dict_int(priv, -10), priv.u8(19);
+            } else if (corrupt_subrs) {
+                test_fonts::dict_int(priv, 6), priv.u8(19);  // points right after priv
+            } else {
+                test_fonts::dict_int(priv, 0), priv.u8(21);
+            }
+
+            test_fonts::Buf bad_subrs;
+            if (corrupt_subrs) {
+                // count = 1, off_size = 1, off(0) = 0 (invalid: must be 1), off(1) = 1
+                bad_subrs.u16(1), bad_subrs.u8(1), bad_subrs.u8(0), bad_subrs.u8(1);
+            }
+
+            test_fonts::Buf top_probe;
+            test_fonts::dict_int(top_probe, 0), top_probe.u8(17);
+            if (include_private) test_fonts::dict_int(top_probe, 0), test_fonts::dict_int(top_probe, 0), top_probe.u8(18);
+            if (dangling_fdarray) test_fonts::dict_int(top_probe, 0), top_probe.u8(12), top_probe.u8(36);
+            const size_t top_size = test_fonts::cff_index({top_probe.b}).size();
+            const size_t cs_off = 4 + name_idx.size() + top_size + empty.size() + empty.size();
+            const size_t priv_off = cs_off + cs_idx.size();
+
+            test_fonts::Buf top;
+            test_fonts::dict_int(top, neg_charstrings ? -1 : int(cs_off)), top.u8(17);
+            if (include_private) {
+                const int ps = oob_private ? int(priv.b.size() + 64) : int(priv.b.size());
+                test_fonts::dict_int(top, ps), test_fonts::dict_int(top, int(priv_off)), top.u8(18);
+            }
+            if (dangling_fdarray) test_fonts::dict_int(top, int(cs_off)), top.u8(12), top.u8(36);
+
+            test_fonts::Buf out;
+            out.u8(1), out.u8(0), out.u8(4), out.u8(4);
+            out.bytes(name_idx);
+            out.bytes(test_fonts::cff_index({top.b}));
+            out.bytes(empty);
+            out.bytes(empty);
+            out.bytes(cs_idx);
+            if (include_private) out.bytes(priv.b);
+            if (corrupt_subrs) out.bytes(bad_subrs.b);
+            return test_fonts::make_otf_from_cff(std::move(out.b));
+        };
+
+        const std::vector<uint8_t> good_name = test_fonts::cff_index({{'T'}});
+
+        // Absent optional Private DICT (ps == 0) in non-CID font is still tolerated.
+        auto no_priv = FontFace::parse(make_custom_cff(good_name, false, false, false, false, false, false, false));
+        check(no_priv != nullptr && no_priv->is_cff(), "CFF font without optional Private DICT parses cleanly");
+        if (no_priv) {
+            GlyphBitmap b = render(*no_priv, 'B', 21);
+            check(max_diff(b, oracle({kSquareCw}, 21, b.left, b.top, b.width, b.height)) == 0,
+                  "CFF font without Private DICT renders direct charstrings");
+        }
+
+        // cff_read_index() invariant checks via Name INDEX.
+        {
+            test_fonts::Buf off0_zero;
+            off0_zero.u16(1), off0_zero.u8(1), off0_zero.u8(0), off0_zero.u8(2), off0_zero.u8('T');
+            check(FontFace::parse(make_custom_cff(off0_zero.b, false, false, false, false, false, false, false)) == nullptr,
+                  "cff_read_index rejects off(0) == 0");
+
+            test_fonts::Buf off0_two;
+            off0_two.u16(1), off0_two.u8(1), off0_two.u8(2), off0_two.u8(3), off0_two.u8('T'), off0_two.u8('U');
+            check(FontFace::parse(make_custom_cff(off0_two.b, false, false, false, false, false, false, false)) == nullptr,
+                  "cff_read_index rejects off(0) == 2");
+
+            test_fonts::Buf non_mono;
+            non_mono.u16(3), non_mono.u8(1), non_mono.u8(1), non_mono.u8(4), non_mono.u8(2), non_mono.u8(5);
+            non_mono.u8('A'), non_mono.u8('B'), non_mono.u8('C'), non_mono.u8('D');
+            check(FontFace::parse(make_custom_cff(non_mono.b, false, false, false, false, false, false, false)) == nullptr,
+                  "cff_read_index rejects non-monotone offsets");
+
+            test_fonts::Buf oob_idx;
+            oob_idx.u16(1), oob_idx.u8(4), oob_idx.u32(1), oob_idx.u32(0xffffffffu), oob_idx.u8('T');
+            check(FontFace::parse(make_custom_cff(oob_idx.b, false, false, false, false, false, false, false)) == nullptr,
+                  "cff_read_index rejects 0xFFFFFFFF offset without overflow");
+
+            // Exact 1-byte-past-end offset in the last INDEX of the CFF table (CharStrings / Subrs).
+            test_fonts::Buf oob_subrs_priv;
+            test_fonts::dict_int(oob_subrs_priv, 6), oob_subrs_priv.u8(19);
+            test_fonts::Buf notdef;
+            notdef.u8(14);
+            const std::vector<uint8_t> cs_idx =
+                test_fonts::cff_index({notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b});
+            const std::vector<uint8_t> empty = test_fonts::cff_index({});
+            test_fonts::Buf top_p;
+            test_fonts::dict_int(top_p, 0), top_p.u8(17);
+            test_fonts::dict_int(top_p, 0), test_fonts::dict_int(top_p, 0), top_p.u8(18);
+            const size_t cs_off = 4 + good_name.size() + test_fonts::cff_index({top_p.b}).size() + empty.size() * 2;
+            const size_t priv_off = cs_off + cs_idx.size();
+            test_fonts::Buf top;
+            test_fonts::dict_int(top, int(cs_off)), top.u8(17);
+            test_fonts::dict_int(top, int(oob_subrs_priv.b.size())), test_fonts::dict_int(top, int(priv_off)), top.u8(18);
+            test_fonts::Buf cff_oob1;
+            cff_oob1.u8(1), cff_oob1.u8(0), cff_oob1.u8(4), cff_oob1.u8(4);
+            cff_oob1.bytes(good_name);
+            cff_oob1.bytes(test_fonts::cff_index({top.b}));
+            cff_oob1.bytes(empty);
+            cff_oob1.bytes(empty);
+            cff_oob1.bytes(cs_idx);
+            cff_oob1.bytes(oob_subrs_priv.b);
+            // Subrs INDEX at the very end: count=1, off_size=1, off(0)=1, off(1)=3 (needs 2 data bytes, only 1 present).
+            cff_oob1.u16(1), cff_oob1.u8(1), cff_oob1.u8(1), cff_oob1.u8(3), cff_oob1.u8(11);
+            check(FontFace::parse(test_fonts::make_otf_from_cff(std::move(cff_oob1.b))) == nullptr,
+                  "cff_read_index rejects final offset 1 byte past CFF table end");
+
+            test_fonts::Buf bad_offsize;
+            bad_offsize.u16(1), bad_offsize.u8(5), bad_offsize.u8(1), bad_offsize.u8(2);
+            check(FontFace::parse(make_custom_cff(bad_offsize.b, false, false, false, false, false, false, false)) == nullptr,
+                  "cff_read_index rejects off_size outside 1..4");
+        }
+
+        // Private / Subrs / Top DICT errors propagate instead of silently succeeding with empty PrivateDicts.
+        check(FontFace::parse(make_custom_cff(good_name, true, true, false, false, false, false, false)) == nullptr,
+              "corrupt Private DICT fails FontFace::parse instead of silently pushing empty PrivateDict");
+        check(FontFace::parse(make_custom_cff(good_name, true, false, true, false, false, false, false)) == nullptr,
+              "out-of-bounds Private DICT fails FontFace::parse");
+        check(FontFace::parse(make_custom_cff(good_name, true, false, false, true, false, false, false)) == nullptr,
+              "corrupt Subrs INDEX in Private DICT fails FontFace::parse");
+        check(FontFace::parse(make_custom_cff(good_name, false, false, false, false, true, false, false)) == nullptr,
+              "negative CharStrings offset fails FontFace::parse");
+        check(FontFace::parse(make_custom_cff(good_name, true, false, false, false, false, true, false)) == nullptr,
+              "negative Subrs offset in Private DICT fails FontFace::parse");
+        check(FontFace::parse(make_custom_cff(good_name, false, false, false, false, false, false, true)) == nullptr,
+              "FDArray without FDSelect fails FontFace::parse");
+
+        // Corrupt FD Private DICT inside a CID-keyed FDArray fails FontFace::parse.
+        {
+            test_fonts::Buf notdef;
+            notdef.u8(14);
+            const std::vector<uint8_t> cs_idx =
+                test_fonts::cff_index({notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b});
+            const std::vector<uint8_t> empty = test_fonts::cff_index({});
+            test_fonts::Buf fdselect;
+            fdselect.u8(3), fdselect.u16(1), fdselect.u16(0), fdselect.u8(0), fdselect.u16(8);
+            test_fonts::Buf fd0_probe;
+            test_fonts::dict_int(fd0_probe, 0), test_fonts::dict_int(fd0_probe, 0), fd0_probe.u8(18);
+            const size_t fdarray_size = test_fonts::cff_index({fd0_probe.b}).size();
+            test_fonts::Buf top_probe;
+            test_fonts::dict_int(top_probe, 0), top_probe.u8(17);
+            test_fonts::dict_int(top_probe, 0), top_probe.u8(12), top_probe.u8(36);
+            test_fonts::dict_int(top_probe, 0), top_probe.u8(12), top_probe.u8(37);
+            const size_t cs_off = 4 + good_name.size() + test_fonts::cff_index({top_probe.b}).size() + empty.size() * 2;
+            const size_t fds_off = cs_off + cs_idx.size();
+            const size_t fda_off = fds_off + fdselect.b.size();
+            const size_t bad_priv_off = fda_off + fdarray_size;
+
+            test_fonts::Buf top;
+            test_fonts::dict_int(top, int(cs_off)), top.u8(17);
+            test_fonts::dict_int(top, int(fda_off)), top.u8(12), top.u8(36);
+            test_fonts::dict_int(top, int(fds_off)), top.u8(12), top.u8(37);
+            test_fonts::Buf fd0;
+            test_fonts::dict_int(fd0, 1), test_fonts::dict_int(fd0, int(bad_priv_off)), fd0.u8(18);
+
+            test_fonts::Buf out;
+            out.u8(1), out.u8(0), out.u8(4), out.u8(4);
+            out.bytes(good_name);
+            out.bytes(test_fonts::cff_index({top.b}));
+            out.bytes(empty);
+            out.bytes(empty);
+            out.bytes(cs_idx);
+            out.bytes(fdselect.b);
+            out.bytes(test_fonts::cff_index({fd0.b}));
+            out.u8(255);  // corrupt Private DICT byte
+            check(FontFace::parse(test_fonts::make_otf_from_cff(std::move(out.b))) == nullptr,
+                  "corrupt FD Private DICT inside CID-keyed FDArray fails FontFace::parse");
+        }
+    }
+
     // --- malformed data --------------------------------------------------------------------------------------------
     {
         std::vector<uint8_t> ttf_bytes = test_fonts::make_ttf();
@@ -260,6 +523,22 @@ int main() {
             }
         }
         check(all_safe, "truncated fonts parse or are refused without reading out of bounds");
+        std::vector<uint8_t> otf_bytes = test_fonts::make_otf();
+        bool otf_safe = true;
+        for (size_t cut = 0; cut < otf_bytes.size(); cut += 3) {
+            std::vector<uint8_t> part(otf_bytes.begin(), otf_bytes.begin() + long(cut));
+            auto f = FontFace::parse(part);
+            if (!f) continue;
+            for (uint32_t g = 0; g < f->glyph_count(); g++) {
+                Path p;
+                f->outline(g, p);
+                GlyphBitmap bm;
+                RasterParams rp;
+                rasterize(p, f->metrics().units_per_em, rp, bm);
+                otf_safe = otf_safe && bm.coverage.size() == size_t(bm.width) * bm.height;
+            }
+        }
+        check(otf_safe, "truncated OTF/CFF fonts parse or are refused without reading out of bounds");
         check(FontFace::parse({}) == nullptr && FontFace::parse({0, 1, 0, 0}) == nullptr, "empty and tiny data refused");
     }
     return test::summary("font_raster");
