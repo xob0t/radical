@@ -4939,9 +4939,6 @@ void step(float dt, uint32_t layers) {
             const bool static_body = b->GetType() == b2_staticBody;
             if (!held && depth > 0 && rb->body_type == 1 && any_driver_with_children &&
                 nearest_ancestor_drove(tr)) {
-                rb->interp_displayed = false;
-                rb->interp_written_version = 0;
-                rb->body_pose_dirty = false;
                 const Pose cur = tr ? transform_pose(tr) : Pose{};
                 const b2Vec2 cur_b2 = b->GetPosition();
                 const float cur_ang = b->GetAngle();
@@ -4952,6 +4949,9 @@ void step(float dt, uint32_t layers) {
                     clear_interp_display(rb);
                     continue;
                 }
+                rb->interp_displayed = false;
+                rb->interp_written_version = 0;
+                rb->body_pose_dirty = false;
                 if (target_pos.x != cur_b2.x || target_pos.y != cur_b2.y || target_ang != cur_ang) {
                     b->SetTransform(target_pos, target_ang);
                 }

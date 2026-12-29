@@ -7333,6 +7333,7 @@ int main() {
                     //   (2) Dyn(awake) -> Kin -> Kin: both ride with Dyn.
                     //   (3) Dyn(awake) -> Static -> Kin(vx=1): Static blocks propagation, Kin moves by vx=1.
                     //   (4) Dyn(awake) -> Dyn(sleep) -> Kin(vx=1): sleeping Dyn blocks propagation, Kin moves by vx=1.
+                    //   (5) Dyn(awake) -> Rb(simulated=false) -> Kin(vx=1): non-simulated Rb is skipped, Kin rides with Dyn.
                     GameObject* c1_p = make_go("c1_p", {100.0f, 40.0f, 0.0f});
                     Rigidbody2D* c1_prb = add_body(c1_p, 0);
                     c1_prb->gravity_scale = 0.0f;
@@ -7374,6 +7375,17 @@ int main() {
                     c4_g->transform()->set_parent(c4_m->transform(), false);
                     Rigidbody2D* c4_grb = add_body(c4_g, 1);
 
+                    GameObject* c5_p = make_go("c5_p", {100.0f, 75.0f, 0.0f});
+                    Rigidbody2D* c5_prb = add_body(c5_p, 0);
+                    c5_prb->gravity_scale = 0.0f;
+                    GameObject* c5_m = make_go("c5_m", {0.0f, 0.0f, 0.0f});
+                    c5_m->transform()->set_parent(c5_p->transform(), false);
+                    Rigidbody2D* c5_mrb = add_body(c5_m, 2);  // Static, simulated=false
+                    c5_mrb->simulated = false;
+                    GameObject* c5_g = make_go("c5_g", {0.0f, 0.0f, 0.0f});
+                    c5_g->transform()->set_parent(c5_m->transform(), false);
+                    Rigidbody2D* c5_grb = add_body(c5_g, 1);
+
                     sync_transforms();
                     set_body_velocity(c1_prb, {3.0f, 0.0f});
                     set_body_velocity(c2_prb, {3.0f, 0.0f});
@@ -7381,6 +7393,8 @@ int main() {
                     set_body_velocity(c3_grb, {1.0f, 0.0f});
                     set_body_velocity(c4_prb, {3.0f, 0.0f});
                     set_body_velocity(c4_grb, {1.0f, 0.0f});
+                    set_body_velocity(c5_prb, {3.0f, 0.0f});
+                    set_body_velocity(c5_grb, {1.0f, 0.0f});
                     simulate(0.02f);
 
                     expect(near_f(c1_g->transform()->position().x, 100.06f) && near_f(body_pose(c1_grb).x, 100.06f) &&
@@ -7389,7 +7403,11 @@ int main() {
                                near_f(c3_m->transform()->position().x, 100.0f) &&
                                near_f(c3_g->transform()->position().x, 100.02f) && near_f(body_pose(c3_grb).x, 100.02f) &&
                                near_f(c4_m->transform()->position().x, 100.0f) && !c4_mrb->body->IsAwake() &&
-                               near_f(c4_g->transform()->position().x, 100.02f) && near_f(body_pose(c4_grb).x, 100.02f),
+                               near_f(c4_g->transform()->position().x, 100.02f) && near_f(body_pose(c4_grb).x, 100.02f) &&
+                               near_f(c5_m->transform()->position().x, 100.06f) && near_f(body_pose(c5_mrb).x, 100.0f) &&
+                               near_f(c5_g->transform()->position().x, 100.06f) &&
+                               near_f(c5_g->transform()->local_position.x, 0.0f) &&
+                               near_f(body_pose(c5_grb).x, 100.06f),
                            (std::string(tag) + "d: 3-level chains match Unity propagation/blocking rules").c_str());
 
                     // Interpolated Dynamic parent + riding Kinematic child (interpolation = None and Interpolate).
@@ -7420,12 +7438,132 @@ int main() {
                            (std::string(tag) + "d: interpolated Dynamic parent + Kinematic children stay locked across interp/reset").c_str());
 
                     destroy(ip);
+                    destroy(c5_p);
                     destroy(c4_p);
                     destroy(c3_p);
                     destroy(c2_p);
                     destroy(c1_p);
                     destroy(np);
                     destroy(rp);
+                    flush_graveyard();
+                }
+
+                // 44e. Additional edge cases:
+                //      - MovePosition on a driven Kinematic child under a rotating parent (rotation rides, position wins).
+                //      - Physics2D.simulationLayers-held Kinematic child under awake moving Dynamic parent, and
+                //        held Dynamic parent above a simulated Kinematic child.
+                //      - Driven Kinematic child with active interp_displayed visual pose receiving non-finite
+                //        MovePosition({NaN, 0}) properly invalidates via clear_interp_display().
+                {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = false;
+                    ContactFilter cf{};
+
+                    // MovePosition on a driven Kinematic child under a rotating Dynamic parent.
+                    GameObject* rmp = make_go("rot_mp_parent", {100.0f, 0.0f, 0.0f});
+                    Rigidbody2D* rmprb = add_body(rmp, 0);
+                    rmprb->gravity_scale = 0.0f;
+                    rmprb->angular_damping = 0.0f;
+                    GameObject* rmc = make_go("rot_mp_child", {1.0f, 0.0f, 0.0f});
+                    rmc->transform()->set_parent(rmp->transform(), false);
+                    Rigidbody2D* rmcrb = add_body(rmc, 1);
+                    sync_transforms();
+                    set_body_angular_velocity(rmprb, 450.0f);  // 9 deg per 0.02s step
+                    rmcrb->move_position = true;
+                    rmcrb->move_target = {105.0f, 2.0f};
+                    note_move(rmcrb, true, false);
+                    simulate(0.02f);
+                    const float a9 = 9.0f * kDegToRad;
+                    expect(near_f(transform_pose(rmp->transform()).angle, a9, 1e-3f) &&
+                               near_f(rmc->transform()->position().x, 105.0f) &&
+                               near_f(rmc->transform()->position().y, 2.0f) &&
+                               near_f(body_pose(rmcrb).x, 105.0f) &&
+                               near_f(body_pose(rmcrb).y, 2.0f) &&
+                               near_f(transform_pose(rmc->transform()).angle, a9, 1e-3f) &&
+                               near_f(body_pose(rmcrb).angle, a9, 1e-3f),
+                           (std::string(tag) + "e: MovePosition on driven Kinematic child under rotating parent keeps parent rotation while position wins").c_str());
+
+                    // Physics2D.simulationLayers: held Kinematic child under awake moving Dynamic parent keeps world pose.
+                    GameObject* hcp = make_go("held_child_p", {100.0f, 20.0f, 0.0f});
+                    hcp->layer = 0;
+                    Rigidbody2D* hcprb = add_body(hcp, 0);
+                    hcprb->gravity_scale = 0.0f;
+                    GameObject* hcc = make_go("held_child_c", {0.0f, 0.0f, 0.0f});
+                    hcc->layer = 1;
+                    hcc->transform()->set_parent(hcp->transform(), false);
+                    Rigidbody2D* hccrb = add_body(hcc, 1);
+
+                    // Physics2D.simulationLayers: held Dynamic parent above simulated Kinematic child does not drive child.
+                    GameObject* hpp = make_go("held_parent_p", {100.0f, 30.0f, 0.0f});
+                    hpp->layer = 1;
+                    Rigidbody2D* hpprb = add_body(hpp, 0);
+                    hpprb->gravity_scale = 0.0f;
+                    GameObject* hpc = make_go("held_parent_c", {0.0f, 0.0f, 0.0f});
+                    hpc->layer = 0;
+                    hpc->transform()->set_parent(hpp->transform(), false);
+                    Rigidbody2D* hpcrb = add_body(hpc, 1);
+
+                    sync_transforms();
+                    set_body_velocity(hcprb, {3.0f, 0.0f});
+                    set_body_velocity(hpprb, {3.0f, 0.0f});
+                    set_body_velocity(hpcrb, {1.0f, 0.0f});
+                    simulate(0.02f, 1u << 0);  // layer 0 simulated, layer 1 held
+                    expect(near_f(hcp->transform()->position().x, 100.06f) &&
+                               near_f(hcc->transform()->position().x, 100.0f) &&
+                               near_f(hcc->transform()->local_position.x, -0.06f) &&
+                               near_f(body_pose(hccrb).x, 100.0f),
+                           (std::string(tag) + "e: simulationLayers-held Kinematic child stays at held world pose under moving Dynamic parent").c_str());
+                    expect(near_f(hpp->transform()->position().x, 100.0f) &&
+                               near_f(body_pose(hpprb).x, 100.0f) &&
+                               near_f(hpc->transform()->position().x, 100.02f) &&
+                               near_f(hpc->transform()->local_position.x, 0.02f) &&
+                               near_f(body_pose(hpcrb).x, 100.02f),
+                           (std::string(tag) + "e: simulationLayers-held Dynamic parent does not drive simulated Kinematic child").c_str());
+
+                    // Driven Kinematic child with active interp_displayed visual pose receiving non-finite
+                    // MovePosition({NaN, 0}): clear_interp_display() must see was_displayed=true and invalidate
+                    // cached transform/physics state so the next sync_transforms() reconciles b2Body back to Transform.
+                    GameObject* nip = make_go("nan_interp_p", {0.0f, 50.0f, 0.0f});
+                    Rigidbody2D* niprb = add_body(nip, 0);
+                    niprb->gravity_scale = 0.0f;
+                    niprb->interpolation = 0;  // keep parent Transform version steady on the awake stationary step
+                    GameObject* nic = make_go("nan_interp_c", {1.0f, 0.0f, 0.0f});
+                    nic->transform()->set_parent(nip->transform(), false);
+                    Rigidbody2D* nicrb = add_body(nic, 1);
+                    nicrb->interpolation = 1;
+                    Collider2D* niccol = add_box(nic, {0.5f, 0.5f}, false);
+                    sync_transforms();
+                    set_body_velocity(niprb, {10.0f, 0.0f});
+                    fixed_update(0.02f, 0.02);    // parent 0 -> 0.2, child 1.0 -> 1.2
+                    frame_update(0.01f, 0.03);    // child displays interpolated visual pose at x = 1.1
+                    expect(nicrb->interp_displayed && nicrb->has_synced_transform_pose &&
+                               near_f(nic->transform()->position().x, 1.1f),
+                           (std::string(tag) + "e: driven Kinematic child displays interpolated visual pose before NaN MovePosition").c_str());
+
+                    set_body_velocity(niprb, {0.0f, 0.0f});  // awake stationary parent still drives child
+                    nicrb->move_position = true;
+                    nicrb->move_target = {std::numeric_limits<float>::quiet_NaN(), 50.0f};
+                    note_move(nicrb, true, false);
+                    simulate(0.02f);  // intentionally skip reset_interpolation() so interp_displayed is active
+                    expect(!nicrb->interp_displayed && !nicrb->interp_valid && nicrb->interp_written_version == 0 &&
+                               !nicrb->has_synced_transform_pose && nicrb->synced_transform_version == 0 &&
+                               nicrb->written_version == 0 && nicrb->accounted_version == 0 &&
+                               !nicrb->has_synced_body_basis,
+                           (std::string(tag) + "e: non-finite MovePosition on driven interpolated Kinematic child invalidates caches via clear_interp_display").c_str());
+
+                    sync_transforms();
+                    const auto nic_hits = overlap_point({1.1f, 50.0f}, cf);
+                    expect(std::isfinite(body_pose(nicrb).x) && near_f(body_pose(nicrb).x, 1.1f) &&
+                               near_f(nic->transform()->position().x, 1.1f) &&
+                               std::find(nic_hits.begin(), nic_hits.end(), niccol) != nic_hits.end(),
+                           (std::string(tag) + "e: sync_transforms reconciles b2Body and collider back to Transform after NaN MovePosition").c_str());
+
+                    destroy(nip);
+                    destroy(hpp);
+                    destroy(hcp);
+                    destroy(rmp);
                     flush_graveyard();
                 }
             }
