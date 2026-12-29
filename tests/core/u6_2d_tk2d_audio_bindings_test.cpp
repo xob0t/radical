@@ -671,6 +671,19 @@ void test_mesh_lowlevel_edge_cases_and_safety() {
                         "updating sibling submesh 0 preserves submesh 1 custom bounds extents.z");
             expect_eq(bm.submesh_count(), 2, "two-submesh mesh before SetIndexBufferParams reset");
 
+            // Regression 4: partial SetIndexBufferData upload overlapping ONLY submesh 0 must NOT
+            // reapply or overwrite untouched submesh 1's custom bounds or vertex range.
+            uint16_t partial_idx[3] = {0, 2, 1};
+            FakeArray partial_arr{partial_idx, 3};
+            set_ib_data_arr(bmp, partial_arr.managed(), 0, 0, 3, sizeof(uint16_t), 0);
+            get_submesh(bmp, 1, &got_sm1);
+            expect_near(got_sm1.bounds.center.x, 10.0f, 1e-5f,
+                        "partial SetIndexBufferData on submesh 0 preserves untouched submesh 1 bounds.center.x");
+            expect_eq(got_sm1.first_vertex, 0,
+                      "partial SetIndexBufferData on submesh 0 preserves untouched submesh 1 firstVertex");
+            expect_eq(got_sm1.vertex_count, 4,
+                      "partial SetIndexBufferData on submesh 0 preserves untouched submesh 1 vertexCount");
+
             // Reinitializing the index buffer with SetIndexBufferParams must reset subMeshCount to 1.
             set_ib_params(bmp, 3, 0);
             expect_eq(bm.submesh_count(), 1, "SetIndexBufferParams resets subMeshCount to 1");

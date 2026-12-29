@@ -1573,9 +1573,22 @@ void Mesh::set_index_buffer_data(const void* src_bytes, size_t dst_byte_offset, 
     const size_t copy_n = std::min(byte_count, rb.index_data.size() - dst_byte_offset);
     std::memcpy(rb.index_data.data() + dst_byte_offset, src_bytes, copy_n);
 
+    const size_t elem_bytes = (rb.index_format == 1) ? 4u : 2u;
+    const size_t write_end = dst_byte_offset + copy_n;
     const size_t n = std::min(rb.submesh_desc_valid.size(), size_t(submesh_count_));
     for (size_t i = 0; i < n; ++i) {
-        if (rb.submesh_desc_valid[i]) apply_raw_submesh(int32_t(i), update_flags);
+        if (!rb.submesh_desc_valid[i] || i >= rb.submesh_descs.size()) continue;
+        const SubMeshDesc& d = rb.submesh_descs[i];
+        if (d.index_start < 0 || d.index_count <= 0) continue;
+        size_t sub_start = 0, sub_len = 0, sub_end = 0;
+        if (!checked_mul_size(size_t(d.index_start), elem_bytes, sub_start) ||
+            !checked_mul_size(size_t(d.index_count), elem_bytes, sub_len) ||
+            !checked_add_size(sub_start, sub_len, sub_end)) {
+            continue;
+        }
+        if (sub_start < write_end && dst_byte_offset < sub_end) {
+            apply_raw_submesh(int32_t(i), update_flags);
+        }
     }
 }
 
