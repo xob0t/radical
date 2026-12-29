@@ -1088,23 +1088,31 @@ bool shader_prewarm_postfx_enabled() {
 
 namespace {
 
+struct DiscoveredRefKey {
+    const serialize::SerializedFile* file = nullptr;
+    int64_t path_id = 0;
+    bool operator==(const DiscoveredRefKey& o) const noexcept { return file == o.file && path_id == o.path_id; }
+};
+
+struct DiscoveredRefKeyHash {
+    size_t operator()(const DiscoveredRefKey& k) const noexcept {
+        const uintptr_t f = reinterpret_cast<uintptr_t>(k.file);
+        return static_cast<size_t>((uint64_t(f) * 11400714819323198485ull) ^ uint64_t(k.path_id));
+    }
+};
+
 struct DiscoveredShaderState {
     const serialize::AssetDatabase* db = nullptr;
     bool scanned_global = false;
     bool scene_has_postprocess_layer = false;
     std::vector<serialize::ObjectRef> pending;
-    std::unordered_set<uint64_t> seen_refs;
+    std::unordered_set<DiscoveredRefKey, DiscoveredRefKeyHash> seen_refs;
     std::unordered_set<const ShaderData*> warmed_extra;
 };
 
 DiscoveredShaderState& discovered_state() {
     static DiscoveredShaderState s;
     return s;
-}
-
-uint64_t ref_key(const serialize::ObjectRef& r) {
-    const uintptr_t f = reinterpret_cast<uintptr_t>(r.file);
-    return (uint64_t(f) * 11400714819323198485ull) ^ uint64_t(r.path_id);
 }
 
 void reset_discovered_if_db_changed() {
@@ -1518,8 +1526,25 @@ void register_discovered_shader(serialize::ObjectRef ref) {
     if (!ref) return;
     reset_discovered_if_db_changed();
     auto& st = discovered_state();
-    if (st.seen_refs.insert(ref_key(ref)).second) st.pending.push_back(ref);
+    if (st.seen_refs.insert(DiscoveredRefKey{ref.file, ref.path_id}).second) st.pending.push_back(ref);
 }
+
+void purge_shader_warmup_files(const std::unordered_set<const serialize::SerializedFile*>& closed) {
+    if (closed.empty()) return;
+    auto& st = discovered_state();
+    if (!st.pending.empty()) {
+        st.pending.erase(std::remove_if(st.pending.begin(), st.pending.end(),
+                                        [&](const serialize::ObjectRef& r) { return closed.count(r.file) != 0; }),
+                         st.pending.end());
+    }
+    for (auto it = st.seen_refs.begin(); it != st.seen_refs.end();) {
+        if (closed.count(it->file) != 0) it = st.seen_refs.erase(it);
+        else ++it;
+    }
+    purge_shader_file_index(closed);
+}
+
+size_t pending_discovered_shader_count_for_test() { return discovered_state().pending.size(); }
 
 void note_scene_has_postprocess_layer() {
     reset_discovered_if_db_changed();

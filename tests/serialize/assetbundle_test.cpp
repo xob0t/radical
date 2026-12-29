@@ -17,7 +17,9 @@
 #include "core/object.h"
 #include "lz4.h"
 #include "player/player.h"
+#include "render/material.h"
 #include "render/objects.h"
+#include "render/shader.h"
 #include "scripting/icalls.h"
 #include "serialize/asset_db.h"
 #include "serialize/bundle.h"
@@ -141,6 +143,24 @@ TypeTree make_text_asset_tree() {
     t.add_node(3, "char", "data", 1, 0, 1, 0);
     expect(t.finish(), "make_text_asset_tree finish()", false);
     return t;
+}
+
+TypeTree make_shader_stub_tree() {
+    TypeTree t;
+    t.class_id = unity::Shader::kClassId;
+    t.add_node(0, "Shader", "Base", -1, 0, 1, 0);
+    t.add_node(1, "string", "m_Name", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "char", "data", 1, 0, 1, 0);
+    expect(t.finish(), "make_shader_stub_tree finish()", false);
+    return t;
+}
+
+std::vector<uint8_t> encode_shader_stub(const std::string& name) {
+    ByteWriter w(false);
+    w.aligned_string(name);
+    return w.buf;
 }
 
 TypeTree make_texture2d_tree() {
@@ -1482,6 +1502,226 @@ void test_round2_regressions() {
     }
 }
 
+int g_r3_scene_loaded_events = 0;
+void count_r3_scene_loaded(int32_t) { ++g_r3_scene_loaded_events; }
+
+void test_round3_regressions() {
+    TypeTree t_text = make_text_asset_tree();
+    TypeTree t_ab = make_asset_bundle_tree();
+    TypeTree t_shader = make_shader_stub_tree();
+
+    // --- Regression 1: Pending shader warmup & Shader.Find file index purged on Unload(true) ---
+    {
+        unity::AssetBundle sh_meta;
+        sh_meta.name = "shader_warmup_bundle";
+        sh_meta.container.push_back({"Assets/Shaders/BundleTest.shader", {0, 1, {0, 601}}});
+        std::vector<uint8_t> sf_sh = build_v22_file(
+            "6000.0.61f1", true, {t_shader, t_ab},
+            {{601, 0, encode_shader_stub("BundleTestShader")}, {1, 1, encode_asset_bundle(sh_meta)}});
+        std::vector<uint8_t> bytes_sh = build_unityfs_bundle({{"CAB-shader-warm", 4, sf_sh}});
+
+        AssetBundle* ab = assets::load_asset_bundle_from_memory(bytes_sh.data(), bytes_sh.size());
+        expect(ab != nullptr && ab->main_file() != nullptr, "shader warmup test bundle mounts");
+        if (ab && ab->main_file()) {
+            ObjectHandle sh_h = assets::db().find(ab->main_file(), 601);
+            expect(bool(sh_h), "found synthetic Shader handle in bundle");
+            render::register_discovered_shader(ObjectRef::from(sh_h));
+            expect(render::pending_discovered_shader_count_for_test() >= 1,
+                   "register_discovered_shader queued bundle Shader for warmup");
+            // Populate Shader.Find file index while the bundle is mounted.
+            expect(render::find_shader("NonExistentProbeShader") == nullptr,
+                   "Shader.Find indexes mounted bundle without finding missing shader");
+
+            // Unload(true) BEFORE warmup runs: must purge both pending warmup refs and Shader.Find index.
+            assets::unload_asset_bundle(ab, /*unload_all_loaded_objects=*/true);
+            expect_eq(render::pending_discovered_shader_count_for_test(), size_t(0),
+                      "Unload(true) purges pending discovered shader warmup refs before closing SerializedFile");
+            // Calling warmup_scene_shaders() and find_shader() afterwards must not touch freed SerializedFile.
+            render::warmup_scene_shaders();
+            expect(render::find_shader("BundleTestShader") == nullptr,
+                   "Shader.Find after Unload(true) does not dereference freed bundle SerializedFile");
+        }
+    }
+
+    // --- Regression 2: Pending streamed scenes pinned to originating bundle generation ---
+    {
+        auto make_scene_bundle = [&](const std::string& bundle_name, const std::string& manifest_cab,
+                                     const std::string& scene_path, const std::string& scene_cab,
+                                     const std::string& root_name) {
+            unity::AssetBundle m;
+            m.name = bundle_name;
+            m.is_streamed_scene = true;
+            m.container.push_back({scene_path, {0, 0, {0, 0}}});
+            m.scene_hashes.push_back({scene_path, scene_cab});
+            std::vector<uint8_t> sf_m = build_v22_file("6000.0.61f1", true, {t_ab}, {{1, 0, encode_asset_bundle(m)}});
+            std::vector<uint8_t> sf_s = build_scene_serialized_file(root_name);
+            return build_unityfs_bundle({{manifest_cab, 4, sf_m}, {scene_cab, 4, sf_s}});
+        };
+
+        std::vector<uint8_t> b_v1 = make_scene_bundle("pinned_v1", "CAB-pin-m1",
+                                                      "Assets/Scenes/PinnedRoom.unity", "CAB-pinned-scene",
+                                                      "PinnedV1Root");
+        std::vector<uint8_t> b_v2 = make_scene_bundle("pinned_v2", "CAB-pin-m2",
+                                                      "Assets/Scenes/PinnedRoom.unity", "CAB-pinned-scene",
+                                                      "PinnedV2Root");
+
+        // (a) Single load held at 0.9 -> Unload(false) -> allow activation -> fails cleanly WITHOUT
+        //     destroying the currently loaded SurvivorScene!
+        const int32_t survivor_h = player::add_empty_scene_for_test("SurvivorScene");
+        auto* survivor_go = player::create_game_object("SurvivorGO");
+        survivor_go->scene_handle = survivor_h;
+        const int32_t survivor_go_id = survivor_go->instance_id;
+
+        AssetBundle* ab1 = assets::load_asset_bundle_from_memory(b_v1.data(), b_v1.size());
+        expect(ab1 != nullptr, "PinnedRoom v1 bundle mounts");
+        intptr_t op_single = player::queue_load_scene_async("PinnedRoom", -1, /*Single=*/0, false);
+        expect(op_single != 0, "Single LoadSceneAsync(PinnedRoom) queued");
+        player::async_op_set_allow_activation(op_single, false);
+        const int32_t pending_single = player::scene_at(player::scene_count() - 1);
+
+        player::tick_async_scene_ops_for_test("r3_hold_single");
+        expect_near(player::async_op_progress(op_single), 0.9, 1e-5, "Single op held at 0.9");
+
+        // Unload originating bundle before activation!
+        assets::unload_asset_bundle(ab1, /*unload_all_loaded_objects=*/false);
+
+        g_r3_scene_loaded_events = 0;
+        player::set_scene_loaded_observer_for_test(count_r3_scene_loaded);
+        player::async_op_set_allow_activation(op_single, true);
+        player::tick_async_scene_ops_for_test("r3_activate_unloaded_single");
+
+        expect(player::async_op_is_done(op_single), "stale Single op finishes cleanly on tick");
+        expect_eq(g_r3_scene_loaded_events, 0, "stale Single op emits zero sceneLoaded events");
+        expect(player::find_scene(pending_single) == nullptr, "stale Single op removes its pending SceneRecord");
+        expect(player::scene_is_loaded(survivor_h) && player::active_scene_handle() == survivor_h,
+               "failed Single activation preserves currently loaded SurvivorScene untouched");
+        expect(find_object(survivor_go_id) == survivor_go && !survivor_go->is_destroyed(),
+               "failed Single activation preserves SurvivorGO untouched");
+        player::async_op_destroy(op_single);
+
+        // (b) Additive load held at 0.9 -> Unload(false) -> mount replacement bundle with SAME CAB-pinned-scene ->
+        //     allow activation -> rejects stale pending load instead of silently loading replacement PinnedV2Root!
+        AssetBundle* ab1b = assets::load_asset_bundle_from_memory(b_v1.data(), b_v1.size());
+        expect(ab1b != nullptr, "PinnedRoom v1 remounts for replacement-CAB test");
+        intptr_t op_add = player::queue_load_scene_async("PinnedRoom", -1, /*Additive=*/1, false);
+        expect(op_add != 0, "Additive LoadSceneAsync(PinnedRoom) queued");
+        player::async_op_set_allow_activation(op_add, false);
+        const int32_t pending_add = player::scene_at(player::scene_count() - 1);
+        player::tick_async_scene_ops_for_test("r3_hold_add");
+        expect_near(player::async_op_progress(op_add), 0.9, 1e-5, "Additive op held at 0.9");
+
+        assets::unload_asset_bundle(ab1b, /*unload_all_loaded_objects=*/false);
+        AssetBundle* ab2 = assets::load_asset_bundle_from_memory(b_v2.data(), b_v2.size());
+        expect(ab2 != nullptr, "replacement PinnedRoom v2 mounts at same CAB-pinned-scene");
+
+        g_r3_scene_loaded_events = 0;
+        player::async_op_set_allow_activation(op_add, true);
+        player::tick_async_scene_ops_for_test("r3_reject_stale_replacement");
+        expect(player::async_op_is_done(op_add), "stale Additive op finishes on tick");
+        expect_eq(g_r3_scene_loaded_events, 0,
+                  "stale Additive op does NOT silently load replacement bundle at same CAB-*");
+        expect(player::find_scene(pending_add) == nullptr, "stale Additive pending SceneRecord cleaned up");
+        player::async_op_destroy(op_add);
+
+        // Fresh LoadSceneAsync against replacement v2 bundle activates PinnedV2Root cleanly!
+        intptr_t op_v2 = player::queue_load_scene_async("PinnedRoom", -1, /*Additive=*/1, false);
+        const int32_t v2_handle = player::scene_at(player::scene_count() - 1);
+        player::tick_async_scene_ops_for_test("r3_activate_v2");
+        expect(player::async_op_is_done(op_v2) && g_r3_scene_loaded_events == 1,
+               "fresh LoadSceneAsync against replacement bundle activates cleanly");
+        auto v2_roots = player::scene_root_game_objects(v2_handle);
+        expect(v2_roots.size() == 1 && v2_roots[0]->name == "PinnedV2Root",
+               "fresh LoadSceneAsync loads PinnedV2Root from replacement bundle");
+
+        player::set_scene_loaded_observer_for_test(nullptr);
+        player::unload_scene_runtime(v2_handle);
+        player::unload_scene_runtime(survivor_h);
+        player::async_op_destroy(op_v2);
+        assets::unload_asset_bundle(ab2, true);
+    }
+
+    // --- Regression 3: Generation-aware intra-bundle serialized externals across Unload(false) & reload ---
+    {
+        auto make_two_file_bundle = [&](const std::string& bundle_name, const std::string& cab_a,
+                                        const std::string& cab_b, const std::string& dep_text) {
+            unity::AssetBundle meta;
+            meta.name = bundle_name;
+            meta.container.push_back({"Assets/Data/Entry.txt", {0, 1, {0, 701}}});
+            std::vector<uint8_t> sf_b = build_v22_file(
+                "6000.0.61f1", true, {t_text}, {{702, 0, encode_text_asset("DepText", dep_text)}});
+            std::vector<uint8_t> sf_a = build_v22_file(
+                "6000.0.61f1", true, {t_text, t_ab},
+                {{701, 0, encode_text_asset("Entry", bundle_name)}, {1, 1, encode_asset_bundle(meta)}},
+                {"archive:/" + cab_b + "/" + cab_b});
+            return build_unityfs_bundle({{cab_a, 4, sf_a}, {cab_b, 4, sf_b}});
+        };
+
+        // Test all 3 orders:
+        //   0 = eager (resolved before Unload(false))
+        //   1 = lazy_before_replace (resolved after Unload(false), before v2 mounts)
+        //   2 = lazy_after_replace (resolved ONLY after BOTH Unload(false) AND v2 mounting at same CAB-ext-b!)
+        for (int mode = 0; mode < 3; ++mode) {
+            const std::string tag = mode == 0 ? "eager" : (mode == 1 ? "lazy_before_replace" : "lazy_after_replace");
+            std::vector<uint8_t> b1 = make_two_file_bundle("ext_gen1_" + tag, "CAB-ext-a1", "CAB-ext-b", "GEN_ONE_" + tag);
+            std::vector<uint8_t> b2 = make_two_file_bundle("ext_gen2_" + tag, "CAB-ext-a2", "CAB-ext-b", "GEN_TWO_" + tag);
+
+            AssetBundle* ab1 = assets::load_asset_bundle_from_memory(b1.data(), b1.size());
+            expect(ab1 != nullptr && ab1->main_file() != nullptr, "2-file bundle v1 mounts (" + tag + ")");
+            SerializedFile* cab_a1 = ab1 ? ab1->main_file() : nullptr;
+            Object* entry1 = ab1 ? ab1->load_asset("Entry", nullptr) : nullptr;
+            expect(entry1 != nullptr, "Entry loaded from CAB-ext-a1 (" + tag + ")");
+
+            SerializedFile* orig_cab_b = nullptr;
+            if (mode == 0 && cab_a1) {
+                orig_cab_b = assets::db().external(cab_a1, 1);
+                expect(orig_cab_b != nullptr, "eager external(cab_a1, 1) resolves before Unload(false)");
+            }
+
+            // Unload(false) retires bundle v1 while Entry keeps it alive.
+            assets::unload_asset_bundle(ab1, /*unload_all_loaded_objects=*/false);
+            expect_eq(assets::db().retired_bundle_count(), size_t(1),
+                      ("retired_bundle_count == 1 while Entry survives (" + tag + ")").c_str());
+
+            SerializedFile* ext_after_unload = nullptr;
+            if (mode != 2) {
+                ext_after_unload = cab_a1 ? assets::db().external(cab_a1, 1) : nullptr;
+                expect(ext_after_unload != nullptr && (!orig_cab_b || ext_after_unload == orig_cab_b),
+                       "external(cab_a1, 1) resolves to original CAB-ext-b after Unload(false) (" + tag + ")");
+                unity::TextAsset dec1;
+                expect(ext_after_unload && assets::db().load(assets::db().find(ext_after_unload, 702), dec1) &&
+                           dec1.bytes == "GEN_ONE_" + tag,
+                       "original CAB-ext-b reads GEN_ONE after Unload(false) (" + tag + ")");
+            }
+
+            // Mount replacement bundle v2 at the SAME CAB-ext-b filename!
+            AssetBundle* ab2 = assets::load_asset_bundle_from_memory(b2.data(), b2.size());
+            expect(ab2 != nullptr && ab2->main_file() != nullptr,
+                   "replacement bundle v2 mounts with same CAB-ext-b (" + tag + ")");
+            SerializedFile* cab_a2 = ab2 ? ab2->main_file() : nullptr;
+
+            // Open v2's external FIRST in mode == 2 so active files_["cab-ext-b"] is already populated!
+            SerializedFile* ext_v2 = cab_a2 ? assets::db().external(cab_a2, 1) : nullptr;
+            SerializedFile* ext_v1_still = cab_a1 ? assets::db().external(cab_a1, 1) : nullptr;
+            expect(ext_v1_still != nullptr && (!ext_after_unload || ext_v1_still == ext_after_unload) &&
+                       ext_v2 != nullptr && ext_v2 != ext_v1_still,
+                   "v1 external stays pinned to retired CAB-ext-b while v2 resolves to distinct new CAB-ext-b (" + tag + ")");
+            unity::TextAsset dec1_again, dec2;
+            expect(ext_v1_still && assets::db().load(assets::db().find(ext_v1_still, 702), dec1_again) &&
+                       dec1_again.bytes == "GEN_ONE_" + tag,
+                   "v1 external STILL reads GEN_ONE after v2 mounts (" + tag + ")");
+            expect(ext_v2 && assets::db().load(assets::db().find(ext_v2, 702), dec2) &&
+                       dec2.bytes == "GEN_TWO_" + tag,
+                   "v2 external reads GEN_TWO (" + tag + ")");
+
+            // Retiring Entry reclaims retired v1 (including both CAB-ext-a1 and CAB-ext-b) while v2 stays intact!
+            if (entry1) player::retire_assets_batch({entry1});
+            expect_eq(assets::db().retired_bundle_count(), size_t(0),
+                      ("retiring Entry reclaims retired 2-file bundle v1 (" + tag + ")").c_str());
+            assets::unload_asset_bundle(ab2, true);
+        }
+    }
+}
+
 void test_icalls_registered() {
     const char* required[] = {
         "UnityEngine.AssetBundle::LoadFromFile_Internal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.UInt32,System.UInt64)",
@@ -1559,6 +1799,7 @@ int main() {
             test_unload_true_false_duplicates_crc_and_retention(rt.root);
             test_streamed_scene_activation_and_reentrant_async_ops();
             test_round2_regressions();
+            test_round3_regressions();
         }
     }
     test_icalls_registered();

@@ -39,6 +39,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/bundle.h"
 #include "core/mutex.h"
 
@@ -73,6 +74,8 @@ struct AsyncOpState {
     std::string scene_file_name;
     int32_t scene_build_index = -1;
     int32_t scene_load_mode = 0;
+    int32_t scene_bundle_instance_id = 0;
+    std::weak_ptr<serialize::Bundle> scene_bundle_ref;
     int32_t scene_handle = 0;          // Unload: the scene
     int32_t pending_scene_handle = 0;  // Load: pre-registered pending Scene handle
     bool must_complete_next_frame = false;
@@ -88,6 +91,8 @@ struct ResolvedSceneTarget {
     int32_t build_index = -1;
     std::string scene_path;
     std::string file_name;
+    int32_t bundle_instance_id = 0;
+    std::weak_ptr<serialize::Bundle> bundle_ref;
     bool valid() const { return build_index >= 0 || !file_name.empty(); }
 };
 
@@ -227,6 +232,8 @@ void tick_async_scene_ops(const std::string& where, bool startup) {
                     target.build_index = op->scene_build_index;
                     target.scene_path = op->scene_path;
                     target.file_name = op->scene_file_name;
+                    target.bundle_instance_id = op->scene_bundle_instance_id;
+                    target.bundle_ref = op->scene_bundle_ref;
                     load_mode = op->scene_load_mode;
                     handle = op->scene_handle;
                     pending_handle = op->pending_scene_handle;
@@ -419,6 +426,10 @@ ResolvedSceneTarget resolve_scene_target(const std::string& name_or_path, int32_
             out.build_index = -1;
             out.scene_path = std::move(match.scene_path);
             out.file_name = std::move(match.file_name);
+            if (match.bundle) {
+                out.bundle_instance_id = match.bundle->instance_id;
+                out.bundle_ref = match.bundle->bundle();
+            }
             return out;
         }
     }
@@ -1166,10 +1177,49 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
 }
 
 int32_t load_resolved_scene(const ResolvedSceneTarget& target, int32_t load_mode, int32_t pending_handle) {
+    auto discard_pending = [&]() {
+        if (pending_handle > 0) {
+            g_scenes.erase(std::remove_if(g_scenes.begin(), g_scenes.end(),
+                                          [pending_handle](const SceneRecord& s) { return s.handle == pending_handle; }),
+                           g_scenes.end());
+        }
+    };
+
+    // Resolve and validate the exact scene SerializedFile BEFORE run_scene_load() can perform any
+    // destructive Single-mode unload of currently loaded scenes. For streamed-scene bundles, pin
+    // activation to the originating AssetBundle instance AND serialize::Bundle generation so an
+    // unloaded bundle neither wipes existing scenes nor aliases onto a replacement bundle's CAB-*.
+    serialize::SerializedFile* exact_file = nullptr;
+    if (target.bundle_instance_id != 0) {
+        auto* ab = fast_object_cast<AssetBundle>(find_object(target.bundle_instance_id));
+        std::shared_ptr<serialize::Bundle> orig_bundle = target.bundle_ref.lock();
+        if (!ab || ab->is_destroyed() || !orig_bundle || ab->bundle().get() != orig_bundle.get() ||
+            !assets::is_open()) {
+            RERROR("scene", "LoadScene('%s'): originating AssetBundle is no longer loaded", target.scene_path.c_str());
+            discard_pending();
+            return 0;
+        }
+        exact_file = assets::db().file_in_bundle(orig_bundle.get(), target.file_name);
+        if (!exact_file) {
+            RERROR("scene", "LoadScene('%s'): scene file '%s' is no longer mounted in its originating AssetBundle",
+                   target.scene_path.c_str(), target.file_name.c_str());
+            discard_pending();
+            return 0;
+        }
+    } else {
+        exact_file = assets::is_open() ? assets::db().file(target.file_name) : nullptr;
+        if (!exact_file) {
+            RERROR("scene", "LoadScene(%d '%s'): scene file '%s' not found", target.build_index,
+                   target.scene_path.c_str(), target.file_name.c_str());
+            discard_pending();
+            return 0;
+        }
+    }
+
     const int32_t handle = run_scene_load(
         target.build_index, target.scene_path, load_mode,
         [&](assets::LoadedScene& loaded) {
-            return assets::load_scene_file(target.file_name, target.scene_path, loaded);
+            return assets::load_scene_file(exact_file, target.scene_path, loaded);
         },
         {}, pending_handle);
     // The scene's first-use list (player/first_use.h): loaded now, in the frame that is already the load's hitch.
@@ -1289,6 +1339,8 @@ intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_i
     op->scene_file_name = std::move(target.file_name);
     op->scene_build_index = target.build_index;
     op->scene_load_mode = load_mode;
+    op->scene_bundle_instance_id = target.bundle_instance_id;
+    op->scene_bundle_ref = std::move(target.bundle_ref);
     op->pending_scene_handle = pending.handle;
     op->must_complete_next_frame = must_complete_next_frame;
     return register_async_op(op);

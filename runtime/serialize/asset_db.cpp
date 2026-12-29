@@ -211,14 +211,27 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
                 evict_file_caches(sf);
                 external_cache_.erase(sf);
             }
-        }
-        // Clear incoming external links from other files in BOTH close_files modes so active files
-        // never stay bound to an unmounted/retired SerializedFile when a replacement bundle mounts.
-        for (auto& kv : external_cache_) {
-            for (ExternalSlot& slot : kv.second) {
-                if (slot.target && owned_files.count(slot.target)) {
-                    slot.target = nullptr;
-                    slot.resolved = false;
+            for (auto& kv : external_cache_) {
+                for (ExternalSlot& slot : kv.second) {
+                    if (slot.target && owned_files.count(slot.target)) {
+                        slot.target = nullptr;
+                        slot.resolved = false;
+                    }
+                }
+            }
+        } else {
+            // Preserve intra-bundle external_cache_ links between SerializedFiles of the SAME
+            // retiring bundle; clear cross-bundle links in both directions so active files never
+            // stay bound to retired files and retired files do not hold stale external links.
+            for (auto& kv : external_cache_) {
+                const bool owner_in_bundle = (owned_files.count(const_cast<SerializedFile*>(kv.first)) != 0);
+                for (ExternalSlot& slot : kv.second) {
+                    if (!slot.target) continue;
+                    const bool target_in_bundle = (owned_files.count(slot.target) != 0);
+                    if (owner_in_bundle != target_in_bundle) {
+                        slot.target = nullptr;
+                        slot.resolved = false;
+                    }
                 }
             }
         }
@@ -251,7 +264,11 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
         for (auto it = files_.begin(); it != files_.end();) {
             if (owned_files.count(it->second.get())) {
                 SerializedFile* raw = it->second.get();
+                const std::string key = it->first;
+                const std::string base = to_lower(base_name(key));
                 rb->files.push_back(std::move(it->second));
+                rb->files_by_key[key] = raw;
+                if (!base.empty()) rb->files_by_key.emplace(base, raw);
                 retired_file_owner_[raw] = rb.get();
                 it = files_.erase(it);
             } else {
@@ -422,6 +439,69 @@ SerializedFile* AssetDatabase::file(const std::string& name) {
     return raw;
 }
 
+SerializedFile* AssetDatabase::file_in_bundle(const Bundle* bundle, const std::string& name) {
+    if (!bundle || !is_bundle_mounted(bundle)) return nullptr;
+    std::string resolved = name;
+    std::string key = to_lower(resolved);
+    for (char& c : key)
+        if (c == '\\') c = '/';
+    if (starts_with(key, "archive:/")) {
+        resolved = external_name(resolved);
+        key = to_lower(resolved);
+        for (char& c : key)
+            if (c == '\\') c = '/';
+    }
+    if (!bundle->find_entry(resolved)) return nullptr;
+    SerializedFile* sf = file(resolved);
+    if (!sf) return nullptr;
+    auto it = file_bundle_.find(sf);
+    return (it != file_bundle_.end() && it->second == bundle) ? sf : nullptr;
+}
+
+SerializedFile* AssetDatabase::file_in_retired_bundle(RetiredBundle& rb, const std::string& name) {
+    if (!rb.bundle) return nullptr;
+    std::string resolved = name;
+    std::string key = to_lower(resolved);
+    for (char& c : key)
+        if (c == '\\') c = '/';
+    if (starts_with(key, "archive:/")) {
+        resolved = external_name(resolved);
+        key = to_lower(resolved);
+        for (char& c : key)
+            if (c == '\\') c = '/';
+    }
+    const std::string base = to_lower(base_name(key));
+    if (auto it = rb.files_by_key.find(key); it != rb.files_by_key.end()) return it->second;
+    if (!base.empty()) {
+        if (auto it = rb.files_by_key.find(base); it != rb.files_by_key.end()) return it->second;
+    }
+    const Bundle::Entry* e = rb.bundle->find_entry(resolved);
+    if (!e && !base.empty()) e = rb.bundle->find_entry(base);
+    if (!e) return nullptr;
+    std::unique_ptr<IFile> f = rb.bundle->open_entry(*e);
+    if (!f) return nullptr;
+    const std::string* fallback_ver = nullptr;
+    const std::string& gv = game_unity_version();
+    if (!gv.empty()) fallback_ver = &gv;
+    else if (!SerializedFile::is_stripped_version(rb.bundle->revision())) fallback_ver = &rb.bundle->revision();
+    std::string error;
+    std::unique_ptr<SerializedFile> sf = SerializedFile::open(std::move(f), e->path, &schemas_, &error, fallback_ver);
+    if (!sf) {
+        RWARN("serialize", "%s (retired bundle): %s", e->path.c_str(), error.c_str());
+        return nullptr;
+    }
+    SerializedFile* raw = sf.get();
+    rb.files.push_back(std::move(sf));
+    rb.files_by_key[key] = raw;
+    if (!base.empty()) rb.files_by_key[base] = raw;
+    std::string entry_key = to_lower(e->path);
+    for (char& c : entry_key)
+        if (c == '\\') c = '/';
+    rb.files_by_key[entry_key] = raw;
+    retired_file_owner_[raw] = &rb;
+    return raw;
+}
+
 size_t AssetDatabase::discover() {
     SerializedFile* ggm = file("globalgamemanagers");
     if (!ggm) {
@@ -491,7 +571,19 @@ SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     if (slots.size() != n) slots.resize(n);
     ExternalSlot& slot = slots[static_cast<size_t>(file_id - 1)];
     if (!slot.resolved) {
-        slot.target = file(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+        const std::string ext = external_name(from->externals()[static_cast<size_t>(file_id - 1)].path);
+        SerializedFile* target = nullptr;
+        // Generation-aware resolution: if `from` belongs to a retired or active bundle that owns
+        // `ext`, resolve inside THAT bundle generation first (never crossing into a replacement
+        // bundle mounted at the same CAB-* name); fall back to active `file()` only for externals
+        // outside `from`'s own bundle.
+        if (auto rit = retired_file_owner_.find(from); rit != retired_file_owner_.end() && rit->second) {
+            target = file_in_retired_bundle(*rit->second, ext);
+        } else if (auto ait = file_bundle_.find(from); ait != file_bundle_.end() && ait->second) {
+            target = file_in_bundle(ait->second, ext);
+        }
+        if (!target) target = file(ext);
+        slot.target = target;
         slot.resolved = true;
     }
     return slot.target;
@@ -507,6 +599,14 @@ SerializedFile* AssetDatabase::external_if_open(SerializedFile* from, int32_t fi
         if (slot.resolved) return slot.target;
     }
     const std::string key = to_lower(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+    if (auto rit = retired_file_owner_.find(from); rit != retired_file_owner_.end() && rit->second) {
+        const RetiredBundle& rb = *rit->second;
+        if (auto it = rb.files_by_key.find(key); it != rb.files_by_key.end()) return it->second;
+        const std::string base = to_lower(base_name(key));
+        if (!base.empty()) {
+            if (auto it = rb.files_by_key.find(base); it != rb.files_by_key.end()) return it->second;
+        }
+    }
     auto it = files_.find(key);
     return it != files_.end() ? it->second.get() : nullptr;
 }

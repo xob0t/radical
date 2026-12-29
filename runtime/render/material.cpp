@@ -367,70 +367,97 @@ const bool g_registered = (assets::register_factory(ClassID::Shader, load_shader
 
 }  // namespace
 
+namespace {
+
+struct ShaderHandleKey {
+    const serialize::SerializedFile* file = nullptr;
+    int64_t path_id = 0;
+    bool operator==(const ShaderHandleKey& o) const noexcept { return file == o.file && path_id == o.path_id; }
+};
+
+struct ShaderHandleKeyHash {
+    size_t operator()(const ShaderHandleKey& k) const noexcept {
+        const size_t h1 = std::hash<const serialize::SerializedFile*>{}(k.file);
+        const size_t h2 = std::hash<int64_t>{}(k.path_id);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+struct IndexedShader {
+    serialize::ObjectHandle handle;
+    size_t order = 0;
+    bool parsed = false;
+};
+
+struct ResolvedShaderHit {
+    serialize::ObjectHandle handle;
+    size_t order = 0;
+};
+
+struct ShaderFileIndex {
+    const serialize::AssetDatabase* db = nullptr;
+    std::unordered_set<const serialize::SerializedFile*> indexed_files;
+    std::unordered_map<std::string, ResolvedShaderHit> by_name;
+    // Fast header-only index keyed by top-level m_Name (read at offset 0 via db.object_name(h)
+    // without skipping multi-hundred-KiB m_SubShaders tables). Verified on candidate hits via
+    // db.load(h, s) so m_ParsedForm.m_Name always remains authoritative while preserving exact
+    // discovery-order precedence across and within files.
+    std::unordered_map<std::string, std::vector<size_t>> by_obj_name;
+    // Every discovered Shader handle in exact file/object discovery order.
+    std::vector<IndexedShader> entries;
+    // Monotonic watermark: every entry at index < parsed_prefix has already been parsed into by_name.
+    size_t parsed_prefix = 0;
+    std::unordered_set<ShaderHandleKey, ShaderHandleKeyHash> parsed_keys;
+    std::optional<ShaderCatalog> catalog;
+
+    void clear(const serialize::AssetDatabase* next_db) {
+        db = next_db;
+        indexed_files.clear();
+        by_name.clear();
+        by_obj_name.clear();
+        entries.clear();
+        parsed_prefix = 0;
+        parsed_keys.clear();
+        catalog.reset();
+    }
+};
+
+ShaderFileIndex& shader_file_index() {
+    static ShaderFileIndex idx;
+    return idx;
+}
+
+}  // namespace
+
+void purge_shader_file_index(const std::unordered_set<const serialize::SerializedFile*>& closed) {
+    if (closed.empty()) return;
+    ShaderFileIndex& idx = shader_file_index();
+    for (const serialize::SerializedFile* f : closed) {
+        if (idx.indexed_files.count(f) != 0) {
+            idx.clear(idx.db);
+            return;
+        }
+    }
+}
+
 Shader* find_shader(const std::string& name) {
     for (Object* o : objects_of_class_raw(ClassID::Shader))
         if (o->name == name) return static_cast<Shader*>(o);
     if (!assets::is_open()) return nullptr;
     serialize::AssetDatabase& db = assets::db();
-    struct HandleKey {
-        const serialize::SerializedFile* file = nullptr;
-        int64_t path_id = 0;
-        bool operator==(const HandleKey& o) const noexcept { return file == o.file && path_id == o.path_id; }
-    };
-    struct HandleKeyHash {
-        size_t operator()(const HandleKey& k) const noexcept {
-            const size_t h1 = std::hash<const serialize::SerializedFile*>{}(k.file);
-            const size_t h2 = std::hash<int64_t>{}(k.path_id);
-            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
-        }
-    };
-    struct IndexedShader {
-        serialize::ObjectHandle handle;
-        size_t order = 0;
-        bool parsed = false;
-    };
-    struct ResolvedHit {
-        serialize::ObjectHandle handle;
-        size_t order = 0;
-    };
-    struct ShaderFileIndex {
-        const serialize::AssetDatabase* db = nullptr;
-        std::unordered_set<const serialize::SerializedFile*> indexed_files;
-        std::unordered_map<std::string, ResolvedHit> by_name;
-        // Fast header-only index keyed by top-level m_Name (read at offset 0 via db.object_name(h)
-        // without skipping multi-hundred-KiB m_SubShaders tables). Verified on candidate hits via
-        // db.load(h, s) so m_ParsedForm.m_Name always remains authoritative while preserving exact
-        // discovery-order precedence across and within files.
-        std::unordered_map<std::string, std::vector<size_t>> by_obj_name;
-        // Every discovered Shader handle in exact file/object discovery order.
-        std::vector<IndexedShader> entries;
-        // Monotonic watermark: every entry at index < parsed_prefix has already been parsed into by_name.
-        size_t parsed_prefix = 0;
-        std::unordered_set<HandleKey, HandleKeyHash> parsed_keys;
-        std::optional<ShaderCatalog> catalog;
-    };
-    static ShaderFileIndex idx;
-    if (idx.db != &db) {
-        idx.db = &db;
-        idx.indexed_files.clear();
-        idx.by_name.clear();
-        idx.by_obj_name.clear();
-        idx.entries.clear();
-        idx.parsed_prefix = 0;
-        idx.parsed_keys.clear();
-        idx.catalog.reset();
-    }
+    ShaderFileIndex& idx = shader_file_index();
+    if (idx.db != &db) idx.clear(&db);
     auto parse_entry = [&](size_t order) {
         IndexedShader& e = idx.entries[order];
         if (e.parsed) return;
         e.parsed = true;
-        const HandleKey key{e.handle.file, e.handle.path_id()};
+        const ShaderHandleKey key{e.handle.file, e.handle.path_id()};
         if (!idx.parsed_keys.insert(key).second) return;
         serialize::unity::Shader s;
         if (db.load(e.handle, s) && !s.name.empty()) {
             auto it = idx.by_name.find(s.name);
             if (it == idx.by_name.end() || order < it->second.order) {
-                idx.by_name[s.name] = ResolvedHit{e.handle, order};
+                idx.by_name[s.name] = ResolvedShaderHit{e.handle, order};
             }
         }
     };

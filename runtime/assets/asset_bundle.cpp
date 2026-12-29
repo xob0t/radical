@@ -9,6 +9,7 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "animation/data.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -194,7 +195,9 @@ void collect_live_referenced_files(std::unordered_set<const serialize::Serialize
         if (const auto* f = static_cast<const render::Mesh*>(o)->source().file) referenced.insert(f);
     });
     scan_class(ClassID::AnimationClip, [&](Object* o) {
-        if (const auto* f = static_cast<const AnimationClip*>(o)->source.file) referenced.insert(f);
+        const auto* clip = static_cast<const AnimationClip*>(o);
+        if (clip->source.file) referenced.insert(clip->source.file);
+        if (clip->data && clip->data->file) referenced.insert(clip->data->file);
     });
     scan_class(ClassID::Font, [&](Object* o) {
         const auto* font = static_cast<const text::Font*>(o);
@@ -771,7 +774,9 @@ void unload_asset_bundle(AssetBundle* ab, bool unload_all_loaded_objects, serial
                     return owned_set.count(static_cast<const render::Mesh*>(o)->source().file) != 0;
                 });
                 scan_class(ClassID::AnimationClip, [&](Object* o) {
-                    return owned_set.count(static_cast<const AnimationClip*>(o)->source.file) != 0;
+                    const auto* clip = static_cast<const AnimationClip*>(o);
+                    return owned_set.count(clip->source.file) != 0 ||
+                           (clip->data && owned_set.count(clip->data->file) != 0);
                 });
                 scan_class(ClassID::Font, [&](Object* o) {
                     const auto* f = static_cast<const text::Font*>(o);

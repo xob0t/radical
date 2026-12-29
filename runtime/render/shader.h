@@ -29,6 +29,12 @@ class AssetDatabase;
 struct Value;
 }  // namespace radical::serialize
 
+#include <unordered_set>
+
+namespace radical::serialize {
+class SerializedFile;
+}  // namespace radical::serialize
+
 namespace radical::render {
 
 struct CBParam {
@@ -363,6 +369,12 @@ bool shader_prewarm_postfx_enabled();
 // Registers a Shader asset handle discovered generically from scene components (e.g. PostProcessResources
 // referenced by a PostProcessLayer) so warmup_scene_shaders() can prewarm it at scene load.
 void register_discovered_shader(serialize::ObjectRef ref);
+// Purges pending shader warmup entries, discovery dedup keys, and Shader.Find file index entries backed
+// by SerializedFiles about to be closed (e.g. AssetBundle.Unload(true) or retired bundle reclamation).
+void purge_shader_warmup_files(const std::unordered_set<const serialize::SerializedFile*>& closed);
+void purge_shader_file_index(const std::unordered_set<const serialize::SerializedFile*>& closed);
+// TEST-ONLY: number of pending discovered shader refs awaiting warmup.
+size_t pending_discovered_shader_count_for_test();
 // Notes that the current scene contains a PostProcessLayer (used to pre-allocate the pooled post-FX RT).
 void note_scene_has_postprocess_layer();
 

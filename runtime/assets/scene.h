@@ -11,6 +11,7 @@
 #include "core/object_fwd.h"
 
 namespace radical::navigation { struct Surface; }
+namespace radical::serialize { class SerializedFile; }
 
 namespace radical::assets {
 
@@ -31,6 +32,8 @@ struct LoadedScene {
 bool load_scene(int index, LoadedScene& out);
 // Loads a scene from any SerializedFile in AssetDatabase (e.g. "level0" or a streamed-scene AssetBundle member).
 bool load_scene_file(const std::string& file_name, const std::string& scene_path, LoadedScene& out);
+// Loads a scene from an already-resolved exact SerializedFile (prevents cross-generation CAB-* aliasing).
+bool load_scene_file(serialize::SerializedFile* file, const std::string& scene_path, LoadedScene& out);
 
 // Recomputes active_in_hierarchy across loaded scene roots in one O(n) iterative pass (called at the end of
 // load_scene() before any Awake runs; exposed for tests of deferred scene-load wiring).

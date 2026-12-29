@@ -840,14 +840,22 @@ bool load_scene(int index, LoadedScene& out) {
 }
 
 bool load_scene_file(const std::string& file_name, const std::string& scene_path, LoadedScene& out) {
-    out = LoadedScene();
-    out.file = file_name;
-    out.path = scene_path;
-    ser::SerializedFile* f = db().file(out.file);
+    ser::SerializedFile* f = db().file(file_name);
     if (!f) {
-        RERROR("scene", "%s not found", out.file.c_str());
+        RERROR("scene", "%s not found", file_name.c_str());
         return false;
     }
+    return load_scene_file(f, scene_path, out);
+}
+
+bool load_scene_file(ser::SerializedFile* f, const std::string& scene_path, LoadedScene& out) {
+    out = LoadedScene();
+    if (!f) {
+        RERROR("scene", "null scene SerializedFile for '%s'", scene_path.c_str());
+        return false;
+    }
+    out.file = f->name();
+    out.path = scene_path;
     std::string table_err;
     if (!f->ensure_object_table(&table_err)) {
         RERROR("scene", "%s: failed to reload object table: %s", out.file.c_str(), table_err.c_str());

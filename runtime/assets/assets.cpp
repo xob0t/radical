@@ -17,6 +17,7 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "player/first_use.h"
+#include "render/shader.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -905,6 +906,7 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
 void purge_closed_files(const std::vector<ser::SerializedFile*>& files) {
     if (files.empty()) return;
     std::unordered_set<const ser::SerializedFile*> dead(files.begin(), files.end());
+    render::purge_shader_warmup_files(dead);
     std::vector<const Object*> orphaned;
     {
         std::lock_guard<platform::Mutex> lock(g_origin_mutex);

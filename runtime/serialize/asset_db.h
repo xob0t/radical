@@ -64,6 +64,9 @@ public:
     // resources") or a mounted bundle member ("CAB-..." / "archive:/CAB-.../CAB-..."),
     // opened on first use. nullptr if it doesn't exist or doesn't parse.
     SerializedFile* file(const std::string& name);
+    // Opens/returns `name` strictly from the actively mounted `bundle` generation (returns nullptr
+    // if `bundle` is not actively mounted, lacks `name`, or `name` resolves to another source).
+    SerializedFile* file_in_bundle(const Bundle* bundle, const std::string& name);
     // Whether a member exists in the overlay dir, loose in data_dir, in data.unity3d, or in a mounted bundle.
     bool has_file(const std::string& name);
     // Opens globalgamemanagers, every level the BuildSettings lists, and all of their externals.
@@ -275,8 +278,10 @@ private:
         // Declared BEFORE files and streams so EntryFiles backed by `bundle` destroy before `bundle`.
         std::shared_ptr<Bundle> bundle;
         std::vector<std::unique_ptr<SerializedFile>> files;
+        std::unordered_map<std::string, SerializedFile*> files_by_key;
         std::unordered_map<std::string, std::unique_ptr<IFile>> streams;
     };
+    SerializedFile* file_in_retired_bundle(RetiredBundle& rb, const std::string& name);
 
     IFileSystem& fs_;
     std::string data_dir_;
