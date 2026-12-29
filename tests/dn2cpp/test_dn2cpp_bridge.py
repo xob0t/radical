@@ -417,6 +417,10 @@ def check_bridge(p, csc, roslyn_csc, cli, fw, work, runtime_build):
         sys.exit(f"FAIL: CovNonGenRoot.Code shifted from slot {code_slot} in {base_vt} or {leaf_vt}")
     print("reentrant + covariant-override vtable codegen check OK")
 
+    # 2h. Isolated pseudo-custom-attribute regression checks (no-bloat, scan-order
+    #     independence, bound generic filter without typeof, and secondary user DLL).
+    check_pseudo_attributes(p, csc, cli, fw, work, env)
+
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = runtime_build.resolve() if runtime_build else (work / "rt-build")
     # bdwgc from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE), as tools/recovered/build.py
@@ -565,6 +569,344 @@ def check_bridge(p, csc, roslyn_csc, cli, fw, work, runtime_build):
     print(run([host_exe, game_dll, bf_file, net4_file], "host_test .NET 4 round trip", 120).stdout)
     print(f"NET4 BIDIRECTIONAL INTEROP PASSED ({net4_file.stat().st_size} bytes from .NET 4.x deserialized by dn2cpp)!")
     print("ALL DN2CPP BRIDGE CHECKS PASSED!")
+
+
+def _read_gen_text(gen_dir):
+    files = [*(gen_dir.glob("generated*.cpp")), *([gen_dir / "generated.h"] if (gen_dir / "generated.h").is_file() else [])]
+    return "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in sorted(files))
+
+
+def _read_uleb128(data, pos):
+    val = 0
+    shift = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def _packed_attr_rows(gen_text):
+    pools = {}
+    for m in re.finditer(r"const void\* const md_ptr_(\d+)\[\] = \{([^}]*)\};", gen_text):
+        pool_id = int(m.group(1))
+        entries = []
+        for e in m.group(2).split(","):
+            e = e.strip()
+            if not e:
+                continue
+            if e.startswith("(const void*)(") and e.endswith(")"):
+                e = e[len("(const void*)("):-1].strip()
+            entries.append(e)
+        pools[pool_id] = entries
+
+    rows = []
+    for m in re.finditer(r"const uint8_t md_record_attrtab_\w+\[\] = \{([^}]*)\};", gen_text):
+        data = [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
+        pos = 0
+        while pos < len(data):
+            start = pos
+            block_id, pos = _read_uleb128(data, pos)
+            total_len, pos = _read_uleb128(data, pos)
+            presence, pos = _read_uleb128(data, pos)
+            pool = pools.get(block_id, [])
+            fields = {}
+            for field_idx in range(6):
+                if presence & (1 << field_idx):
+                    val, pos = _read_uleb128(data, pos)
+                    fields[field_idx] = val
+            attr_type = pool[fields[0] - 1] if 0 in fields and 1 <= fields[0] <= len(pool) else ""
+            creator = pool[fields[1] - 1] if 1 in fields and 1 <= fields[1] <= len(pool) else "nullptr"
+            rows.append((attr_type, creator))
+            pos = start + total_len
+    return rows
+
+
+def _assert_pseudo_attr_constructed(gen_text, label, attr_type_sym, attr_ctor_pat):
+    if not re.search(attr_ctor_pat, gen_text):
+        sys.exit(f"FAIL ({label}): expected constructor matching {attr_ctor_pat!r} in generated C++")
+    # Every emitted Dn2CppAttrInfo row (native or packed) for this pseudo-attribute must
+    # carry a real &attrcreate_ factory, not nullptr.
+    row_re = re.compile(r"\{ &" + re.escape(attr_type_sym) + r", ([^,]+),")
+    creators = [f.strip() for f in row_re.findall(gen_text)]
+    want_type = "&" + attr_type_sym
+    for attr_type, creator in _packed_attr_rows(gen_text):
+        if attr_type == want_type:
+            creators.append(creator)
+    if not creators:
+        sys.exit(f"FAIL ({label}): no Dn2CppAttrInfo row emitted for {attr_type_sym}")
+    for factory in creators:
+        if not factory.startswith("&attrcreate_"):
+            sys.exit(f"FAIL ({label}): {attr_type_sym} row has non-factory creator {factory!r} (expected &attrcreate_*)")
+
+
+def check_pseudo_attributes(p, csc, cli, fw, work, env):
+    pa_dir = work / "pseudo-attr-checks"
+    pa_dir.mkdir(parents=True, exist_ok=True)
+
+    # (a) No-bloat check: all 5 ECMA-335 pseudo-custom-attribute flags present, plus
+    #     GetCustomAttributes(false) / GetCustomAttributesData(), with ZERO typeof(...)
+    #     or <T> reference to any of the 5 attribute types -> 0 references emitted.
+    nobloat_cs = pa_dir / "NoBloat.cs"
+    nobloat_exe = pa_dir / "NoBloat.exe"
+    nobloat_gen = pa_dir / "gen-nobloat"
+    nobloat_cs.write_text(r"""
+using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+[Serializable]
+public enum NB_Enum { Zero = 0, One = 1 }
+
+[Serializable]
+public class NB_Holder
+{
+    [NonSerialized]
+    public int Hidden;
+    public static void Take([In] int a, [Out] int b, [Optional] int c) { }
+}
+
+public static class Program
+{
+    public static int Main()
+    {
+        var a = typeof(NB_Holder).GetCustomAttributes(false);
+        var b = typeof(NB_Enum).GetCustomAttributes(false);
+        var c = typeof(NB_Holder).GetField("Hidden").GetCustomAttributes(false);
+        var d = typeof(NB_Holder).GetField("Hidden").GetCustomAttributesData();
+        var ps = typeof(NB_Holder).GetMethod("Take").GetParameters();
+        var e = ps[0].GetCustomAttributes(false);
+        var f = ps[1].GetCustomAttributes(false);
+        var g = ps[2].GetCustomAttributes(false);
+        return a.Length + b.Length + c.Length + d.Count + e.Length + f.Length + g.Length;
+    }
+}
+""", encoding="utf-8")
+    run([csc, "/nologo", "/target:exe", f"/out:{nobloat_exe}", nobloat_cs], "csc NoBloat.cs", CSC_TIMEOUT)
+    run([p.dotnet, "--fx-version", fw.name, cli, nobloat_exe, "--auto-ref", "--no-ildiet", "-o", nobloat_gen],
+        "transpile NoBloat.exe", TRANSPILE_TIMEOUT, env=env)
+    nobloat_text = _read_gen_text(nobloat_gen)
+    for forbidden in ("NonSerializedAttribute", "SerializableAttribute", "InAttribute", "OutAttribute", "OptionalAttribute"):
+        if forbidden in nobloat_text:
+            sys.exit(f"FAIL (pseudo no-bloat): unreferenced {forbidden} leaked into generated C++")
+
+    # (b) Scan-order independence: known-owner GetCustomAttributes(false) in a method
+    #     reached and scanned BEFORE any typeof(NonSerializedAttribute) / typeof(SerializableAttribute).
+    order_cs = pa_dir / "OrderCheck.cs"
+    order_exe = pa_dir / "OrderCheck.exe"
+    order_gen = pa_dir / "gen-order"
+    order_cs.write_text(r"""
+using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+[Serializable]
+public class OrderHolder
+{
+    [NonSerialized]
+    public int Secret;
+}
+
+public static class Program
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int Step1_ReadBeforeTypeof()
+    {
+        object[] fAttrs = typeof(OrderHolder).GetField("Secret").GetCustomAttributes(false);
+        object[] tAttrs = typeof(OrderHolder).GetCustomAttributes(typeof(Attribute), false);
+        return fAttrs.Length + tAttrs.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int Step2_TouchTypeofLater()
+    {
+        Type t1 = typeof(NonSerializedAttribute);
+        Type t2 = typeof(SerializableAttribute);
+        return t1.Name.Length + t2.Name.Length;
+    }
+
+    public static int Main()
+    {
+        return Step1_ReadBeforeTypeof() + Step2_TouchTypeofLater();
+    }
+}
+""", encoding="utf-8")
+    run([csc, "/nologo", "/target:exe", f"/out:{order_exe}", order_cs], "csc OrderCheck.cs", CSC_TIMEOUT)
+    run([p.dotnet, "--fx-version", fw.name, cli, order_exe, "--auto-ref", "--no-ildiet", "-o", order_gen],
+        "transpile OrderCheck.exe", TRANSPILE_TIMEOUT, env=env)
+    order_text = _read_gen_text(order_gen)
+    _assert_pseudo_attr_constructed(order_text, "scan-order NonSerialized",
+                                   "ti_System_NonSerializedAttribute", r"NonSerializedAttribute__ctor_m\d+")
+    _assert_pseudo_attr_constructed(order_text, "scan-order Serializable",
+                                   "ti_System_SerializableAttribute", r"SerializableAttribute__ctor_m\d+")
+
+    # (c) Bound generic filter GetCustomAttribute<NonSerializedAttribute>() /
+    #     GetCustomAttribute<SerializableAttribute>() and a bound delegate over
+    #     GetCustomAttributes<InAttribute> WITHOUT any typeof(...) reference.
+    bound_cs = pa_dir / "BoundFilterCheck.cs"
+    bound_exe = pa_dir / "BoundFilterCheck.exe"
+    bound_gen = pa_dir / "gen-bound"
+    bound_cs.write_text(r"""
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+[Serializable]
+public class BoundHolder
+{
+    [NonSerialized]
+    public int Secret;
+
+    public static void Take([In] int x) { }
+}
+
+public static class Program
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ReadUnknown(FieldInfo f)
+    {
+        return f.GetCustomAttribute<NonSerializedAttribute>() != null;
+    }
+
+    public static int Main()
+    {
+        FieldInfo f = typeof(BoundHolder).GetField("Secret");
+        var a = f.GetCustomAttribute<NonSerializedAttribute>();
+        var b = typeof(BoundHolder).GetCustomAttribute<SerializableAttribute>();
+        Func<ParameterInfo, IEnumerable<InAttribute>> boundDel = CustomAttributeExtensions.GetCustomAttributes<InAttribute>;
+        int c = 0;
+        foreach (var _ in boundDel(typeof(BoundHolder).GetMethod("Take").GetParameters()[0])) c++;
+        return (a != null ? 1 : 0) + (b != null ? 2 : 0) + (ReadUnknown(f) ? 4 : 0) + c;
+    }
+}
+""", encoding="utf-8")
+    run([csc, "/nologo", "/target:exe", f"/out:{bound_exe}", bound_cs], "csc BoundFilterCheck.cs", CSC_TIMEOUT)
+    run([p.dotnet, "--fx-version", fw.name, cli, bound_exe, "--auto-ref", "--no-ildiet", "-o", bound_gen],
+        "transpile BoundFilterCheck.exe", TRANSPILE_TIMEOUT, env=env)
+    bound_text = _read_gen_text(bound_gen)
+    _assert_pseudo_attr_constructed(bound_text, "bound-filter NonSerialized",
+                                   "ti_System_NonSerializedAttribute", r"NonSerializedAttribute__ctor_m\d+")
+    _assert_pseudo_attr_constructed(bound_text, "bound-filter Serializable",
+                                   "ti_System_SerializableAttribute", r"SerializableAttribute__ctor_m\d+")
+    _assert_pseudo_attr_constructed(bound_text, "bound-delegate In",
+                                   "ti_System_Runtime_InteropServices_InAttribute", r"InAttribute__ctor_m\d+")
+
+    # (d) Secondary user DLL POCO + enum with NO reachable methods, read through an
+    #     unknown-owner GetCustomAttributes(false) helper.
+    sec_lib_cs = pa_dir / "SecondaryPseudoLib.cs"
+    sec_lib_dll = pa_dir / "SecondaryPseudoLib.dll"
+    sec_app_cs = pa_dir / "SecondaryPseudoApp.cs"
+    sec_app_exe = pa_dir / "SecondaryPseudoApp.exe"
+    sec_gen = pa_dir / "gen-secondary"
+    sec_lib_cs.write_text(r"""
+using System;
+
+[Serializable]
+public enum SecEnum { Zero = 0, One = 1 }
+
+[Serializable]
+public class SecPoco
+{
+    [NonSerialized]
+    public int Hidden;
+}
+""", encoding="utf-8")
+    sec_app_cs.write_text(r"""
+using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+public static class Program
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int UnknownRead(MemberInfo m)
+    {
+        return m.GetCustomAttributes(false).Length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int TouchTypes()
+    {
+        return typeof(NonSerializedAttribute).Name.Length + typeof(SerializableAttribute).Name.Length;
+    }
+
+    public static int Main()
+    {
+        MemberInfo[] targets = new MemberInfo[] { typeof(SecPoco), typeof(SecEnum), typeof(SecPoco).GetField("Hidden") };
+        int sum = 0;
+        for (int i = 0; i < targets.Length; i++) sum += UnknownRead(targets[i]);
+        return sum + TouchTypes();
+    }
+}
+""", encoding="utf-8")
+    run([csc, "/nologo", "/target:library", f"/out:{sec_lib_dll}", sec_lib_cs], "csc SecondaryPseudoLib.cs", CSC_TIMEOUT)
+    run([csc, "/nologo", "/target:exe", f"/r:{sec_lib_dll}", f"/out:{sec_app_exe}", sec_app_cs],
+        "csc SecondaryPseudoApp.cs", CSC_TIMEOUT)
+    run([p.dotnet, "--fx-version", fw.name, cli, sec_app_exe, "-r", sec_lib_dll, "--auto-ref", "--no-ildiet", "-o", sec_gen],
+        "transpile SecondaryPseudoApp.exe", TRANSPILE_TIMEOUT, env=env)
+    sec_text = _read_gen_text(sec_gen)
+    _assert_pseudo_attr_constructed(sec_text, "secondary-dll NonSerialized",
+                                   "ti_System_NonSerializedAttribute", r"NonSerializedAttribute__ctor_m\d+")
+    _assert_pseudo_attr_constructed(sec_text, "secondary-dll Serializable",
+                                   "ti_System_SerializableAttribute", r"SerializableAttribute__ctor_m\d+")
+
+    # (e) Late-instantiated user generic specialization (declared only as a local
+    #     variable so Instantiate() runs during CompileReachableBodies / ComputeEmitted,
+    #     not initial reachability discovery) with unknown-owner reflection.
+    late_cs = pa_dir / "LateGenericCheck.cs"
+    late_exe = pa_dir / "LateGenericCheck.exe"
+    late_gen = pa_dir / "gen-late-generic"
+    late_cs.write_text(r"""
+using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+[Serializable]
+public class LateBox<T>
+{
+    [NonSerialized]
+    public T Secret;
+}
+
+public static class Program
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int UnknownRead(MemberInfo m)
+    {
+        return m.GetCustomAttributes(false).Length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int TouchLocal()
+    {
+        LateBox<int> local = null;
+        return local != null ? 1 : 0;
+    }
+
+    public static int Main()
+    {
+        Type t1 = typeof(NonSerializedAttribute);
+        Type t2 = typeof(SerializableAttribute);
+        return TouchLocal() + UnknownRead(t1) + t1.Name.Length + t2.Name.Length;
+    }
+}
+""", encoding="utf-8")
+    run([csc, "/nologo", "/target:exe", f"/out:{late_exe}", late_cs], "csc LateGenericCheck.cs", CSC_TIMEOUT)
+    run([p.dotnet, "--fx-version", fw.name, cli, late_exe, "--auto-ref", "--no-ildiet", "-o", late_gen],
+        "transpile LateGenericCheck.exe", TRANSPILE_TIMEOUT, env=env)
+    late_text = _read_gen_text(late_gen)
+    if "ti_LateBox_Int32" not in late_text:
+        sys.exit("FAIL (late-generic): expected ti_LateBox_Int32 to be emitted in generated C++")
+    _assert_pseudo_attr_constructed(late_text, "late-generic NonSerialized",
+                                   "ti_System_NonSerializedAttribute", r"NonSerializedAttribute__ctor_m\d+")
+    _assert_pseudo_attr_constructed(late_text, "late-generic Serializable",
+                                   "ti_System_SerializableAttribute", r"SerializableAttribute__ctor_m\d+")
+
+    print("isolated pseudo-custom-attribute checks OK (no-bloat, scan-order, bound-filter, secondary-dll, late-generic)")
 
 
 if __name__ == "__main__":

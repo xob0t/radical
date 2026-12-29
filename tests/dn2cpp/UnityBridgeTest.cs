@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Formatters.Binary;
 using System.Text;
@@ -569,6 +570,63 @@ namespace RadicalBridgeTest
     public class GenericHolder<T>
     {
         public T Value;
+    }
+
+    // Pseudo-custom attribute fixtures (ECMA-335 II.21.2.1):
+    // NonSerialized, Serializable, In, Out, Optional are encoded as metadata flags rather than PE CustomAttribute rows.
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class ExtraFieldMarkerAttribute : Attribute { }
+
+    public class PseudoAttrFieldHolder
+    {
+        // Only [NonSerialized] (no PE CustomAttribute rows, handles.Count == 0).
+        [NonSerialized]
+        public int OnlyNonSerialized;
+
+        // Both [NonSerialized] and a real PE custom attribute.
+        [NonSerialized]
+        [ExtraFieldMarker]
+        public string NonSerializedAndMarked;
+
+        public int PlainField;
+    }
+
+    [Serializable]
+    public class PseudoSerializableBase
+    {
+        public int BaseValue;
+    }
+
+    // Deliberately NOT [Serializable]: SerializableAttribute has Inherited = false.
+    public class PseudoNonSerializableDerived : PseudoSerializableBase
+    {
+        public int DerivedValue;
+    }
+
+    [Serializable]
+    public enum PseudoSerializableEnum
+    {
+        Zero = 0,
+        One = 1,
+    }
+
+    public static class PseudoParamTarget
+    {
+        public static void Probe([In] int inOnly, [Out] int outOnly, [Optional] int optOnly,
+            [In, Out, Optional] int combined, int plain)
+        {
+        }
+    }
+
+    // Open generic definition never statically closed: exercises CppEmitter.GenericDefinitionMembers.cs.
+    [Serializable]
+    public class PseudoGenericBox<T>
+    {
+        [NonSerialized]
+        public T Hidden;
+        public T Visible;
+
+        public void Take([In] T a, [Out] T b, [Optional] T c) { }
     }
 
     // Re-entrant CompleteMembers vtable regression fixtures (takuma-komatsu/dn2cpp#1384).
@@ -1845,6 +1903,189 @@ namespace RadicalBridgeTest
             if (loaded.listInt == null || loaded.listInt.Count != 3 || loaded.listInt[2] != 15) return 518;
             if (loaded.listStr == null || loaded.listStr.Count != 3 || loaded.listStr[2] != "omega") return 519;
             if (loaded.listObj == null || loaded.listObj.Count != 2 || loaded.listObj[1].kind != DamageKind.Plasma) return 520;
+            return 0;
+        }
+
+        // Dynamic/opaque reflection helper (mirrors Newtonsoft.Json's ReflectionUtils.GetAttributes)
+        // where the static analyzer cannot prove the concrete FieldInfo owner.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static object[] DynamicGetAttrs(object instance, string fieldName, Type attrType)
+        {
+            FieldInfo f = instance.GetType().GetField(fieldName, BindingFlags.Public | BindingFlags.Instance);
+            return attrType == null ? f.GetCustomAttributes(false) : f.GetCustomAttributes(attrType, false);
+        }
+
+        private static bool HasAttrData(IList<CustomAttributeData> list, Type attrType)
+        {
+            if (list == null) return false;
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].AttributeType == attrType)
+                    return true;
+            return false;
+        }
+
+        private static bool ContainsAttrInstance(object[] attrs, Type attrType)
+        {
+            if (attrs == null) return false;
+            for (int i = 0; i < attrs.Length; i++)
+                if (attrs[i] != null && attrs[i].GetType() == attrType)
+                    return true;
+            return false;
+        }
+
+        public static int PseudoCustomAttributesProbe()
+        {
+            // 1. [NonSerialized] on a field with NO other custom attributes (handles.Count == 0).
+            FieldInfo fOnly = typeof(PseudoAttrFieldHolder).GetField("OnlyNonSerialized");
+            if (fOnly == null) return 1;
+            if (!fOnly.IsNotSerialized) return 2;
+            if (!fOnly.IsDefined(typeof(NonSerializedAttribute), false)) return 3;
+            object[] onlyTyped = fOnly.GetCustomAttributes(typeof(NonSerializedAttribute), false);
+            if (onlyTyped == null || onlyTyped.Length != 1 || !(onlyTyped is NonSerializedAttribute[]) || !(onlyTyped[0] is NonSerializedAttribute)) return 4;
+            object[] onlyAll = fOnly.GetCustomAttributes(false);
+            if (onlyAll == null || onlyAll.Length != 1 || !ContainsAttrInstance(onlyAll, typeof(NonSerializedAttribute))) return 5;
+            if (!Attribute.IsDefined(fOnly, typeof(NonSerializedAttribute))) return 6;
+            if (!(Attribute.GetCustomAttribute(fOnly, typeof(NonSerializedAttribute)) is NonSerializedAttribute)) return 7;
+            if (!HasAttrData(fOnly.GetCustomAttributesData(), typeof(NonSerializedAttribute))) return 8;
+
+            // 2. [NonSerialized] combined with a real PE custom attribute ([ExtraFieldMarker]).
+            FieldInfo fBoth = typeof(PseudoAttrFieldHolder).GetField("NonSerializedAndMarked");
+            if (fBoth == null) return 10;
+            if (!fBoth.IsNotSerialized) return 11;
+            if (!fBoth.IsDefined(typeof(NonSerializedAttribute), false)) return 12;
+            if (!fBoth.IsDefined(typeof(ExtraFieldMarkerAttribute), false)) return 13;
+            object[] bothTyped = fBoth.GetCustomAttributes(typeof(NonSerializedAttribute), false);
+            if (bothTyped == null || bothTyped.Length != 1 || !(bothTyped is NonSerializedAttribute[])) return 14;
+            object[] bothAll = fBoth.GetCustomAttributes(false);
+            if (bothAll == null || bothAll.Length != 2
+                || !ContainsAttrInstance(bothAll, typeof(NonSerializedAttribute))
+                || !ContainsAttrInstance(bothAll, typeof(ExtraFieldMarkerAttribute))) return 15;
+            if (!Attribute.IsDefined(fBoth, typeof(NonSerializedAttribute))) return 16;
+            if (!(Attribute.GetCustomAttribute(fBoth, typeof(NonSerializedAttribute)) is NonSerializedAttribute)) return 17;
+            IList<CustomAttributeData> bothData = fBoth.GetCustomAttributesData();
+            if (!HasAttrData(bothData, typeof(NonSerializedAttribute))
+                || !HasAttrData(bothData, typeof(ExtraFieldMarkerAttribute))) return 18;
+
+            // 3. Normal field without [NonSerialized] must return false / empty / null.
+            FieldInfo fPlain = typeof(PseudoAttrFieldHolder).GetField("PlainField");
+            if (fPlain == null) return 20;
+            if (fPlain.IsNotSerialized) return 21;
+            if (fPlain.IsDefined(typeof(NonSerializedAttribute), false)) return 22;
+            if (fPlain.GetCustomAttributes(typeof(NonSerializedAttribute), false).Length != 0) return 23;
+            if (fPlain.GetCustomAttributes(false).Length != 0) return 24;
+            if (Attribute.IsDefined(fPlain, typeof(NonSerializedAttribute))) return 25;
+            if (Attribute.GetCustomAttribute(fPlain, typeof(NonSerializedAttribute)) != null) return 26;
+            if (HasAttrData(fPlain.GetCustomAttributesData(), typeof(NonSerializedAttribute))) return 27;
+
+            // 3b. Dynamic/unknown-owner reflection path (like Newtonsoft.Json).
+            object holderObj = new PseudoAttrFieldHolder();
+            object[] dynTyped = DynamicGetAttrs(holderObj, "OnlyNonSerialized", typeof(NonSerializedAttribute));
+            if (dynTyped == null || dynTyped.Length != 1 || !(dynTyped[0] is NonSerializedAttribute)) return 28;
+            object[] dynAll = DynamicGetAttrs(holderObj, "OnlyNonSerialized", null);
+            if (dynAll == null || !ContainsAttrInstance(dynAll, typeof(NonSerializedAttribute))) return 29;
+
+            // 4. [Serializable] type + non-serializable derived class (Inherited = false!).
+            Type baseT = typeof(PseudoSerializableBase);
+            Type derivedT = typeof(PseudoNonSerializableDerived);
+            if (!baseT.IsDefined(typeof(SerializableAttribute), false)) return 30;
+            object[] baseSer = baseT.GetCustomAttributes(typeof(SerializableAttribute), false);
+            if (baseSer == null || baseSer.Length != 1 || !(baseSer is SerializableAttribute[]) || !(baseSer[0] is SerializableAttribute)) return 31;
+            if (!ContainsAttrInstance(baseT.GetCustomAttributes(false), typeof(SerializableAttribute))) return 32;
+            if (!Attribute.IsDefined(baseT, typeof(SerializableAttribute), false)) return 33;
+            if (!(Attribute.GetCustomAttribute(baseT, typeof(SerializableAttribute), false) is SerializableAttribute)) return 34;
+            if (!HasAttrData(baseT.GetCustomAttributesData(), typeof(SerializableAttribute))) return 35;
+
+            if (derivedT.IsDefined(typeof(SerializableAttribute), false)) return 36;
+            if (derivedT.IsDefined(typeof(SerializableAttribute), true)) return 37;
+            if (derivedT.GetCustomAttributes(typeof(SerializableAttribute), true).Length != 0) return 38;
+            if (Attribute.IsDefined(derivedT, typeof(SerializableAttribute), true)) return 39;
+            if (Attribute.GetCustomAttribute(derivedT, typeof(SerializableAttribute), true) != null) return 40;
+            if (HasAttrData(derivedT.GetCustomAttributesData(), typeof(SerializableAttribute))) return 41;
+
+            // [Serializable] struct and [Serializable] enum both carry TypeAttributes.Serializable (0x2000).
+            if (!typeof(PointStruct).IsDefined(typeof(SerializableAttribute), false)) return 42;
+            if (typeof(PointStruct).GetCustomAttributes(typeof(SerializableAttribute), false).Length != 1) return 43;
+            if (!typeof(PseudoSerializableEnum).IsDefined(typeof(SerializableAttribute), false)) return 44;
+            if (typeof(PseudoSerializableEnum).GetCustomAttributes(typeof(SerializableAttribute), false).Length != 1) return 45;
+            if (!HasAttrData(typeof(PseudoSerializableEnum).GetCustomAttributesData(), typeof(SerializableAttribute))) return 46;
+
+            // 5. [In], [Out], [Optional] parameters on a method.
+            MethodInfo pm = typeof(PseudoParamTarget).GetMethod("Probe");
+            if (pm == null) return 50;
+            ParameterInfo[] ps = pm.GetParameters();
+            if (ps == null || ps.Length != 5) return 51;
+
+            // ps[0]: [In]
+            if (!ps[0].IsDefined(typeof(InAttribute), false) || ps[0].IsDefined(typeof(OutAttribute), false) || ps[0].IsDefined(typeof(OptionalAttribute), false)) return 52;
+            object[] p0Attrs = ps[0].GetCustomAttributes(typeof(InAttribute), false);
+            if (p0Attrs == null || p0Attrs.Length != 1 || !(p0Attrs is InAttribute[]) || !(p0Attrs[0] is InAttribute)) return 53;
+            if (!ContainsAttrInstance(ps[0].GetCustomAttributes(false), typeof(InAttribute))) return 54;
+            if (!HasAttrData(ps[0].GetCustomAttributesData(), typeof(InAttribute))) return 55;
+
+            // ps[1]: [Out]
+            if (ps[1].IsDefined(typeof(InAttribute), false) || !ps[1].IsDefined(typeof(OutAttribute), false) || ps[1].IsDefined(typeof(OptionalAttribute), false)) return 56;
+            object[] p1Attrs = ps[1].GetCustomAttributes(typeof(OutAttribute), false);
+            if (p1Attrs == null || p1Attrs.Length != 1 || !(p1Attrs is OutAttribute[]) || !(p1Attrs[0] is OutAttribute)) return 57;
+            if (!HasAttrData(ps[1].GetCustomAttributesData(), typeof(OutAttribute))) return 58;
+
+            // ps[2]: [Optional]
+            if (ps[2].IsDefined(typeof(InAttribute), false) || ps[2].IsDefined(typeof(OutAttribute), false) || !ps[2].IsDefined(typeof(OptionalAttribute), false)) return 59;
+            object[] p2Attrs = ps[2].GetCustomAttributes(typeof(OptionalAttribute), false);
+            if (p2Attrs == null || p2Attrs.Length != 1 || !(p2Attrs is OptionalAttribute[]) || !(p2Attrs[0] is OptionalAttribute)) return 60;
+            if (!HasAttrData(ps[2].GetCustomAttributesData(), typeof(OptionalAttribute))) return 61;
+
+            // ps[3]: [In, Out, Optional]
+            if (!ps[3].IsDefined(typeof(InAttribute), false) || !ps[3].IsDefined(typeof(OutAttribute), false) || !ps[3].IsDefined(typeof(OptionalAttribute), false)) return 62;
+            object[] p3All = ps[3].GetCustomAttributes(false);
+            if (p3All == null || p3All.Length != 3
+                || !ContainsAttrInstance(p3All, typeof(InAttribute))
+                || !ContainsAttrInstance(p3All, typeof(OutAttribute))
+                || !ContainsAttrInstance(p3All, typeof(OptionalAttribute))) return 63;
+            IList<CustomAttributeData> p3Data = ps[3].GetCustomAttributesData();
+            if (!HasAttrData(p3Data, typeof(InAttribute))
+                || !HasAttrData(p3Data, typeof(OutAttribute))
+                || !HasAttrData(p3Data, typeof(OptionalAttribute))) return 64;
+
+            // ps[4]: plain
+            if (ps[4].IsDefined(typeof(InAttribute), false) || ps[4].IsDefined(typeof(OutAttribute), false) || ps[4].IsDefined(typeof(OptionalAttribute), false)) return 65;
+            if (ps[4].GetCustomAttributes(false).Length != 0) return 66;
+
+            // 6. Open generic type definition (typeof(PseudoGenericBox<>)) with [Serializable], [NonSerialized] field, and [In]/[Out]/[Optional] params.
+            Type openGen = typeof(PseudoGenericBox<>);
+            if (!openGen.IsDefined(typeof(SerializableAttribute), false)) return 70;
+            object[] ogSer = openGen.GetCustomAttributes(typeof(SerializableAttribute), false);
+            if (ogSer == null || ogSer.Length != 1 || !(ogSer[0] is SerializableAttribute)) return 71;
+            if (!HasAttrData(openGen.GetCustomAttributesData(), typeof(SerializableAttribute))) return 72;
+
+            FieldInfo ogHidden = openGen.GetField("Hidden");
+            FieldInfo ogVisible = openGen.GetField("Visible");
+            if (ogHidden == null || ogVisible == null) return 73;
+            if (!ogHidden.IsNotSerialized) return 74;
+            if (!ogHidden.IsDefined(typeof(NonSerializedAttribute), false)) return 75;
+            object[] ogHidAttrs = ogHidden.GetCustomAttributes(typeof(NonSerializedAttribute), false);
+            if (ogHidAttrs == null || ogHidAttrs.Length != 1 || !(ogHidAttrs[0] is NonSerializedAttribute)) return 76;
+            if (!HasAttrData(ogHidden.GetCustomAttributesData(), typeof(NonSerializedAttribute))) return 77;
+            if (ogVisible.IsNotSerialized || ogVisible.IsDefined(typeof(NonSerializedAttribute), false)) return 78;
+
+            MethodInfo ogTake = openGen.GetMethod("Take");
+            if (ogTake == null) return 79;
+            ParameterInfo[] ogParams = ogTake.GetParameters();
+            if (ogParams == null || ogParams.Length != 3) return 80;
+            if (!ogParams[0].IsDefined(typeof(InAttribute), false) || ogParams[0].GetCustomAttributes(typeof(InAttribute), false).Length != 1) return 81;
+            if (!ogParams[1].IsDefined(typeof(OutAttribute), false) || ogParams[1].GetCustomAttributes(typeof(OutAttribute), false).Length != 1) return 82;
+            if (!ogParams[2].IsDefined(typeof(OptionalAttribute), false) || ogParams[2].GetCustomAttributes(typeof(OptionalAttribute), false).Length != 1) return 83;
+
+            // 7. Generic CustomAttributeExtensions.GetCustomAttribute<T>() / GetCustomAttributes<T>() over pseudo-attributes.
+            if (fOnly.GetCustomAttribute<NonSerializedAttribute>() == null) return 90;
+            if (fOnly.GetCustomAttributes<NonSerializedAttribute>().Count() != 1) return 91;
+            if (fPlain.GetCustomAttribute<NonSerializedAttribute>() != null) return 92;
+            if (fPlain.GetCustomAttributes<NonSerializedAttribute>().Count() != 0) return 93;
+            if (baseT.GetCustomAttribute<SerializableAttribute>() == null) return 94;
+            if (derivedT.GetCustomAttribute<SerializableAttribute>(true) != null) return 95;
+            if (ps[0].GetCustomAttribute<InAttribute>() == null) return 96;
+            if (ps[1].GetCustomAttribute<OutAttribute>() == null) return 97;
+            if (ps[2].GetCustomAttribute<OptionalAttribute>() == null) return 98;
+
             return 0;
         }
     }
