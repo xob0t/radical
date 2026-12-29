@@ -30,10 +30,25 @@ public:
     AssetDatabase(const AssetDatabase&) = delete;
     AssetDatabase& operator=(const AssetDatabase&) = delete;
 
+    // Mounts a runtime UnityFS Bundle (e.g. from AssetBundle.LoadFromFile) alongside data.unity3d
+    // and loose files so its members (CAB-* serialized files and .resS/.resource streams) resolve
+    // in file(), has_file(), external(), and open_stream(). Idempotent if already mounted.
+    void mount_bundle(std::shared_ptr<Bundle> bundle);
+    // Unmounts a runtime Bundle. When `close_files` is true (default), closes SerializedFiles and
+    // streams opened from this bundle, clears external_cache_ links to them, and evicts their cached
+    // structs and embedded-tree programs. Callers using assets::load() must forget those files' objects first.
+    void unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool close_files = true);
+    const std::vector<std::shared_ptr<Bundle>>& mounted_bundles() const { return mounted_bundles_; }
+    // All currently open SerializedFiles that were opened from `bundle`.
+    std::vector<SerializedFile*> files_from_bundle(const Bundle* bundle) const;
+    // The game's Unity version from globalgamemanagers (used as schema fallback for stripped "0.0.0" bundle files).
+    const std::string& game_unity_version();
+
     // A file by its name relative to the data folder ("level0", "Resources/unity default
-    // resources"), opened on first use. nullptr if it doesn't exist or doesn't parse.
+    // resources") or a mounted bundle member ("CAB-..." / "archive:/CAB-.../CAB-..."),
+    // opened on first use. nullptr if it doesn't exist or doesn't parse.
     SerializedFile* file(const std::string& name);
-    // Whether a member exists in the overlay dir, loose in data_dir, or in data.unity3d.
+    // Whether a member exists in the overlay dir, loose in data_dir, in data.unity3d, or in a mounted bundle.
     bool has_file(const std::string& name);
     // Opens globalgamemanagers, every level the BuildSettings lists, and all of their externals.
     // Returns the number of files open.
@@ -224,17 +239,22 @@ private:
 
     Bundle* ensure_data_bundle();
     std::unique_ptr<IFile> open_member(const std::string& name, bool check_overlay, bool try_loose_basename,
-                                       bool* from_overlay = nullptr);
+                                       bool* from_overlay = nullptr, const Bundle** from_bundle = nullptr);
     IFile* stream_file(const std::string& path);
+    void evict_file_caches(SerializedFile* f);
 
     IFileSystem& fs_;
     std::string data_dir_;
     std::string overlay_dir_;
     SchemaSet schemas_;
-    // Declared before files_ and streams_ so any EntryFile backed by data.unity3d is destroyed first.
+    // Declared before files_ and streams_ so any EntryFile backed by data.unity3d or a mounted bundle is destroyed first.
     std::shared_ptr<Bundle> data_bundle_;
     bool data_bundle_probed_ = false;
+    std::vector<std::shared_ptr<Bundle>> mounted_bundles_;
+    std::string game_unity_version_;
+    bool probing_ggm_ = false;
     std::unordered_map<std::string, std::unique_ptr<SerializedFile>> files_;  // by lower-case name
+    std::unordered_map<const SerializedFile*, const Bundle*> file_bundle_;
     std::unordered_map<std::string, bool> missing_;
     std::vector<SerializedFile*> order_;
     struct ExternalSlot {
@@ -245,6 +265,7 @@ private:
     std::unordered_map<const ObjectInfo*, Cached> cache_;
     std::map<std::pair<const void*, const void*>, std::unique_ptr<Program>> programs_;
     std::unordered_map<std::string, std::unique_ptr<IFile>> streams_;
+    std::unordered_map<std::string, const Bundle*> stream_bundle_;
     std::unordered_map<std::string, std::vector<std::pair<SerializedFile*, unity::PPtr>>> resource_index_;
     bool resource_index_built_ = false;
     bool shared_discovered_ = false;

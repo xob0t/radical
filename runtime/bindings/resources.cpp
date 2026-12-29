@@ -922,16 +922,25 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildInde
     return il2cpp::il2cpp_string_new_len("", 0);
 }
 
-RADICAL_ICALL(
-    "UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildIndex_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
-    void, scene_utility_get_scene_path_by_build_index_injected, (int32_t build_index, ManagedSpanWrapper* ret)) {
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildIndex_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, scene_utility_get_scene_path_by_build_index_injected,
+              (int32_t build_index, ManagedSpanWrapper* ret)) {
     const std::vector<std::string>* scenes =
         g_test_build_scenes ? g_test_build_scenes : (assets::is_open() ? &assets::settings().scenes : nullptr);
-    if (scenes && build_index >= 0 && size_t(build_index) < scenes->size()) {
+    if (scenes && build_index >= 0 && size_t(build_index) < scenes->size())
         managed::set_out_string(ret, (*scenes)[size_t(build_index)]);
-        return;
-    }
-    managed::set_out_string(ret, "");
+    else
+        managed::set_out_string(ret, "");
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneUtility::GetBuildIndexByScenePath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
+              int32_t, scene_utility_get_build_index_by_scene_path_injected, (ManagedSpanWrapper* scene_path)) {
+    return player::build_index_by_scene_path(managed::to_utf8(scene_path));
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneUtility::GetBuildIndexByScenePath(System.String)", int32_t,
+              scene_utility_get_build_index_by_scene_path, (Il2CppString* scene_path)) {
+    return player::build_index_by_scene_path(managed::to_utf8(scene_path));
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetSceneByBuildIndex_Injected(System.Int32,UnityEngine.SceneManagement.Scene&)",
@@ -979,7 +988,7 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::get_sceneCount()", int3
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::get_loadedSceneCount()", int32_t, scene_manager_loaded_count,
               ()) {
-    return player::scene_count();
+    return player::loaded_scene_count();
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::GetActiveScene_Injected(UnityEngine.SceneManagement.Scene&)",
@@ -1057,7 +1066,9 @@ bool scene_get_is_loaded_impl(int32_t handle) {
 
 int32_t scene_get_loading_state_impl(int32_t handle) {
     const player::SceneRecord* s = player::find_scene(handle);
-    return (s && s->loaded) ? 2 : 0;  // LoadingState.Loaded = 2
+    if (!s) return 0;             // LoadingState.NotLoaded = 0
+    if (s->loaded) return 2;      // LoadingState.Loaded = 2
+    return s->loading ? 1 : 0;    // LoadingState.Loading = 1
 }
 
 int32_t scene_get_build_index_impl(int32_t handle) {

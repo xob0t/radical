@@ -357,6 +357,51 @@ const ArrayOps kResourceEntryVec = {&ResourceManager::Entry::kFields, vec_resize
 const Field kResourceManagerFields[] = {RF_ARRAY(ResourceManager, "m_Container", container, kResourceEntryVec)};
 TABLE(ResourceManager, "ResourceManager", kResourceManagerFields);
 
+const Field kAssetBundleAssetInfoFields[] = {
+    RF_OPT(AssetBundle::AssetInfo, "preloadIndex", I32, preload_index),
+    RF_OPT(AssetBundle::AssetInfo, "preloadSize", I32, preload_size),
+    RF_STRUCT(AssetBundle::AssetInfo, "asset", asset, PPtr),
+};
+TABLE(AssetBundle::AssetInfo, "AssetInfo", kAssetBundleAssetInfoFields);
+
+const Field kAssetBundleContainerEntryFields[] = {
+    RF(AssetBundle::ContainerEntry, "first", String, path),
+    RF_STRUCT(AssetBundle::ContainerEntry, "second", info, AssetBundle::AssetInfo),
+};
+TABLE(AssetBundle::ContainerEntry, "AssetBundle container pair", kAssetBundleContainerEntryFields);
+
+const Field kAssetBundleSceneHashEntryFields[] = {
+    RF(AssetBundle::SceneHashEntry, "first", String, path),
+    RF(AssetBundle::SceneHashEntry, "second", String, hash),
+};
+TABLE(AssetBundle::SceneHashEntry, "AssetBundle scene hash pair", kAssetBundleSceneHashEntryFields);
+
+namespace {
+const ArrayOps kAssetBundleContainerVec = {&AssetBundle::ContainerEntry::kFields,
+                                           vec_resize<std::vector<AssetBundle::ContainerEntry>>,
+                                           vec_at<std::vector<AssetBundle::ContainerEntry>>};
+const ArrayOps kAssetBundleSceneHashVec = {&AssetBundle::SceneHashEntry::kFields,
+                                           vec_resize<std::vector<AssetBundle::SceneHashEntry>>,
+                                           vec_at<std::vector<AssetBundle::SceneHashEntry>>};
+}  // namespace
+
+const Field kAssetBundleFields[] = {
+    RF_OPT(AssetBundle, "m_Name", String, name),
+    Field{"m_PreloadTable", FieldKind::Array, static_cast<uint32_t>(offsetof(AssetBundle, preload_table)), nullptr,
+          &kPPtrVec, true},
+    Field{"m_Container", FieldKind::Array, static_cast<uint32_t>(offsetof(AssetBundle, container)), nullptr,
+          &kAssetBundleContainerVec, true},
+    Field{"m_MainAsset", FieldKind::Struct, static_cast<uint32_t>(offsetof(AssetBundle, main_asset)),
+          &AssetBundle::AssetInfo::kFields, nullptr, true},
+    RF_OPT(AssetBundle, "m_AssetBundleName", String, asset_bundle_name),
+    Field{"m_Dependencies", FieldKind::Array, static_cast<uint32_t>(offsetof(AssetBundle, dependencies)), nullptr,
+          &kStringVec, true},
+    RF_OPT(AssetBundle, "m_IsStreamedSceneAssetBundle", Bool, is_streamed_scene),
+    Field{"m_SceneHashes", FieldKind::Array, static_cast<uint32_t>(offsetof(AssetBundle, scene_hashes)), nullptr,
+          &kAssetBundleSceneHashVec, true},
+};
+TABLE(AssetBundle, "AssetBundle", kAssetBundleFields);
+
 const char* bound_class_name(int32_t class_id) {
     switch (class_id) {
     case GameObject::kClassId: return "GameObject";
@@ -379,6 +424,7 @@ const char* bound_class_name(int32_t class_id) {
     case InputManager::kClassId: return "InputManager";
     case BuildSettings::kClassId: return "BuildSettings";
     case ResourceManager::kClassId: return "ResourceManager";
+    case AssetBundle::kClassId: return "AssetBundle";
     default: return nullptr;
     }
 }

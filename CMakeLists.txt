@@ -361,6 +361,7 @@ add_library(radical_runtime OBJECT
   runtime/bindings/camera.cpp
   runtime/bindings/box_collider.cpp
   runtime/bindings/application.cpp
+  runtime/bindings/assetbundle.cpp
   runtime/bindings/json_utility.cpp
   runtime/bindings/math.cpp
   runtime/core/unity_math.cpp
@@ -735,6 +736,11 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(bundle_and_typetree
     SOURCES tests/serialize/bundle_and_typetree_test.cpp
     LIBS radical_serialize radical_lz4)
+  # Multi-bundle AssetDatabase, stripped 0.0.0 version fallback, AssetBundle lookup, streamed scenes & icalls.
+  radical_add_test(assetbundle
+    SOURCES tests/serialize/assetbundle_test.cpp
+    LIBS radical_lz4
+    RUNTIME BUILD_DIR)
   radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
   radical_add_test(gxm_swizzle SOURCES tests/core/gxm_swizzle_test.cpp)
   radical_add_test(gxm_mips SOURCES tests/core/gxm_mips_test.cpp)

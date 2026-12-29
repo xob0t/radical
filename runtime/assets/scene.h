@@ -29,6 +29,8 @@ struct LoadedScene {
 
 // Loads build scene `index`. False if it doesn't exist or doesn't parse.
 bool load_scene(int index, LoadedScene& out);
+// Loads a scene from any SerializedFile in AssetDatabase (e.g. "level0" or a streamed-scene AssetBundle member).
+bool load_scene_file(const std::string& file_name, const std::string& scene_path, LoadedScene& out);
 
 // Recomputes active_in_hierarchy across loaded scene roots in one O(n) iterative pass (called at the end of
 // load_scene() before any Awake runs; exposed for tests of deferred scene-load wiring).

@@ -3,6 +3,7 @@
 
 target_sources(radical_runtime PRIVATE
   runtime/assets/assets.cpp
+  runtime/assets/asset_bundle.cpp
   runtime/assets/asset_objects.cpp
   runtime/assets/managed_fields.cpp
   runtime/assets/scene.cpp

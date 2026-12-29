@@ -357,6 +357,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 120: return {"UnityEngine", "LineRenderer"};
         case 128: return {"UnityEngine", "Font"};
         case 137: return {"UnityEngine", "SkinnedMeshRenderer"};
+        case 142: return {"UnityEngine", "AssetBundle"};
 #ifdef RADICAL_PHYSICS3D
         case 64: return {"UnityEngine", "MeshCollider"};
         case 134: return {"UnityEngine", "PhysicsMaterial"};
@@ -451,7 +452,7 @@ Object* make_placeholder(ser::ObjectHandle h) {
 void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
     if (o->asset_finished) return;
     o->asset_finished = true;
-    const bool scene = is_scene_file(h.file);
+    const bool scene = (sc != nullptr) || is_scene_file(h.file);
     o->from_scene_file = scene;
     o->persistent_asset = !scene;
     if (o->persistent_asset) notify_persistent_asset_changed(o);
@@ -618,12 +619,10 @@ SceneLoadScope::~SceneLoadScope() {
 
 void adopt(ser::ObjectHandle h, Object* o) {
     if (!h || !o) return;
-    if (is_scene_file(h.file)) {
-        if (SceneLoadState* sc = active_scene_scope(h.file)) {
-            sc->entries[h.info->path_id].object = o;
-            finish(h, o, sc);
-            return;
-        }
+    if (SceneLoadState* sc = g_scene_load ? active_scene_scope(h.file) : nullptr) {
+        sc->entries[h.info->path_id].object = o;
+        finish(h, o, sc);
+        return;
     }
     g_cache.upsert(h.file, h.info->path_id) = o;
     finish(h, o, nullptr);
@@ -631,7 +630,7 @@ void adopt(ser::ObjectHandle h, Object* o) {
 
 bool is_loaded(ser::ObjectHandle h) {
     if (!h) return false;
-    if (SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr) {
+    if (SceneLoadState* sc = g_scene_load ? active_scene_scope(h.file) : nullptr) {
         auto it = sc->entries.find(h.info->path_id);
         return it != sc->entries.end() && it->second.object != nullptr;
     }
@@ -643,7 +642,7 @@ Object* find_loaded(ser::SerializedFile* from, int32_t file_id, int64_t path_id)
     if (!from || path_id == 0 || !g_open || !g_db) return nullptr;
     ser::SerializedFile* target = g_db->external_if_open(from, file_id);
     if (!target) return nullptr;
-    if (SceneLoadState* sc = is_scene_file(target) ? active_scene_scope(target) : nullptr) {
+    if (SceneLoadState* sc = g_scene_load ? active_scene_scope(target) : nullptr) {
         auto it = sc->entries.find(path_id);
         return it != sc->entries.end() ? it->second.object : nullptr;
     }
@@ -664,7 +663,7 @@ Object* load(ser::ObjectHandle h) {
                (long long)h.info->path_id);
         return nullptr;
     }
-    SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr;
+    SceneLoadState* sc = g_scene_load ? active_scene_scope(h.file) : nullptr;
     const int32_t cid = h.class_id();
     if (sc) {
         auto it = sc->entries.find(h.info->path_id);

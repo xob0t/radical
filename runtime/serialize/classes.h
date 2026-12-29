@@ -318,6 +318,35 @@ struct ResourceManager {
     static const FieldTable kFields;
 };
 
+struct AssetBundle {
+    static constexpr int32_t kClassId = 142;
+    struct AssetInfo {
+        int32_t preload_index = 0;
+        int32_t preload_size = 0;
+        PPtr asset;
+        static const FieldTable kFields;
+    };
+    struct ContainerEntry {
+        std::string path;
+        AssetInfo info;
+        static const FieldTable kFields;
+    };
+    struct SceneHashEntry {
+        std::string path;
+        std::string hash;
+        static const FieldTable kFields;
+    };
+    std::string name;
+    std::vector<PPtr> preload_table;
+    std::vector<ContainerEntry> container;
+    AssetInfo main_asset;
+    std::string asset_bundle_name;
+    std::vector<std::string> dependencies;
+    bool is_streamed_scene = false;
+    std::vector<SceneHashEntry> scene_hashes;
+    static const FieldTable kFields;
+};
+
 // For the dump tool: names of the classes above, by class id; nullptr if not bound.
 const char* bound_class_name(int32_t class_id);
 

@@ -47,16 +47,22 @@ bool SerializedFile::looks_serialized(IFile& file) {
     return be32(h + 4) == file.size();
 }
 
+bool SerializedFile::is_stripped_version(const std::string& version) {
+    return version.empty() || version == "0.0.0" ||
+           (version.size() >= 4 && version.compare(0, 4, "0.0.") == 0);
+}
+
 std::unique_ptr<SerializedFile> SerializedFile::open(std::unique_ptr<IFile> file, std::string name,
-                                                     SchemaSet* schemas, std::string* error) {
+                                                     SchemaSet* schemas, std::string* error,
+                                                     const std::string* fallback_unity_version) {
     std::unique_ptr<SerializedFile> sf(new SerializedFile());
     sf->file_ = std::move(file);
     sf->name_ = std::move(name);
-    if (!sf->parse(schemas, error)) return nullptr;
+    if (!sf->parse(schemas, fallback_unity_version, error)) return nullptr;
     return sf;
 }
 
-bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
+bool SerializedFile::parse(SchemaSet* schemas, const std::string* fallback_unity_version, std::string* error) {
     uint8_t h[48] = {};
     if (file_->size() < 20 || !file_->read(0, h, 20)) return fail(error, "file too small for a header");
     metadata_size_ = be32(h + 0);
@@ -90,7 +96,13 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
     r.seek(header_size);
 
     if (format_ >= 7) r.cstr(unity_version_);
-    if (schemas) schema_ = schemas->get(unity_version_);
+    if (schemas) {
+        const std::string& schema_ver =
+            (is_stripped_version(unity_version_) && fallback_unity_version && !fallback_unity_version->empty())
+                ? *fallback_unity_version
+                : unity_version_;
+        schema_ = schemas->get(schema_ver);
+    }
     if (format_ >= 8) platform_ = r.i32();
     if (format_ >= 13) enable_type_tree_ = r.boolean();
 

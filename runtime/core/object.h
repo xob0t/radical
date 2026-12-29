@@ -1158,7 +1158,7 @@ constexpr ClassIdBitset kNonComponentSmallBits = []() constexpr {
     constexpr ClassID kNonComponents[] = {
         ClassID::Object, ClassID::GameObject, ClassID::Avatar, ClassID::AvatarMask,
         ClassID::AnimationClip, ClassID::AudioClip, ClassID::AnimatorController, ClassID::MonoScript,
-        ClassID::AnimatorOverrideController, ClassID::TextAsset, ClassID::Font, ClassID::Material,
+        ClassID::AnimatorOverrideController, ClassID::TextAsset, ClassID::AssetBundle, ClassID::Font, ClassID::Material,
         ClassID::Texture, ClassID::Texture2D, ClassID::Cubemap, ClassID::Mesh, ClassID::Shader,
         ClassID::RenderTexture, ClassID::Sprite, ClassID::PhysicsMaterial2D, ClassID::PhysicsMaterial,
         ClassID::RenderSettings, ClassID::LightmapSettings, ClassID::AudioMixer, ClassID::AudioMixerGroup,
@@ -1209,6 +1209,7 @@ static_assert(!object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::Mono
 static_assert(object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::GameObject)));
 static_assert(object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::Cubemap)));
 static_assert(object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::Material)));
+static_assert(object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::AssetBundle)));
 static_assert(object_detail::kBehaviourSmallBits.test(uint32_t(ClassID::MonoBehaviour)));
 static_assert(object_detail::kBehaviourSmallBits.test(uint32_t(ClassID::AudioSource)));
 static_assert(!object_detail::kBehaviourSmallBits.test(uint32_t(ClassID::Transform)));

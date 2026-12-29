@@ -41,6 +41,7 @@ enum class ClassID : int32_t {
     PlayableDirector = 320,
     // Assets (runtime/assets).
     TextAsset = 49,
+    AssetBundle = 142,
     // Legacy text (runtime/text).
     Font = 128,
     // Render objects (runtime/render).

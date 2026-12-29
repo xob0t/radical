@@ -87,10 +87,14 @@ class SerializedFile {
 public:
     ~SerializedFile();
     // Parses the header and metadata. The schema for the file's Unity version comes from schemas
-    // (may be null: then only embedded type trees are available). On failure returns nullptr and
-    // sets *error.
+    // (may be null: then only embedded type trees are available). When the file has a stripped Unity
+    // version ("0.0.0" / empty) and `fallback_unity_version` is non-empty, that version is used to
+    // select the schema. On failure returns nullptr and sets *error.
     static std::unique_ptr<SerializedFile> open(std::unique_ptr<IFile> file, std::string name, SchemaSet* schemas,
-                                                std::string* error = nullptr);
+                                                std::string* error = nullptr,
+                                                const std::string* fallback_unity_version = nullptr);
+    // True when a SerializedFile's Unity version string was stripped by Unity (empty or "0.0.*").
+    static bool is_stripped_version(const std::string& version);
     // A quick check of the header: plausible format version and sizes.
     static bool looks_serialized(IFile& file);
 
@@ -162,7 +166,7 @@ public:
 
 private:
     SerializedFile() = default;
-    bool parse(SchemaSet* schemas, std::string* error);
+    bool parse(SchemaSet* schemas, const std::string* fallback_unity_version, std::string* error);
     bool parse_objects(ByteReader& r, std::string* error);
     bool parse_type(ByteReader& r, bool is_ref, SerializedType& t);
 

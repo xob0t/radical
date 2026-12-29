@@ -833,10 +833,16 @@ void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
 }
 
 bool load_scene(int index, LoadedScene& out) {
-    out = LoadedScene();
-    out.file = "level" + std::to_string(index);
+    std::string scene_path;
     const Settings& s = settings();
-    if (index >= 0 && size_t(index) < s.scenes.size()) out.path = s.scenes[size_t(index)];
+    if (index >= 0 && size_t(index) < s.scenes.size()) scene_path = s.scenes[size_t(index)];
+    return load_scene_file("level" + std::to_string(index), scene_path, out);
+}
+
+bool load_scene_file(const std::string& file_name, const std::string& scene_path, LoadedScene& out) {
+    out = LoadedScene();
+    out.file = file_name;
+    out.path = scene_path;
     ser::SerializedFile* f = db().file(out.file);
     if (!f) {
         RERROR("scene", "%s not found", out.file.c_str());
