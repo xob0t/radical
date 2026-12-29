@@ -151,7 +151,7 @@ Object* instantiate(Object* original, Transform* parent = nullptr, bool world_po
 
 // Object.Destroy / Object.DestroyImmediate.
 void destroy(Object* obj, float delay = 0.0f);
-void destroy_immediate(Object* obj);
+void destroy_immediate(Object* obj, bool allow_destroying_assets = false);
 // Internal bulk retirement for persistent assets (e.g. AssetBundle.Unload(true)), bypassing
 // destroy_immediate's persistent_asset guard. Sorts holders before leaf assets, forgets asset
 // cache/origin entries, runs subsystem forget batches, retires objects, and flushes graveyard when safe.

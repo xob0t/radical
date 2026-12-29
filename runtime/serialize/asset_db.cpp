@@ -225,9 +225,34 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
         order_.erase(std::remove_if(order_.begin(), order_.end(),
                                     [&](SerializedFile* sf) { return owned_files.count(sf) != 0; }),
                      order_.end());
+        if (close_files) {
+            for (auto it = files_.begin(); it != files_.end();) {
+                if (owned_files.count(it->second.get())) it = files_.erase(it);
+                else ++it;
+            }
+        }
+    }
+    if (close_files) {
+        for (auto it = stream_bundle_.begin(); it != stream_bundle_.end();) {
+            if (it->second == target) {
+                streams_.erase(it->first);
+                it = stream_bundle_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        missing_.clear();
+        return;
+    }
+
+    auto rb = std::make_unique<RetiredBundle>();
+    rb->bundle = bundle;
+    if (!owned_files.empty()) {
         for (auto it = files_.begin(); it != files_.end();) {
             if (owned_files.count(it->second.get())) {
-                if (!close_files) retired_files_.push_back(std::move(it->second));
+                SerializedFile* raw = it->second.get();
+                rb->files.push_back(std::move(it->second));
+                retired_file_owner_[raw] = rb.get();
                 it = files_.erase(it);
             } else {
                 ++it;
@@ -237,7 +262,7 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
     for (auto it = stream_bundle_.begin(); it != stream_bundle_.end();) {
         if (it->second == target) {
             if (auto sit = streams_.find(it->first); sit != streams_.end()) {
-                if (!close_files && sit->second) retired_streams_.push_back(std::move(sit->second));
+                if (sit->second) rb->streams[it->first] = std::move(sit->second);
                 streams_.erase(sit);
             }
             it = stream_bundle_.erase(it);
@@ -245,8 +270,50 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
             ++it;
         }
     }
-    if (!close_files) retired_bundles_.push_back(bundle);
+    retired_bundles_.push_back(std::move(rb));
     missing_.clear();
+}
+
+size_t AssetDatabase::reclaim_retired_bundles(const std::unordered_set<const SerializedFile*>& referenced_files,
+                                              std::vector<SerializedFile*>* reclaimed_files) {
+    if (retired_bundles_.empty()) return 0;
+    size_t reclaimed = 0;
+    std::unordered_set<const SerializedFile*> dead_files;
+    for (auto it = retired_bundles_.begin(); it != retired_bundles_.end();) {
+        RetiredBundle& rb = **it;
+        bool in_use = false;
+        for (const auto& sf : rb.files) {
+            if (referenced_files.count(sf.get()) != 0) {
+                in_use = true;
+                break;
+            }
+        }
+        if (in_use) {
+            ++it;
+            continue;
+        }
+        for (const auto& sf : rb.files) {
+            SerializedFile* raw = sf.get();
+            dead_files.insert(raw);
+            if (reclaimed_files) reclaimed_files->push_back(raw);
+            evict_file_caches(raw);
+            external_cache_.erase(raw);
+            retired_file_owner_.erase(raw);
+        }
+        it = retired_bundles_.erase(it);
+        ++reclaimed;
+    }
+    if (!dead_files.empty()) {
+        for (auto& kv : external_cache_) {
+            for (ExternalSlot& slot : kv.second) {
+                if (slot.target && dead_files.count(slot.target)) {
+                    slot.target = nullptr;
+                    slot.resolved = false;
+                }
+            }
+        }
+    }
+    return reclaimed;
 }
 
 const std::string& AssetDatabase::game_unity_version() {
@@ -570,6 +637,33 @@ std::unique_ptr<IFile> AssetDatabase::open_stream(const std::string& path) {
     return open_member(external_name(path), false, true);
 }
 
+std::unique_ptr<IFile> AssetDatabase::open_bundle_stream(const SerializedFile* origin, const std::string& path) {
+    if (!origin) return nullptr;
+    const std::string name = external_name(path);
+    if (auto rit = retired_file_owner_.find(origin); rit != retired_file_owner_.end()) {
+        Bundle* b = rit->second ? rit->second->bundle.get() : nullptr;
+        if (b) {
+            if (const Bundle::Entry* e = b->find_entry(name)) return b->open_entry(*e);
+        }
+        return nullptr;
+    }
+    if (auto ait = file_bundle_.find(origin); ait != file_bundle_.end()) {
+        const Bundle* target = ait->second;
+        for (const std::shared_ptr<Bundle>& b : mounted_bundles_) {
+            if (b.get() == target) {
+                if (const Bundle::Entry* e = b->find_entry(name)) return b->open_entry(*e);
+                break;
+            }
+        }
+    }
+    return nullptr;
+}
+
+std::unique_ptr<IFile> AssetDatabase::open_stream(const SerializedFile* origin, const std::string& path) {
+    if (auto bf = open_bundle_stream(origin, path)) return bf;
+    return open_stream(path);
+}
+
 IFile* AssetDatabase::stream_file(const std::string& path) {
     std::string name = external_name(path);
     std::string key = to_lower(name);
@@ -584,12 +678,57 @@ IFile* AssetDatabase::stream_file(const std::string& path) {
     return raw;
 }
 
-bool AssetDatabase::read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out) { return read_stream(s, 0, out); }
+IFile* AssetDatabase::stream_file(const SerializedFile* origin, const std::string& path) {
+    if (origin) {
+        const std::string name = external_name(path);
+        const std::string key = to_lower(name);
+        if (auto rit = retired_file_owner_.find(origin); rit != retired_file_owner_.end() && rit->second) {
+            RetiredBundle& rb = *rit->second;
+            if (auto sit = rb.streams.find(key); sit != rb.streams.end()) return sit->second.get();
+            if (rb.bundle) {
+                if (const Bundle::Entry* e = rb.bundle->find_entry(name)) {
+                    std::unique_ptr<IFile> f = rb.bundle->open_entry(*e);
+                    IFile* raw = f.get();
+                    rb.streams[key] = std::move(f);
+                    return raw;
+                }
+            }
+        } else if (auto ait = file_bundle_.find(origin); ait != file_bundle_.end()) {
+            const Bundle* target = ait->second;
+            for (const std::shared_ptr<Bundle>& b : mounted_bundles_) {
+                if (b.get() == target) {
+                    if (const Bundle::Entry* e = b->find_entry(name)) {
+                        auto it = streams_.find(key);
+                        if (it != streams_.end() && it->second) return it->second.get();
+                        std::unique_ptr<IFile> f = b->open_entry(*e);
+                        IFile* raw = f.get();
+                        streams_[key] = std::move(f);
+                        stream_bundle_[key] = target;
+                        return raw;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return stream_file(path);
+}
+
+bool AssetDatabase::read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out) { return read_stream(nullptr, s, 0, out); }
+
+bool AssetDatabase::read_stream(const SerializedFile* origin, const unity::StreamRef& s, std::vector<uint8_t>& out) {
+    return read_stream(origin, s, 0, out);
+}
 
 bool AssetDatabase::read_stream(const unity::StreamRef& s, uint64_t skip, std::vector<uint8_t>& out) {
+    return read_stream(nullptr, s, skip, out);
+}
+
+bool AssetDatabase::read_stream(const SerializedFile* origin, const unity::StreamRef& s, uint64_t skip,
+                                std::vector<uint8_t>& out) {
     out.clear();
     if (s.empty() || skip >= s.size) return false;
-    IFile* f = stream_file(s.path);
+    IFile* f = stream_file(origin, s.path);
     if (!f || s.size - skip > SIZE_MAX) return false;
     out.resize(static_cast<size_t>(s.size - skip));
     return f->read(s.offset + skip, out.data(), out.size());
@@ -605,9 +744,14 @@ bool AssetDatabase::read_blob(SerializedFile* f, const BlobRef& b, uint64_t skip
 }
 
 bool AssetDatabase::read_stream_range(const unity::StreamRef& s, uint64_t skip, void* dst, size_t len) {
+    return read_stream_range(nullptr, s, skip, dst, len);
+}
+
+bool AssetDatabase::read_stream_range(const SerializedFile* origin, const unity::StreamRef& s, uint64_t skip, void* dst,
+                                      size_t len) {
     if (s.empty() || skip > s.size || len > s.size - skip) return false;
     if (len == 0) return true;
-    IFile* f = stream_file(s.path);
+    IFile* f = stream_file(origin, s.path);
     return f && f->read(s.offset + skip, dst, len);
 }
 
@@ -681,8 +825,8 @@ AssetDatabase::MemoryStats AssetDatabase::memory_stats() const {
     if (data_bundle_) m.data_bundle = data_bundle_->memory_bytes();
     for (const std::shared_ptr<Bundle>& b : mounted_bundles_)
         if (b) m.data_bundle.add(b->memory_bytes());
-    for (const std::shared_ptr<Bundle>& b : retired_bundles_)
-        if (b) m.data_bundle.add(b->memory_bytes());
+    for (const auto& rb : retired_bundles_)
+        if (rb && rb->bundle) m.data_bundle.add(rb->bundle->memory_bytes());
     m.schemas = schemas_.memory_bytes();
 
     // std::map node: color + 3 pointers + key/value pair.

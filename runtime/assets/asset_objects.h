@@ -20,7 +20,12 @@ class TextAsset final : public Object {
 public:
     TextAsset() : Object(ClassID::TextAsset, DeferRegister{}) { register_object(); }
     ~TextAsset() override { begin_destroy(); }
-    void on_retire() override { std::string().swap(bytes); }
+    void on_retire() override {
+        std::string().swap(bytes);
+        lazy_file = nullptr;
+        lazy_offset = 0;
+        lazy_size = 0;
+    }
     std::string bytes;  // m_Script: populated for runtime-created or small serialized TextAssets
     // Lazy file backing for large serialized TextAssets (avoids pinning multi-MB blobs in C heap).
     const serialize::SerializedFile* lazy_file = nullptr;
@@ -49,6 +54,7 @@ public:
     bool ambisonic = false;
     int32_t compression_format = 0;
     serialize::unity::StreamRef resource;  // the FSB5 bank in a .resource file
+    const serialize::SerializedFile* resource_file = nullptr;  // owning SerializedFile (for bundle-scoped streams)
     // Sample frames, read from the FSB5 header on first use; -1 when unknown.
     int64_t samples();
     void set_samples(int64_t n) { samples_ = n; }

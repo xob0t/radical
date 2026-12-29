@@ -23,6 +23,7 @@
 #include "animation/legacy.h"
 #include "animation/data.h"
 #include "animation/timeline.h"
+#include "assets/asset_bundle.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "assets/scene.h"
@@ -3998,6 +3999,7 @@ void retire(Object* o) {
     if (!o || o->destroyed) return;
     assets::forget_object(o);
     retire_object(o);
+    assets::note_possible_retired_bundle_release();
 }
 
 // OnDisable then OnDestroy for one script, stopping its coroutines and invokes first. OnDestroy is
@@ -4012,8 +4014,8 @@ void disable_and_destroy_script(MonoBehaviour* mb) {
 
 }  // namespace
 
-void destroy_immediate(Object* obj) {
-    if (!obj || obj->persistent_asset || obj->destroying || obj->destroyed) return;
+void destroy_immediate(Object* obj, bool allow_destroying_assets) {
+    if (!obj || (!allow_destroying_assets && obj->persistent_asset) || obj->destroying || obj->destroyed) return;
     // Its colliders leave the world first, and their contacts' Exits reach the scripts on both sides before anything
     // is disabled (Unity, conformance probe physics2d-exit). A handler may destroy it meanwhile.
     if (obj->class_id == ClassID::GameObject || class_is_collider2d_base(obj->class_id)) {
@@ -4080,6 +4082,7 @@ void destroy_immediate(Object* obj) {
         // Retire components and GameObjects bottom-up.
         render::RenderForgetBatch render_forget_batch(tree_ids.size() > 1);
         AnimationForgetBatch anim_forget_batch(tree_ids.size() > 1);
+        assets::RetiredBundleReclaimBatch bundle_reclaim_batch(tree_ids.size() > 1);
         std::vector<Object*> to_forget;
         if (tree_ids.size() > 1) to_forget.reserve(tree_ids.size() * 4);
         for (auto it = tree_ids.rbegin(); it != tree_ids.rend(); ++it) {
@@ -4837,6 +4840,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         render::RenderForgetBatch render_forget_batch(batch_forget);
         AnimationForgetBatch anim_forget_batch(batch_forget);
         audio::ClipForgetBatch audio_forget_batch(batch_forget);
+        assets::RetiredBundleReclaimBatch bundle_reclaim_batch(true);
         for (Object* o : dead) {
             if (o->destroying || o->destroyed) continue;
             stats.unloaded++;
@@ -4873,6 +4877,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             }
             retire_object(o);
         }
+        assets::note_possible_retired_bundle_release();
         }  // forget batches: one sweep across renderers/UI/materials/animators/audio for all retired assets
         if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
     }
@@ -4924,9 +4929,11 @@ void retire_assets_batch(std::vector<Object*> doomed) {
         render::RenderForgetBatch render_forget_batch(batch);
         AnimationForgetBatch anim_forget_batch(batch);
         audio::ClipForgetBatch audio_forget_batch(batch);
+        assets::RetiredBundleReclaimBatch bundle_reclaim_batch(true);
         for (Object* o : clean) {
             if (!o->destroying && !o->destroyed) retire_object(o);
         }
+        assets::note_possible_retired_bundle_release();
     }
     if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
 }

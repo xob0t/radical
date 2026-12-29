@@ -1590,13 +1590,22 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     } else if (clip->compression_format == 2) {
         declared_codec = Codec::IMAADPCM;
     }
+    // If the clip came from a mounted or retired AssetBundle that owns the .resource stream,
+    // bind the bundle EntryFile on the main thread (EntryFile holds a shared_ptr<Bundle> and
+    // supports concurrent reads, so it stays valid across Unload(false) and replacement reloads).
+    std::shared_ptr<SharedFile> bundle_shared;
+    if (clip->resource_file && assets::is_open()) {
+        if (std::unique_ptr<ser::IFile> bf = assets::db().open_bundle_stream(clip->resource_file, clip->resource.path)) {
+            bundle_shared = std::make_shared<SharedFile>(std::move(bf));
+        }
+    }
     // Nothing is read here: the bank is opened and read where the clip is read (ClipAudio::read).
     audio = ClipAudio::deferred(
         clip->name, load_type, clip->channels, clip->frequency,
         int64_t(std::llround(double(clip->length) * double(clip->frequency))),
-        [path, offset, size](std::string* error, double* file_seconds) -> std::shared_ptr<Bytes> {
+        [path, offset, size, bundle_shared](std::string* error, double* file_seconds) -> std::shared_ptr<Bytes> {
             const double t0 = now_seconds();
-            std::shared_ptr<SharedFile> file = shared_file(path);
+            std::shared_ptr<SharedFile> file = bundle_shared ? bundle_shared : shared_file(path);
             *file_seconds += now_seconds() - t0;  // a card access too
             if (!file) {
                 *error = "cannot open " + path;

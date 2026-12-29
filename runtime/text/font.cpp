@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstring>
 
+#include "assets/asset_bundle.h"
 #include "assets/assets.h"
 #include "core/log.h"
 #include "player/player.h"
@@ -31,7 +32,10 @@ void Font::on_retire() {
     glyphs_.clear();
     shelves_.clear();
     face_.reset();
+    data_file = nullptr;
+    ref_file = nullptr;
     std::vector<uint8_t>().swap(data_bytes);
+    assets::note_possible_retired_bundle_release();
 }
 
 void Font::resolve_refs() {

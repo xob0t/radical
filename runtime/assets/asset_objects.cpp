@@ -113,6 +113,7 @@ Object* load_audio_clip(ser::ObjectHandle h) {
     c->load_in_background = d.load_in_background;
     c->ambisonic = d.ambisonic;
     c->resource = d.resource;
+    c->resource_file = h.file;
     c->compression_format = d.compression_format;
     audio::clip_loaded(c);  // preloadAudioData: the clip's data loads with it
     return c;
@@ -143,7 +144,10 @@ bool TextAsset::read_slice(uint64_t rel_offset, void* dst, size_t len) const {
     return true;
 }
 
-void AudioClip::on_retire() { audio::clip_gone(this); }
+void AudioClip::on_retire() {
+    audio::clip_gone(this);
+    resource_file = nullptr;
+}
 
 AudioClip::~AudioClip() {
     begin_destroy();
@@ -158,7 +162,7 @@ int64_t AudioClip::samples() {
     u::StreamRef head = resource;
     if (head.size > 0x48) head.size = 0x48;
     std::vector<uint8_t> b;
-    if (!assets::db().read_stream(head, b) || b.size() < 0x48 || std::memcmp(b.data(), "FSB5", 4) != 0) {
+    if (!assets::db().read_stream(resource_file, head, b) || b.size() < 0x48 || std::memcmp(b.data(), "FSB5", 4) != 0) {
         RWARN("assets", "AudioClip %s: no FSB5 header in %s; samples unknown", name.c_str(), resource.path.c_str());
         return samples_;
     }

@@ -17,6 +17,7 @@
 #include "core/object.h"
 #include "lz4.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "scripting/icalls.h"
 #include "serialize/asset_db.h"
 #include "serialize/bundle.h"
@@ -140,6 +141,72 @@ TypeTree make_text_asset_tree() {
     t.add_node(3, "char", "data", 1, 0, 1, 0);
     expect(t.finish(), "make_text_asset_tree finish()", false);
     return t;
+}
+
+TypeTree make_texture2d_tree() {
+    TypeTree t;
+    t.class_id = unity::Texture2D::kClassId;
+    t.add_node(0, "Texture2D", "Base", -1, 0, 1, 0);
+    t.add_node(1, "string", "m_Name", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "char", "data", 1, 0, 1, 0);
+    t.add_node(1, "int", "m_Width", 4, 0, 1, 0);
+    t.add_node(1, "int", "m_Height", 4, 0, 1, 0);
+    t.add_node(1, "unsigned int", "m_CompleteImageSize", 4, 0, 1, 0);
+    t.add_node(1, "int", "m_TextureFormat", 4, 0, 1, 0);
+    t.add_node(1, "int", "m_MipCount", 4, 0, 1, 0);
+    t.add_node(1, "bool", "m_IsReadable", 1, kAlignFlag, 1, 0);
+    t.add_node(1, "int", "m_ImageCount", 4, 0, 1, 0);
+    t.add_node(1, "int", "m_TextureDimension", 4, 0, 1, 0);
+    t.add_node(1, "GLTextureSettings", "m_TextureSettings", 24, 0, 1, 0);
+    t.add_node(2, "int", "m_FilterMode", 4, 0, 1, 0);
+    t.add_node(2, "int", "m_Aniso", 4, 0, 1, 0);
+    t.add_node(2, "float", "m_MipBias", 4, 0, 1, 0);
+    t.add_node(2, "int", "m_WrapU", 4, 0, 1, 0);
+    t.add_node(2, "int", "m_WrapV", 4, 0, 1, 0);
+    t.add_node(2, "int", "m_WrapW", 4, 0, 1, 0);
+    t.add_node(1, "int", "m_ColorSpace", 4, 0, 1, 0);
+    t.add_node(1, "TypelessData", "image data", -1, kAlignFlag, 1, 0);
+    t.add_node(2, "int", "size", 4, 0, 1, 0);
+    t.add_node(2, "UInt8", "data", 1, 0, 1, 0);
+    t.add_node(1, "StreamingInfo", "m_StreamData", -1, 0, 1, 0);
+    t.add_node(2, "UInt64", "offset", 8, 0, 1, 0);
+    t.add_node(2, "UInt64", "size", 8, 0, 1, 0);
+    t.add_node(2, "string", "path", -1, 0, 1, 0);
+    t.add_node(3, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(4, "int", "size", 4, 0, 1, 0);
+    t.add_node(4, "char", "data", 1, 0, 1, 0);
+    expect(t.finish(), "make_texture2d_tree finish()", false);
+    return t;
+}
+
+std::vector<uint8_t> encode_streamed_texture2d(const std::string& name, int32_t w, int32_t h,
+                                               const std::string& stream_path, uint64_t stream_offset,
+                                               uint64_t stream_size) {
+    ByteWriter bw(false);
+    bw.aligned_string(name);
+    bw.i32(w);
+    bw.i32(h);
+    bw.u32(static_cast<uint32_t>(stream_size));
+    bw.i32(4);  // TextureFormat::RGBA32
+    bw.i32(1);  // mip_count
+    bw.boolean(true);
+    bw.align(4);
+    bw.i32(1);  // image_count
+    bw.i32(2);  // dimension 2D
+    bw.i32(1);  // filter bilinear
+    bw.i32(1);  // aniso
+    bw.u32(0);  // mip_bias 0.0f
+    bw.i32(0);  // wrap U
+    bw.i32(0);  // wrap V
+    bw.i32(0);  // wrap W
+    bw.i32(0);  // color space
+    bw.i32(0);  // empty inline image data
+    bw.u64(stream_offset);
+    bw.u64(stream_size);
+    bw.aligned_string(stream_path);
+    return bw.buf;
 }
 
 TypeTree make_game_object_tree() {
@@ -1196,6 +1263,225 @@ void test_streamed_scene_activation_and_reentrant_async_ops() {
     player::async_op_destroy(g_reentrant.op_c);
 }
 
+int g_pending_unload_events = 0;
+void count_scene_unloaded_for_test(int32_t) { ++g_pending_unload_events; }
+
+void test_round2_regressions() {
+    TypeTree t_text = make_text_asset_tree();
+    TypeTree t_tex = make_texture2d_tree();
+    TypeTree t_ab = make_asset_bundle_tree();
+
+    // --- Regression 1: AssetBundle DestroyImmediate / on_retire cleanup ---
+    {
+        unity::AssetBundle meta;
+        meta.name = "destroy_guard_bundle";
+        meta.container.push_back({"Assets/Text/Note.txt", {0, 1, {0, 301}}});
+        std::vector<uint8_t> sf = build_v22_file(
+            "6000.0.61f1", true, {t_text, t_ab},
+            {{301, 0, encode_text_asset("Note", "hello")}, {1, 1, encode_asset_bundle(meta)}});
+        std::vector<uint8_t> bytes = build_unityfs_bundle({{"CAB-dest-guard", 4, sf}});
+
+        AssetBundle* ab = assets::load_asset_bundle_from_memory(bytes.data(), bytes.size());
+        expect(ab != nullptr && ab->persistent_asset, "AssetBundle is marked persistent_asset");
+        if (ab) {
+            // Ordinary DestroyImmediate(bundle, false) must reject persistent AssetBundle.
+            player::destroy_immediate(ab, /*allow_destroying_assets=*/false);
+            expect(!ab->is_destroyed(), "DestroyImmediate(bundle, false) rejects persistent AssetBundle");
+            auto loaded = assets::all_loaded_asset_bundles();
+            expect(std::find(loaded.begin(), loaded.end(), ab) != loaded.end(),
+                   "AssetBundle remains in all_loaded_asset_bundles() after rejected DestroyImmediate");
+            expect(assets::db().has_file("CAB-dest-guard"), "AssetBundle remains mounted after rejected DestroyImmediate");
+
+            // DestroyImmediate(bundle, true) must unregister and unmount cleanly (no dangling pointers).
+            player::destroy_immediate(ab, /*allow_destroying_assets=*/true);
+            loaded = assets::all_loaded_asset_bundles();
+            expect(std::find(loaded.begin(), loaded.end(), ab) == loaded.end(),
+                   "DestroyImmediate(bundle, true) unregisters AssetBundle via on_retire()");
+            expect(!assets::db().has_file("CAB-dest-guard"),
+                   "DestroyImmediate(bundle, true) unmounts CAB-dest-guard cleanly");
+            expect_eq(assets::db().retired_bundle_count(), size_t(0),
+                      "DestroyImmediate(bundle, true) with no loaded assets leaves 0 retired bundles");
+        }
+
+        // Reload succeeds cleanly, and direct retire_object(ab) also unregisters and unmounts.
+        AssetBundle* ab2 = assets::load_asset_bundle_from_memory(bytes.data(), bytes.size());
+        expect(ab2 != nullptr, "reloading bundle after DestroyImmediate(bundle, true) succeeds");
+        if (ab2) {
+            retire_object(ab2);
+            auto loaded = assets::all_loaded_asset_bundles();
+            expect(std::find(loaded.begin(), loaded.end(), ab2) == loaded.end(),
+                   "direct retire_object(bundle) unregisters AssetBundle");
+            expect(!assets::db().has_file("CAB-dest-guard"),
+                   "direct retire_object(bundle) unmounts CAB-dest-guard");
+            flush_graveyard();
+        }
+    }
+
+    // --- Regression 2: Deferred streamed Texture2D (.resS) across Unload(false) & same-CAB reload ---
+    {
+        const std::vector<uint8_t> pixels_a = {
+            0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF,
+            0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF,
+        };
+        const std::vector<uint8_t> pixels_b = {
+            0xFE, 0xDC, 0xBA, 0xFF, 0x98, 0x76, 0x54, 0xFF,
+            0x32, 0x10, 0x0F, 0xFF, 0xEE, 0xDD, 0xCC, 0xFF,
+        };
+        auto make_tex_bundle = [&](const std::string& bundle_name, const std::vector<uint8_t>& pix) {
+            unity::AssetBundle meta;
+            meta.name = bundle_name;
+            meta.container.push_back({"Assets/Tex/Icon.png", {0, 1, {0, 401}}});
+            std::vector<uint8_t> sf = build_v22_file(
+                "6000.0.61f1", true, {t_tex, t_ab},
+                {{401, 0, encode_streamed_texture2d("Icon", 2, 2, "archive:/CAB-tex/CAB-tex.resS", 0, pix.size())},
+                 {1, 1, encode_asset_bundle(meta)}});
+            return build_unityfs_bundle({{"CAB-tex", 4, sf}, {"CAB-tex.resS", 0, pix}});
+        };
+
+        std::vector<uint8_t> bytes_a = make_tex_bundle("tex_gen_a", pixels_a);
+        std::vector<uint8_t> bytes_b = make_tex_bundle("tex_gen_b", pixels_b);
+
+        // (a) Deferred Texture2D pixel read succeeds AFTER Unload(false).
+        AssetBundle* ab_a = assets::load_asset_bundle_from_memory(bytes_a.data(), bytes_a.size());
+        expect(ab_a != nullptr, "streamed Texture2D bundle A mounts");
+        auto* tex_a = fast_object_cast<render::Texture2D>(ab_a ? ab_a->load_asset("Icon", nullptr) : nullptr);
+        expect(tex_a != nullptr && !tex_a->source_loaded, "Texture2D A loads deferred (source_loaded == false)");
+        assets::unload_asset_bundle(ab_a, /*unload_all_loaded_objects=*/false);
+        expect_eq(assets::db().retired_bundle_count(), size_t(1),
+                  "retired_bundle_count == 1 while deferred Texture2D A survives Unload(false)");
+        expect(assets::db().open_stream("archive:/CAB-tex/CAB-tex.resS") == nullptr,
+               "active open_stream() no longer sees retired CAB-tex.resS");
+        if (tex_a) {
+            tex_a->load_source();
+            expect(tex_a->source_loaded && tex_a->pixels == pixels_a,
+                   "deferred Texture2D A reads exact .resS pixel bytes after Unload(false)");
+            player::retire_assets_batch({tex_a});
+        }
+        expect_eq(assets::db().retired_bundle_count(), size_t(0),
+                  "retired_bundle_count returns to 0 after Texture2D A is retired");
+
+        // (b) Deferred Texture2D A after Unload(false) + replacement bundle B at SAME CAB-tex / CAB-tex.resS:
+        //     A reads A's bytes and B reads B's bytes!
+        AssetBundle* ab_a2 = assets::load_asset_bundle_from_memory(bytes_a.data(), bytes_a.size());
+        auto* tex_a2 = fast_object_cast<render::Texture2D>(ab_a2 ? ab_a2->load_asset("Icon", nullptr) : nullptr);
+        expect(tex_a2 != nullptr && !tex_a2->source_loaded, "Texture2D A2 loads deferred");
+        assets::unload_asset_bundle(ab_a2, /*unload_all_loaded_objects=*/false);
+        expect_eq(assets::db().retired_bundle_count(), size_t(1),
+                  "retired_bundle_count == 1 while Texture2D A2 survives");
+
+        AssetBundle* ab_b2 = assets::load_asset_bundle_from_memory(bytes_b.data(), bytes_b.size());
+        expect(ab_b2 != nullptr, "replacement bundle B mounts cleanly at same CAB-tex / CAB-tex.resS");
+        auto* tex_b2 = fast_object_cast<render::Texture2D>(ab_b2 ? ab_b2->load_asset("Icon", nullptr) : nullptr);
+        expect(tex_b2 != nullptr && tex_b2 != tex_a2 && !tex_b2->source_loaded,
+               "Texture2D B2 loads deferred as distinct object");
+
+        if (tex_a2 && tex_b2) {
+            tex_a2->load_source();
+            tex_b2->load_source();
+            expect(tex_a2->pixels == pixels_a,
+                   "Texture2D A2 reads bundle A's .resS bytes even after bundle B replaced CAB-tex");
+            expect(tex_b2->pixels == pixels_b,
+                   "Texture2D B2 reads bundle B's .resS bytes");
+        }
+        if (tex_a2) player::retire_assets_batch({tex_a2});
+        expect_eq(assets::db().retired_bundle_count(), size_t(0),
+                  "retiring Texture2D A2 reclaims retired bundle A while bundle B remains active");
+        assets::unload_asset_bundle(ab_b2, true);
+    }
+
+    // --- Regression 3: Repeated empty LoadFromMemory + Unload(false) cycles do not leak retired bundles ---
+    {
+        unity::AssetBundle meta;
+        meta.name = "cycle_bundle";
+        meta.container.push_back({"Assets/Text/Cycle.txt", {0, 1, {0, 501}}});
+        std::vector<uint8_t> sf = build_v22_file(
+            "6000.0.61f1", true, {t_text, t_ab},
+            {{501, 0, encode_text_asset("Cycle", "payload")}, {1, 1, encode_asset_bundle(meta)}});
+        std::vector<uint8_t> bytes = build_unityfs_bundle({{"CAB-cycle", 4, sf}});
+
+        expect_eq(assets::db().retired_bundle_count(), size_t(0), "retired_bundle_count starts at 0");
+        bool all_cycles_clean = true;
+        for (int i = 0; i < 10; ++i) {
+            AssetBundle* ab = assets::load_asset_bundle_from_memory(bytes.data(), bytes.size());
+            if (!ab) { all_cycles_clean = false; break; }
+            assets::unload_asset_bundle(ab, /*unload_all_loaded_objects=*/false);
+            if (assets::db().retired_bundle_count() != 0) { all_cycles_clean = false; break; }
+        }
+        expect(all_cycles_clean, "10 cycles of LoadFromMemory + Unload(false) with no loaded assets keep retired_bundle_count == 0");
+
+        // With a surviving asset: retired_bundle_count == 1 until asset is retired, then back to 0.
+        AssetBundle* ab = assets::load_asset_bundle_from_memory(bytes.data(), bytes.size());
+        auto* ta = fast_object_cast<TextAsset>(ab ? ab->load_asset("Cycle", nullptr) : nullptr);
+        expect(ta != nullptr, "Cycle TextAsset loaded");
+        assets::unload_asset_bundle(ab, /*unload_all_loaded_objects=*/false);
+        expect_eq(assets::db().retired_bundle_count(), size_t(1),
+                  "retired_bundle_count == 1 while Cycle TextAsset is alive");
+        expect(ta && ta->bytes == "payload", "Cycle TextAsset remains readable after Unload(false)");
+        if (ta) player::destroy_immediate(ta, /*allow_destroying_assets=*/true);
+        expect_eq(assets::db().retired_bundle_count(), size_t(0),
+                  "retired_bundle_count drops to 0 once surviving Cycle TextAsset is destroyed");
+    }
+
+    // --- Regression 4: Pending LoadSceneAsync cannot be synchronously or asynchronously unloaded ---
+    {
+        unity::AssetBundle sc_meta;
+        sc_meta.name = "scene_pending_guard";
+        sc_meta.is_streamed_scene = true;
+        sc_meta.container.push_back({"Assets/Scenes/PendingRoom.unity", {0, 0, {0, 0}}});
+        sc_meta.scene_hashes.push_back({"Assets/Scenes/PendingRoom.unity", "CAB-pending-scene"});
+        std::vector<uint8_t> sf_m = build_v22_file("6000.0.61f1", true, {t_ab}, {{1, 0, encode_asset_bundle(sc_meta)}});
+        std::vector<uint8_t> sf_s = build_scene_serialized_file("PendingRoomRoot");
+        std::vector<uint8_t> b_sc = build_unityfs_bundle({{"CAB-pending-m", 4, sf_m}, {"CAB-pending-scene", 4, sf_s}});
+
+        AssetBundle* ab = assets::load_asset_bundle_from_memory(b_sc.data(), b_sc.size());
+        expect(ab != nullptr, "PendingRoom streamed-scene bundle mounts");
+        const int32_t base_scene = player::add_empty_scene_for_test("BaseScene");
+        const int32_t count_before = player::scene_count();
+
+        intptr_t op = player::queue_load_scene_async("PendingRoom", -1, /*Additive=*/1, false);
+        expect(op != 0, "queue_load_scene_async(PendingRoom) succeeds");
+        player::async_op_set_allow_activation(op, false);
+        const int32_t pending_h = player::scene_at(player::scene_count() - 1);
+        expect(pending_h > 0 && !player::scene_is_loaded(pending_h), "PendingRoom handle is pending (!loaded)");
+
+        g_pending_unload_events = 0;
+        player::set_scene_unloaded_observer_for_test(count_scene_unloaded_for_test);
+
+        // Unloading by handle, async handle, name, or path must all fail cleanly with 0 sceneUnloaded events.
+        expect(!player::unload_scene_runtime(pending_h),
+               "synchronous unload_scene_runtime rejects pending scene handle");
+        expect(player::queue_unload_scene_async(pending_h) == 0,
+               "queue_unload_scene_async rejects pending scene handle");
+        expect(player::scene_handle_by_name_or_index("PendingRoom", -1) == 0,
+               "scene_handle_by_name_or_index skips pending scene by name");
+        expect(player::scene_handle_by_name_or_index("Assets/Scenes/PendingRoom.unity", -1) == 0,
+               "scene_handle_by_name_or_index skips pending scene by path");
+        expect_eq(g_pending_unload_events, 0, "rejected pending-scene unloads emit zero sceneUnloaded events");
+        expect_eq(player::scene_count(), count_before + 1, "pending SceneRecord remains intact in g_scenes");
+        const player::SceneRecord* still_pending = player::find_scene(pending_h);
+        expect(still_pending != nullptr && !still_pending->loaded && still_pending->loading,
+               "pending SceneRecord retains handle and loading=true state");
+
+        // Subsequent activation promotes the EXACT original pending handle cleanly with no duplicate record.
+        player::async_op_set_allow_activation(op, true);
+        player::tick_async_scene_ops_for_test("activate_pending_room");
+        expect(player::async_op_is_done(op), "PendingRoom activates cleanly");
+        expect_eq(player::scene_count(), count_before + 1, "activation promotes pending record in place (no duplicate)");
+        const player::SceneRecord* loaded_rec = player::find_scene(pending_h);
+        expect(loaded_rec != nullptr && loaded_rec->loaded && !loaded_rec->loading,
+               "exact original pending handle promoted to loaded=true, loading=false");
+        auto roots = player::scene_root_game_objects(pending_h);
+        expect(roots.size() == 1 && roots[0]->name == "PendingRoomRoot",
+               "activated PendingRoom populated PendingRoomRoot under original handle");
+
+        player::set_scene_unloaded_observer_for_test(nullptr);
+        player::unload_scene_runtime(pending_h);
+        player::unload_scene_runtime(base_scene);
+        player::async_op_destroy(op);
+        assets::unload_asset_bundle(ab, true);
+    }
+}
+
 void test_icalls_registered() {
     const char* required[] = {
         "UnityEngine.AssetBundle::LoadFromFile_Internal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.UInt32,System.UInt64)",
@@ -1272,6 +1558,7 @@ int main() {
         if (rt.ok) {
             test_unload_true_false_duplicates_crc_and_retention(rt.root);
             test_streamed_scene_activation_and_reentrant_async_ops();
+            test_round2_regressions();
         }
     }
     test_icalls_registered();

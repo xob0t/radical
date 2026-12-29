@@ -7,6 +7,7 @@
 #include <cstring>
 #include <new>
 
+#include "assets/asset_bundle.h"
 #include "assets/assets.h"
 #include "core/env_switch.h"
 #include "core/log.h"
@@ -580,6 +581,7 @@ void Mesh::on_retire() {
     auto_dropped_ = false;
     delete extra_;
     extra_ = nullptr;
+    assets::note_possible_retired_bundle_release();
 }
 
 Mesh::~Mesh() {
@@ -1318,6 +1320,7 @@ void Mesh::clear(bool keep_layout) {
     suppress_auto_drop_ = false;
     if (extra_) {
         extra_->source = {};
+        assets::note_possible_retired_bundle_release();
         extra_->source_info = {};
         extra_->gpu_skin = {};
         extra_->submesh_bounds.clear();
@@ -2395,7 +2398,7 @@ bool read_serialized_mesh(ser::ObjectHandle h, std::string& name, SerializedMesh
     s.bind_poses = std::move(d.bind_poses);
     s.bone_bounds = std::move(d.bone_bounds);
     s.vertex_data = std::move(d.vertex_data);
-    if (!d.stream.empty() && !assets::db().read_stream(d.stream, s.vertex_data)) {
+    if (!d.stream.empty() && !assets::db().read_stream(h.file, d.stream, s.vertex_data)) {
         RWARN("mesh", "mesh asset '%s': its streamed vertex data (%s) can't be read", name.c_str(), d.stream.path.c_str());
         return false;
     }

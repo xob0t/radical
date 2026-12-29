@@ -9,15 +9,19 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/mutex.h"
 #include "player/player.h"
+#include "render/objects.h"
+#include "render/shader.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/block_cache.h"
 #include "serialize/io.h"
+#include "text/font.h"
 
 namespace radical {
 
@@ -159,6 +163,49 @@ private:
 
 platform::Mutex g_bundles_mutex;
 std::vector<AssetBundle*> g_loaded_bundles;
+int g_reclaim_batch_depth = 0;
+bool g_reclaim_batch_dirty = false;
+
+void collect_live_referenced_files(std::unordered_set<const serialize::SerializedFile*>& referenced) {
+    for (Object* o : assets::loaded()) {
+        if (!o || o->is_destroyed()) continue;
+        if (serialize::ObjectHandle h = assets::handle_of(o)) referenced.insert(h.file);
+    }
+    auto scan_class = [&](ClassID id, auto&& extract) {
+        ObjectSnapshot snap = objects_of_class_raw(id);
+        for (Object* o : snap) {
+            if (!o || o->is_destroyed()) continue;
+            extract(o);
+        }
+    };
+    scan_class(ClassID::TextAsset, [&](Object* o) {
+        if (const auto* f = static_cast<const TextAsset*>(o)->lazy_file) referenced.insert(f);
+    });
+    scan_class(ClassID::AudioClip, [&](Object* o) {
+        if (const auto* f = static_cast<const AudioClip*>(o)->resource_file) referenced.insert(f);
+    });
+    scan_class(ClassID::Texture2D, [&](Object* o) {
+        if (const auto* f = static_cast<const render::Texture2D*>(o)->source.file) referenced.insert(f);
+    });
+    scan_class(ClassID::Cubemap, [&](Object* o) {
+        if (const auto* f = static_cast<const render::Cubemap*>(o)->source.file) referenced.insert(f);
+    });
+    scan_class(ClassID::Mesh, [&](Object* o) {
+        if (const auto* f = static_cast<const render::Mesh*>(o)->source().file) referenced.insert(f);
+    });
+    scan_class(ClassID::AnimationClip, [&](Object* o) {
+        if (const auto* f = static_cast<const AnimationClip*>(o)->source.file) referenced.insert(f);
+    });
+    scan_class(ClassID::Font, [&](Object* o) {
+        const auto* font = static_cast<const text::Font*>(o);
+        if (font->data_file) referenced.insert(font->data_file);
+        if (font->ref_file) referenced.insert(font->ref_file);
+    });
+    scan_class(ClassID::Shader, [&](Object* o) {
+        const auto* sh = static_cast<const render::Shader*>(o);
+        if (sh->data && sh->data->source.file) referenced.insert(sh->data->source.file);
+    });
+}
 
 bool is_shared_assets_entry(const std::string& entry_path) {
     return ends_with_str(normalize_slash_lower(entry_path), ".sharedassets");
@@ -256,6 +303,28 @@ void boost_io_cache_for_handle(const serialize::ObjectHandle& h) {
 }
 
 }  // namespace
+
+AssetBundle::~AssetBundle() {
+    begin_destroy();
+    if (!retired_) cleanup_on_retire_or_destroy();
+}
+
+void AssetBundle::on_retire() { cleanup_on_retire_or_destroy(); }
+
+void AssetBundle::cleanup_on_retire_or_destroy() {
+    {
+        std::lock_guard<platform::Mutex> lock(g_bundles_mutex);
+        g_loaded_bundles.erase(std::remove(g_loaded_bundles.begin(), g_loaded_bundles.end(), this),
+                               g_loaded_bundles.end());
+    }
+    std::shared_ptr<serialize::Bundle> bundle = std::move(bundle_);
+    serialize::AssetDatabase* database = db_;
+    detach_bundle();
+    if (bundle && database) {
+        database->unmount_bundle(bundle, /*close_files=*/false);
+        assets::reclaim_unused_retired_bundles(database);
+    }
+}
 
 bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, serialize::AssetDatabase& db,
                                    const std::string& source_path, uint64_t source_offset,
@@ -564,7 +633,7 @@ AssetBundle* mount_asset_bundle(std::shared_ptr<serialize::Bundle> bundle, seria
     if (!bundle) return nullptr;
     auto* ab = new AssetBundle();
     if (!ab->init_from_bundle(std::move(bundle), db, source_path, source_offset, canonical_path)) {
-        player::destroy_immediate(ab);
+        player::destroy_immediate(ab, /*allow_destroying_assets=*/true);
         return nullptr;
     }
     {
@@ -662,37 +731,110 @@ void unload_asset_bundle(AssetBundle* ab, bool unload_all_loaded_objects, serial
 
     std::shared_ptr<serialize::Bundle> bundle = ab->bundle();
     serialize::AssetDatabase* database = db_override ? db_override : ab->mounted_db();
+    // Detach BEFORE unmount/destroy so AssetBundle::on_retire() sees an already-detached bundle
+    // and never double-unmounts reentrantly.
+    ab->detach_bundle();
     if (bundle && database) {
         if (unload_all_loaded_objects) {
             std::vector<serialize::SerializedFile*> owned = database->files_from_bundle(bundle.get());
             if (!owned.empty()) {
                 std::unordered_set<const serialize::SerializedFile*> owned_set(owned.begin(), owned.end());
+                std::unordered_set<Object*> seen;
                 std::vector<Object*> doomed;
+                auto add = [&](Object* o) {
+                    if (o && !o->is_destroyed() && o != ab && seen.insert(o).second) doomed.push_back(o);
+                };
                 for (Object* o : loaded()) {
                     if (!o || o->is_destroyed() || o == ab) continue;
                     serialize::ObjectHandle h = handle_of(o);
-                    const bool backed =
-                        (h && owned_set.count(h.file) != 0) ||
-                        (o->class_id == ClassID::TextAsset &&
-                         owned_set.count(static_cast<const TextAsset*>(o)->lazy_file) != 0);
-                    if (backed) doomed.push_back(o);
+                    if (h && owned_set.count(h.file) != 0) add(o);
                 }
-                // Retire all persistent assets backed by this bundle BEFORE closing its SerializedFiles
-                // (player::destroy_immediate refuses persistent_asset objects).
+                auto scan_class = [&](ClassID id, auto&& check) {
+                    ObjectSnapshot snap = objects_of_class_raw(id);
+                    for (Object* o : snap) {
+                        if (o && !o->is_destroyed() && check(o)) add(o);
+                    }
+                };
+                scan_class(ClassID::TextAsset, [&](Object* o) {
+                    return owned_set.count(static_cast<const TextAsset*>(o)->lazy_file) != 0;
+                });
+                scan_class(ClassID::AudioClip, [&](Object* o) {
+                    return owned_set.count(static_cast<const AudioClip*>(o)->resource_file) != 0;
+                });
+                scan_class(ClassID::Texture2D, [&](Object* o) {
+                    return owned_set.count(static_cast<const render::Texture2D*>(o)->source.file) != 0;
+                });
+                scan_class(ClassID::Cubemap, [&](Object* o) {
+                    return owned_set.count(static_cast<const render::Cubemap*>(o)->source.file) != 0;
+                });
+                scan_class(ClassID::Mesh, [&](Object* o) {
+                    return owned_set.count(static_cast<const render::Mesh*>(o)->source().file) != 0;
+                });
+                scan_class(ClassID::AnimationClip, [&](Object* o) {
+                    return owned_set.count(static_cast<const AnimationClip*>(o)->source.file) != 0;
+                });
+                scan_class(ClassID::Font, [&](Object* o) {
+                    const auto* f = static_cast<const text::Font*>(o);
+                    return owned_set.count(f->data_file) != 0 || owned_set.count(f->ref_file) != 0;
+                });
+                scan_class(ClassID::Shader, [&](Object* o) {
+                    const auto* sh = static_cast<const render::Shader*>(o);
+                    return sh->data && owned_set.count(sh->data->source.file) != 0;
+                });
+                // Retire all persistent & deferred assets backed by this bundle BEFORE closing its
+                // SerializedFiles (player::destroy_immediate refuses persistent_asset objects).
                 player::retire_assets_batch(std::move(doomed));
                 purge_closed_files(owned);
             }
             database->unmount_bundle(bundle, /*close_files=*/true);
         } else {
-            // Remove the bundle and its CAB-* entries from all active lookup maps immediately, moving
-            // its opened SerializedFiles/streams into retired backing storage so existing loaded
-            // assets do not UAF while reloading the same CAB-* resolves fresh bytes.
+            // Remove the bundle and its CAB-* entries from all active lookup maps immediately,
+            // moving its backing storage to retired_bundles_ ONLY if live objects still reference it.
             database->unmount_bundle(bundle, /*close_files=*/false);
+            reclaim_unused_retired_bundles(database);
         }
     }
-    ab->detach_bundle();
-    player::destroy_immediate(ab);
+    player::destroy_immediate(ab, /*allow_destroying_assets=*/true);
 }
+
+size_t reclaim_unused_retired_bundles(serialize::AssetDatabase* db_override) {
+    serialize::AssetDatabase* database = db_override ? db_override : (is_open() ? &db() : nullptr);
+    if (!database || database->retired_bundle_count() == 0) return 0;
+    std::unordered_set<const serialize::SerializedFile*> referenced;
+    collect_live_referenced_files(referenced);
+    std::vector<serialize::SerializedFile*> reclaimed_files;
+    const size_t n = database->reclaim_retired_bundles(referenced, &reclaimed_files);
+    if (!reclaimed_files.empty()) purge_closed_files(reclaimed_files);
+    return n;
+}
+
+void note_possible_retired_bundle_release() {
+    if (!is_open() || db().retired_bundle_count() == 0) return;
+    if (g_reclaim_batch_depth > 0) {
+        g_reclaim_batch_dirty = true;
+        return;
+    }
+    reclaim_unused_retired_bundles();
+}
+
+RetiredBundleReclaimBatch::RetiredBundleReclaimBatch(bool active) : active_(active) {
+    if (active_) ++g_reclaim_batch_depth;
+}
+
+RetiredBundleReclaimBatch::~RetiredBundleReclaimBatch() {
+    if (!active_) return;
+    if (--g_reclaim_batch_depth == 0 && g_reclaim_batch_dirty) {
+        g_reclaim_batch_dirty = false;
+        reclaim_unused_retired_bundles();
+    }
+}
+
+namespace {
+const bool g_retire_hook_registered = [] {
+    set_object_retire_hook([](Object*) { note_possible_retired_bundle_release(); });
+    return true;
+}();
+}  // namespace
 
 void unload_all_asset_bundles(bool unload_all_loaded_objects) {
     std::vector<AssetBundle*> copy = all_loaded_asset_bundles();

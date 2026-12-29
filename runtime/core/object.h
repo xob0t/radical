@@ -37,6 +37,10 @@ namespace radical {
 // the object's managed wrapper).
 using ObjectDestroyHook = void (*)(Object*);
 void set_object_destroy_hook(ObjectDestroyHook hook);
+// Called by retire_object() right after o->on_retire() and graveyard enqueue (used by assets/asset_bundle.cpp
+// to reclaim retired Unload(false) bundles once no live objects reference them).
+using ObjectRetireHook = void (*)(Object*);
+void set_object_retire_hook(ObjectRetireHook hook);
 
 // Monotonic epochs for AnimatorBindCache and PPtr/target invalidation (defined in object.cpp).
 uint64_t object_retire_epoch() noexcept;

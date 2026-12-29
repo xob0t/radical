@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -43,9 +44,16 @@ public:
     // - When `close_files` is true (Unload(true)): destroys the bundle's SerializedFiles/streams and
     //   evicts cached structs and embedded-tree programs. Callers must retire loaded objects first.
     // - When `close_files` is false (Unload(false)): moves the Bundle and any opened SerializedFiles
-    //   and streams into retired backing storage (never consulted by active lookups) so raw pointers
-    //   held by existing loaded objects remain valid without UAF.
+    //   and streams into a RetiredBundle record (never consulted by active lookups, only by
+    //   origin-scoped stream reads for existing assets) until reclaim_retired_bundles() frees it.
     void unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool close_files = true);
+    // Reclaims any retired bundles none of whose SerializedFiles appear in `referenced_files`,
+    // evicting their caches/programs and freeing their SerializedFiles, streams, and Bundle.
+    // If `reclaimed_files` is non-null, appends the raw SerializedFile* pointers being freed so
+    // callers can purge any side-table entries (e.g. g_retired_persistent_ids) before reuse.
+    size_t reclaim_retired_bundles(const std::unordered_set<const SerializedFile*>& referenced_files,
+                                   std::vector<SerializedFile*>* reclaimed_files = nullptr);
+    size_t retired_bundle_count() const { return retired_bundles_.size(); }
     const std::vector<std::shared_ptr<Bundle>>& mounted_bundles() const { return mounted_bundles_; }
     // All currently open SerializedFiles that were opened from `bundle`.
     std::vector<SerializedFile*> files_from_bundle(const Bundle* bundle) const;
@@ -132,15 +140,26 @@ public:
     // Opens a fresh IFile handle for a stream path (.resS/.resource), resolving through external_name
     // and falling back to data.unity3d when present.
     std::unique_ptr<IFile> open_stream(const std::string& path);
+    // Origin-scoped variant: if `origin` came from an active or retired bundle that contains `path`,
+    // opens the stream from `origin`'s OWN bundle generation (surviving Unload(false) and avoiding
+    // aliasing with a replacement bundle loaded at the same CAB-* name), falling back to active lookup.
+    std::unique_ptr<IFile> open_stream(const SerializedFile* origin, const std::string& path);
+    // Opens `path` strictly from `origin`'s owning active or retired bundle (returns nullptr if
+    // `origin` is not bundle-backed or its bundle does not contain `path`).
+    std::unique_ptr<IFile> open_bundle_stream(const SerializedFile* origin, const std::string& path);
     // Reads streamed bytes (.resS/.resource). The path is resolved like an external.
     bool read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out);
+    bool read_stream(const SerializedFile* origin, const unity::StreamRef& s, std::vector<uint8_t>& out);
     // Reads bytes inside a serialized file (e.g. Texture2D image data).
     bool read_blob(SerializedFile* f, const BlobRef& b, std::vector<uint8_t>& out);
     // The same from `skip` bytes in: the rest only (false if skip is past the end).
     bool read_stream(const unity::StreamRef& s, uint64_t skip, std::vector<uint8_t>& out);
+    bool read_stream(const SerializedFile* origin, const unity::StreamRef& s, uint64_t skip, std::vector<uint8_t>& out);
     bool read_blob(SerializedFile* f, const BlobRef& b, uint64_t skip, std::vector<uint8_t>& out);
     // Reads `len` bytes starting `skip` bytes into a stream or blob directly into `dst`.
     bool read_stream_range(const unity::StreamRef& s, uint64_t skip, void* dst, size_t len);
+    bool read_stream_range(const SerializedFile* origin, const unity::StreamRef& s, uint64_t skip, void* dst,
+                           size_t len);
     bool read_blob_range(SerializedFile* f, const BlobRef& b, uint64_t skip, void* dst, size_t len);
 
     // The ResourceManager from globalgamemanagers.
@@ -249,22 +268,30 @@ private:
     std::unique_ptr<IFile> open_member(const std::string& name, bool check_overlay, bool try_loose_basename,
                                        bool* from_overlay = nullptr, const Bundle** from_bundle = nullptr);
     IFile* stream_file(const std::string& path);
+    IFile* stream_file(const SerializedFile* origin, const std::string& path);
     void evict_file_caches(SerializedFile* f);
+
+    struct RetiredBundle {
+        // Declared BEFORE files and streams so EntryFiles backed by `bundle` destroy before `bundle`.
+        std::shared_ptr<Bundle> bundle;
+        std::vector<std::unique_ptr<SerializedFile>> files;
+        std::unordered_map<std::string, std::unique_ptr<IFile>> streams;
+    };
 
     IFileSystem& fs_;
     std::string data_dir_;
     std::string overlay_dir_;
     SchemaSet schemas_;
-    // Declared before files_, streams_, and retired_* so EntryFiles backed by data.unity3d, mounted,
-    // or retired bundles are destroyed before the bundles themselves.
+    // Declared before files_, streams_, and retired_bundles_ so EntryFiles backed by data.unity3d
+    // or mounted bundles are destroyed before the bundles themselves.
     std::shared_ptr<Bundle> data_bundle_;
     bool data_bundle_probed_ = false;
     std::vector<std::shared_ptr<Bundle>> mounted_bundles_;
-    std::vector<std::shared_ptr<Bundle>> retired_bundles_;
+    std::vector<std::unique_ptr<RetiredBundle>> retired_bundles_;
+    std::unordered_map<const SerializedFile*, RetiredBundle*> retired_file_owner_;
     std::string game_unity_version_;
     bool probing_ggm_ = false;
     std::unordered_map<std::string, std::unique_ptr<SerializedFile>> files_;  // by lower-case name
-    std::vector<std::unique_ptr<SerializedFile>> retired_files_;
     std::unordered_map<const SerializedFile*, const Bundle*> file_bundle_;
     std::unordered_map<std::string, bool> missing_;
     std::vector<SerializedFile*> order_;
@@ -276,7 +303,6 @@ private:
     std::unordered_map<const ObjectInfo*, Cached> cache_;
     std::map<std::pair<const void*, const void*>, std::unique_ptr<Program>> programs_;
     std::unordered_map<std::string, std::unique_ptr<IFile>> streams_;
-    std::vector<std::unique_ptr<IFile>> retired_streams_;
     std::unordered_map<std::string, const Bundle*> stream_bundle_;
     std::unordered_map<std::string, std::vector<std::pair<SerializedFile*, unity::PPtr>>> resource_index_;
     bool resource_index_built_ = false;

@@ -401,7 +401,7 @@ RADICAL_ICALL("UnityEngine.Object::Destroy_Injected(System.IntPtr,System.Single)
 
 RADICAL_ICALL("UnityEngine.Object::DestroyImmediate_Injected(System.IntPtr,System.Boolean)", void,
               object_destroy_immediate, (intptr_t obj, bool allow_destroying_assets)) {
-    player::destroy_immediate(object_from_ptr(obj));
+    player::destroy_immediate(object_from_ptr(obj), allow_destroying_assets);
 }
 
 // --- ScriptableObject --------------------------------------------------------------------

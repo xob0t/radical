@@ -38,8 +38,12 @@ public:
         std::string file_name;   // bundle entry path for AssetDatabase::file()
     };
 
-    AssetBundle() : Object(ClassID::AssetBundle, DeferRegister{}) { register_object(); }
-    ~AssetBundle() override { begin_destroy(); }
+    AssetBundle() : Object(ClassID::AssetBundle, DeferRegister{}) {
+        persistent_asset = true;
+        register_object();
+    }
+    ~AssetBundle() override;
+    void on_retire() override;
 
     const std::string& file_path() const { return file_path_; }
     const std::string& canonical_path() const { return canonical_path_; }
@@ -86,6 +90,8 @@ public:
     serialize::AssetDatabase* mounted_db() const { return db_; }
 
 private:
+    void cleanup_on_retire_or_destroy();
+
     std::string file_path_;
     std::string canonical_path_;
     uint64_t file_offset_ = 0;
@@ -124,6 +130,24 @@ AssetBundle* mount_asset_bundle(std::shared_ptr<serialize::Bundle> bundle, seria
 void unload_asset_bundle(AssetBundle* ab, bool unload_all_loaded_objects, serialize::AssetDatabase* db_override = nullptr);
 void unload_all_asset_bundles(bool unload_all_loaded_objects);
 std::vector<AssetBundle*> all_loaded_asset_bundles();
+
+// Reclaims any retired Unload(false) bundles in `db_override` (default: global assets::db()) that no
+// live native object still references. Fast O(1) no-op when retired_bundle_count() == 0.
+size_t reclaim_unused_retired_bundles(serialize::AssetDatabase* db_override = nullptr);
+// Called by deferred asset on_retire() / player::retire(): triggers reclamation immediately unless
+// deferred by a RetiredBundleReclaimBatch scope.
+void note_possible_retired_bundle_release();
+
+class RetiredBundleReclaimBatch {
+public:
+    explicit RetiredBundleReclaimBatch(bool active = true);
+    ~RetiredBundleReclaimBatch();
+    RetiredBundleReclaimBatch(const RetiredBundleReclaimBatch&) = delete;
+    RetiredBundleReclaimBatch& operator=(const RetiredBundleReclaimBatch&) = delete;
+
+private:
+    bool active_ = false;
+};
 
 // Resolves a scene path or name ("Assets/Scenes/Foo.unity", "Scenes/Foo.unity", "Foo", case-insensitive)
 // against all currently mounted streamed-scene AssetBundles.

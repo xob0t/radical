@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "assets/asset_bundle.h"
 #include "assets/assets.h"
 #include "core/log.h"
 #include "render/material.h"
@@ -108,7 +109,11 @@ static void detach_shader(Shader* s) {
     if (detached) notify_ui_structure_changed();
 }
 
-void Shader::on_retire() { detach_shader(this); }
+void Shader::on_retire() {
+    detach_shader(this);
+    data.reset();
+    assets::note_possible_retired_bundle_release();
+}
 
 Shader::~Shader() {
     begin_destroy();

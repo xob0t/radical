@@ -677,7 +677,7 @@ bool unload_scene_runtime(int32_t handle) {
     static profile::Counter* const c_unload = profile::counter("scene: unload");
     profile::Scope prof_unload(c_unload);
     auto it = std::find_if(g_scenes.begin(), g_scenes.end(), [&](const SceneRecord& s) { return s.handle == handle; });
-    if (it == g_scenes.end()) return false;
+    if (it == g_scenes.end() || !it->loaded) return false;
     // Re-entrant unload of the same scene (from its OnDisable/OnDestroy) is a no-op: one sceneUnloaded.
     if (!g_unloading_scenes.insert(handle).second) return false;
     SceneOpScope scope;
@@ -859,17 +859,25 @@ bool merge_scenes(int32_t source, int32_t destination) {
 }
 
 int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t build_index) {
-    int32_t h = 0;
-    if (build_index >= 0) h = scene_by_build_index(build_index);
-    if (!h && !name_or_path.empty()) {
-        h = scene_by_name(name_or_path);
-        if (!h) h = scene_by_path(name_or_path);
-        if (!h) {
-            int32_t idx = resolve_build_index(name_or_path, -1);
-            if (idx >= 0) h = scene_by_build_index(idx);
+    // Only match loaded scenes (never pending LoadSceneAsync records) so UnloadScene / UnloadSceneAsync
+    // by name, path, or build index reject pending scenes consistently with Unity.
+    if (build_index >= 0) {
+        for (const SceneRecord& s : g_scenes)
+            if (s.loaded && s.build_index == build_index) return s.handle;
+    }
+    if (!name_or_path.empty()) {
+        const std::string want = to_lower_ascii(name_or_path);
+        for (const SceneRecord& s : g_scenes)
+            if (s.loaded && to_lower_ascii(s.name) == want) return s.handle;
+        for (const SceneRecord& s : g_scenes)
+            if (s.loaded && to_lower_ascii(s.path) == want) return s.handle;
+        const int32_t idx = resolve_build_index(name_or_path, -1);
+        if (idx >= 0) {
+            for (const SceneRecord& s : g_scenes)
+                if (s.loaded && s.build_index == idx) return s.handle;
         }
     }
-    return h;
+    return 0;
 }
 
 bool g_post_start_shader_warmup = false;

@@ -6,6 +6,7 @@
 #include <optional>
 #include <unordered_set>
 
+#include "assets/asset_bundle.h"
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/log.h"
@@ -254,9 +255,11 @@ void Texture2D::on_retire() {
     }
     forget_texture(this);
     tex.reset();
+    source = {};
     last_used_frame = 0;
     cold_evicted = false;
     std::vector<uint8_t>().swap(pixels);
+    assets::note_possible_retired_bundle_release();
 }
 
 Texture2D::~Texture2D() {
@@ -364,7 +367,7 @@ bool hash_texture_source(serialize::AssetDatabase& db, serialize::SerializedFile
     Sha256 h;
     for (uint64_t pos = 0; pos < total;) {
         const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), total - pos));
-        const bool ok = streamed ? db.read_stream_range(t.stream_data, pos, buf.data(), n)
+        const bool ok = streamed ? db.read_stream_range(file, t.stream_data, pos, buf.data(), n)
                                  : db.read_blob_range(file, t.image_data, pos, buf.data(), n);
         if (!ok) return false;
         h.update(buf.data(), n);
@@ -394,7 +397,7 @@ void Texture2D::load_source_pixels(serialize::AssetDatabase& db, const serialize
         return;
     }
     auto read_data = [&](uint64_t off, void* dst, size_t len) {
-        return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
+        return streamed ? db.read_stream_range(source.file, t.stream_data, off, dst, len)
                         : db.read_blob_range(source.file, t.image_data, off, dst, len);
     };
     gfx::Format f;
@@ -518,7 +521,7 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
         return false;
     }
     auto read_data = [&](uint64_t off, void* dst, size_t len) {
-        return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
+        return streamed ? db.read_stream_range(source.file, t.stream_data, off, dst, len)
                         : db.read_blob_range(source.file, t.image_data, off, dst, len);
     };
     const int level = std::max(skip, fit);
@@ -1272,6 +1275,7 @@ void Cubemap::on_retire() {
     forget_texture(this);
     tex.reset();
     source = {};
+    assets::note_possible_retired_bundle_release();
 }
 
 gfx::Texture* Cubemap::gpu() {
@@ -1320,7 +1324,7 @@ gfx::Texture* Cubemap::gpu() {
         return nullptr;
     }
     const fmt::DataReader read = [&](uint64_t off, void* dst, size_t len) {
-        return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
+        return streamed ? db.read_stream_range(source.file, t.stream_data, off, dst, len)
                         : db.read_blob_range(source.file, t.image_data, off, dst, len);
     };
     tex = dev->create_cubemap(d, [&](int face, int mip, std::vector<uint8_t>& pixels) {
