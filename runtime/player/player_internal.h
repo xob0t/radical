@@ -42,6 +42,35 @@ void start_message_coroutine(int32_t mb_id, Il2CppObject* enumerator, const char
 bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void** args = nullptr,
           bool coroutine = false);
 
+// Single-parameter matching and numeric coercion shared by SendMessage* and StartCoroutine(string, object).
+enum class MessageNumericKind : uint8_t {
+    None = 0,
+    I1,
+    U1,
+    I2,
+    U2,
+    I4,
+    U4,
+    I8,
+    U8,
+    R4,
+    R8,
+};
+
+struct MessageArgPlan {
+    bool valid = false;
+    bool value_type = false;  // direct unbox when src_numeric == None
+    MessageNumericKind src_numeric = MessageNumericKind::None;
+    MessageNumericKind dst_numeric = MessageNumericKind::None;
+};
+
+struct CoercedArgStorage {
+    alignas(8) uint8_t bytes[8] = {};
+};
+
+MessageArgPlan plan_message_arg(const Il2CppType* param_type, Il2CppClass* param_class, Il2CppClass* value_class);
+bool prepare_message_arg(const MessageArgPlan& plan, Il2CppObject* value, CoercedArgStorage& storage, void** out_arg);
+
 inline FieldInfo* find_field_hier(Il2CppClass* klass, const char* name) {
     for (Il2CppClass* k = klass; k; k = il2cpp::il2cpp_class_get_parent(k))
         if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(k, name)) return f;

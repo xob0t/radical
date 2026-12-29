@@ -15,6 +15,7 @@
 #include <optional>
 #include <unordered_map>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 
 #include "animation/objects.h"
@@ -1597,17 +1598,152 @@ bool window_closed() {
     return dev && !dev->pump_events();
 }
 
+MessageNumericKind numeric_kind_from_type_enum(int type_enum) {
+    switch (type_enum) {
+        case IL2CPP_TYPE_I1: return MessageNumericKind::I1;
+        case IL2CPP_TYPE_U1: return MessageNumericKind::U1;
+        case IL2CPP_TYPE_I2: return MessageNumericKind::I2;
+        case IL2CPP_TYPE_U2: return MessageNumericKind::U2;
+        case IL2CPP_TYPE_I4: return MessageNumericKind::I4;
+        case IL2CPP_TYPE_U4: return MessageNumericKind::U4;
+        case IL2CPP_TYPE_I8: return MessageNumericKind::I8;
+        case IL2CPP_TYPE_U8: return MessageNumericKind::U8;
+        case IL2CPP_TYPE_R4: return MessageNumericKind::R4;
+        case IL2CPP_TYPE_R8: return MessageNumericKind::R8;
+        default: return MessageNumericKind::None;
+    }
+}
+
+MessageNumericKind numeric_kind_of(const Il2CppType* type, Il2CppClass* klass, bool& is_enum) {
+    is_enum = false;
+    if (!il2cpp::il2cpp_type_get_type) return MessageNumericKind::None;
+    if (!type && klass && il2cpp::il2cpp_class_get_type) type = il2cpp::il2cpp_class_get_type(klass);
+    if (!type) return MessageNumericKind::None;
+    const int te = il2cpp::il2cpp_type_get_type(type);
+    if (MessageNumericKind k = numeric_kind_from_type_enum(te); k != MessageNumericKind::None) return k;
+    if (te == IL2CPP_TYPE_VALUETYPE) {
+        if (!klass && il2cpp::il2cpp_class_from_type) klass = il2cpp::il2cpp_class_from_type(type);
+        if (klass && il2cpp::il2cpp_class_is_enum && il2cpp::il2cpp_class_is_enum(klass) &&
+            il2cpp::il2cpp_class_enum_basetype) {
+            if (const Il2CppType* base = il2cpp::il2cpp_class_enum_basetype(klass)) {
+                MessageNumericKind bk = numeric_kind_from_type_enum(il2cpp::il2cpp_type_get_type(base));
+                if (bk != MessageNumericKind::None) {
+                    is_enum = true;
+                    return bk;
+                }
+            }
+        }
+    }
+    return MessageNumericKind::None;
+}
+
+template <typename Dst, typename Src>
+Dst convert_numeric_scalar(Src v) {
+    if constexpr (std::is_floating_point_v<Src> && std::is_integral_v<Dst>) {
+        if (std::isnan(v)) return Dst{0};
+        const Src t = std::trunc(v);
+        if constexpr (std::is_signed_v<Dst>) {
+            if constexpr (sizeof(Dst) == 8) {
+                // -2^63 is exact in both float and double; +2^63 is exact and 1 above INT64_MAX.
+                constexpr Src lo = static_cast<Src>(-0x1p63);
+                constexpr Src hi = static_cast<Src>(0x1p63);
+                if (t <= lo) return std::numeric_limits<Dst>::min();
+                if (t >= hi) return std::numeric_limits<Dst>::max();
+                return static_cast<Dst>(t);
+            } else if constexpr (sizeof(Dst) == 4 && std::is_same_v<Src, float>) {
+                // -2^31 is exact in float; +2^31 is exact and 1 above INT32_MAX.
+                constexpr float lo = -0x1p31f;
+                constexpr float hi = 0x1p31f;
+                if (t <= lo) return std::numeric_limits<Dst>::min();
+                if (t >= hi) return std::numeric_limits<Dst>::max();
+                return static_cast<Dst>(t);
+            } else {
+                constexpr Src lo = static_cast<Src>(std::numeric_limits<Dst>::min());
+                constexpr Src hi = static_cast<Src>(std::numeric_limits<Dst>::max());
+                if (t <= lo) return std::numeric_limits<Dst>::min();
+                if (t >= hi) return std::numeric_limits<Dst>::max();
+                return static_cast<Dst>(t);
+            }
+        } else {
+            if (t <= Src{0}) return Dst{0};
+            if constexpr (sizeof(Dst) == 8) {
+                constexpr Src hi = static_cast<Src>(0x1p64);
+                if (t >= hi) return std::numeric_limits<Dst>::max();
+                return static_cast<Dst>(t);
+            } else if constexpr (sizeof(Dst) == 4 && std::is_same_v<Src, float>) {
+                constexpr float hi = 0x1p32f;
+                if (t >= hi) return std::numeric_limits<Dst>::max();
+                return static_cast<Dst>(t);
+            } else {
+                constexpr Src hi = static_cast<Src>(std::numeric_limits<Dst>::max());
+                if (t >= hi) return std::numeric_limits<Dst>::max();
+                return static_cast<Dst>(t);
+            }
+        }
+    } else if constexpr (std::is_same_v<Src, double> && std::is_same_v<Dst, float>) {
+        if (std::isnan(v)) return std::numeric_limits<float>::quiet_NaN();
+        if (v > static_cast<double>(std::numeric_limits<float>::max()))
+            return std::numeric_limits<float>::infinity();
+        if (v < -static_cast<double>(std::numeric_limits<float>::max()))
+            return -std::numeric_limits<float>::infinity();
+        return static_cast<float>(v);
+    } else {
+        return static_cast<Dst>(v);
+    }
+}
+
+template <typename Src>
+void coerce_numeric_from(Src src, MessageNumericKind dst_kind, void* dst) {
+    auto write = [dst](auto val) { std::memcpy(dst, &val, sizeof(val)); };
+    switch (dst_kind) {
+        case MessageNumericKind::I1: write(convert_numeric_scalar<int8_t>(src)); break;
+        case MessageNumericKind::U1: write(convert_numeric_scalar<uint8_t>(src)); break;
+        case MessageNumericKind::I2: write(convert_numeric_scalar<int16_t>(src)); break;
+        case MessageNumericKind::U2: write(convert_numeric_scalar<uint16_t>(src)); break;
+        case MessageNumericKind::I4: write(convert_numeric_scalar<int32_t>(src)); break;
+        case MessageNumericKind::U4: write(convert_numeric_scalar<uint32_t>(src)); break;
+        case MessageNumericKind::I8: write(convert_numeric_scalar<int64_t>(src)); break;
+        case MessageNumericKind::U8: write(convert_numeric_scalar<uint64_t>(src)); break;
+        case MessageNumericKind::R4: write(convert_numeric_scalar<float>(src)); break;
+        case MessageNumericKind::R8: write(convert_numeric_scalar<double>(src)); break;
+        case MessageNumericKind::None: break;
+    }
+}
+
+void coerce_numeric(MessageNumericKind src_kind, MessageNumericKind dst_kind, const void* src, void* dst) {
+    auto read_and_convert = [&](auto tag) {
+        using Src = decltype(tag);
+        Src v{};
+        std::memcpy(&v, src, sizeof(Src));
+        coerce_numeric_from(v, dst_kind, dst);
+    };
+    switch (src_kind) {
+        case MessageNumericKind::I1: read_and_convert(int8_t{}); break;
+        case MessageNumericKind::U1: read_and_convert(uint8_t{}); break;
+        case MessageNumericKind::I2: read_and_convert(int16_t{}); break;
+        case MessageNumericKind::U2: read_and_convert(uint16_t{}); break;
+        case MessageNumericKind::I4: read_and_convert(int32_t{}); break;
+        case MessageNumericKind::U4: read_and_convert(uint32_t{}); break;
+        case MessageNumericKind::I8: read_and_convert(int64_t{}); break;
+        case MessageNumericKind::U8: read_and_convert(uint64_t{}); break;
+        case MessageNumericKind::R4: read_and_convert(float{}); break;
+        case MessageNumericKind::R8: read_and_convert(double{}); break;
+        case MessageNumericKind::None: break;
+    }
+}
+
 struct MessageReceiver {
     const MethodInfo* method = nullptr;
-    bool with_arg = false;   // pass the value
-    bool value_type = false; // the parameter is a value type: pass the unboxed value
+    bool with_arg = false;  // pass the value
+    MessageArgPlan arg{};
 };
 
 // The script's method for SendMessage(name, value), by class level from the most derived up to MonoBehaviour, as
 // Unity looks it up: Unity caches a single method slot per name by scanning methods in declaration order at each
 // class level (derived to base), so the first 0- or 1-parameter method of that name decides (overloading is not
 // supported by SendMessage). If that method takes 0 parameters, it is invoked ignoring any value; if it takes 1
-// parameter, a null value logs Unity's "requires 1" error and a non-null value is passed when assignable.
+// parameter, a null value logs Unity's "requires 1" error and a non-null value is passed when assignable or
+// numerically coercible (e.g. boxed Single -> Int32).
 const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& name, Il2CppClass* value_class) {
     using Key = std::tuple<Il2CppClass*, std::string, Il2CppClass*>;
     static std::map<Key, MessageReceiver> cache;
@@ -1625,11 +1761,13 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
                             "function requires 1.",
                             name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
         } else {
-            Il2CppClass* p = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(first, 0));
-            if (p && managed::is_subclass(value_class, p)) {
+            const Il2CppType* param_type = il2cpp::il2cpp_method_get_param(first, 0);
+            Il2CppClass* param_class = param_type ? il2cpp::il2cpp_class_from_type(param_type) : nullptr;
+            const MessageArgPlan plan = plan_message_arg(param_type, param_class, value_class);
+            if (plan.valid) {
                 r.method = first;
                 r.with_arg = true;
-                r.value_type = il2cpp::il2cpp_class_is_valuetype(p);
+                r.arg = plan;
             }
         }
     }
@@ -1637,6 +1775,48 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
 }
 
 }  // namespace
+
+MessageArgPlan plan_message_arg(const Il2CppType* param_type, Il2CppClass* param_class, Il2CppClass* value_class) {
+    MessageArgPlan plan;
+    if (!value_class) return plan;
+    if (param_class && managed::is_subclass(value_class, param_class)) {
+        plan.valid = true;
+        plan.value_type = il2cpp::il2cpp_class_is_valuetype(param_class);
+        return plan;
+    }
+    bool src_is_enum = false;
+    bool dst_is_enum = false;
+    const MessageNumericKind src_num = numeric_kind_of(nullptr, value_class, src_is_enum);
+    const MessageNumericKind dst_num = numeric_kind_of(param_type, param_class, dst_is_enum);
+    if (src_num != MessageNumericKind::None && dst_num != MessageNumericKind::None && !(src_is_enum && dst_is_enum)) {
+        plan.valid = true;
+        plan.value_type = true;
+        plan.src_numeric = src_num;
+        plan.dst_numeric = dst_num;
+    }
+    return plan;
+}
+
+bool prepare_message_arg(const MessageArgPlan& plan, Il2CppObject* value, CoercedArgStorage& storage, void** out_arg) {
+    if (!plan.valid || !out_arg) return false;
+    if (plan.src_numeric != MessageNumericKind::None) {
+        if (!value || !il2cpp::il2cpp_object_unbox) return false;
+        const void* raw = il2cpp::il2cpp_object_unbox(value);
+        if (!raw) return false;
+        coerce_numeric(plan.src_numeric, plan.dst_numeric, raw, storage.bytes);
+        *out_arg = storage.bytes;
+        return true;
+    }
+    if (plan.value_type) {
+        if (!value || !il2cpp::il2cpp_object_unbox) return false;
+        void* raw = il2cpp::il2cpp_object_unbox(value);
+        if (!raw) return false;
+        *out_arg = raw;
+        return true;
+    }
+    *out_arg = value;
+    return true;
+}
 
 // Unity delivers this in component order on each active GameObject, including disabled
 // components and DontDestroyOnLoad objects. Callbacks can change the component lists.
@@ -1683,8 +1863,10 @@ bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, 
             if (!mb || mb->destroying || !mb->managed_class.load()) continue;
             const MessageReceiver& r = message_receiver(mb->managed_class.load(), name, value_class);
             if (!r.method) continue;
+            CoercedArgStorage coerced;
+            void* args[1] = {nullptr};
+            if (r.with_arg && !prepare_message_arg(r.arg, value, coerced, &args[0])) continue;
             received = true;
-            void* args[1] = {r.value_type ? il2cpp::il2cpp_object_unbox(value) : value};
             struct PhaseGuard {
                 std::string saved = icalls::current_phase();
                 ~PhaseGuard() { icalls::set_phase(saved); }

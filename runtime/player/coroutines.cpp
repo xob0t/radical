@@ -818,16 +818,27 @@ Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& m
     const MethodInfo* m = find(arg ? 1u : 0u);
     if (!m && !arg) m = find(1u);
     if (!m) return nullptr;
-    // A value-type parameter takes the value itself, not the box StartCoroutine(string, object) carries.
+    // A value-type parameter takes the value itself (or a numerically coerced copy), not the box
+    // StartCoroutine(string, object) carries.
+    CoercedArgStorage coerced;
     void* args[1] = {arg};
-    if (il2cpp::il2cpp_method_get_param_count(m) == 1 &&
-        il2cpp::il2cpp_class_is_valuetype(il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, 0)))) {
+    if (il2cpp::il2cpp_method_get_param_count(m) == 1) {
+        const Il2CppType* param_type = il2cpp::il2cpp_method_get_param(m, 0);
+        Il2CppClass* param_class = param_type ? il2cpp::il2cpp_class_from_type(param_type) : nullptr;
         if (!arg) {
-            RWARN_ONCE("player", "StartCoroutine(\"%s\") without a value: its parameter is a value type; not started",
-                       method_name.c_str());
-            return nullptr;
+            if (param_class && il2cpp::il2cpp_class_is_valuetype(param_class)) {
+                RWARN_ONCE("player", "StartCoroutine(\"%s\") without a value: its parameter is a value type; not started",
+                           method_name.c_str());
+                return nullptr;
+            }
+        } else {
+            Il2CppClass* value_class = il2cpp::il2cpp_object_get_class(arg);
+            const MessageArgPlan plan = plan_message_arg(param_type, param_class, value_class);
+            if (!plan.valid || !prepare_message_arg(plan, arg, coerced, &args[0])) {
+                RWARN_ONCE("player", "StartCoroutine(\"%s\") argument type mismatch; not started", method_name.c_str());
+                return nullptr;
+            }
         }
-        args[0] = il2cpp::il2cpp_object_unbox(arg);
     }
     Il2CppObject* ret = nullptr;
     const int32_t owner_id = owner->instance_id;
