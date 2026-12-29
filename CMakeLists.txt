@@ -356,6 +356,7 @@ add_library(radical_runtime OBJECT
   runtime/player/state_hash.cpp
   runtime/player/state_hash_core.cpp
   runtime/bindings/core.cpp
+  runtime/bindings/jobs_burst.cpp
   runtime/bindings/playables.cpp
   runtime/bindings/camera.cpp
   runtime/bindings/box_collider.cpp
@@ -972,6 +973,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(transform_world_cache SOURCES tests/core/transform_world_cache_test.cpp RUNTIME BUILD_DIR)
   # Hot-path core icalls: GetComponentsForListInternal, Transform::Find, wrapper table chunks.
   radical_add_test(core_hotpath SOURCES tests/core/core_hotpath_test.cpp RUNTIME BUILD_DIR)
+  # Burst shared memory, synchronous Unity Jobs (JobsUtility, JobHandle), and UnsafeUtility helpers.
+  radical_add_test(jobs_burst SOURCES tests/core/jobs_burst_test.cpp RUNTIME BUILD_DIR)
   # LineRenderer's strip and icalls (render/line.h).
   radical_add_test(line_renderer TARGET radical_line_test SOURCES tests/render/line_test.cpp RUNTIME BUILD_DIR)
   # Mesh assets from a synthetic serialized mesh (render/mesh_decode.h).
@@ -1061,6 +1064,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     add_test(NAME state_diff COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/player/state_diff_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_sync_primitives COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_sync_primitives_test.py ${CMAKE_SOURCE_DIR})
+    add_test(NAME jobs_burst_parity COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/jobs_burst_parity_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME gate_tool COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/gate_test.py ${CMAKE_SOURCE_DIR})
     if(WIN32)
       add_test(NAME host_refusal COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/host_refusal_test.py
