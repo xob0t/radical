@@ -685,6 +685,12 @@ RADICAL_ICALL("UnityEngine.Resources::GetBuiltinResource(System.Type,System.Stri
     return managed::wrapper_of(load_builtin_resource(managed::to_utf8(path), class_of(type)));
 }
 
+RADICAL_ICALL("UnityEngine.Resources::GetBuiltinResource_Injected(System.Type,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              intptr_t, resources_get_builtin_resource_injected,
+              (Il2CppReflectionType* type, ManagedSpanWrapper* path)) {
+    return managed::return_object(load_builtin_resource(managed::to_utf8(path), class_of(type)));
+}
+
 // --- AsyncOperation ------------------------------------------------------------------------------
 
 // Earlier bindings pass the managed AsyncOperation. Unlike UnityEngine.Object this wrapper
@@ -914,6 +920,18 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildInde
         return il2cpp::il2cpp_string_new_len(p.data(), uint32_t(p.size()));
     }
     return il2cpp::il2cpp_string_new_len("", 0);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildIndex_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
+    void, scene_utility_get_scene_path_by_build_index_injected, (int32_t build_index, ManagedSpanWrapper* ret)) {
+    const std::vector<std::string>* scenes =
+        g_test_build_scenes ? g_test_build_scenes : (assets::is_open() ? &assets::settings().scenes : nullptr);
+    if (scenes && build_index >= 0 && size_t(build_index) < scenes->size()) {
+        managed::set_out_string(ret, (*scenes)[size_t(build_index)]);
+        return;
+    }
+    managed::set_out_string(ret, "");
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetSceneByBuildIndex_Injected(System.Int32,UnityEngine.SceneManagement.Scene&)",

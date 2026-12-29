@@ -16,6 +16,7 @@
 
 #include "bindings/direct.h"
 #include "bindings/managed_list.h"
+#include "bindings/marshal.h"
 #include "core/gradient.h"
 #include "core/log.h"
 #include "particles/particles.h"
@@ -1542,6 +1543,14 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::set_enabled_Injected(
               void, collision_set_enabled_injected, (ModuleRef* m, bool v)) {
     if (ParticleSystem* ps = for_write(m)) ps->edit().collision_enabled = v;
 }
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_enabled()", bool, collision_get_enabled_direct,
+              (ModuleRef* m)) {
+    return collision_get_enabled_injected(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::set_enabled(System.Boolean)", void,
+              collision_set_enabled_direct, (ModuleRef* m, bool v)) {
+    collision_set_enabled_injected(m, v);
+}
 RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_sendCollisionMessages_Injected(UnityEngine.ParticleSystem/CollisionModule&)",
               bool, collision_get_send_messages_injected, (ModuleRef* m)) {
     ParticleSystem* ps = sys(m);
@@ -1553,6 +1562,14 @@ RADICAL_ICALL("UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents(Unit
     if (list)
         bindings::resize_list<ManagedParticleCollisionEvent>(list, 0, "ParticlePhysicsExtensions.GetCollisionEvents");
     return 0;
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents_Injected(System.IntPtr,System.IntPtr,UnityEngine.Bindings.BlittableListWrapper&)",
+    int32_t, ps_ext_get_collision_events_injected,
+    (intptr_t /*ps*/, intptr_t /*go*/, bindings::BlittableListWrapper* list)) {
+    static const std::vector<ManagedParticleCollisionEvent> kEmpty;
+    return bindings::fill_blittable_list(list, kEmpty);
 }
 
 // --- ParticleSystemRenderer -----------------------------------------------------------------------------------------

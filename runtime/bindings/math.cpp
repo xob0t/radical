@@ -91,6 +91,25 @@ RADICAL_ICALL("UnityEngine.Bounds::SqrDistance_Injected(UnityEngine.Bounds&,Unit
     return dx * dx + dy * dy + dz * dz;
 }
 
+RADICAL_ICALL("UnityEngine.Bounds::ClosestPoint_Injected(UnityEngine.Bounds&,UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, bounds_closest_point, (const bindings::Bounds* bounds, const Vector3* point, Vector3* ret)) {
+    if (!ret) return;
+    if (!bounds || !point) {
+        *ret = {0.0f, 0.0f, 0.0f};
+        return;
+    }
+    auto clamp_axis = [](float p, float c, float e) {
+        const float lo = c - e;
+        const float hi = c + e;
+        if (p < lo) return lo;
+        if (p > hi) return hi;
+        return p;
+    };
+    *ret = {clamp_axis(point->x, bounds->center.x, bounds->extents.x),
+            clamp_axis(point->y, bounds->center.y, bounds->extents.y),
+            clamp_axis(point->z, bounds->center.z, bounds->extents.z)};
+}
+
 // --- Quaternion -----------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Quaternion::AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)", void,
@@ -572,19 +591,81 @@ Plane make_normalized_plane(float a, float b, float c, float d) {
     return {{0.0f, 0.0f, 0.0f}, 0.0f};
 }
 
-}  // namespace
-
-RADICAL_ICALL("UnityEngine.Hash128::Hash128ToStringImpl_Injected(UnityEngine.Hash128&)", Il2CppString*,
-              hash128_to_string_impl, (const Hash128* hash)) {
+void hash128_to_hex(const Hash128* hash, char out[32]) {
     static constexpr char kHex[] = "0123456789abcdef";
     uint8_t bytes[16] = {};
     if (hash) std::memcpy(bytes, hash, sizeof bytes);
-    char out[32];
     for (int i = 0; i < 16; ++i) {
         out[i * 2] = kHex[bytes[i] >> 4];
         out[i * 2 + 1] = kHex[bytes[i] & 0x0f];
     }
+}
+
+Hash128 parse_hash128(std::string_view s) {
+    uint8_t bytes[16] = {};
+    size_t idx = 0;
+    for (int i = 0; i < 16 && idx < s.size(); ++i) {
+        const int hi = hex_nibble(s[idx++]);
+        if (hi < 0) break;
+        const int lo = (idx < s.size()) ? hex_nibble(s[idx++]) : 0;
+        if (lo < 0) {
+            bytes[i] = uint8_t(hi << 4);
+            break;
+        }
+        bytes[i] = uint8_t((hi << 4) | lo);
+    }
+    Hash128 out{};
+    std::memcpy(&out, bytes, sizeof bytes);
+    return out;
+}
+
+void extract_frustum_planes(const Matrix4& m, Plane dst[6]) {
+    const float r0x = m.at(0, 0), r0y = m.at(0, 1), r0z = m.at(0, 2), r0w = m.at(0, 3);
+    const float r1x = m.at(1, 0), r1y = m.at(1, 1), r1z = m.at(1, 2), r1w = m.at(1, 3);
+    const float r2x = m.at(2, 0), r2y = m.at(2, 1), r2z = m.at(2, 2), r2w = m.at(2, 3);
+    const float r3x = m.at(3, 0), r3y = m.at(3, 1), r3z = m.at(3, 2), r3w = m.at(3, 3);
+    dst[0] = make_normalized_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w);  // Left
+    dst[1] = make_normalized_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w);  // Right
+    dst[2] = make_normalized_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w);  // Bottom
+    dst[3] = make_normalized_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w);  // Top
+    dst[4] = make_normalized_plane(r3x + r2x, r3y + r2y, r3z + r2z, r3w + r2w);  // Near
+    dst[5] = make_normalized_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w);  // Far
+}
+
+bool test_planes_aabb_impl(const Plane* src, uint32_t count, const bindings::Bounds& bounds) {
+    if (!src) return count == 0;
+    const Vector3& c = bounds.center;
+    const Vector3& e = bounds.extents;
+    for (uint32_t i = 0; i < count; ++i) {
+        const Vector3& n = src[i].normal;
+        const float r = std::fabs(n.x) * e.x + std::fabs(n.y) * e.y + std::fabs(n.z) * e.z;
+        const float s = n.x * c.x + n.y * c.y + n.z * c.z + src[i].distance;
+        if (s + r < 0.0f) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Hash128::Hash128ToStringImpl_Injected(UnityEngine.Hash128&)", Il2CppString*,
+              hash128_to_string_impl, (const Hash128* hash)) {
+    char out[32];
+    hash128_to_hex(hash, out);
     return il2cpp::il2cpp_string_new_len(out, 32);
+}
+
+RADICAL_ICALL("UnityEngine.Hash128::Hash128ToStringImpl_Injected(UnityEngine.Hash128&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, hash128_to_string_impl_u6, (const Hash128* hash, managed::ManagedSpanWrapper* ret)) {
+    char out[32];
+    hash128_to_hex(hash, out);
+    managed::set_out_string(ret, std::string_view(out, 32));
+}
+
+RADICAL_ICALL("UnityEngine.Hash128::Parse_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Hash128&)",
+              void, hash128_parse_u6, (const managed::ManagedSpanWrapper* hash_string, Hash128* ret)) {
+    if (!ret) return;
+    const managed::SpanUtf8 utf8(hash_string);
+    *ret = parse_hash128(utf8.view());
 }
 
 // --- ColorUtility ---------------------------------------------------------------------------------
@@ -593,6 +674,15 @@ RADICAL_ICALL("UnityEngine.ColorUtility::DoTryParseHtmlColor(System.String,Unity
               color_utility_try_parse_html, (Il2CppString* html_string, Color32* color)) {
     Color32 parsed{0, 0, 0, 0};
     const bool ok = html_string && parse_html_color(managed::to_utf8(html_string), parsed);
+    if (color) *color = parsed;
+    return ok;
+}
+
+RADICAL_ICALL("UnityEngine.ColorUtility::DoTryParseHtmlColor_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Color32&)",
+              bool, color_utility_try_parse_html_u6, (const managed::ManagedSpanWrapper* html_string, Color32* color)) {
+    Color32 parsed{0, 0, 0, 0};
+    const managed::SpanUtf8 utf8(html_string);
+    const bool ok = !utf8.empty() && parse_html_color(utf8.view(), parsed);
     if (color) *color = parsed;
     return ok;
 }
@@ -606,16 +696,19 @@ RADICAL_ICALL("UnityEngine.GeometryUtility::Internal_ExtractPlanes_Injected(Unit
     if (!planes || !m || il2cpp::il2cpp_array_length(planes) < 6) return;
     auto* dst = static_cast<Plane*>(managed::array_data(planes));
     if (!dst) return;
-    const float r0x = m->at(0, 0), r0y = m->at(0, 1), r0z = m->at(0, 2), r0w = m->at(0, 3);
-    const float r1x = m->at(1, 0), r1y = m->at(1, 1), r1z = m->at(1, 2), r1w = m->at(1, 3);
-    const float r2x = m->at(2, 0), r2y = m->at(2, 1), r2z = m->at(2, 2), r2w = m->at(2, 3);
-    const float r3x = m->at(3, 0), r3y = m->at(3, 1), r3z = m->at(3, 2), r3w = m->at(3, 3);
-    dst[0] = make_normalized_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w);  // Left
-    dst[1] = make_normalized_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w);  // Right
-    dst[2] = make_normalized_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w);  // Bottom
-    dst[3] = make_normalized_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w);  // Top
-    dst[4] = make_normalized_plane(r3x + r2x, r3y + r2y, r3z + r2z, r3w + r2w);  // Near
-    dst[5] = make_normalized_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w);  // Far
+    extract_frustum_planes(*m, dst);
+}
+
+RADICAL_ICALL("UnityEngine.GeometryUtility::Internal_ExtractPlanes_Injected(UnityEngine.Bindings.BlittableArrayWrapper&,UnityEngine.Matrix4x4&)",
+              void, geometry_utility_extract_planes_u6, (managed::BlittableArrayWrapper* planes, const Matrix4* m)) {
+    if (!planes || !m) return;
+    if (planes->data && planes->size >= 6) {
+        extract_frustum_planes(*m, static_cast<Plane*>(planes->data));
+        return;
+    }
+    Plane tmp[6];
+    extract_frustum_planes(*m, tmp);
+    bindings::fill_blittable_array(planes, tmp, 6, sizeof(Plane));
 }
 
 RADICAL_ICALL("UnityEngine.GeometryUtility::TestPlanesAABB_Injected(UnityEngine.Plane[],UnityEngine.Bounds&)", bool,
@@ -623,16 +716,15 @@ RADICAL_ICALL("UnityEngine.GeometryUtility::TestPlanesAABB_Injected(UnityEngine.
     if (!planes || !bounds) return false;
     const uint32_t count = il2cpp::il2cpp_array_length(planes);
     const auto* src = static_cast<const Plane*>(managed::array_data(planes));
-    if (!src) return count == 0;
-    const Vector3& c = bounds->center;
-    const Vector3& e = bounds->extents;
-    for (uint32_t i = 0; i < count; ++i) {
-        const Vector3& n = src[i].normal;
-        const float r = std::fabs(n.x) * e.x + std::fabs(n.y) * e.y + std::fabs(n.z) * e.z;
-        const float s = n.x * c.x + n.y * c.y + n.z * c.z + src[i].distance;
-        if (s + r < 0.0f) return false;
-    }
-    return true;
+    return test_planes_aabb_impl(src, count, *bounds);
+}
+
+RADICAL_ICALL("UnityEngine.GeometryUtility::TestPlanesAABB_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bounds&)",
+              bool, geometry_utility_test_planes_aabb_u6,
+              (const managed::ManagedSpanWrapper* planes, const bindings::Bounds* bounds)) {
+    if (!planes || !bounds) return false;
+    if (planes->length <= 0) return true;
+    return test_planes_aabb_impl(static_cast<const Plane*>(planes->begin), uint32_t(planes->length), *bounds);
 }
 
 // --- Mathf ----------------------------------------------------------------------------------------

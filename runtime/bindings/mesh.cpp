@@ -200,6 +200,70 @@ struct VertexAttributeDescriptor {
 };
 static_assert(sizeof(VertexAttributeDescriptor) == 16, "UnityEngine.Rendering.VertexAttributeDescriptor layout");
 
+// UnityEngine.Rendering.SubMeshDescriptor (48-byte layout).
+struct SubMeshDescriptor {
+    bindings::Bounds bounds;
+    int32_t topology;
+    int32_t index_start;
+    int32_t index_count;
+    int32_t base_vertex;
+    int32_t first_vertex;
+    int32_t vertex_count;
+};
+static_assert(sizeof(SubMeshDescriptor) == 48, "UnityEngine.Rendering.SubMeshDescriptor layout");
+
+Mesh::SubMeshDesc to_native_submesh_desc(const SubMeshDescriptor& d) {
+    Mesh::SubMeshDesc out{};
+    out.bounds_center = d.bounds.center;
+    out.bounds_extents = d.bounds.extents;
+    out.topology = d.topology;
+    out.index_start = d.index_start;
+    out.index_count = d.index_count;
+    out.base_vertex = d.base_vertex;
+    out.first_vertex = d.first_vertex;
+    out.vertex_count = d.vertex_count;
+    return out;
+}
+
+SubMeshDescriptor from_native_submesh_desc(const Mesh::SubMeshDesc& d) {
+    SubMeshDescriptor out{};
+    out.bounds = {d.bounds_center, d.bounds_extents};
+    out.topology = d.topology;
+    out.index_start = d.index_start;
+    out.index_count = d.index_count;
+    out.base_vertex = d.base_vertex;
+    out.first_vertex = d.first_vertex;
+    out.vertex_count = d.vertex_count;
+    return out;
+}
+
+void set_vertex_buffer_params_common(Mesh* m, int32_t vertex_count, const VertexAttributeDescriptor* descs,
+                                     int32_t count) {
+    if (!m) return;
+    if (!descs || count <= 0) {
+        m->set_vertex_buffer_params(vertex_count, nullptr, 0);
+        return;
+    }
+    Mesh::VertexAttributeDesc stack_buf[Mesh::kChannels];
+    std::vector<Mesh::VertexAttributeDesc> heap_buf;
+    const size_t n = size_t(count);
+    Mesh::VertexAttributeDesc* dst = n <= Mesh::kChannels ? stack_buf : (heap_buf.resize(n), heap_buf.data());
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = {descs[i].attribute, descs[i].format, descs[i].dimension, descs[i].stream};
+    }
+    m->set_vertex_buffer_params(vertex_count, dst, n);
+}
+
+void collect_vertex_attributes(const Mesh* m, std::vector<VertexAttributeDescriptor>& out) {
+    out.clear();
+    if (!m) return;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        if (!m->has_channel(ch)) continue;
+        const MeshBlob* b = m->channel(ch);
+        out.push_back({ch, b ? int32_t(b->format) : 0, b ? int32_t(b->dim) : 0, m->vertex_attribute_stream(ch)});
+    }
+}
+
 uint32_t count_mesh_triangles(const Mesh* m, int32_t submesh) {
     if (!m || !m->readable) return 0u;
     const int nsub = m->submesh_count();
@@ -542,6 +606,208 @@ RADICAL_ICALL("UnityEngine.Mesh::GetBindposesNonAllocImpl_Injected(System.IntPtr
     if (!m) return;
     bindings::fill_span(span, m->bind_poses());
 }
+
+// --- Unity 6 low-level vertex/index buffer and submesh descriptor API ----------------------------
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetVertexBufferParamsFromArray_Injected(System.IntPtr,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
+    void, mesh_set_vertex_buffer_params_from_array,
+    (intptr_t self, int32_t vertex_count, const ManagedSpanWrapper* attributes)) {
+    const auto* descs =
+        (attributes && attributes->begin && attributes->length > 0)
+            ? static_cast<const VertexAttributeDescriptor*>(attributes->begin)
+            : nullptr;
+    const int32_t count = descs ? attributes->length : 0;
+    set_vertex_buffer_params_common(object_cast<Mesh>(self), vertex_count, descs, count);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetVertexBufferParamsFromPtr_Injected(System.IntPtr,System.Int32,System.IntPtr,System.Int32)",
+              void, mesh_set_vertex_buffer_params_from_ptr,
+              (intptr_t self, int32_t vertex_count, intptr_t attributes_ptr, int32_t attributes_count)) {
+    const auto* descs =
+        (attributes_ptr && attributes_count > 0)
+            ? reinterpret_cast<const VertexAttributeDescriptor*>(attributes_ptr)
+            : nullptr;
+    set_vertex_buffer_params_common(object_cast<Mesh>(self), vertex_count, descs, attributes_count);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetVertexBufferDataFromArray_Injected(System.IntPtr,System.Int32,System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_vertex_buffer_data_from_array,
+    (intptr_t self, int32_t stream, Il2CppArray* data, int32_t data_start, int32_t mesh_buffer_start, int32_t count,
+     int32_t elem_size, int32_t flags)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || !data || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
+    const uint32_t arr_len = il2cpp::il2cpp_array_length(data);
+    if (uint64_t(data_start) + uint64_t(count) > uint64_t(arr_len)) return;
+    const auto* base = static_cast<const uint8_t*>(managed::array_data(data));
+    if (!base) return;
+    m->set_vertex_buffer_data(stream, base + size_t(data_start) * size_t(elem_size),
+                              size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetVertexBufferData_Injected(System.IntPtr,System.Int32,System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_vertex_buffer_data_from_ptr,
+    (intptr_t self, int32_t stream, intptr_t data_ptr, int32_t data_start, int32_t mesh_buffer_start, int32_t count,
+     int32_t elem_size, int32_t flags)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || !data_ptr || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
+    const auto* base = reinterpret_cast<const uint8_t*>(data_ptr);
+    m->set_vertex_buffer_data(stream, base + size_t(data_start) * size_t(elem_size),
+                              size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetIndexBufferParams_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.IndexFormat)",
+              void, mesh_set_index_buffer_params, (intptr_t self, int32_t index_count, int32_t index_format)) {
+    if (auto* m = object_cast<Mesh>(self)) m->set_index_buffer_params(index_count, index_format);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetIndexBufferDataFromArray_Injected(System.IntPtr,System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_index_buffer_data_from_array,
+    (intptr_t self, Il2CppArray* data, int32_t data_start, int32_t mesh_buffer_start, int32_t count, int32_t elem_size,
+     int32_t flags)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || !data || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
+    const uint32_t arr_len = il2cpp::il2cpp_array_length(data);
+    if (uint64_t(data_start) + uint64_t(count) > uint64_t(arr_len)) return;
+    const auto* base = static_cast<const uint8_t*>(managed::array_data(data));
+    if (!base) return;
+    m->set_index_buffer_data(base + size_t(data_start) * size_t(elem_size),
+                             size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetIndexBufferData_Injected(System.IntPtr,System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_index_buffer_data_from_ptr,
+    (intptr_t self, intptr_t data_ptr, int32_t data_start, int32_t mesh_buffer_start, int32_t count, int32_t elem_size,
+     int32_t flags)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || !data_ptr || data_start < 0 || mesh_buffer_start < 0 || count <= 0 || elem_size <= 0) return;
+    const auto* base = reinterpret_cast<const uint8_t*>(data_ptr);
+    m->set_index_buffer_data(base + size_t(data_start) * size_t(elem_size),
+                             size_t(mesh_buffer_start) * size_t(elem_size), size_t(count) * size_t(elem_size), flags);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetSubMesh_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.SubMeshDescriptor&,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_submesh, (intptr_t self, int32_t index, const SubMeshDescriptor* desc, int32_t flags)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || !desc) return;
+    m->set_submesh(index, to_native_submesh_desc(*desc), flags);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetSubMesh_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.SubMeshDescriptor&)",
+              void, mesh_get_submesh, (intptr_t self, int32_t index, SubMeshDescriptor* ret)) {
+    if (!ret) return;
+    auto* m = object_cast<Mesh>(self);
+    *ret = m ? from_native_submesh_desc(m->get_submesh(index)) : SubMeshDescriptor{};
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetAllSubMeshesAtOnceFromArray_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_all_submeshes_from_array,
+    (intptr_t self, const ManagedSpanWrapper* descs, int32_t start, int32_t count, int32_t flags)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || !descs || !descs->begin || start < 0 || count < 0 || start + count > descs->length) return;
+    m->set_submesh_count(count);
+    const auto* src = static_cast<const SubMeshDescriptor*>(descs->begin);
+    for (int32_t i = 0; i < count; ++i) m->set_submesh(i, to_native_submesh_desc(src[start + i]), flags);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetAllSubMeshesAtOnceFromNativeArray_Injected(System.IntPtr,System.IntPtr,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_all_submeshes_from_ptr,
+    (intptr_t self, intptr_t descs_ptr, int32_t start, int32_t count, int32_t flags)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || !descs_ptr || start < 0 || count < 0) return;
+    m->set_submesh_count(count);
+    const auto* src = reinterpret_cast<const SubMeshDescriptor*>(descs_ptr);
+    for (int32_t i = 0; i < count; ++i) m->set_submesh(i, to_native_submesh_desc(src[start + i]), flags);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetNativeArrayForChannelImpl_Injected(System.IntPtr,UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.IntPtr,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_native_array_for_channel,
+    (intptr_t self, int32_t channel, int32_t format, int32_t dim, intptr_t values, int32_t array_size, int32_t start,
+     int32_t count, int32_t flags)) {
+    (void)array_size;
+    auto* m = object_cast<Mesh>(self);
+    if (!m) return;
+    const uint8_t* data = nullptr;
+    if (values && count > 0) {
+        const size_t elem = gfx::attrib_format_bytes(gfx::AttribFormat(format)) * size_t(dim);
+        data = reinterpret_cast<const uint8_t*>(values) + size_t(start) * elem;
+    }
+    m->set_channel(channel, gfx::AttribFormat(format), dim, data, values ? count : 0, !(flags & 8));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexBufferStride_Injected(System.IntPtr,System.Int32)", int32_t,
+              mesh_get_vertex_buffer_stride, (intptr_t self, int32_t stream)) {
+    auto* m = object_cast<Mesh>(self);
+    return m ? m->vertex_buffer_stride(stream) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeCountImpl_Injected(System.IntPtr)", int32_t,
+              mesh_get_vertex_attribute_count, (intptr_t self)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m) return 0;
+    int32_t count = 0;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch)
+        if (m->has_channel(ch)) ++count;
+    return count;
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::GetVertexAttribute_Injected(System.IntPtr,System.Int32,UnityEngine.Rendering.VertexAttributeDescriptor&)",
+    void, mesh_get_vertex_attribute, (intptr_t self, int32_t index, VertexAttributeDescriptor* ret)) {
+    if (!ret) return;
+    *ret = {0, 0, 0, 0};
+    auto* m = object_cast<Mesh>(self);
+    if (!m || index < 0) return;
+    int32_t seen = 0;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        if (!m->has_channel(ch)) continue;
+        if (seen++ == index) {
+            const MeshBlob* b = m->channel(ch);
+            *ret = {ch, b ? int32_t(b->format) : 0, b ? int32_t(b->dim) : 0, m->vertex_attribute_stream(ch)};
+            return;
+        }
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeOffset_Injected(System.IntPtr,UnityEngine.Rendering.VertexAttribute)",
+              int32_t, mesh_get_vertex_attribute_offset, (intptr_t self, int32_t attr)) {
+    auto* m = object_cast<Mesh>(self);
+    return m ? m->vertex_attribute_offset(attr) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeStream_Injected(System.IntPtr,UnityEngine.Rendering.VertexAttribute)",
+              int32_t, mesh_get_vertex_attribute_stream, (intptr_t self, int32_t attr)) {
+    auto* m = object_cast<Mesh>(self);
+    return m ? m->vertex_attribute_stream(attr) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributesArray_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              int32_t, mesh_get_vertex_attributes_array, (intptr_t self, ManagedSpanWrapper* span)) {
+    std::vector<VertexAttributeDescriptor> out;
+    collect_vertex_attributes(object_cast<Mesh>(self), out);
+    return bindings::fill_span(span, out);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributesList_Injected(System.IntPtr,UnityEngine.Bindings.BlittableListWrapper&)",
+              int32_t, mesh_get_vertex_attributes_list, (intptr_t self, bindings::BlittableListWrapper* list)) {
+    std::vector<VertexAttributeDescriptor> out;
+    collect_vertex_attributes(object_cast<Mesh>(self), out);
+    return bindings::fill_blittable_list(list, out);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::OptimizeIndexBuffersImpl_Injected(System.IntPtr)", void, mesh_optimize_index_buffers,
+              (intptr_t /*self*/)) {}
+
+RADICAL_ICALL("UnityEngine.Mesh::OptimizeReorderVertexBufferImpl_Injected(System.IntPtr)", void,
+              mesh_optimize_reorder_vertex_buffer, (intptr_t /*self*/)) {}
 
 // Unity 2020 passes the managed Mesh as the receiver. Bounds still travels by reference
 // through an _Injected method, but without the explicit IntPtr in the registered name.

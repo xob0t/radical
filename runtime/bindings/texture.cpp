@@ -296,6 +296,13 @@ static bool create_texture2d(Il2CppObject* mono, int32_t w, int32_t h, int32_t m
     return true;
 }
 
+RADICAL_ICALL("UnityEngine.Texture2D::Internal_CreateEmptyImpl(UnityEngine.Texture2D)", bool,
+              texture2d_create_empty, (Il2CppObject* mono)) {
+    auto* t = new Texture2D();
+    managed::bind_wrapper(t, mono);
+    return true;
+}
+
 RADICAL_ICALL("UnityEngine.Texture2D::Internal_CreateImpl_Injected(UnityEngine.Texture2D,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.TextureColorSpace,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr,System.Boolean,UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, texture2d_create,
               (Il2CppObject* mono, int32_t w, int32_t h, int32_t mip_count, int32_t format, int32_t color_space,
@@ -1388,11 +1395,16 @@ RADICAL_ICALL("UnityEngine.RenderTexture::MarkRestoreExpected()", void, render_t
     (void)self;
 }
 
-RADICAL_ICALL("UnityEngine.RenderTexture::DiscardContents(System.Boolean,System.Boolean)", void,
-              render_texture_discard_contents_direct, (Il2CppObject* self, bool discard_color, bool discard_depth)) {
+RADICAL_ICALL("UnityEngine.RenderTexture::DiscardContents_Injected(System.IntPtr,System.Boolean,System.Boolean)", void,
+              render_texture_discard_contents, (intptr_t self, bool discard_color, bool discard_depth)) {
     (void)self;
     (void)discard_color;
     (void)discard_depth;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::DiscardContents(System.Boolean,System.Boolean)", void,
+              render_texture_discard_contents_direct, (Il2CppObject* self, bool discard_color, bool discard_depth)) {
+    render_texture_discard_contents(managed::cached_ptr(self), discard_color, discard_depth);
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::SetGlobalShaderProperty(System.String)", void,

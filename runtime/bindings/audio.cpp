@@ -9,6 +9,7 @@
 #include "audio/audio.h"
 #include "audio/clip.h"
 #include "bindings/direct.h"
+#include "core/animation_curve.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
@@ -599,6 +600,12 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_playOnAwake_Injected(System.IntPtr)"
 }
 
 // AudioSource.clip and .resource (an AudioClip, or null; AudioRandomContainer is not modelled).
+RADICAL_ICALL("UnityEngine.AudioSource::get_resource_Injected(System.IntPtr)", intptr_t,
+              audio_source_get_resource, (intptr_t self)) {
+    auto* s = source_of(self);
+    return managed::return_object(s ? s->clip : nullptr);
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,System.IntPtr)", void,
               audio_source_set_resource, (intptr_t self, intptr_t resource)) {
     audio::MainCall timed;
@@ -609,6 +616,45 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,Syst
         RWARN_ONCE("audio", "AudioSource.resource: not an AudioClip; treated as null (logged once)");
     }
     audio::set_source_clip(s, clip);
+}
+
+// AudioSourceCurveType: 0 CustomRolloff, 1 SpatialBlend, 2 ReverbZoneMix, 3 Spread.
+RADICAL_ICALL("UnityEngine.AudioSource::GetCustomCurveHelper_Injected(System.IntPtr,UnityEngine.AudioSourceCurveType)",
+              intptr_t, audio_source_get_custom_curve, (intptr_t self, int32_t type)) {
+    auto* s = source_of(self);
+    auto copy_curve = [](const std::shared_ptr<const NativeAnimationCurve>& c) -> intptr_t {
+        if (!c) return 0;
+        return create_animation_curve(c->keys.empty() ? nullptr : c->keys.data(), c->keys.size(), c->pre_wrap_mode,
+                                      c->post_wrap_mode, c->rotation_order);
+    };
+    auto constant_curve = [](float value) -> intptr_t {
+        NativeKeyframe k{};
+        k.time = 0.0f;
+        k.value = value;
+        return create_animation_curve(&k, 1);
+    };
+    if (!s) return create_animation_curve();
+    switch (type) {
+        case 0: {  // CustomRolloff
+            if (intptr_t h = copy_curve(s->spatial.rolloff_curve)) return h;
+            NativeKeyframe keys[2]{};
+            keys[0].time = 0.0f;
+            keys[0].value = 1.0f;
+            keys[1].time = 1.0f;
+            keys[1].value = 0.0f;
+            return create_animation_curve(keys, 2);
+        }
+        case 1:  // SpatialBlend
+            if (intptr_t h = copy_curve(s->spatial.blend_curve)) return h;
+            return constant_curve(s->spatial.blend);
+        case 2:  // ReverbZoneMix
+            if (intptr_t h = copy_curve(s->spatial.zone_curve)) return h;
+            return constant_curve(s->spatial.zone_mix);
+        case 3:  // Spread (stored in turns: 0..1 for 0..360 deg)
+            if (intptr_t h = copy_curve(s->spatial.spread_curve)) return h;
+            return constant_curve(s->spatial.spread / 360.0f);
+        default: return create_animation_curve();
+    }
 }
 
 // Unity 6.3 routes AudioSource.clip, .resource and .generator through one internal generatorObject property; the

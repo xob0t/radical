@@ -13,6 +13,7 @@
 #include "core/log.h"
 #include "core/native_handle_table.h"
 #include "core/object.h"
+#include "player/player.h"
 #include "render/objects.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
@@ -447,5 +448,115 @@ RADICAL_ICALL("UnityEngine.TextGenerator::GetLinesInternal(System.Object)", void
 
 // --- TextMesh --------------------------------------------------------------------------------------------------------
 
+namespace {
+
+struct TextMeshState {
+    std::string text;
+    Color color{1.0f, 1.0f, 1.0f, 1.0f};
+    float character_size = 1.0f;
+    int32_t font_size = 0;
+};
+
+std::unordered_map<int32_t, TextMeshState>& text_meshes() {
+    static std::unordered_map<int32_t, TextMeshState> map;
+    return map;
+}
+
+void prune_destroyed_text_meshes() {
+    auto& map = text_meshes();
+    for (auto it = map.begin(); it != map.end();) {
+        Object* o = find_object(it->first);
+        if (!o || o->is_destroyed()) it = map.erase(it);
+        else ++it;
+    }
+}
+
+TextMeshState* find_text_mesh_state(intptr_t self) {
+    Object* o = object_from_ptr(self);
+    if (!o) return nullptr;
+    auto& map = text_meshes();
+    auto it = map.find(o->instance_id);
+    return it != map.end() ? &it->second : nullptr;
+}
+
+TextMeshState* edit_text_mesh_state(intptr_t self) {
+    Object* o = object_from_ptr(self);
+    if (!o) return nullptr;
+    prune_destroyed_text_meshes();
+    return &text_meshes()[o->instance_id];
+}
+
+const bool g_text_mesh_registered = [] {
+    player::register_component_maker(
+        "UnityEngine.TextMesh",
+        []() -> Component* {
+            auto* p = new Placeholder();
+            p->serialized_class_id = 102;
+            p->component = true;
+            return p;
+        },
+        [](const Component* src) -> Component* {
+            auto* p = new Placeholder();
+            p->serialized_class_id = 102;
+            p->component = true;
+            if (src) {
+                auto& map = text_meshes();
+                if (auto it = map.find(src->instance_id); it != map.end()) map[p->instance_id] = it->second;
+            }
+            return p;
+        });
+    return true;
+}();
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.TextMesh::get_text_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              text_mesh_get_text, (intptr_t self, ManagedSpanWrapper* ret)) {
+    (void)g_text_mesh_registered;
+    const TextMeshState* st = find_text_mesh_state(self);
+    managed::set_out_string(ret, st ? std::string_view(st->text) : std::string_view{});
+}
+
+RADICAL_ICALL("UnityEngine.TextMesh::set_text_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              text_mesh_set_text, (intptr_t self, ManagedSpanWrapper* value)) {
+    if (TextMeshState* st = edit_text_mesh_state(self)) st->text = managed::to_utf8(value);
+}
+
 RADICAL_ICALL("UnityEngine.TextMesh::set_text(System.String)", void, text_mesh_set_text_direct,
-              (Il2CppObject* /*self*/, Il2CppString* /*value*/)) {}
+              (Il2CppObject* self, Il2CppString* value)) {
+    if (TextMeshState* st = edit_text_mesh_state(managed::cached_ptr(self))) st->text = managed::to_utf8(value);
+}
+
+RADICAL_ICALL("UnityEngine.TextMesh::get_color_Injected(System.IntPtr,UnityEngine.Color&)", void, text_mesh_get_color,
+              (intptr_t self, Color* ret)) {
+    if (!ret) return;
+    const TextMeshState* st = find_text_mesh_state(self);
+    *ret = st ? st->color : Color{1.0f, 1.0f, 1.0f, 1.0f};
+}
+
+RADICAL_ICALL("UnityEngine.TextMesh::set_color_Injected(System.IntPtr,UnityEngine.Color&)", void, text_mesh_set_color,
+              (intptr_t self, const Color* value)) {
+    if (TextMeshState* st = edit_text_mesh_state(self); st && value) st->color = *value;
+}
+
+RADICAL_ICALL("UnityEngine.TextMesh::get_characterSize_Injected(System.IntPtr)", float, text_mesh_get_character_size,
+              (intptr_t self)) {
+    const TextMeshState* st = find_text_mesh_state(self);
+    return st ? st->character_size : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.TextMesh::set_characterSize_Injected(System.IntPtr,System.Single)", void,
+              text_mesh_set_character_size, (intptr_t self, float value)) {
+    if (TextMeshState* st = edit_text_mesh_state(self)) st->character_size = value;
+}
+
+RADICAL_ICALL("UnityEngine.TextMesh::get_fontSize_Injected(System.IntPtr)", int32_t, text_mesh_get_font_size,
+              (intptr_t self)) {
+    const TextMeshState* st = find_text_mesh_state(self);
+    return st ? st->font_size : 0;
+}
+
+RADICAL_ICALL("UnityEngine.TextMesh::set_fontSize_Injected(System.IntPtr,System.Int32)", void, text_mesh_set_font_size,
+              (intptr_t self, int32_t value)) {
+    if (TextMeshState* st = edit_text_mesh_state(self)) st->font_size = value;
+}

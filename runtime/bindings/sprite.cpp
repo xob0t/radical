@@ -1637,13 +1637,251 @@ RADICAL_ICALL("UnityEngine.StaticBatchingHelper::InternalCombineIndices(UnityEng
 
 // --- SpriteAtlas / SpriteAtlasManager -------------------------------------------------------
 
+RADICAL_ICALL("UnityEngine.U2D.SpriteAtlas::CanBindTo_Injected(System.IntPtr,System.IntPtr)", bool,
+              sprite_atlas_can_bind_to_injected, (intptr_t /*self*/, intptr_t /*sprite*/)) {
+    return false;
+}
+
 RADICAL_ICALL("UnityEngine.U2D.SpriteAtlas::CanBindTo(UnityEngine.Sprite)", bool, sprite_atlas_can_bind_to,
               (Il2CppObject* /*self*/, Il2CppObject* /*sprite*/)) {
     return false;
 }
 
+RADICAL_ICALL("UnityEngine.U2D.SpriteAtlasManager::Register_Injected(System.IntPtr)", void,
+              sprite_atlas_manager_register_injected, (intptr_t /*atlas*/)) {}
+
 RADICAL_ICALL("UnityEngine.U2D.SpriteAtlasManager::Register(UnityEngine.U2D.SpriteAtlas)", void,
               sprite_atlas_manager_register, (Il2CppObject* /*atlas*/)) {}
+
+// --- SortingGroup & Renderer sortingGroup accessors -----------------------------------------
+
+namespace {
+
+constexpr int32_t kInvalidSortingGroupID = 0;
+
+struct SortingGroupState {
+    int32_t sorting_layer_id = 0;
+    int32_t sorting_order = 0;
+    bool sort_at_root = false;
+    int32_t index = -1;
+};
+
+struct SortingGroupRegistry {
+    std::unordered_map<int32_t, SortingGroupState> by_id;
+    std::vector<int32_t> by_index;
+
+    void prune() {
+        for (auto it = by_id.begin(); it != by_id.end();) {
+            Object* o = find_object(it->first);
+            if (!o || o->is_destroyed()) {
+                const int32_t idx = it->second.index;
+                if (idx >= 0 && size_t(idx) < by_index.size() && by_index[size_t(idx)] == it->first)
+                    by_index[size_t(idx)] = 0;
+                it = by_id.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    SortingGroupState& ensure(Object* obj) {
+        auto it = by_id.find(obj->instance_id);
+        if (it != by_id.end()) return it->second;
+        prune();
+        int32_t slot = -1;
+        for (size_t i = 0; i < by_index.size(); ++i) {
+            if (by_index[i] == 0) {
+                slot = int32_t(i);
+                by_index[i] = obj->instance_id;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = int32_t(by_index.size());
+            by_index.push_back(obj->instance_id);
+        }
+        SortingGroupState st{};
+        st.index = slot;
+        return by_id.emplace(obj->instance_id, st).first->second;
+    }
+
+    Object* by_index_obj(int32_t index) {
+        if (index < 0 || size_t(index) >= by_index.size()) return nullptr;
+        const int32_t id = by_index[size_t(index)];
+        if (!id) return nullptr;
+        Object* o = find_object(id);
+        if (!o || o->is_destroyed()) {
+            by_index[size_t(index)] = 0;
+            by_id.erase(id);
+            return nullptr;
+        }
+        return o;
+    }
+};
+
+SortingGroupRegistry& sorting_groups() {
+    static SortingGroupRegistry reg;
+    return reg;
+}
+
+uint32_t pack_sorting_key(int32_t layer_id, int32_t order) {
+    const uint32_t hi = uint32_t(assets::sorting_layer_order(uint32_t(layer_id)) + 32768) & 0xffffu;
+    const uint32_t lo = uint32_t(std::clamp(order, -32768, 32767) + 32768) & 0xffffu;
+    return (hi << 16) | lo;
+}
+
+Placeholder* find_enclosing_sorting_group(const GameObject* go, const Object* skip = nullptr) {
+    for (Transform* t = go ? go->transform() : nullptr; t; t = t->parent) {
+        if (!t->game_object) continue;
+        for (Component* c : t->game_object->components) {
+            if (!c || c == skip || c->is_destroyed()) continue;
+            if (c->class_id == ClassID::Placeholder && static_cast<Placeholder*>(c)->serialized_class_id == 210 &&
+                static_cast<Placeholder*>(c)->enabled != 0)
+                return static_cast<Placeholder*>(c);
+        }
+    }
+    return nullptr;
+}
+
+const bool g_sorting_group_registered = [] {
+    player::register_component_maker(
+        "UnityEngine.Rendering.SortingGroup",
+        []() -> Component* {
+            auto* p = new Placeholder();
+            p->serialized_class_id = 210;
+            p->component = true;
+            sorting_groups().ensure(p);
+            return p;
+        },
+        [](const Component* src) -> Component* {
+            auto* p = new Placeholder();
+            p->serialized_class_id = 210;
+            p->component = true;
+            auto& dst = sorting_groups().ensure(p);
+            if (src) {
+                auto& reg = sorting_groups();
+                if (auto it = reg.by_id.find(src->instance_id); it != reg.by_id.end()) {
+                    dst.sorting_layer_id = it->second.sorting_layer_id;
+                    dst.sorting_order = it->second.sorting_order;
+                    dst.sort_at_root = it->second.sort_at_root;
+                }
+            }
+            return p;
+        });
+    return true;
+}();
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_invalidSortingGroupID()", int32_t,
+              sorting_group_get_invalid_id, ()) {
+    (void)g_sorting_group_registered;
+    return kInvalidSortingGroupID;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::GetSortingGroupByIndex_Injected(System.Int32)", intptr_t,
+              sorting_group_get_by_index, (int32_t index)) {
+    return managed::return_object(sorting_groups().by_index_obj(index));
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_sortingOrder_Injected(System.IntPtr)", int32_t,
+              sorting_group_get_sorting_order, (intptr_t self)) {
+    Object* o = object_from_ptr(self);
+    return o ? sorting_groups().ensure(o).sorting_order : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::set_sortingOrder_Injected(System.IntPtr,System.Int32)", void,
+              sorting_group_set_sorting_order, (intptr_t self, int32_t value)) {
+    if (Object* o = object_from_ptr(self)) sorting_groups().ensure(o).sorting_order = value;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_sortingLayerID_Injected(System.IntPtr)", int32_t,
+              sorting_group_get_sorting_layer_id, (intptr_t self)) {
+    Object* o = object_from_ptr(self);
+    return o ? sorting_groups().ensure(o).sorting_layer_id : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::set_sortingLayerID_Injected(System.IntPtr,System.Int32)", void,
+              sorting_group_set_sorting_layer_id, (intptr_t self, int32_t value)) {
+    if (Object* o = object_from_ptr(self)) sorting_groups().ensure(o).sorting_layer_id = value;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, sorting_group_get_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* ret)) {
+    Object* o = object_from_ptr(self);
+    const int32_t id = o ? sorting_groups().ensure(o).sorting_layer_id : 0;
+    sorting_layer_id_to_name(id, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::set_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, sorting_group_set_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* name)) {
+    if (Object* o = object_from_ptr(self)) sorting_groups().ensure(o).sorting_layer_id = sorting_layer_name_to_id(name);
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_sortAtRoot_Injected(System.IntPtr)", bool,
+              sorting_group_get_sort_at_root, (intptr_t self)) {
+    Object* o = object_from_ptr(self);
+    return o && sorting_groups().ensure(o).sort_at_root;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::set_sortAtRoot_Injected(System.IntPtr,System.Boolean)", void,
+              sorting_group_set_sort_at_root, (intptr_t self, bool value)) {
+    if (Object* o = object_from_ptr(self)) sorting_groups().ensure(o).sort_at_root = value;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_index_Injected(System.IntPtr)", int32_t,
+              sorting_group_get_index, (intptr_t self)) {
+    Object* o = object_from_ptr(self);
+    return o ? sorting_groups().ensure(o).index : -1;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_sortingGroupID_Injected(System.IntPtr)", int32_t,
+              sorting_group_get_sorting_group_id, (intptr_t self)) {
+    Object* o = object_from_ptr(self);
+    if (!o) return kInvalidSortingGroupID;
+    return sorting_groups().ensure(o).index + 1;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_sortingGroupOrder_Injected(System.IntPtr)", int32_t,
+              sorting_group_get_sorting_group_order, (intptr_t self)) {
+    Object* o = object_from_ptr(self);
+    return o ? sorting_groups().ensure(o).sorting_order : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.SortingGroup::get_sortingKey_Injected(System.IntPtr)", uint32_t,
+              sorting_group_get_sorting_key, (intptr_t self)) {
+    Object* o = object_from_ptr(self);
+    if (!o) return 0u;
+    const auto& st = sorting_groups().ensure(o);
+    return pack_sorting_key(st.sorting_layer_id, st.sorting_order);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_sortingGroupID_Injected(System.IntPtr)", int32_t,
+              renderer_get_sorting_group_id, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r) return kInvalidSortingGroupID;
+    Placeholder* sg = find_enclosing_sorting_group(r->game_object);
+    return sg ? (sorting_groups().ensure(sg).index + 1) : kInvalidSortingGroupID;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_sortingGroupOrder_Injected(System.IntPtr)", int32_t,
+              renderer_get_sorting_group_order, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r) return 0;
+    Placeholder* sg = find_enclosing_sorting_group(r->game_object);
+    return sg ? r->sorting_order : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_sortingGroupKey_Injected(System.IntPtr)", uint32_t,
+              renderer_get_sorting_group_key, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r) return 0u;
+    if (Placeholder* sg = find_enclosing_sorting_group(r->game_object)) {
+        const auto& st = sorting_groups().ensure(sg);
+        return pack_sorting_key(st.sorting_layer_id, st.sorting_order);
+    }
+    return pack_sorting_key(r->sorting_layer_id, r->sorting_order);
+}
 
 // --- LODGroup -------------------------------------------------------------------------------
 

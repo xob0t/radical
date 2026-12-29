@@ -1620,6 +1620,11 @@ static void transform_rotate_around_internal(intptr_t self, const Vector3* axis,
     t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));
 }
 
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_internal_injected, (intptr_t self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(self, axis, radians);
+}
+
 RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
               void, transform_rotate_around, (intptr_t self, const Vector3* axis, float radians)) {
     transform_rotate_around_internal(self, axis, radians);

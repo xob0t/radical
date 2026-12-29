@@ -395,6 +395,37 @@ public:
     int32_t base_vertex(int submesh) const;
     void submesh_bounds(int submesh, Vector3& center, Vector3& extents) const;
     void set_submesh_bounds(int submesh, const Vector3& center, const Vector3& extents);
+
+    // Unity 6 low-level vertex/index buffer and submesh descriptor API (SetVertexBufferParams,
+    // SetVertexBufferData, SetIndexBufferParams, SetIndexBufferData, SetSubMesh).
+    struct VertexAttributeDesc {
+        int32_t attribute = 0;  // UnityEngine.Rendering.VertexAttribute (0..kChannels-1)
+        int32_t format = 0;     // UnityEngine.Rendering.VertexAttributeFormat (gfx::AttribFormat)
+        int32_t dimension = 0;  // 1..4
+        int32_t stream = 0;     // 0..3
+    };
+    struct SubMeshDesc {
+        Vector3 bounds_center{0, 0, 0};
+        Vector3 bounds_extents{0, 0, 0};
+        int32_t topology = 0;
+        int32_t index_start = 0;
+        int32_t index_count = 0;
+        int32_t base_vertex = 0;
+        int32_t first_vertex = 0;
+        int32_t vertex_count = 0;
+    };
+    void set_vertex_buffer_params(int32_t vertex_count, const VertexAttributeDesc* attrs, size_t attr_count);
+    void set_vertex_buffer_data(int32_t stream, const void* src_bytes, size_t dst_byte_offset, size_t byte_count,
+                                int32_t update_flags);
+    int32_t vertex_buffer_stride(int32_t stream) const;
+    int32_t vertex_attribute_offset(int32_t attr) const;
+    int32_t vertex_attribute_stream(int32_t attr) const;
+    void set_index_buffer_params(int32_t index_count, int32_t index_format);
+    void set_index_buffer_data(const void* src_bytes, size_t dst_byte_offset, size_t byte_count,
+                               int32_t update_flags);
+    void set_submesh(int32_t index, const SubMeshDesc& desc, int32_t update_flags);
+    SubMeshDesc get_submesh(int32_t index) const;
+
     bool static_batch_bounds(int first, int count, Vector3& center, Vector3& extents);
     // True when every vertex has the same position (TextMeshPro's main mesh when all its glyphs come from fallback
     // fonts, an emptied text): its triangles cover no pixel. False with no vertices or no CPU copy of the positions.
@@ -517,7 +548,33 @@ private:
         } geo_cache;
         serialize::ObjectRef source;
         serialize::DeferredSourceInfo source_info;
+
+        struct RawVertexAttr {
+            int32_t attribute = 0;
+            gfx::AttribFormat format = gfx::AttribFormat::Float32;
+            int32_t dimension = 0;
+            int32_t stream = 0;
+            uint32_t offset = 0;
+            uint32_t bytes = 0;
+        };
+        struct RawVertexStream {
+            uint32_t stride = 0;
+            std::vector<uint8_t> data;
+        };
+        struct RawBuffers {
+            static constexpr int kMaxStreams = 4;
+            std::vector<RawVertexAttr> attrs;
+            RawVertexStream streams[kMaxStreams];
+            int32_t index_count = 0;
+            int32_t index_format = 0;  // 0 = UInt16, 1 = UInt32
+            std::vector<uint8_t> index_data;
+            std::vector<SubMeshDesc> submesh_descs;
+            std::vector<uint8_t> submesh_desc_valid;
+        };
+        std::unique_ptr<RawBuffers> raw_buffers;
     };
+
+    void apply_raw_submesh(int32_t index, int32_t update_flags);
 
     MeshBlob* const* channel_slot(int ch) const;
     void gather(MeshBlob* out[kChannels]) const;

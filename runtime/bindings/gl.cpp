@@ -24,11 +24,16 @@ RADICAL_ICALL("UnityEngine.GL::GLClear_Injected(System.Boolean,System.Boolean,Un
     gl_clear(clear_depth, clear_color, *color, depth);
 }
 
-RADICAL_ICALL("UnityEngine.GL::ClearWithSkybox(System.Boolean,UnityEngine.Camera)", void, gl_clear_with_skybox_icall,
-              (bool clear_depth, Il2CppObject* camera)) {
-    Camera* c = object_cast<Camera>(managed::cached_ptr(camera));
+RADICAL_ICALL("UnityEngine.GL::ClearWithSkybox_Injected(System.Boolean,System.IntPtr)", void,
+              gl_clear_with_skybox_injected, (bool clear_depth, intptr_t camera)) {
+    Camera* c = object_cast<Camera>(camera);
     const Color bg = c ? c->background : Color{0.0f, 0.0f, 0.0f, 1.0f};
     gl_clear(clear_depth, true, bg, 1.0f);
+}
+
+RADICAL_ICALL("UnityEngine.GL::ClearWithSkybox(System.Boolean,UnityEngine.Camera)", void, gl_clear_with_skybox_icall,
+              (bool clear_depth, Il2CppObject* camera)) {
+    gl_clear_with_skybox_injected(clear_depth, managed::cached_ptr(camera));
 }
 
 RADICAL_ICALL("UnityEngine.GL::Begin(System.Int32)", void, gl_begin_icall, (int32_t mode)) { gl_begin(mode); }

@@ -847,6 +847,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # Mesh.GetIndices/GetTriangles/GetLodCount, GameObject.isStatic, RenderTexture.depth.
   radical_add_test(icall_gaps SOURCES tests/core/icall_gaps_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(u2020_core_bindings SOURCES tests/core/u2020_core_bindings_test.cpp RUNTIME BUILD_DIR)
+  # Unity 6000.0 Class 2 parity wrappers and P1 2D/TK2D/Audio/TextMesh/SortingGroup icalls.
+  radical_add_test(u6_2d_tk2d_audio_bindings SOURCES tests/core/u6_2d_tk2d_audio_bindings_test.cpp RUNTIME BUILD_DIR)
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.

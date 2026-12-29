@@ -1268,8 +1268,286 @@ void Mesh::clear(bool keep_layout) {
         extra_->submesh_bounds.clear();
         extra_->bind_poses.clear();
         extra_->bone_bounds.clear();
+        if (keep_layout && extra_->raw_buffers) {
+            auto& rb = *extra_->raw_buffers;
+            for (auto& st : rb.streams) st.data.clear();
+            rb.index_count = 0;
+            rb.index_data.clear();
+            rb.submesh_descs.clear();
+            rb.submesh_desc_valid.clear();
+        } else {
+            extra_->raw_buffers.reset();
+        }
     }
     // Unity leaves Mesh.bounds untouched across Mesh.Clear(keepVertexLayout).
+}
+
+void Mesh::set_vertex_buffer_params(int32_t vertex_count, const VertexAttributeDesc* attrs, size_t attr_count) {
+    if (!readable) {
+        RWARN("mesh", "'%s': SetVertexBufferParams ignored: the mesh isn't readable", name.c_str());
+        return;
+    }
+    if (vertex_count < 0) return;
+    ensure_loaded();
+    auto& e = extra();
+    if (!e.raw_buffers) e.raw_buffers = std::make_unique<Extra::RawBuffers>();
+    auto& rb = *e.raw_buffers;
+    rb.attrs.clear();
+    for (auto& st : rb.streams) {
+        st.stride = 0;
+        st.data.clear();
+    }
+
+    // Drop existing vertex channel blobs while preserving index buffers and submesh descriptors.
+    MeshBlob* all[kChannels] = {};
+    gather(all);
+    for (int ch = 0; ch < kChannels; ++ch) {
+        unref(all[ch]);
+        all[ch] = nullptr;
+    }
+
+    if (vertex_count == 0 || !attrs || attr_count == 0) {
+        scatter(all);
+        vertex_count_ = 0;
+        ever_mutated_ = true;
+        changed();
+        return;
+    }
+
+    constexpr int32_t kMaxFormat = int32_t(gfx::AttribFormat::SInt32);
+    for (size_t i = 0; i < attr_count; ++i) {
+        const VertexAttributeDesc& d = attrs[i];
+        if (d.attribute < 0 || d.attribute >= kChannels) continue;
+        if (d.format < 0 || d.format > kMaxFormat) continue;
+        if (d.dimension < 1 || d.dimension > 4) continue;
+        if (d.stream < 0 || d.stream >= Extra::RawBuffers::kMaxStreams) continue;
+        const auto fmt = gfx::AttribFormat(d.format);
+        const uint32_t elem_bytes = uint32_t(gfx::attrib_format_bytes(fmt) * size_t(d.dimension));
+        if (elem_bytes == 0) continue;
+        Extra::RawVertexAttr a{};
+        a.attribute = d.attribute;
+        a.format = fmt;
+        a.dimension = d.dimension;
+        a.stream = d.stream;
+        a.offset = rb.streams[d.stream].stride;
+        a.bytes = elem_bytes;
+        rb.streams[d.stream].stride += elem_bytes;
+        rb.attrs.push_back(a);
+    }
+
+    for (auto& st : rb.streams) {
+        if (st.stride > 0) st.data.assign(size_t(vertex_count) * size_t(st.stride), 0);
+    }
+
+    vertex_count_ = vertex_count;
+    ever_mutated_ = true;
+    for (const auto& a : rb.attrs) {
+        const size_t bytes = size_t(vertex_count) * size_t(a.bytes);
+        unref(all[a.attribute]);
+        all[a.attribute] = make_uninterned_blob(MeshBlob::Vertex, a.format, a.dimension, nullptr, bytes);
+    }
+    scatter(all);
+    if (submesh_count_ == 0) set_submesh_count(1);
+    changed();
+
+    // If submeshes were configured before vertices arrived, materialize their indices now.
+    if (!rb.index_data.empty()) {
+        for (size_t i = 0; i < rb.submesh_desc_valid.size(); ++i) {
+            if (rb.submesh_desc_valid[i]) apply_raw_submesh(int32_t(i), 8);
+        }
+    }
+}
+
+void Mesh::set_vertex_buffer_data(int32_t stream, const void* src_bytes, size_t dst_byte_offset, size_t byte_count,
+                                  int32_t update_flags) {
+    if (!readable) {
+        RWARN("mesh", "'%s': SetVertexBufferData ignored: the mesh isn't readable", name.c_str());
+        return;
+    }
+    if (!src_bytes || byte_count == 0 || !extra_ || !extra_->raw_buffers) return;
+    if (stream < 0 || stream >= Extra::RawBuffers::kMaxStreams) return;
+    auto& rb = *extra_->raw_buffers;
+    auto& st = rb.streams[stream];
+    if (st.stride == 0 || st.data.empty() || vertex_count_ <= 0) return;
+    if (dst_byte_offset >= st.data.size()) return;
+    const size_t copy_n = std::min(byte_count, st.data.size() - dst_byte_offset);
+    std::memcpy(st.data.data() + dst_byte_offset, src_bytes, copy_n);
+
+    const bool recalc_bounds = !(update_flags & 8);
+    std::vector<uint8_t> scratch;
+    auto unpack_attr = [&](const Extra::RawVertexAttr& a) {
+        const bool do_recalc = (a.attribute == 0) && recalc_bounds;
+        if (a.offset == 0 && a.bytes == st.stride) {
+            set_channel(a.attribute, a.format, a.dimension, st.data.data(), vertex_count_, do_recalc);
+            return;
+        }
+        const size_t total_bytes = size_t(vertex_count_) * size_t(a.bytes);
+        scratch.resize(total_bytes);
+        const uint8_t* src = st.data.data() + a.offset;
+        uint8_t* dst = scratch.data();
+        const size_t stride = st.stride;
+        const size_t elem = a.bytes;
+        for (int32_t v = 0; v < vertex_count_; ++v) {
+            std::memcpy(dst + size_t(v) * elem, src + size_t(v) * stride, elem);
+        }
+        set_channel(a.attribute, a.format, a.dimension, scratch.data(), vertex_count_, do_recalc);
+    };
+
+    // Unpack Position (channel 0) first if present in this stream so bounds and vertex count lead.
+    for (const auto& a : rb.attrs) {
+        if (a.stream == stream && a.attribute == 0) unpack_attr(a);
+    }
+    for (const auto& a : rb.attrs) {
+        if (a.stream == stream && a.attribute != 0) unpack_attr(a);
+    }
+}
+
+int32_t Mesh::vertex_buffer_stride(int32_t stream) const {
+    if (stream < 0 || stream >= Extra::RawBuffers::kMaxStreams) return 0;
+    if (extra_ && extra_->raw_buffers) return int32_t(extra_->raw_buffers->streams[stream].stride);
+    if (stream != 0) return 0;
+    int32_t total = 0;
+    for (int ch = 0; ch < kChannels; ++ch) {
+        if (const MeshBlob* b = channel(ch)) total += int32_t(b->element_bytes());
+    }
+    return total;
+}
+
+int32_t Mesh::vertex_attribute_offset(int32_t attr) const {
+    if (attr < 0 || attr >= kChannels) return 0;
+    if (extra_ && extra_->raw_buffers) {
+        for (const auto& a : extra_->raw_buffers->attrs) {
+            if (a.attribute == attr) return int32_t(a.offset);
+        }
+        return 0;
+    }
+    int32_t off = 0;
+    for (int ch = 0; ch < attr; ++ch) {
+        if (const MeshBlob* b = channel(ch)) off += int32_t(b->element_bytes());
+    }
+    return has_channel(attr) ? off : 0;
+}
+
+int32_t Mesh::vertex_attribute_stream(int32_t attr) const {
+    if (attr < 0 || attr >= kChannels) return 0;
+    if (extra_ && extra_->raw_buffers) {
+        for (const auto& a : extra_->raw_buffers->attrs) {
+            if (a.attribute == attr) return a.stream;
+        }
+    }
+    return 0;
+}
+
+void Mesh::set_index_buffer_params(int32_t index_count, int32_t index_format) {
+    if (!readable) {
+        RWARN("mesh", "'%s': SetIndexBufferParams ignored: the mesh isn't readable", name.c_str());
+        return;
+    }
+    if (index_count < 0) return;
+    ensure_loaded();
+    auto& e = extra();
+    if (!e.raw_buffers) e.raw_buffers = std::make_unique<Extra::RawBuffers>();
+    auto& rb = *e.raw_buffers;
+    rb.index_count = index_count;
+    rb.index_format = (index_format == 1) ? 1 : 0;
+    const size_t elem_bytes = (rb.index_format == 1) ? 4u : 2u;
+    rb.index_data.assign(size_t(index_count) * elem_bytes, 0);
+}
+
+void Mesh::set_index_buffer_data(const void* src_bytes, size_t dst_byte_offset, size_t byte_count,
+                                 int32_t update_flags) {
+    if (!readable) {
+        RWARN("mesh", "'%s': SetIndexBufferData ignored: the mesh isn't readable", name.c_str());
+        return;
+    }
+    if (!src_bytes || byte_count == 0 || !extra_ || !extra_->raw_buffers) return;
+    auto& rb = *extra_->raw_buffers;
+    if (rb.index_data.empty() || dst_byte_offset >= rb.index_data.size()) return;
+    const size_t copy_n = std::min(byte_count, rb.index_data.size() - dst_byte_offset);
+    std::memcpy(rb.index_data.data() + dst_byte_offset, src_bytes, copy_n);
+
+    for (size_t i = 0; i < rb.submesh_desc_valid.size(); ++i) {
+        if (rb.submesh_desc_valid[i]) apply_raw_submesh(int32_t(i), update_flags);
+    }
+}
+
+void Mesh::apply_raw_submesh(int32_t index, int32_t update_flags) {
+    if (!extra_ || !extra_->raw_buffers) return;
+    auto& rb = *extra_->raw_buffers;
+    if (index < 0 || size_t(index) >= rb.submesh_descs.size() || !rb.submesh_desc_valid[size_t(index)]) return;
+    const SubMeshDesc& d = rb.submesh_descs[size_t(index)];
+    const bool recalc_bounds = !(update_flags & 8);
+    if (d.index_count <= 0 || rb.index_data.empty() || d.index_start < 0 || d.index_start >= rb.index_count) {
+        set_indices(index, d.topology, nullptr, 0, recalc_bounds, d.base_vertex);
+        if (!recalc_bounds) set_submesh_bounds(index, d.bounds_center, d.bounds_extents);
+        return;
+    }
+    const int32_t avail = std::min(d.index_count, rb.index_count - d.index_start);
+    if (avail <= 0) {
+        set_indices(index, d.topology, nullptr, 0, recalc_bounds, d.base_vertex);
+        if (!recalc_bounds) set_submesh_bounds(index, d.bounds_center, d.bounds_extents);
+        return;
+    }
+    if (rb.index_format == 1) {
+        const auto* src = reinterpret_cast<const uint32_t*>(rb.index_data.data() + size_t(d.index_start) * 4u);
+        set_indices(index, d.topology, src, avail, recalc_bounds, d.base_vertex);
+    } else {
+        uint32_t stack_idx[256];
+        std::vector<uint32_t> heap_idx;
+        uint32_t* dst = avail <= 256 ? stack_idx : (heap_idx.resize(size_t(avail)), heap_idx.data());
+        const uint8_t* src = rb.index_data.data() + size_t(d.index_start) * 2u;
+        for (int32_t i = 0; i < avail; ++i) {
+            uint16_t v = 0;
+            std::memcpy(&v, src + size_t(i) * 2u, 2u);
+            dst[i] = v;
+        }
+        set_indices(index, d.topology, dst, avail, recalc_bounds, d.base_vertex);
+    }
+    if (!recalc_bounds) set_submesh_bounds(index, d.bounds_center, d.bounds_extents);
+}
+
+void Mesh::set_submesh(int32_t index, const SubMeshDesc& desc, int32_t update_flags) {
+    if (!readable) {
+        RWARN("mesh", "'%s': SetSubMesh ignored: the mesh isn't readable", name.c_str());
+        return;
+    }
+    if (index < 0) return;
+    ensure_loaded();
+    if (index >= submesh_count_) set_submesh_count(index + 1);
+    auto& e = extra();
+    if (!e.raw_buffers) e.raw_buffers = std::make_unique<Extra::RawBuffers>();
+    auto& rb = *e.raw_buffers;
+    if (size_t(index) >= rb.submesh_descs.size()) {
+        rb.submesh_descs.resize(size_t(index + 1));
+        rb.submesh_desc_valid.resize(size_t(index + 1), 0);
+    }
+    rb.submesh_descs[size_t(index)] = desc;
+    rb.submesh_desc_valid[size_t(index)] = 1;
+    apply_raw_submesh(index, update_flags);
+}
+
+Mesh::SubMeshDesc Mesh::get_submesh(int32_t index) const {
+    SubMeshDesc d{};
+    if (index < 0 || index >= submesh_count_) return d;
+    if (extra_ && extra_->raw_buffers && size_t(index) < extra_->raw_buffers->submesh_descs.size() &&
+        extra_->raw_buffers->submesh_desc_valid[size_t(index)]) {
+        d = extra_->raw_buffers->submesh_descs[size_t(index)];
+        submesh_bounds(index, d.bounds_center, d.bounds_extents);
+        return d;
+    }
+    submesh_bounds(index, d.bounds_center, d.bounds_extents);
+    d.topology = topology(index);
+    uint32_t start = 0;
+    for (int32_t s = 0; s < index; ++s) {
+        if (const MeshBlob* ib = indices(s)) start += ib->count();
+    }
+    d.index_start = int32_t(start);
+    const MeshBlob* ib = indices(index);
+    d.index_count = ib ? int32_t(ib->count()) : 0;
+    d.base_vertex = base_vertex(index);
+    d.first_vertex = 0;
+    d.vertex_count = vertex_count_;
+    return d;
 }
 
 bool Mesh::drop_cpu_data(bool preserve_packed_ib, bool reuse_uploaded) {

@@ -66,6 +66,7 @@ public:
     int32_t event_mask = -1;       // all layers
     int32_t target_display = 0;
     int32_t stereo_target_eye = 3; // StereoTargetEyeMask.Both
+    int32_t transparency_sort_mode = 0;  // TransparencySortMode.Default
     bool has_custom_projection = false;
     render::Matrix4 custom_projection = render::Matrix4::identity();
     bool has_custom_world_to_camera = false;

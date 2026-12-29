@@ -105,6 +105,19 @@ RADICAL_ICALL("UnityEngine.Shader::set_maximumLOD_Injected(System.IntPtr,System.
 RADICAL_DIRECT_SET("UnityEngine.Shader::set_maximumLOD(System.Int32)", shader_set_max_lod_direct, shader_set_max_lod,
                    int32_t)
 
+namespace {
+int32_t g_shader_global_maximum_lod = 0x7fffffff;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::get_globalMaximumLOD()", int32_t, shader_get_global_max_lod, ()) {
+    return g_shader_global_maximum_lod;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::set_globalMaximumLOD(System.Int32)", void, shader_set_global_max_lod,
+              (int32_t lod)) {
+    g_shader_global_maximum_lod = lod;
+}
+
 // UnityEngine.DisableBatchingType: 0 False, 1 True, 2 LODFading.
 RADICAL_ICALL("UnityEngine.Shader::get_disableBatching()", int32_t, shader_get_disable_batching_direct,
               (Il2CppObject* self)) {

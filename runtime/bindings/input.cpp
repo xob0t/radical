@@ -195,6 +195,13 @@ RADICAL_ICALL("UnityEngine.Input::get_inputString()", Il2CppString*, input_get_s
     return il2cpp::il2cpp_string_new_utf16(reinterpret_cast<const Il2CppChar*>(text.data()), int32_t(text.size()));
 }
 
+RADICAL_ICALL("UnityEngine.Input::get_inputString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              input_get_string_injected, (ManagedSpanWrapper* ret)) {
+    const auto& text = input::input_string();
+    managed::set_out_string(
+        ret, managed::utf16_to_utf8(reinterpret_cast<const Il2CppChar*>(text.data()), int32_t(text.size())));
+}
+
 RADICAL_ICALL("UnityEngine.Input::get_anyKey()", bool, input_get_any_key, ()) { return input::any_key(); }
 
 RADICAL_ICALL("UnityEngine.Input::get_anyKeyDown()", bool, input_get_any_key_down, ()) {

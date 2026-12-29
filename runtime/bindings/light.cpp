@@ -533,25 +533,34 @@ RADICAL_ICALL("UnityEngine.RenderSettings::set_fogEndDistance(System.Single)", v
 
 // --- Skybox --------------------------------------------------------------------------------------------------------
 
-RADICAL_ICALL("UnityEngine.Skybox::get_material()", Il2CppObject*, skybox_get_material_direct, (Il2CppObject* self)) {
-    Object* sb = object_from_ptr(managed::cached_ptr(self));
+static render::Material* skybox_material_of(intptr_t self) {
+    Object* sb = object_from_ptr(self);
     if (!sb) return nullptr;
     auto& map = skybox_materials();
     auto it = map.find(sb->instance_id);
     if (it == map.end() || !it->second) return nullptr;
     auto* mat = fast_object_cast<render::Material>(find_object(it->second));
-    return managed::wrapper_of(mat && !mat->is_destroyed() ? mat : nullptr);
+    return (mat && !mat->is_destroyed()) ? mat : nullptr;
 }
 
-RADICAL_ICALL("UnityEngine.Skybox::set_material(UnityEngine.Material)", void, skybox_set_material_direct,
-              (Il2CppObject* self, Il2CppObject* value)) {
-    Object* sb = object_from_ptr(managed::cached_ptr(self));
+RADICAL_ICALL("UnityEngine.Skybox::get_material_Injected(System.IntPtr)", intptr_t, skybox_get_material,
+              (intptr_t self)) {
+    return managed::return_object(skybox_material_of(self));
+}
+
+RADICAL_ICALL("UnityEngine.Skybox::set_material_Injected(System.IntPtr,System.IntPtr)", void, skybox_set_material,
+              (intptr_t self, intptr_t value)) {
+    Object* sb = object_from_ptr(self);
     if (!sb) return;
     prune_destroyed_skyboxes();
-    auto* mat = object_cast<render::Material>(managed::cached_ptr(value));
+    auto* mat = object_cast<render::Material>(value);
     if (mat && !mat->is_destroyed()) skybox_materials()[sb->instance_id] = mat->instance_id;
     else skybox_materials().erase(sb->instance_id);
 }
+
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Skybox::get_material()", skybox_get_material_direct, skybox_material_of)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Skybox::set_material(UnityEngine.Material)", skybox_set_material_direct,
+                       skybox_set_material)
 
 // --- QualitySettings -----------------------------------------------------------------------------------------------
 
