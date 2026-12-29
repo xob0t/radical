@@ -1227,7 +1227,6 @@ void test_jobs_deferred_array_patching() {
                           int32_t(hdr + sizeof(IsolationJob)), true, false, {}};
         iso_cls.fields.push_back(
             {"out_buf", hdr + offsetof(IsolationJob, out_buf), 0, {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
-        dom_state.classes.push_back(&iso_cls);
 
         FakeDn2CppDelegate iso_del{};
         iso_del.method = reinterpret_cast<void*>(iso_exec);
@@ -1320,9 +1319,6 @@ void test_jobs_deferred_array_patching() {
                                       0,
                                       {IL2CPP_TYPE_VALUETYPE, &user_cls}});
 
-        dom_state.classes.push_back(&user_cls);
-        dom_state.classes.push_back(&wrapper_cls);
-
         FakeDn2CppDelegate wrap_del{};
         wrap_del.method = reinterpret_cast<void*>(wrap_exec);
         intptr_t rd_wrap = create_rd5(reinterpret_cast<Il2CppReflectionType*>(&wrapper_cls),
@@ -1388,9 +1384,6 @@ void test_jobs_deferred_array_patching() {
                                       hdr + offsetof(MockDeferredJob, normal_items),
                                       0,
                                       {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
-
-        dom_state.classes.push_back(&bad_na_cls);
-        dom_state.classes.push_back(&bad_job_cls);
 
         intptr_t rd_bad = create_rd5(nullptr, reinterpret_cast<Il2CppReflectionType*>(&bad_job_cls),
                                      reinterpret_cast<Il2CppObject*>(&defer_del), nullptr, nullptr);
