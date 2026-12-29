@@ -3057,7 +3057,7 @@ index a69ba55..817eca0 100644
          // Reflection enters a reflected slot through the slot, which reaches the runtime
          // override standing for it.
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
-index 75d3710..790747b 100644
+index 75d3710..4ac20a7 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 @@ -4015,9 +4015,9 @@ internal sealed partial class Compilation
@@ -3109,7 +3109,7 @@ index 75d3710..790747b 100644
          // Reaching happens during emit (after the initial scan), so drain the scan
          // queue now to pull in the transitive closure of the just-reached wrapper
          // members (e.g. Contains -> IndexOf -> EqualityComparer<T>); the emit fixpoint
-@@ -5795,13 +5795,267 @@ internal sealed partial class Compilation
+@@ -5795,13 +5795,274 @@ internal sealed partial class Compilation
      /// managed-stripping divergence as before, asserted by the reflect-types gate's
      /// framework-attribute section). The row filter runs before decoding the blob so
      /// decoding mints no instantiation or type-info for a row that never renders.</summary>
@@ -3204,16 +3204,23 @@ index 75d3710..790747b 100644
 +        var flag = PseudoAttributeFlagOf(cls.FullName);
 +        if (flag == PseudoCustomAttributes.None)
 +            return;
++        bool updated = false;
 +        if (!_pseudoAttrCanonicalClasses.TryGetValue(flag, out var existing))
 +        {
 +            _pseudoAttrCanonicalClasses[flag] = cls;
-+            _pseudoAttrCtors.Remove(flag);
++            updated = true;
 +        }
 +        else if (existing != cls && cls.Module.AssemblyName == "System.Private.CoreLib"
 +                 && existing.Module.AssemblyName != "System.Private.CoreLib")
 +        {
 +            _pseudoAttrCanonicalClasses[flag] = cls;
++            updated = true;
++        }
++        if (updated && (!_pseudoAttrCtors.TryGetValue(flag, out var prevCtor) || prevCtor?.DeclaringClass != cls))
++        {
 +            _pseudoAttrCtors.Remove(flag);
++            _constructedPseudoAttributes &= ~flag;
++            _notedPseudoAttributes &= ~flag;
 +        }
 +    }
 +
@@ -3381,7 +3388,7 @@ index 75d3710..790747b 100644
          return result;
      }
  
-@@ -6103,6 +6357,7 @@ internal sealed partial class Compilation
+@@ -6103,6 +6364,7 @@ internal sealed partial class Compilation
          if (spec.IntrinsicCppName is not null)
          {
              spec.MembersCompleted = true;
@@ -3389,7 +3396,7 @@ index 75d3710..790747b 100644
              // Reference forms (Task<T> -> "Dn2CppTask*") stay reference types;
              // the value forms (builder/awaiter) are structs embedded by value.
              spec.IsValueType = !spec.IntrinsicCppName.EndsWith('*');
-@@ -6279,51 +6534,61 @@ internal sealed partial class Compilation
+@@ -6279,51 +6541,61 @@ internal sealed partial class Compilation
              return;
          spec.MembersCompleted = true;
          _membersCompletedOrder.Add(spec);
@@ -3491,7 +3498,7 @@ index 75d3710..790747b 100644
      }
  
      private void BuildVtableForSpecialization(ClassInfo spec)
-@@ -6333,6 +6598,7 @@ internal sealed partial class Compilation
+@@ -6333,6 +6605,7 @@ internal sealed partial class Compilation
              int slot = 0;
              foreach (var m in spec.Methods)
                  m.VtableSlot = slot++;
@@ -3499,7 +3506,7 @@ index 75d3710..790747b 100644
              return;
          }
  
-@@ -6344,6 +6610,10 @@ internal sealed partial class Compilation
+@@ -6344,6 +6617,10 @@ internal sealed partial class Compilation
              // one place a pull recurses, and it recurses along the inheritance chain, which
              // is finite and shallow — not along the signature graph, which is neither.
              EnsureCompleted(spec.BaseClass);
@@ -3510,7 +3517,7 @@ index 75d3710..790747b 100644
              owners.AddRange(spec.BaseClass.SlotOwners);
              impls.AddRange(spec.BaseClass.Vtable);
          }
-@@ -6351,6 +6621,7 @@ internal sealed partial class Compilation
+@@ -6351,6 +6628,7 @@ internal sealed partial class Compilation
          AssignClassVirtualSlots(spec, owners, impls);
          spec.SlotOwners = owners;
          spec.Vtable = impls;
@@ -3518,7 +3525,7 @@ index 75d3710..790747b 100644
      }
  
      private static void AssignClassVirtualSlots(ClassInfo cls, List<MethodInfo> owners, List<MethodInfo?> impls)
-@@ -6838,7 +7109,7 @@ internal sealed partial class Compilation
+@@ -6838,7 +7116,7 @@ internal sealed partial class Compilation
                              if (IsUserModule(module)
                                  && lastLdtokenType is { Kind: TypeKind.Class, Class: { } ltc }
                                  && IsFrameworkAssemblyName(ltc.Module.AssemblyName))
@@ -3527,7 +3534,7 @@ index 75d3710..790747b 100644
                              // --trim-godot-classes release trigger: typeof(Sprite2D)
                              // names the wrapper (and a generic token's arguments).
                              if (trimUserSite)
-@@ -7337,6 +7608,17 @@ internal sealed partial class Compilation
+@@ -7337,6 +7615,17 @@ internal sealed partial class Compilation
                              // (use-site gated on the spec).
                              if (IsGenericJoinCall(specOwner, specName))
                                  ReachJoinEnumeration(fms.DecodeSignature(SigProvider, m.Context).ToArray());
@@ -3778,7 +3785,7 @@ index 1f6b762..cc31e43 100644
  
      private string MediumAttributeTarget(Module module, EntityHandle parent)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.cs b/src/Dn2Cpp.Transpiler/Compilation.cs
-index c3aece2..478c404 100644
+index c3aece2..ef4bcac 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.cs
 @@ -552,6 +552,7 @@ internal sealed partial class Compilation
@@ -3884,7 +3891,16 @@ index c3aece2..478c404 100644
          int epToken = AppModule.PE.PEHeaders.CorHeader!.EntryPointTokenOrRelativeVirtualAddress;
          if (epToken != 0)
          {
-@@ -3712,7 +3714,7 @@ internal sealed partial class Compilation
+@@ -2997,6 +2999,8 @@ internal sealed partial class Compilation
+         Classes.Add(spec);
+         NotePreserveMint(spec, minted: true);
+         EnqueuePending(spec);
++        if (IsUserModule(module) && _observedOpenGenericPseudoDefs.Add((module.Index, templateHandle)))
++            ObserveTypeDefinitionPseudoAttributes(module, templateHandle);
+         // Intrinsic ValueTask<T> and TaskCompletionSource<T> both allocate a real
+         // Task<T> backing. Create its identity while the model can still grow, even when
+         // no managed signature exposes it; emission may only look it up.
+@@ -3712,7 +3716,7 @@ internal sealed partial class Compilation
                  return false;
              var itf = Instantiate(cands[0].Item1, cands[0].Item2, new[] { element });
              EnsureCompleted(itf);
@@ -3893,7 +3909,7 @@ index c3aece2..478c404 100644
              itfs.Add(itf);
          }
          ArrayGenericItfRowElements[key] = itfs;
-@@ -3769,7 +3771,7 @@ internal sealed partial class Compilation
+@@ -3769,7 +3773,7 @@ internal sealed partial class Compilation
                  continue;
              result.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3902,7 +3918,7 @@ index c3aece2..478c404 100644
          }
          return result;
      }
-@@ -3908,7 +3910,7 @@ internal sealed partial class Compilation
+@@ -3908,7 +3912,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3911,7 +3927,7 @@ index c3aece2..478c404 100644
          }
          StringInterfaces = new StringInterfaceInfo(strCls, dispatches);
          // The enumeration triple over char: GetEnumerator/get_Current/MoveNext are
-@@ -3983,7 +3985,7 @@ internal sealed partial class Compilation
+@@ -3983,7 +3987,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3920,7 +3936,7 @@ index c3aece2..478c404 100644
          }
          EnumInterfaces = new EnumInterfaceInfo(enCls, dispatches);
          // Join System.Enum into the used-virtual cross product (interface slots only —
-@@ -5324,7 +5326,7 @@ internal sealed partial class Compilation
+@@ -5324,7 +5328,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3929,7 +3945,7 @@ index c3aece2..478c404 100644
          }
          MdArrayInterfaces = new MdArrayItfInfo(cls, ctor, dispatches);
          // Wiring happens during body compilation; drain now so the emit fixpoint
-@@ -5416,7 +5418,7 @@ internal sealed partial class Compilation
+@@ -5416,7 +5420,7 @@ internal sealed partial class Compilation
              itfs.Add(cls);
          }
          foreach (var itf in itfs)
@@ -3938,7 +3954,7 @@ index c3aece2..478c404 100644
          ArrayNongenericInterfaces = itfs;
          return true;
      }
-@@ -6038,6 +6040,7 @@ internal sealed partial class Compilation
+@@ -6038,6 +6042,7 @@ internal sealed partial class Compilation
      /// <summary>How far <see cref="NoteUnwalkedAttributeRows"/> has visited
      /// <see cref="Classes"/>.</summary>
      private int _unwalkedAttributeCursor;
@@ -3946,7 +3962,7 @@ index c3aece2..478c404 100644
  
      /// <summary>Notes what the attribute rows of every user-module class and of every
      /// assembly name, for the attributes whose ctor is reached: those rows render, and each
-@@ -6051,8 +6054,19 @@ internal sealed partial class Compilation
+@@ -6051,8 +6056,34 @@ internal sealed partial class Compilation
              foreach (string name in _typeofOpenGenericDefNames.Concat(TypeofOpenGenericDefs.Keys).Distinct().ToList())
                  if (OpenGenericDefHandleByName(name) is { } owner && IsUserModule(owner.Module))
                      NoteFieldNullabilityDefinition(owner.Module, owner.Handle);
@@ -3954,19 +3970,34 @@ index c3aece2..478c404 100644
          do
          {
 +            openGenericObserved = false;
++            foreach (var module in Modules)
++            {
++                if (!IsUserModule(module))
++                    continue;
++                foreach (var handle in module.GenericTemplates)
++                    if (_observedOpenGenericPseudoDefs.Add((module.Index, handle)))
++                    {
++                        var before = _observedUserPseudoAttributes;
++                        ObserveTypeDefinitionPseudoAttributes(module, handle);
++                        if (_observedUserPseudoAttributes != before)
++                            openGenericObserved = true;
++                    }
++            }
 +            foreach (string name in _typeofOpenGenericDefNames.Concat(TypeofOpenGenericDefs.Keys)
 +                .Concat(_reflectionDefinitionMemberOwners).Distinct().ToList())
 +                if (OpenGenericDefHandleByName(name) is { } owner
 +                    && IsUserModule(owner.Module)
 +                    && _observedOpenGenericPseudoDefs.Add((owner.Module.Index, owner.Handle)))
 +                {
++                    var before = _observedUserPseudoAttributes;
 +                    ObserveTypeDefinitionPseudoAttributes(owner.Module, owner.Handle);
-+                    openGenericObserved = true;
++                    if (_observedUserPseudoAttributes != before)
++                        openGenericObserved = true;
 +                }
              for (; _unwalkedAttributeCursor < Classes.Count; _unwalkedAttributeCursor++)
              {
                  var cls = Classes[_unwalkedAttributeCursor];
-@@ -6061,7 +6075,25 @@ internal sealed partial class Compilation
+@@ -6061,7 +6092,25 @@ internal sealed partial class Compilation
              }
              DrainReachability();
          }
@@ -3993,7 +4024,7 @@ index c3aece2..478c404 100644
      }
  
      /// <summary>Whether the image carries <paramref name="cls"/>'s unretained attribute rows:
-@@ -6092,15 +6124,21 @@ internal sealed partial class Compilation
+@@ -6092,15 +6141,21 @@ internal sealed partial class Compilation
              if (!bound && FieldNullabilityDataUsed && (unretained || ReferencedTypes.Contains(cls) || _reflectionMetadataOwnersSeen.Contains(cls)))
                  NoteFieldNullabilityDefinition(cls.Module, cls.Handle);
              var rows = bound ? AttributeRows.Bound : unretained ? AttributeRows.All : AttributeRows.ReachedConstructors;
@@ -4018,7 +4049,7 @@ index c3aece2..478c404 100644
              }
              foreach (var ph in td.GetProperties())
                  ReachAttributesOf(cls.Module, reader.GetPropertyDefinition(ph).GetCustomAttributes(), reach, rows);
-@@ -6128,7 +6166,7 @@ internal sealed partial class Compilation
+@@ -6128,7 +6183,7 @@ internal sealed partial class Compilation
              return;
          var reader = cls.Module.Reader;
          var td = reader.GetTypeDefinition(cls.Handle);
@@ -4027,7 +4058,7 @@ index c3aece2..478c404 100644
          foreach (var mh in td.GetMethods())
              ReachBackendAttributes(cls.Module, reader.GetMethodDefinition(mh).GetCustomAttributes());
      }
-@@ -6160,8 +6198,18 @@ internal sealed partial class Compilation
+@@ -6160,8 +6215,18 @@ internal sealed partial class Compilation
      /// (<see cref="KeepsUnretainedAttributeRow"/>) admitted by <paramref name="rows"/>, whose
      /// row names the attribute's type-info.</summary>
      private void ReachAttributesOf(Module module, CustomAttributeHandleCollection handles, bool reach,
@@ -4047,7 +4078,7 @@ index c3aece2..478c404 100644
          // A row only another route rendered is read by nothing unless attributes are read.
          bool keep = reach || _reflectionAttrUsed;
          foreach (var da in DecodeCustomAttributes(module, handles, rows))
-@@ -6357,12 +6405,16 @@ internal sealed partial class Compilation
+@@ -6357,12 +6422,16 @@ internal sealed partial class Compilation
                  progress = true;
              if (ReachPendingBackendDemands())
                  progress = true;
@@ -4064,7 +4095,7 @@ index c3aece2..478c404 100644
              if (RetainPendingMediumTypes())
                  progress = true;
          }
-@@ -7526,16 +7578,32 @@ internal sealed partial class Compilation
+@@ -7526,16 +7595,32 @@ internal sealed partial class Compilation
                  // builders) so the completed spec's real layout is used.
                  if (cls.BaseClass.GenericArity > 0)
                      EnsureCompleted(cls.BaseClass);
@@ -4097,7 +4128,7 @@ index c3aece2..478c404 100644
          }
      }
  
-@@ -7547,11 +7615,15 @@ internal sealed partial class Compilation
+@@ -7547,11 +7632,15 @@ internal sealed partial class Compilation
          {
              if (!visited.Add(c))
                  return;
@@ -4505,7 +4536,7 @@ index df3df24..e3e0d42 100644
                  catch (Exception e) when (!Compilation.IsMustEscape(e))
                  { /* no decodable type metadata -> no attributes */ }
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-index 9d80e85..d256c44 100644
+index 9d80e85..2e1ebd7 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
 @@ -2548,6 +2548,8 @@ internal sealed partial class CppEmitter
@@ -4517,7 +4548,15 @@ index 9d80e85..d256c44 100644
              _c.NoteAttributeArrayHandle();
              // A generic virtual override's row needs the row of the method that
              // introduces its chain.
-@@ -3723,6 +3725,30 @@ internal sealed partial class CppEmitter
+@@ -2713,6 +2715,7 @@ internal sealed partial class CppEmitter
+                     dispatchGrew |= _c.ReachRuntimeArrayInitializeCtors();
+                     dispatchGrew |= _c.ReachImplicitRuntimeBoxes();
+                     dispatchGrew |= _c.ReachNonGenericArrayElementEquality();
++                    dispatchGrew |= _c.DrainPendingPseudoAttributes();
+                     if (dispatchGrew)
+                     {
+                         _c.DrainReachability();
+@@ -3723,6 +3726,30 @@ internal sealed partial class CppEmitter
      /// epilogue references type-infos only for types that are really there.</summary>
      internal bool IsEmitted(ClassInfo cls) => _emit.Contains(cls);
  
@@ -4548,7 +4587,7 @@ index 9d80e85..d256c44 100644
      /// <summary>The noted SZArray element types, keyed by the mangle that names
      /// their emitted <c>ti_arr_&lt;key&gt;</c> symbol — exposed so a backend
      /// epilogue can register the precise array type-infos of this compilation.</summary>
-@@ -5392,10 +5418,11 @@ internal sealed partial class CppEmitter
+@@ -5392,10 +5419,11 @@ internal sealed partial class CppEmitter
      /// (Compilation.ReachAttributesOf notes its type for the row). Other rows are dropped
      /// (the IL2CPP-stripping bound).</summary>
      private (string Expr, int Count) BuildAttrTable(StringBuilder sb, string key, Module module, CustomAttributeHandleCollection handles,
@@ -4562,7 +4601,7 @@ index 9d80e85..d256c44 100644
          {
              string? create = RenderAttrCreate(sb, da, out var setter) is { } createName ? "&" + createName
                  : (setter is not null ? TypeInfoSymbolDefined(setter.DeclaringClass.CppTypeInfoName)
-@@ -5581,7 +5608,7 @@ internal sealed partial class CppEmitter
+@@ -5581,7 +5609,7 @@ internal sealed partial class CppEmitter
          bool refs = declared.ContainsGcReferences();
          string store = MethodCompiler.StoreValue($"o->{field.CppName}", value, refs);
          return refs
@@ -4571,7 +4610,7 @@ index 9d80e85..d256c44 100644
              : store;
      }
  
-@@ -5761,10 +5788,10 @@ internal sealed partial class CppEmitter
+@@ -5761,10 +5789,10 @@ internal sealed partial class CppEmitter
              pre.Add(tagged
                  ? $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref_t({elemExprs.Count}, {ti});"
                  : $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref({elemExprs.Count});");
@@ -4584,7 +4623,7 @@ index 9d80e85..d256c44 100644
          }
          else if (hdr == "Dn2CppArrayI4*")
          {
-@@ -5903,9 +5930,9 @@ internal sealed partial class CppEmitter
+@@ -5903,9 +5931,9 @@ internal sealed partial class CppEmitter
  
      // This pointer spelling is a value payload, not a managed object reference.
      private static bool IsRuntimeTypeHandleValue(TypeDesc type) =>
@@ -4596,7 +4635,7 @@ index 9d80e85..d256c44 100644
  
      /// <summary>Emits (once per distinct C++ ABI shape) the signature-deduplicated
      /// invoker thunk for a reachable method and returns its name. The thunk
-@@ -7742,10 +7769,11 @@ internal sealed partial class CppEmitter
+@@ -7742,10 +7770,11 @@ internal sealed partial class CppEmitter
              sb.AppendLine("    intptr_t ip = (intptr_t)p;");
              sb.AppendLine($"    auto* dg = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
              sb.AppendLine($"    ((Dn2CppObject*)dg)->type = {TypeInfoRef(cls, "Marshal function-pointer delegate wrapper")};");
@@ -4610,7 +4649,7 @@ index 9d80e85..d256c44 100644
              sb.AppendLine("    return (Dn2CppObject*)dg;");
              sb.AppendLine("}");
          }
-@@ -8461,12 +8489,10 @@ internal sealed partial class CppEmitter
+@@ -8461,12 +8490,10 @@ internal sealed partial class CppEmitter
              // marshal-out: native -> managed (string decoded; a native-replaced pointer freed).
              o.Data.AppendLine($"void dn2cpp_marshalout_{cls.CppName}({tn}* src, {tm}* dst, {tn}* insnap)");
              o.Data.AppendLine("{");
@@ -4625,7 +4664,7 @@ index 9d80e85..d256c44 100644
              o.Data.AppendLine("}");
          }
          o.Header.AppendLine();
-@@ -9372,6 +9398,8 @@ internal sealed partial class CppEmitter
+@@ -9372,6 +9399,8 @@ internal sealed partial class CppEmitter
              return ise;
          // These runtime representations are sized only for the cache's gap walk;
          // ordinary explicit-layout support retains its existing field policy.
@@ -4634,7 +4673,7 @@ index 9d80e85..d256c44 100644
          if (taskCache)
          {
              switch (ct)
-@@ -10354,6 +10382,11 @@ internal sealed class CppOutput
+@@ -10354,6 +10383,11 @@ internal sealed class CppOutput
          _metaBytes += block.Length + 1;
      }
  

@@ -576,16 +576,69 @@ def _read_gen_text(gen_dir):
     return "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in sorted(files))
 
 
+def _read_uleb128(data, pos):
+    val = 0
+    shift = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def _packed_attr_rows(gen_text):
+    pools = {}
+    for m in re.finditer(r"const void\* const md_ptr_(\d+)\[\] = \{([^}]*)\};", gen_text):
+        pool_id = int(m.group(1))
+        entries = []
+        for e in m.group(2).split(","):
+            e = e.strip()
+            if not e:
+                continue
+            if e.startswith("(const void*)(") and e.endswith(")"):
+                e = e[len("(const void*)("):-1].strip()
+            entries.append(e)
+        pools[pool_id] = entries
+
+    rows = []
+    for m in re.finditer(r"const uint8_t md_record_attrtab_\w+\[\] = \{([^}]*)\};", gen_text):
+        data = [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
+        pos = 0
+        while pos < len(data):
+            start = pos
+            block_id, pos = _read_uleb128(data, pos)
+            total_len, pos = _read_uleb128(data, pos)
+            presence, pos = _read_uleb128(data, pos)
+            pool = pools.get(block_id, [])
+            fields = {}
+            for field_idx in range(6):
+                if presence & (1 << field_idx):
+                    val, pos = _read_uleb128(data, pos)
+                    fields[field_idx] = val
+            attr_type = pool[fields[0] - 1] if 0 in fields and 1 <= fields[0] <= len(pool) else ""
+            creator = pool[fields[1] - 1] if 1 in fields and 1 <= fields[1] <= len(pool) else "nullptr"
+            rows.append((attr_type, creator))
+            pos = start + total_len
+    return rows
+
+
 def _assert_pseudo_attr_constructed(gen_text, label, attr_type_sym, attr_ctor_pat):
     if not re.search(attr_ctor_pat, gen_text):
         sys.exit(f"FAIL ({label}): expected constructor matching {attr_ctor_pat!r} in generated C++")
-    # Every emitted row for this pseudo-attribute must carry a real &attrcreate_ factory, not nullptr.
+    # Every emitted Dn2CppAttrInfo row (native or packed) for this pseudo-attribute must
+    # carry a real &attrcreate_ factory, not nullptr.
     row_re = re.compile(r"\{ &" + re.escape(attr_type_sym) + r", ([^,]+),")
-    rows = row_re.findall(gen_text)
-    if not rows:
+    creators = [f.strip() for f in row_re.findall(gen_text)]
+    want_type = "&" + attr_type_sym
+    for attr_type, creator in _packed_attr_rows(gen_text):
+        if attr_type == want_type:
+            creators.append(creator)
+    if not creators:
         sys.exit(f"FAIL ({label}): no Dn2CppAttrInfo row emitted for {attr_type_sym}")
-    for factory in rows:
-        if not factory.strip().startswith("&attrcreate_"):
+    for factory in creators:
+        if not factory.startswith("&attrcreate_"):
             sys.exit(f"FAIL ({label}): {attr_type_sym} row has non-factory creator {factory!r} (expected &attrcreate_*)")
 
 
@@ -801,7 +854,59 @@ public static class Program
     _assert_pseudo_attr_constructed(sec_text, "secondary-dll Serializable",
                                    "ti_System_SerializableAttribute", r"SerializableAttribute__ctor_m\d+")
 
-    print("isolated pseudo-custom-attribute checks OK (no-bloat, scan-order, bound-filter, secondary-dll)")
+    # (e) Late-instantiated user generic specialization (declared only as a local
+    #     variable so Instantiate() runs during CompileReachableBodies / ComputeEmitted,
+    #     not initial reachability discovery) with unknown-owner reflection.
+    late_cs = pa_dir / "LateGenericCheck.cs"
+    late_exe = pa_dir / "LateGenericCheck.exe"
+    late_gen = pa_dir / "gen-late-generic"
+    late_cs.write_text(r"""
+using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+[Serializable]
+public class LateBox<T>
+{
+    [NonSerialized]
+    public T Secret;
+}
+
+public static class Program
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int UnknownRead(MemberInfo m)
+    {
+        return m.GetCustomAttributes(false).Length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int TouchLocal()
+    {
+        LateBox<int> local = null;
+        return local != null ? 1 : 0;
+    }
+
+    public static int Main()
+    {
+        Type t1 = typeof(NonSerializedAttribute);
+        Type t2 = typeof(SerializableAttribute);
+        return TouchLocal() + UnknownRead(t1) + t1.Name.Length + t2.Name.Length;
+    }
+}
+""", encoding="utf-8")
+    run([csc, "/nologo", "/target:exe", f"/out:{late_exe}", late_cs], "csc LateGenericCheck.cs", CSC_TIMEOUT)
+    run([p.dotnet, "--fx-version", fw.name, cli, late_exe, "--auto-ref", "--no-ildiet", "-o", late_gen],
+        "transpile LateGenericCheck.exe", TRANSPILE_TIMEOUT, env=env)
+    late_text = _read_gen_text(late_gen)
+    if "ti_LateBox_Int32" not in late_text:
+        sys.exit("FAIL (late-generic): expected ti_LateBox_Int32 to be emitted in generated C++")
+    _assert_pseudo_attr_constructed(late_text, "late-generic NonSerialized",
+                                   "ti_System_NonSerializedAttribute", r"NonSerializedAttribute__ctor_m\d+")
+    _assert_pseudo_attr_constructed(late_text, "late-generic Serializable",
+                                   "ti_System_SerializableAttribute", r"SerializableAttribute__ctor_m\d+")
+
+    print("isolated pseudo-custom-attribute checks OK (no-bloat, scan-order, bound-filter, secondary-dll, late-generic)")
 
 
 if __name__ == "__main__":
