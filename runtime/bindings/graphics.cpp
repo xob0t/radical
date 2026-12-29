@@ -820,7 +820,8 @@ void execute_command_buffer_immediate(intptr_t handle) {
                 }
                 const int w = c.vval.x > 0 ? int(c.vval.x) : std::max(1, ref_w);
                 const int h = c.vval.y > 0 ? int(c.vval.y) : std::max(1, ref_h);
-                if (auto* rt = get_temporary(w, h, c.id1, 0, 1, 1, 0, 2, 1)) {
+                const int msaa = std::max(1, c.id3);
+                if (auto* rt = get_temporary(w, h, c.id1, c.id2, msaa, 1, 0, 2, 1)) {
                     rt->filter = c.filter;
                     temps[c.id0] = rt;
                     gp.set_texture(c.id0, rt);
@@ -1197,6 +1198,8 @@ RADICAL_ICALL(
         CommandBufferData::Cmd c{};
         c.kind = CommandBufferData::CmdKind::GetTempRT;
         c.id1 = format;
+        c.id2 = depth_stencil_format;
+        c.id3 = std::max(1, aa);
         c.filter = filter;
         c.supported = depth_stencil_format == 0 && aa == 1 && !enable_random_write && !memoryless &&
                       !use_dynamic_scale && (width == -1 || width > 0) && (height == -1 || height > 0);
@@ -1210,7 +1213,8 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::GetTemporaryRT(System.Int32,
               void, cmdbuf_get_temp_rt,
               (Il2CppObject* self, int32_t name_id, int32_t width, int32_t height, int32_t depth_buffer, int32_t filter,
                int32_t format, int32_t aa, bool enable_random_write, int32_t memoryless, bool use_dynamic_scale)) {
-    cmdbuf_get_temp_rt_u6(cmdbuf_m_ptr(self), name_id, width, height, filter, format, depth_buffer, aa,
+    const int32_t depth_fmt = depth_buffer > 0 ? fmt::depth_from_bits(std::min(depth_buffer, 24)) : 0;
+    cmdbuf_get_temp_rt_u6(cmdbuf_m_ptr(self), name_id, width, height, filter, format, depth_fmt, aa,
                           enable_random_write, memoryless, use_dynamic_scale, 2);
 }
 

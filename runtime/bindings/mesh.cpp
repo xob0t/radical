@@ -447,12 +447,7 @@ RADICAL_ICALL("UnityEngine.Mesh::GetIndexStartImpl_Injected(System.IntPtr,System
               mesh_get_index_start, (intptr_t self, int32_t submesh, int32_t lod)) {
     (void)lod;
     auto* m = object_cast<Mesh>(self);
-    if (!m || submesh < 0 || submesh >= m->submesh_count()) return 0u;
-    uint32_t start = 0;
-    for (int32_t s = 0; s < submesh; ++s) {
-        if (const MeshBlob* ib = m->indices(s)) start += ib->count();
-    }
-    return start;
+    return m ? m->submesh_index_start(submesh) : 0u;
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::GetIndexStartImpl_Injected(System.IntPtr,System.Int32)", uint32_t,

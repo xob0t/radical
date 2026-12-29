@@ -1351,16 +1351,17 @@ void Mesh::set_vertex_buffer_params(int32_t vertex_count, const VertexAttributeD
     size_t stream_bytes[Extra::RawBuffers::kMaxStreams] = {};
     uint16_t seen_attr_mask = 0;
 
-    if (vertex_count > 0 && attrs && attr_count > 0) {
+    if (vertex_count > 0) {
+        if (!attrs || attr_count == 0) return;
         constexpr int32_t kMaxFormat = int32_t(gfx::AttribFormat::SInt32);
         parsed_attrs.reserve(attr_count);
         for (size_t i = 0; i < attr_count; ++i) {
             const VertexAttributeDesc& d = attrs[i];
-            if (d.attribute < 0 || d.attribute >= kChannels) continue;
-            if ((seen_attr_mask >> d.attribute) & 1u) continue;
-            if (d.format < 0 || d.format > kMaxFormat) continue;
-            if (d.dimension < 1 || d.dimension > 4) continue;
-            if (d.stream < 0 || d.stream >= Extra::RawBuffers::kMaxStreams) continue;
+            if (d.attribute < 0 || d.attribute >= kChannels) return;
+            if ((seen_attr_mask >> d.attribute) & 1u) return;
+            if (d.format < 0 || d.format > kMaxFormat) return;
+            if (d.dimension < 1 || d.dimension > 4) return;
+            if (d.stream < 0 || d.stream >= Extra::RawBuffers::kMaxStreams) return;
             const auto fmt = gfx::AttribFormat(d.format);
             const size_t elem_bytes_sz = gfx::attrib_format_bytes(fmt) * size_t(d.dimension);
             if (elem_bytes_sz == 0 || elem_bytes_sz > UINT32_MAX) return;
@@ -1721,6 +1722,20 @@ void Mesh::set_submesh(int32_t index, const SubMeshDesc& desc, int32_t update_fl
     rb.submesh_descs[size_t(index)] = desc;
     rb.submesh_desc_valid[size_t(index)] = 1;
     apply_raw_submesh(index, update_flags);
+}
+
+uint32_t Mesh::submesh_index_start(int32_t index) const {
+    if (index < 0 || index >= submesh_count_) return 0u;
+    if (extra_ && extra_->raw_buffers && size_t(index) < extra_->raw_buffers->submesh_descs.size() &&
+        extra_->raw_buffers->submesh_desc_valid[size_t(index)]) {
+        const int32_t s = extra_->raw_buffers->submesh_descs[size_t(index)].index_start;
+        return s > 0 ? uint32_t(s) : 0u;
+    }
+    uint32_t start = 0;
+    for (int32_t s = 0; s < index; ++s) {
+        if (const MeshBlob* ib = indices(s)) start += ib->count();
+    }
+    return start;
 }
 
 Mesh::SubMeshDesc Mesh::get_submesh(int32_t index) const {

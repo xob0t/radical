@@ -425,6 +425,7 @@ public:
                                int32_t update_flags);
     void set_submesh(int32_t index, const SubMeshDesc& desc, int32_t update_flags);
     SubMeshDesc get_submesh(int32_t index) const;
+    uint32_t submesh_index_start(int32_t index) const;
 
     bool static_batch_bounds(int first, int count, Vector3& center, Vector3& extents);
     // True when every vertex has the same position (TextMeshPro's main mesh when all its glyphs come from fallback

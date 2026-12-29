@@ -587,6 +587,44 @@ void test_mesh_lowlevel_edge_cases_and_safety() {
         std::vector<uint32_t> check_leg;
         expect(m.get_indices(0, false, check_leg) && check_leg.size() == 3 && check_leg[0] == 10,
                "SetIndexBufferData does not clobber legacy set_indices after invalidation");
+
+        // Regression: GetIndexStart must agree with noncontiguous explicit submesh descriptors (indexStart > 0 on submesh 0)
+        auto get_index_start = test_icall<uint32_t (*)(intptr_t, int32_t)>(
+            "UnityEngine.Mesh::GetIndexStartImpl_Injected(System.IntPtr,System.Int32)");
+        if (get_index_start) {
+            set_ib_params(mp, 6, 0);
+            set_ib_data_arr(mp, i6_arr.managed(), 0, 0, 6, sizeof(uint16_t), 0);
+            SubMeshDescriptor noncontig{};
+            noncontig.index_start = 3;
+            noncontig.index_count = 3;
+            set_submesh(mp, 0, &noncontig, 0);
+            expect_eq(get_index_start(mp, 0), uint32_t(3),
+                      "GetIndexStartImpl agrees with noncontiguous SubMeshDescriptor indexStart=3 on submesh 0");
+            SubMeshDescriptor got_nc{};
+            get_submesh(mp, 0, &got_nc);
+            expect_eq(got_nc.index_start, 3, "GetSubMesh agrees with GetIndexStartImpl indexStart=3");
+        }
+
+        // Regression: malformed SetVertexBufferParams (all-invalid or partially-invalid descriptors)
+        // must be rejected BEFORE mutating existing vertex channels or vertex_count_.
+        const int32_t prev_vc = m.vertex_count();
+        expect_eq(prev_vc, 64, "pre-condition: mesh still has 64 vertices before invalid SetVertexBufferParams");
+        VertexAttributeDescriptor all_bad[1] = {{99, 0, 3, 0}};
+        ManagedSpanWrapper all_bad_span{all_bad, 1};
+        set_vb_params(mp, 4, &all_bad_span);
+        expect_eq(m.vertex_count(), 64, "all-invalid VertexAttributeDescriptor rejected without resetting vertex_count_");
+        std::vector<uint8_t> still_pos;
+        expect(m.get_channel(0, gfx::AttribFormat::Float32, 3, still_pos) && still_pos.size() == 64 * 12,
+               "all-invalid VertexAttributeDescriptor preserves existing Position channel");
+
+        VertexAttributeDescriptor partial_bad[2] = {{0, 0, 3, 0}, {1, 99, 3, 0}};
+        ManagedSpanWrapper partial_bad_span{partial_bad, 2};
+        set_vb_params(mp, 4, &partial_bad_span);
+        expect_eq(m.vertex_count(), 64, "partially-invalid VertexAttributeDescriptor rejected without mutating mesh");
+
+        ManagedSpanWrapper empty_span{nullptr, 0};
+        set_vb_params(mp, 4, &empty_span);
+        expect_eq(m.vertex_count(), 64, "empty VertexAttributeDesc with vertex_count>0 rejected without mutating mesh");
     }
 }
 
@@ -1006,8 +1044,9 @@ void test_command_buffer_state_and_rt_resolution() {
     cb_set_vp_mat(cb, &inner_view, &inner_proj);
 
     // 2. Camera-relative (-1, -1) temp RT uses active RT / screen dimensions (NOT hardcoded 256x256)
+    //    and forwards requested depthStencilFormat & MSAA sample count!
     cb_set_rt(cb, &rti_explicit_rt, 0, 0, 0, 0);  // 128x64 active
-    cb_get_temp(cb, pid_tmp_cam, -1, -1, 1, 8, 0, 1, false, 0, false, 2);
+    cb_get_temp(cb, pid_tmp_cam, -1, -1, 1, 8, 93, 4, false, 0, false, 2);  // D24_UNorm_S8_UInt (93), 4x MSAA
 
     // 3. Duplicate GetTemporaryRT under same property ID releases previous temp RT without leaking,
     //    and ReleaseTemporaryRT while active unbinds cleanly before releasing!
@@ -1036,6 +1075,8 @@ void test_command_buffer_state_and_rt_resolution() {
     auto* cam_rel_rt = fast_object_cast<RenderTexture>(bound_tex(pid_tmp_cam));
     expect(cam_rel_rt != nullptr && cam_rel_rt->width == 128 && cam_rel_rt->height == 64,
            "GetTemporaryRT(-1, -1) uses active render target size (128x64), not hardcoded 256x256");
+    expect(cam_rel_rt != nullptr && cam_rel_rt->depth_format == 93 && cam_rel_rt->msaa == 4,
+           "GetTemporaryRT preserves requested depthStencilFormat (93) and MSAA (4)");
     expect(cam_rel_rt != nullptr && !cam_rel_rt->temporary_in_use,
            "CommandBuffer releases unreleased temporary RTs on exit");
 
