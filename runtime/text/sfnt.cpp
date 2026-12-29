@@ -2,9 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <string>
 
 namespace radical::text {
 
@@ -426,54 +424,72 @@ bool FontFace::glyf_outline(uint32_t glyph, Path& out, int depth, int& budget) c
 // --- CFF -----------------------------------------------------------------------------------------------------------
 
 bool FontFace::cff_read_index(uint32_t at, Index& out, uint32_t& next) const {
+    out = Index{};
     const Reader r{data_.data(), uint32_t(data_.size())};
     const uint32_t end = cff_ + cff_len_;
-    if (at + 2 > end) return false;
-    out = Index{};
-    out.count = r.u16(at);
-    if (out.count == 0) {
+    if (at < cff_ || at > end || end - at < 2) return false;
+    Index idx{};
+    idx.count = r.u16(at);
+    if (idx.count == 0) {
         next = at + 2;
         return true;
     }
-    out.off_size = r.u8(at + 2);
-    if (out.off_size < 1 || out.off_size > 4) return false;
-    out.offsets = at + 3;
-    const uint64_t offsets_end = uint64_t(out.offsets) + uint64_t(out.count + 1) * out.off_size;
+    if (end - at < 3) return false;
+    idx.off_size = r.u8(at + 2);
+    if (idx.off_size < 1 || idx.off_size > 4) return false;
+    idx.offsets = at + 3;
+    const uint64_t offsets_end = uint64_t(idx.offsets) + uint64_t(idx.count + 1) * idx.off_size;
     if (offsets_end > end) return false;
-    out.data = uint32_t(offsets_end) - 1;  // offsets count from 1
-    uint32_t s, e;
-    if (!cff_index_entry(out, out.count - 1, s, e)) return false;
-    next = e;
+    idx.data = uint32_t(offsets_end) - 1;  // offsets count from 1
+    auto read_off = [&](uint32_t k) -> uint32_t {
+        uint32_t v = 0;
+        const uint32_t p = idx.offsets + k * idx.off_size;
+        for (uint32_t b = 0; b < idx.off_size; b++) v = (v << 8) | r.u8(p + b);
+        return v;
+    };
+    uint32_t prev = read_off(0);
+    if (prev != 1) return false;  // CFF spec: the first offset in a non-empty INDEX is always 1
+    const uint64_t max_off = uint64_t(end) - idx.data;
+    if (uint64_t(prev) > max_off) return false;
+    for (uint32_t i = 1; i <= idx.count; i++) {
+        const uint32_t cur = read_off(i);
+        if (cur < prev || uint64_t(cur) > max_off) return false;
+        prev = cur;
+    }
+    out = idx;
+    next = uint32_t(uint64_t(idx.data) + prev);
     return true;
 }
 
 bool FontFace::cff_index_entry(const Index& idx, uint32_t i, uint32_t& start, uint32_t& end) const {
-    if (i >= idx.count) return false;
+    if (i >= idx.count || idx.off_size < 1 || idx.off_size > 4) return false;
     const Reader r{data_.data(), uint32_t(data_.size())};
     auto off = [&](uint32_t k) {
         uint32_t v = 0;
         const uint32_t p = idx.offsets + k * idx.off_size;
-        for (uint32_t b = 0; b < idx.off_size; b++) v = v << 8 | r.u8(p + b);
+        for (uint32_t b = 0; b < idx.off_size; b++) v = (v << 8) | r.u8(p + b);
         return v;
     };
-    const uint64_t s = uint64_t(idx.data) + off(i), e = uint64_t(idx.data) + off(i + 1);
-    if (s > e || e > cff_ + cff_len_) return false;
+    const uint32_t o0 = off(i), o1 = off(i + 1);
+    if (o0 < 1 || o0 > o1) return false;
+    const uint64_t s = uint64_t(idx.data) + o0, e = uint64_t(idx.data) + o1;
+    if (e > cff_ + cff_len_) return false;
     start = uint32_t(s);
     end = uint32_t(e);
     return true;
 }
 
-namespace {
+namespace detail {
 
-// A CFF DICT's operands and operators, in order.
-struct DictEntry {
-    int op;  // 0-21, or 1200 + n for escape 12 n
-    float args[4];
-    int nargs;
-};
+bool cff_dict_u32_in_range(double v, uint32_t max_val, uint32_t& out) {
+    if (!std::isfinite(v) || v < 0.0 || v > double(max_val) || std::floor(v) != v) return false;
+    out = uint32_t(v);
+    return true;
+}
 
-bool parse_dict(const uint8_t* p, uint32_t n, std::vector<DictEntry>& out) {
-    float stack[48];
+bool parse_cff_dict(const uint8_t* p, uint32_t n, std::vector<CffDictEntry>& out) {
+    if (n > 0 && !p) return false;
+    double stack[48];
     int sp = 0;
     for (uint32_t i = 0; i < n;) {
         const uint8_t b = p[i];
@@ -484,68 +500,139 @@ bool parse_dict(const uint8_t* p, uint32_t n, std::vector<DictEntry>& out) {
                 if (i >= n) return false;
                 op = 1200 + p[i++];
             }
-            DictEntry e{op, {0, 0, 0, 0}, std::min(sp, 4)};
+            CffDictEntry e{op, {0, 0, 0, 0}, std::min(sp, 4)};
             for (int k = 0; k < e.nargs; k++) e.args[k] = stack[k];
             out.push_back(e);
             sp = 0;
             continue;
         }
-        float v;
+        double v;
         if (b == 28) {
-            if (i + 3 > n) return false;
-            v = float(int16_t(p[i + 1] << 8 | p[i + 2]));
+            if (n - i < 3) return false;
+            v = double(int16_t(uint16_t(p[i + 1]) << 8 | p[i + 2]));
             i += 3;
         } else if (b == 29) {
-            if (i + 5 > n) return false;
-            v = float(int32_t(uint32_t(p[i + 1]) << 24 | uint32_t(p[i + 2]) << 16 | uint32_t(p[i + 3]) << 8 | p[i + 4]));
+            if (n - i < 5) return false;
+            v = double(int32_t(uint32_t(p[i + 1]) << 24 | uint32_t(p[i + 2]) << 16 | uint32_t(p[i + 3]) << 8 | p[i + 4]));
             i += 5;
-        } else if (b == 30) {  // real: nibbles up to 0xf; only its integer part matters for offsets
+        } else if (b == 30) {  // real: BCD nibbles terminated by 0xf (locale-independent)
             i++;
-            std::string s;
             bool done = false;
+            bool neg = false;
+            bool seen_any = false;
+            bool seen_dot = false;
+            bool has_mant_digit = false;
+            bool in_exp = false;
+            bool exp_neg = false;
+            bool has_exp_digit = false;
+            uint64_t mant = 0;
+            int sig_digits = 0;
+            int scale_exp = 0;
+            int exp_val = 0;
+            constexpr int kExpClamp = 10000;
             while (i < n && !done) {
                 const uint8_t byte = p[i++];
                 for (int half = 0; half < 2 && !done; half++) {
-                    const int nib = half ? byte & 0xf : byte >> 4;
-                    if (nib <= 9) s += char('0' + nib);
-                    else if (nib == 0xa) s += '.';
-                    else if (nib == 0xb) s += 'E';
-                    else if (nib == 0xc) s += "E-";
-                    else if (nib == 0xe) s += '-';
-                    else if (nib == 0xf) done = true;
+                    const int nib = half ? (byte & 0xf) : (byte >> 4);
+                    if (nib == 0xf) {
+                        done = true;
+                    } else if (nib <= 9) {
+                        seen_any = true;
+                        if (in_exp) {
+                            has_exp_digit = true;
+                            if (exp_val < kExpClamp) exp_val = std::min(kExpClamp, exp_val * 10 + nib);
+                        } else {
+                            has_mant_digit = true;
+                            if (mant == 0 && nib == 0) {
+                                if (seen_dot && scale_exp > -kExpClamp) scale_exp--;
+                            } else if (sig_digits < 18) {
+                                mant = mant * 10 + uint64_t(nib);
+                                sig_digits++;
+                                if (seen_dot && scale_exp > -kExpClamp) scale_exp--;
+                            } else if (!seen_dot && scale_exp < kExpClamp) {
+                                scale_exp++;
+                            }
+                        }
+                    } else if (nib == 0xa) {
+                        if (in_exp || seen_dot) return false;
+                        seen_dot = true;
+                        seen_any = true;
+                    } else if (nib == 0xb || nib == 0xc) {
+                        if (in_exp || !has_mant_digit) return false;
+                        in_exp = true;
+                        exp_neg = (nib == 0xc);
+                        seen_any = true;
+                    } else if (nib == 0xe) {
+                        if (seen_any) return false;
+                        neg = true;
+                        seen_any = true;
+                    } else {  // 0xd: reserved nibble
+                        return false;
+                    }
                 }
             }
-            v = float(std::atof(s.c_str()));
+            if (!done || !has_mant_digit || (in_exp && !has_exp_digit)) return false;
+            static constexpr double kPow10[] = {
+                1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+            };
+            const int total_exp = scale_exp + (exp_neg ? -exp_val : exp_val);
+            if (mant == 0) {
+                v = 0.0;
+            } else if (total_exp == 0) {
+                v = double(mant);
+            } else if (total_exp > 0 && total_exp <= 22) {
+                v = double(mant) * kPow10[total_exp];
+            } else if (total_exp < 0 && total_exp >= -22) {
+                v = double(mant) / kPow10[-total_exp];
+            } else if (total_exp > 308) {
+                return false;
+            } else if (total_exp < -350) {
+                v = 0.0;
+            } else if (total_exp < -300) {
+                v = (double(mant) * std::pow(10.0, double(total_exp + 300))) / 1e300;
+            } else {
+                v = double(mant) * std::pow(10.0, double(total_exp));
+            }
+            if (neg) v = -v;
         } else if (b >= 32 && b <= 246) {
-            v = float(int(b) - 139);
+            v = double(int(b) - 139);
             i++;
         } else if (b >= 247 && b <= 250) {
-            if (i + 2 > n) return false;
-            v = float((int(b) - 247) * 256 + p[i + 1] + 108);
+            if (n - i < 2) return false;
+            v = double((int(b) - 247) * 256 + int(p[i + 1]) + 108);
             i += 2;
         } else if (b >= 251 && b <= 254) {
-            if (i + 2 > n) return false;
-            v = float(-(int(b) - 251) * 256 - p[i + 1] - 108);
+            if (n - i < 2) return false;
+            v = double(-(int(b) - 251) * 256 - int(p[i + 1]) - 108);
             i += 2;
         } else {
             return false;
         }
-        if (!std::isfinite(v) || std::fabs(v) > 1e9f) return false;  // offsets and sizes go through uint32_t
+        if (!std::isfinite(v)) return false;
         if (sp < 48) stack[sp++] = v;
     }
     return true;
 }
 
-}  // namespace
+}  // namespace detail
 
 bool FontFace::cff_read_private(uint32_t dict_start, uint32_t dict_end, PrivateDict& out) const {
-    std::vector<DictEntry> d;
-    if (!parse_dict(data_.data() + dict_start, dict_end - dict_start, d)) return false;
-    for (const DictEntry& e : d) {
-        if (e.op == 21 && e.nargs >= 1) out.nominal_width = e.args[0];
-        if (e.op == 19 && e.nargs >= 1 && e.args[0] > 0 && e.args[0] < float(cff_len_)) {
-            uint32_t next;
-            if (!cff_read_index(dict_start + uint32_t(e.args[0]), out.subrs, next)) out.subrs = Index{};
+    const uint32_t cff_end = cff_ + cff_len_;
+    if (dict_start < cff_ || dict_end < dict_start || dict_end > cff_end) return false;
+    std::vector<detail::CffDictEntry> d;
+    if (!detail::parse_cff_dict(data_.data() + dict_start, dict_end - dict_start, d)) return false;
+    for (const detail::CffDictEntry& e : d) {
+        if (e.op == 21 && e.nargs >= 1) {
+            if (!std::isfinite(e.args[0]) || std::fabs(e.args[0]) > 1e7) return false;
+            out.nominal_width = float(e.args[0]);
+        } else if (e.op == 19) {
+            const uint32_t max_rel = cff_end - dict_start;
+            uint32_t subr_off = 0;
+            if (e.nargs < 1 || !detail::cff_dict_u32_in_range(e.args[0], max_rel, subr_off) || subr_off == 0)
+                return false;
+            uint32_t next = 0;
+            if (!cff_read_index(dict_start + subr_off, out.subrs, next)) return false;
         }
     }
     return true;
@@ -554,52 +641,100 @@ bool FontFace::cff_read_private(uint32_t dict_start, uint32_t dict_end, PrivateD
 bool FontFace::init_cff() {
     const Reader r{data_.data(), uint32_t(data_.size())};
     if (cff_len_ < 4 || r.u8(cff_) != 1) return false;  // CFF2 isn't read
-    uint32_t at = cff_ + r.u8(cff_ + 2);
+    const uint8_t hdr_size = r.u8(cff_ + 2);
+    if (hdr_size < 4 || hdr_size > cff_len_) return false;
+    uint32_t at = cff_ + hdr_size;
     Index names, top, strings;
     if (!cff_read_index(at, names, at) || !cff_read_index(at, top, at) || !cff_read_index(at, strings, at) ||
         !cff_read_index(at, cff_gsubrs_, at))
         return false;
     uint32_t ts, te;
     if (!cff_index_entry(top, 0, ts, te)) return false;
-    std::vector<DictEntry> d;
-    if (!parse_dict(data_.data() + ts, te - ts, d)) return false;
+    std::vector<detail::CffDictEntry> d;
+    if (!detail::parse_cff_dict(data_.data() + ts, te - ts, d)) return false;
     uint32_t charstrings = 0, fdarray = 0, fdselect = 0, priv_size = 0, priv_off = 0;
-    for (const DictEntry& e : d) {
-        if (e.op == 17 && e.nargs >= 1) charstrings = uint32_t(e.args[0]);
-        if (e.op == 18 && e.nargs >= 2) priv_size = uint32_t(e.args[0]), priv_off = uint32_t(e.args[1]);
-        if (e.op == 1236 && e.nargs >= 1) fdarray = uint32_t(e.args[0]);
-        if (e.op == 1237 && e.nargs >= 1) fdselect = uint32_t(e.args[0]);
+    bool has_fdarray = false, has_fdselect = false;
+    for (const detail::CffDictEntry& e : d) {
+        if (e.op == 17) {
+            if (e.nargs < 1 || !detail::cff_dict_u32_in_range(e.args[0], cff_len_, charstrings)) return false;
+        } else if (e.op == 18) {
+            if (e.nargs < 2 || !detail::cff_dict_u32_in_range(e.args[0], cff_len_, priv_size) ||
+                !detail::cff_dict_u32_in_range(e.args[1], cff_len_, priv_off))
+                return false;
+        } else if (e.op == 1236) {
+            if (e.nargs < 1 || !detail::cff_dict_u32_in_range(e.args[0], cff_len_, fdarray)) return false;
+            has_fdarray = true;
+        } else if (e.op == 1237) {
+            if (e.nargs < 1 || !detail::cff_dict_u32_in_range(e.args[0], cff_len_, fdselect)) return false;
+            has_fdselect = true;
+        }
     }
     if (!charstrings || !cff_read_index(cff_ + charstrings, cff_charstrings_, at)) return false;
     if (cff_charstrings_.count < num_glyphs_) num_glyphs_ = cff_charstrings_.count;
-    auto add_private = [&](uint32_t size, uint32_t off) {
+    auto add_private = [&](uint32_t size, uint32_t off) -> bool {
         PrivateDict p;
-        const uint64_t s = uint64_t(cff_) + off, e = s + size;
-        if (size && e <= cff_ + cff_len_) cff_read_private(uint32_t(s), uint32_t(e), p);
+        if (size > 0) {
+            if (off == 0 || uint64_t(off) + size > cff_len_) return false;
+            const uint32_t s = cff_ + off;
+            if (!cff_read_private(s, s + size, p)) return false;
+        }
         cff_privates_.push_back(p);
+        return true;
     };
-    if (fdarray && fdselect) {  // CID-keyed: a Private DICT per font DICT
+    if (has_fdarray != has_fdselect) return false;
+    if (has_fdarray) {  // CID-keyed: a Private DICT per font DICT
+        if (!fdarray || !fdselect || fdselect >= cff_len_) return false;
         Index fds;
         if (!cff_read_index(cff_ + fdarray, fds, at)) return false;
         for (uint32_t i = 0; i < fds.count; i++) {
             uint32_t s, e;
-            std::vector<DictEntry> fd;
+            if (!cff_index_entry(fds, i, s, e)) return false;
+            std::vector<detail::CffDictEntry> fd;
+            if (!detail::parse_cff_dict(data_.data() + s, e - s, fd)) return false;
             uint32_t ps = 0, po = 0;
-            if (cff_index_entry(fds, i, s, e) && parse_dict(data_.data() + s, e - s, fd))
-                for (const DictEntry& x : fd)
-                    if (x.op == 18 && x.nargs >= 2) ps = uint32_t(x.args[0]), po = uint32_t(x.args[1]);
-            add_private(ps, po);
+            for (const detail::CffDictEntry& x : fd) {
+                if (x.op == 18) {
+                    if (x.nargs < 2 || !detail::cff_dict_u32_in_range(x.args[0], cff_len_, ps) ||
+                        !detail::cff_dict_u32_in_range(x.args[1], cff_len_, po))
+                        return false;
+                }
+            }
+            if (!add_private(ps, po)) return false;
         }
-        cff_fdselect_ = cff_ + fdselect;
+        const uint32_t fds_off = cff_ + fdselect;
+        const uint32_t fds_avail = cff_len_ - fdselect;
+        const uint8_t fds_fmt = r.u8(fds_off);
+        if (fds_fmt == 0) {
+            if (uint64_t(fds_avail) < 1 + uint64_t(num_glyphs_)) return false;
+        } else if (fds_fmt == 3) {
+            if (fds_avail < 5) return false;
+            const uint32_t n_ranges = r.u16(fds_off + 1);
+            if (num_glyphs_ > 0 && n_ranges == 0) return false;
+            if (uint64_t(fds_avail) < 5 + uint64_t(n_ranges) * 3) return false;
+            if (n_ranges > 0) {
+                uint32_t prev = r.u16(fds_off + 3);
+                if (prev != 0) return false;
+                for (uint32_t i = 1; i < n_ranges; i++) {
+                    const uint32_t cur = r.u16(fds_off + 3 + i * 3);
+                    if (cur <= prev) return false;
+                    prev = cur;
+                }
+                const uint32_t sentinel = r.u16(fds_off + 3 + n_ranges * 3);
+                if (sentinel <= prev) return false;
+            }
+        } else {
+            return false;
+        }
+        cff_fdselect_ = fds_off;
     } else {
-        add_private(priv_size, priv_off);
+        if (!add_private(priv_size, priv_off)) return false;
     }
     return !cff_privates_.empty();
 }
 
 uint32_t FontFace::cff_fd_of(uint32_t glyph) const {
     if (!cff_fdselect_) return 0;
-    const Reader r{data_.data(), uint32_t(data_.size())};
+    const Reader r{data_.data(), cff_ + cff_len_};
     const uint8_t format = r.u8(cff_fdselect_);
     uint32_t fd = 0;
     if (format == 0) {

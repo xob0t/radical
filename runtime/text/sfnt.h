@@ -89,4 +89,18 @@ private:
     uint32_t cff_fd_of(uint32_t glyph) const;
 };
 
+namespace detail {
+
+// A CFF DICT's operands and operators, in order (exposed for unit tests).
+struct CffDictEntry {
+    int op = 0;  // 0-21, or 1200 + n for escape 12 n
+    double args[4] = {0, 0, 0, 0};
+    int nargs = 0;
+};
+
+bool parse_cff_dict(const uint8_t* p, uint32_t n, std::vector<CffDictEntry>& out);
+bool cff_dict_u32_in_range(double v, uint32_t max_val, uint32_t& out);
+
+}  // namespace detail
+
 }  // namespace radical::text

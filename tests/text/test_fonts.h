@@ -285,14 +285,112 @@ inline std::vector<uint8_t> make_cff_table() {
     return out.b;
 }
 
-inline std::vector<uint8_t> make_otf() {
+inline std::vector<uint8_t> make_otf_from_cff(std::vector<uint8_t> cff_table) {
     return sfnt(0x4F54544F,  // 'OTTO'
-                {{"CFF ", make_cff_table()},
+                {{"CFF ", std::move(cff_table)},
                  {"cmap", common_cmap({{' ', 7}, {'A', 1}, {'B', 2}, {'C', 3}, {'D', 4}})},
                  {"head", common_head(false)},
                  {"hhea", common_hhea(8)},
                  {"hmtx", common_hmtx(8, 7)},
                  {"maxp", common_maxp(8, true)}});
+}
+
+inline std::vector<uint8_t> make_otf() { return make_otf_from_cff(make_cff_table()); }
+
+// A CID-keyed OpenType CFF font whose FDArray and FD Private DICT live at odd offsets past 16 MiB (2^24), where
+// 32-bit float loses the low bit. FD 0 has a Private DICT with a local subroutine used by 'A'; FD 1 omits Private
+// (ps == 0) and draws 'B' directly.
+inline std::vector<uint8_t> make_large_cid_otf(uint32_t fdarray_target_off = 0x01447d83u) {
+    auto square = [](bool clockwise_y_up, bool use_subr) {
+        Buf c;
+        cff_num(c, 0), cff_num(c, 0), c.u8(21);  // rmoveto
+        if (clockwise_y_up) {
+            cff_num(c, 0), cff_num(c, 700), c.u8(5);
+            cff_num(c, 500), cff_num(c, 0), c.u8(5);
+            cff_num(c, 0), cff_num(c, -700), c.u8(5);
+        } else if (use_subr) {
+            cff_num(c, -107), c.u8(10);  // callsubr 0
+            cff_num(c, -500), cff_num(c, 0), c.u8(5);
+        }
+        c.u8(14);
+        return c.b;
+    };
+    Buf notdef;
+    notdef.u8(14);
+    const std::vector<std::vector<uint8_t>> cs = {notdef.b, square(false, true), square(true, false),
+                                                  notdef.b, notdef.b,            notdef.b,
+                                                  notdef.b, notdef.b};
+    Buf subr;
+    cff_num(subr, 500), cff_num(subr, 0), subr.u8(5);
+    cff_num(subr, 0), cff_num(subr, 700), subr.u8(5);
+    subr.u8(11);
+    const std::vector<uint8_t> subrs = cff_index({subr.b});
+
+    const std::vector<uint8_t> names = cff_index({{'C'}});
+    const std::vector<uint8_t> strings = cff_index({});
+    const std::vector<uint8_t> gsubrs = cff_index({});
+    const std::vector<uint8_t> charstrings_index = cff_index(cs);
+
+    // FDSelect format 3: glyphs [0, 2) -> FD 0, glyphs [2, 8) -> FD 1.
+    Buf fdselect;
+    fdselect.u8(3);
+    fdselect.u16(2);
+    fdselect.u16(0), fdselect.u8(0);
+    fdselect.u16(2), fdselect.u8(1);
+    fdselect.u16(8);
+
+    Buf priv_probe;
+    dict_int(priv_probe, 0), priv_probe.u8(21);
+    dict_int(priv_probe, 0), priv_probe.u8(19);
+    const uint32_t priv_size = uint32_t(priv_probe.b.size());
+
+    Buf fd0_probe;
+    dict_int(fd0_probe, 0), dict_int(fd0_probe, 0), fd0_probe.u8(18);
+    const uint32_t fdarray_size = uint32_t(cff_index({fd0_probe.b, {}}).size());
+
+    Buf top_probe;
+    dict_int(top_probe, 0), top_probe.u8(17);
+    dict_int(top_probe, 0), top_probe.u8(12), top_probe.u8(36);
+    dict_int(top_probe, 0), top_probe.u8(12), top_probe.u8(37);
+    const uint32_t top_index_size = uint32_t(cff_index({top_probe.b}).size());
+
+    const uint32_t cs_off = 4u + uint32_t(names.size()) + top_index_size + uint32_t(strings.size()) +
+                            uint32_t(gsubrs.size());
+    const uint32_t fdselect_off = cs_off + uint32_t(charstrings_index.size());
+    const uint32_t fdarray_off =
+        fdarray_target_off > fdselect_off + fdselect.b.size() ? fdarray_target_off : uint32_t(fdselect_off + fdselect.b.size()) | 1u;
+    // Place FD 0's Private DICT at an odd offset after FDArray (also > 16 MiB).
+    uint32_t priv_off = fdarray_off + fdarray_size;
+    if ((priv_off & 1u) == 0) priv_off++;
+
+    Buf top;
+    dict_int(top, int(cs_off)), top.u8(17);
+    dict_int(top, int(fdarray_off)), top.u8(12), top.u8(36);
+    dict_int(top, int(fdselect_off)), top.u8(12), top.u8(37);
+
+    Buf fd0;
+    dict_int(fd0, int(priv_size)), dict_int(fd0, int(priv_off)), fd0.u8(18);
+    const std::vector<uint8_t> fdarray = cff_index({fd0.b, {}});
+
+    Buf priv;
+    dict_int(priv, 0), priv.u8(21);
+    dict_int(priv, int(priv_size)), priv.u8(19);
+
+    Buf out;
+    out.b.reserve(priv_off + priv_size + subrs.size());
+    out.u8(1), out.u8(0), out.u8(4), out.u8(4);
+    out.bytes(names);
+    out.bytes(cff_index({top.b}));
+    out.bytes(strings);
+    out.bytes(gsubrs);
+    out.bytes(charstrings_index);
+    out.bytes(fdselect.b);
+    out.b.resize(fdarray_off, 0);
+    out.bytes(fdarray);
+    out.b.resize(priv_off, 0);
+    out.bytes(priv.b);
+    out.bytes(subrs);
+    return make_otf_from_cff(std::move(out.b));
 }
 
 }  // namespace radical::test_fonts
