@@ -6887,6 +6887,194 @@ int main() {
             expect(find_object(kept_id) == nullptr,
                    "UnloadUnusedAssets collects ShapeModule.m_Mesh after ParticleSystem is destroyed");
         }
+
+        // 10. Cross-GO MeshRenderer cofactor normal normalization across tiny (0.0005) and negative ({-1, 1, 1}) scales.
+        {
+            auto* sloped = new render::Mesh();
+            const Vector3 sv[3] = {{0, 0, 0}, {-0.8f, 0.6f, 0}, {0, 0, 1}};
+            const Vector3 sn[3] = {{0.6f, 0.8f, 0}, {0.6f, 0.8f, 0}, {0.6f, 0.8f, 0}};
+            const uint32_t si[3] = {0, 1, 2};
+            sloped->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(sv), 3, true);
+            sloped->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(sn), 3);
+            sloped->set_indices(0, 0, si, 3, true, 0);
+
+            auto check_mr_scale = [&](const char* label, Vector3 scale, Vector3 want_vel) {
+                GameObject* mr_go = make_go(label, {1.0f, 2.0f, 3.0f});
+                mr_go->transform()->local_scale = scale;
+                auto* mf = new render::MeshFilter();
+                mf->shared_mesh = sloped;
+                auto* mr = new render::MeshRenderer();
+                mr_go->add_component(mf);
+                mr_go->add_component(mr);
+
+                ParticleSystem* ps = make_system(label, {0, 0, 0});
+                auto& c = ps->edit();
+                c.main.auto_random_seed = false;
+                c.main.random_seed = 5001u;
+                c.main.simulation_space = 1;  // World
+                c.main.start_speed = MinMaxCurve(5.0f);
+                c.shape.enabled = true;
+                c.shape.type = kMeshRenderer;
+                c.shape.mesh_renderer_id = mr->instance_id;
+                c.shape.mesh_shape_type = 2;
+                emit(ps, 32);
+                bool ok = ps->particle_count() == 32;
+                for (const Particle& p : ps->particles) {
+                    if (!near(p.velocity.x, want_vel.x, 1e-3f) || !near(p.velocity.y, want_vel.y, 1e-3f) ||
+                        !near(p.velocity.z, want_vel.z, 1e-3f)) {
+                        ok = false;
+                    }
+                }
+                expect(ok, label);
+            };
+
+            // Tiny scale 0.0005: cofactor entries would be ~2.5e-7 without normalization and collapse to (0, 1, 0).
+            check_mr_scale("cross-GO MeshRenderer tiny scale (0.0005) preserves exact normal direction",
+                           {0.0005f, 0.0005f, 0.0005f}, {3.0f, 4.0f, 0.0f});
+            // Negative scale {-1, 1, 1}: mirrors normal X component to (-0.6, 0.8, 0) * 5 = (-3, 4, 0).
+            check_mr_scale("cross-GO MeshRenderer negative scale (-1, 1, 1) mirrors normal direction cleanly",
+                           {-1.0f, 1.0f, 1.0f}, {-3.0f, 4.0f, 0.0f});
+        }
+
+        // 11. MeshShapeCache lazy tri_indices in unfiltered Vertex mode + LRU byte-budget eviction.
+        {
+            clear_mesh_shape_cache_for_test();
+            set_mesh_shape_cache_budget_for_test(0);
+
+            // Positions-only 10x10 plane: 121 vertices (1452 bytes) and 200 triangles (600 indices = 2400 bytes).
+            render::Mesh* lazy_m = build_plane_10x10(false);
+            ParticleSystem* ps_lazy = make_system("mesh-lazy-tri");
+            auto& lc = ps_lazy->edit();
+            lc.main.auto_random_seed = false;
+            lc.main.random_seed = 6001u;
+            lc.shape.enabled = true;
+            lc.shape.type = kMesh;
+            lc.shape.mesh_id = lazy_m->instance_id;
+            lc.shape.mesh_shape_type = 0;  // Unfiltered Vertex mode
+            emit(ps_lazy, 20);
+            const size_t vert_only_bytes = mesh_shape_cache_memory().requested;
+            const size_t expected_pos_bytes = size_t(lazy_m->vertex_count()) * sizeof(Vector3);
+            expect(vert_only_bytes == expected_pos_bytes,
+                   "unfiltered Vertex mode skips tri_indices and CDF allocation in MeshShapeCache");
+
+            clear(ps_lazy);
+            ps_lazy->edit().shape.mesh_shape_type = 2;  // Switch same mesh to Triangle mode -> lazy tri_indices + CDF
+            emit(ps_lazy, 20);
+            const size_t tri_bytes = mesh_shape_cache_memory().requested;
+            expect(tri_bytes >= expected_pos_bytes + 600u * sizeof(uint32_t) + 200u * sizeof(float),
+                   "switching cached mesh to Triangle mode builds tri_indices and tri_area_cdf lazily");
+
+            // LRU byte-budget eviction keeps total cached bytes bounded while retaining a single large mesh.
+            clear_mesh_shape_cache_for_test();
+            const size_t cap_bytes = expected_pos_bytes * 2 + 128;  // Fits at most 2 planes
+            set_mesh_shape_cache_budget_for_test(cap_bytes);
+            bool bounded_ok = true;
+            for (int i = 0; i < 5; ++i) {
+                render::Mesh* bm = build_plane_10x10(false);
+                ParticleSystem* bps = make_system("mesh-budget-evict");
+                auto& bc = bps->edit();
+                bc.shape.enabled = true;
+                bc.shape.type = kMesh;
+                bc.shape.mesh_id = bm->instance_id;
+                bc.shape.mesh_shape_type = 0;
+                emit(bps, 4);
+                const size_t used = mesh_shape_cache_memory().requested;
+                if (bps->particle_count() != 4 || used == 0 || used > cap_bytes) bounded_ok = false;
+            }
+            expect(bounded_ok && mesh_shape_cache_memory().requested == expected_pos_bytes * 2,
+                   "MeshShapeCache LRU eviction bounds total memory to configured byte budget");
+
+            // Single mesh exceeding cap_bytes still works and evicts all older slots.
+            auto* big_m = new render::Mesh();
+            std::vector<Vector3> big_v(500, Vector3{7.0f, 0.0f, 0.0f});
+            big_m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(big_v.data()),
+                               int(big_v.size()), true);
+            ParticleSystem* ps_big = make_system("mesh-over-budget");
+            auto& bigc = ps_big->edit();
+            bigc.shape.enabled = true;
+            bigc.shape.type = kMesh;
+            bigc.shape.mesh_id = big_m->instance_id;
+            bigc.shape.mesh_shape_type = 0;
+            emit(ps_big, 5);
+            expect(ps_big->particle_count() == 5 && near(ps_big->particles[0].position.x, 7.0f) &&
+                       mesh_shape_cache_memory().requested == big_v.size() * sizeof(Vector3),
+                   "MeshShapeCache retains active slot when a single mesh exceeds the byte budget");
+
+            set_mesh_shape_cache_budget_for_test(0);
+            clear_mesh_shape_cache_for_test();
+        }
+
+        // 12. Leading degenerate zero-area triangles and zero-length edges are never selected (even at u == 0.0f).
+        {
+            // Triangle 0: degenerate zero-area (and zero-length edges) at x = -100.
+            // Triangle 1: degenerate collinear zero-area at x = -50.
+            // Triangle 2: valid right triangle at x in [10, 20].
+            auto* degen_tri = new render::Mesh();
+            const Vector3 dtv[9] = {
+                {-100, 0, 0}, {-100, 0, 0}, {-100, 0, 0},
+                {-50, 0, 0},  {-49, 0, 0},  {-48, 0, 0},
+                {10, 0, 0},   {10, 0, 10},  {20, 0, 0},
+            };
+            const uint32_t dti[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+            degen_tri->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(dtv), 9, true);
+            degen_tri->set_indices(0, 0, dti, 9, true, 0);
+
+            ParticleSystem* ps_dt = make_system("mesh-degen-tri");
+            auto& dtc = ps_dt->edit();
+            dtc.main.auto_random_seed = false;
+            dtc.main.random_seed = 7001u;
+            dtc.main.max_particles = 1000;
+            dtc.shape.enabled = true;
+            dtc.shape.type = kMesh;
+            dtc.shape.mesh_id = degen_tri->instance_id;
+            dtc.shape.mesh_shape_type = 2;  // Triangle
+
+            // Force exact u == 0.0f on the first CDF lookup via EmitParams (no RNG draws before sample_shape).
+            EmitParams ep{};
+            ep.random_seed_set = true;
+            ep.particle.seed = 1u;
+            ep.start_lifetime_set = true;
+            ep.particle.start_lifetime = 5.0f;
+            ps_dt->rng_seeded = true;
+            ps_dt->rng = {0u, 1u, 1u, 0u};  // First r.next() returns 0 -> r.value() == 0.0f.
+            emit(ps_dt, ep, 1);
+            emit(ps_dt, 500);
+            bool dt_ok = ps_dt->particle_count() == 501;
+            for (const Particle& p : ps_dt->particles) {
+                if (p.position.x < 9.99f || p.position.x > 20.01f) dt_ok = false;
+            }
+            expect(dt_ok, "Triangle CDF uses upper_bound so leading degenerate zero-area triangles are never sampled");
+
+            // Leading degenerate zero-length edges (all 3 edges of triangle 0 have length 0 at x = -100),
+            // followed by a valid triangle at x in [10, 20].
+            auto* degen_edge = new render::Mesh();
+            const Vector3 dev[6] = {
+                {-100, 0, 0}, {-100, 0, 0}, {-100, 0, 0},
+                {10, 0, 0},   {10, 0, 10},  {20, 0, 0},
+            };
+            const uint32_t dei[6] = {0, 1, 2, 3, 4, 5};
+            degen_edge->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(dev), 6, true);
+            degen_edge->set_indices(0, 0, dei, 6, true, 0);
+
+            ParticleSystem* ps_de = make_system("mesh-degen-edge");
+            auto& dec = ps_de->edit();
+            dec.main.auto_random_seed = false;
+            dec.main.random_seed = 7002u;
+            dec.main.max_particles = 1000;
+            dec.shape.enabled = true;
+            dec.shape.type = kMesh;
+            dec.shape.mesh_id = degen_edge->instance_id;
+            dec.shape.mesh_shape_type = 1;  // Edge
+            ps_de->rng_seeded = true;
+            ps_de->rng = {0u, 1u, 1u, 0u};  // Exact u == 0.0f on first CDF lookup.
+            emit(ps_de, ep, 1);
+            emit(ps_de, 500);
+            bool de_ok = ps_de->particle_count() == 501;
+            for (const Particle& p : ps_de->particles) {
+                if (p.position.x < 9.99f || p.position.x > 20.01f) de_ok = false;
+            }
+            expect(de_ok, "Edge CDF uses upper_bound so leading degenerate zero-length edges are never sampled");
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

@@ -446,21 +446,98 @@ struct MeshShapeCache {
     bool ok = false;
     bool has_normals = false;
     bool has_colors = false;
+    bool tri_indices_built = false;
     bool tri_cdf_built = false;
     bool edge_cdf_built = false;
     std::vector<Vector3> positions;
     std::vector<Vector3> normals;
     std::vector<Color> colors;
     std::vector<uint32_t> submesh_verts;  // sorted unique vertex indices when submesh_filtered
-    std::vector<uint32_t> tri_indices;    // 3 * num_tris (Triangles + Quads expanded)
+    std::vector<uint32_t> tri_indices;    // 3 * num_tris (Triangles + Quads expanded, built lazily on Edge/Triangle)
     std::vector<float> tri_area_cdf;      // num_tris, normalized [0, 1] (empty if total area == 0)
     std::vector<float> edge_len_cdf;      // 3 * num_tris, normalized [0, 1] (empty if total length == 0)
 };
 
 constexpr size_t kMeshShapeCacheSlots = 16;
+#ifdef __vita__
+constexpr size_t kDefaultMeshShapeCacheMaxBytes = 3 * 1024 * 1024;
+#else
+constexpr size_t kDefaultMeshShapeCacheMaxBytes = 16 * 1024 * 1024;
+#endif
 MeshShapeCache g_mesh_shape_cache[kMeshShapeCacheSlots];
 uint64_t g_mesh_shape_use[kMeshShapeCacheSlots] = {};
 uint64_t g_mesh_shape_clock = 0;
+size_t g_mesh_shape_cache_budget_override = 0;
+
+size_t mesh_shape_cache_max_bytes() {
+    return g_mesh_shape_cache_budget_override > 0 ? g_mesh_shape_cache_budget_override
+                                                  : kDefaultMeshShapeCacheMaxBytes;
+}
+
+size_t mesh_shape_cache_slot_bytes(const MeshShapeCache& c) {
+    return c.positions.capacity() * sizeof(Vector3) + c.normals.capacity() * sizeof(Vector3) +
+           c.colors.capacity() * sizeof(Color) + c.submesh_verts.capacity() * sizeof(uint32_t) +
+           c.tri_indices.capacity() * sizeof(uint32_t) + c.tri_area_cdf.capacity() * sizeof(float) +
+           c.edge_len_cdf.capacity() * sizeof(float);
+}
+
+void enforce_mesh_shape_cache_budget(size_t keep_slot) {
+    const size_t cap = mesh_shape_cache_max_bytes();
+    size_t total = 0;
+    for (size_t i = 0; i < kMeshShapeCacheSlots; ++i) {
+        total += mesh_shape_cache_slot_bytes(g_mesh_shape_cache[i]);
+    }
+    while (total > cap) {
+        size_t victim = kMeshShapeCacheSlots;
+        for (size_t i = 0; i < kMeshShapeCacheSlots; ++i) {
+            if (i == keep_slot) continue;
+            if (g_mesh_shape_cache[i].mesh_id == 0 && mesh_shape_cache_slot_bytes(g_mesh_shape_cache[i]) == 0) continue;
+            if (victim == kMeshShapeCacheSlots || g_mesh_shape_use[i] < g_mesh_shape_use[victim]) victim = i;
+        }
+        if (victim == kMeshShapeCacheSlots) break;  // Always retain keep_slot so a single large mesh still works.
+        total -= mesh_shape_cache_slot_bytes(g_mesh_shape_cache[victim]);
+        g_mesh_shape_cache[victim] = MeshShapeCache{};
+        g_mesh_shape_use[victim] = 0;
+    }
+}
+
+void ensure_tri_indices(MeshShapeCache& c, const render::Mesh* m) {
+    if (c.tri_indices_built) return;
+    c.tri_indices_built = true;
+    if (!m || !m->ensure_cpu_data()) return;
+    const int32_t total_sub = m->submesh_count();
+    const uint32_t unv = uint32_t(c.positions.size());
+    std::vector<uint32_t> idx;
+    for (int32_t si = c.submesh_start; si < c.submesh_start + c.submesh_count; ++si) {
+        if (si < 0 || si >= total_sub) continue;
+        if (!m->read_indices(si, /*apply_base_vertex=*/true, idx) || idx.empty()) continue;
+        const int topo = m->topology(si);
+        if (topo == 0) {  // Triangles
+            c.tri_indices.reserve(c.tri_indices.size() + idx.size() - idx.size() % 3);
+            for (size_t i = 0; i + 2 < idx.size(); i += 3) {
+                const uint32_t a = idx[i], b = idx[i + 1], d = idx[i + 2];
+                if (a < unv && b < unv && d < unv) {
+                    c.tri_indices.push_back(a);
+                    c.tri_indices.push_back(b);
+                    c.tri_indices.push_back(d);
+                }
+            }
+        } else if (topo == 2) {  // Quads -> two triangles
+            c.tri_indices.reserve(c.tri_indices.size() + (idx.size() / 4) * 6);
+            for (size_t q = 0; q + 3 < idx.size(); q += 4) {
+                const uint32_t a = idx[q], b = idx[q + 1], d = idx[q + 2], e = idx[q + 3];
+                if (a < unv && b < unv && d < unv && e < unv) {
+                    c.tri_indices.push_back(a);
+                    c.tri_indices.push_back(b);
+                    c.tri_indices.push_back(d);
+                    c.tri_indices.push_back(a);
+                    c.tri_indices.push_back(d);
+                    c.tri_indices.push_back(e);
+                }
+            }
+        }
+    }
+}
 
 void ensure_tri_area_cdf(MeshShapeCache& c) {
     if (c.tri_cdf_built) return;
@@ -531,8 +608,27 @@ const MeshShapeCache* acquire_mesh_shape_cache(const render::Mesh* m, int32_t su
             if (c.revision == rev) {
                 g_mesh_shape_use[i] = ++g_mesh_shape_clock;
                 if (!c.ok) return nullptr;
-                if (placement_mode == 1) ensure_edge_len_cdf(c);
-                else if (placement_mode == 2) ensure_tri_area_cdf(c);
+                bool grew = false;
+                if (placement_mode == 1) {
+                    if (!c.tri_indices_built) {
+                        ensure_tri_indices(c, m);
+                        grew = true;
+                    }
+                    if (!c.edge_cdf_built) {
+                        ensure_edge_len_cdf(c);
+                        grew = true;
+                    }
+                } else if (placement_mode == 2) {
+                    if (!c.tri_indices_built) {
+                        ensure_tri_indices(c, m);
+                        grew = true;
+                    }
+                    if (!c.tri_cdf_built) {
+                        ensure_tri_area_cdf(c);
+                        grew = true;
+                    }
+                }
+                if (grew) enforce_mesh_shape_cache_budget(i);
                 out_slot = int8_t(i);
                 return &c;
             }
@@ -580,52 +676,33 @@ const MeshShapeCache* acquire_mesh_shape_cache(const render::Mesh* m, int32_t su
         c.has_colors = true;
     }
 
-    std::vector<uint32_t> idx;
-    const uint32_t unv = uint32_t(nv);
-    for (int32_t si = sub_start; si < sub_start + sub_count; ++si) {
-        if (si < 0 || si >= total_sub) continue;
-        if (!m->read_indices(si, /*apply_base_vertex=*/true, idx) || idx.empty()) continue;
-        if (c.submesh_filtered) {
+    if (c.submesh_filtered) {
+        std::vector<uint32_t> idx;
+        const uint32_t unv = uint32_t(nv);
+        for (int32_t si = sub_start; si < sub_start + sub_count; ++si) {
+            if (si < 0 || si >= total_sub) continue;
+            if (!m->read_indices(si, /*apply_base_vertex=*/true, idx) || idx.empty()) continue;
             c.submesh_verts.reserve(c.submesh_verts.size() + idx.size());
             for (uint32_t v : idx) {
                 if (v < unv) c.submesh_verts.push_back(v);
             }
         }
-        const int topo = m->topology(si);
-        if (topo == 0) {  // Triangles
-            c.tri_indices.reserve(c.tri_indices.size() + idx.size() - idx.size() % 3);
-            for (size_t i = 0; i + 2 < idx.size(); i += 3) {
-                const uint32_t a = idx[i], b = idx[i + 1], d = idx[i + 2];
-                if (a < unv && b < unv && d < unv) {
-                    c.tri_indices.push_back(a);
-                    c.tri_indices.push_back(b);
-                    c.tri_indices.push_back(d);
-                }
-            }
-        } else if (topo == 2) {  // Quads -> two triangles
-            c.tri_indices.reserve(c.tri_indices.size() + (idx.size() / 4) * 6);
-            for (size_t q = 0; q + 3 < idx.size(); q += 4) {
-                const uint32_t a = idx[q], b = idx[q + 1], d = idx[q + 2], e = idx[q + 3];
-                if (a < unv && b < unv && d < unv && e < unv) {
-                    c.tri_indices.push_back(a);
-                    c.tri_indices.push_back(b);
-                    c.tri_indices.push_back(d);
-                    c.tri_indices.push_back(a);
-                    c.tri_indices.push_back(d);
-                    c.tri_indices.push_back(e);
-                }
-            }
+        if (!c.submesh_verts.empty()) {
+            std::sort(c.submesh_verts.begin(), c.submesh_verts.end());
+            c.submesh_verts.erase(std::unique(c.submesh_verts.begin(), c.submesh_verts.end()), c.submesh_verts.end());
         }
-    }
-    if (c.submesh_filtered && !c.submesh_verts.empty()) {
-        std::sort(c.submesh_verts.begin(), c.submesh_verts.end());
-        c.submesh_verts.erase(std::unique(c.submesh_verts.begin(), c.submesh_verts.end()), c.submesh_verts.end());
     }
 
     c.ok = !c.positions.empty();
     if (!c.ok) return nullptr;
-    if (placement_mode == 1) ensure_edge_len_cdf(c);
-    else if (placement_mode == 2) ensure_tri_area_cdf(c);
+    if (placement_mode == 1) {
+        ensure_tri_indices(c, m);
+        ensure_edge_len_cdf(c);
+    } else if (placement_mode == 2) {
+        ensure_tri_indices(c, m);
+        ensure_tri_area_cdf(c);
+    }
+    enforce_mesh_shape_cache_budget(slot);
     out_slot = int8_t(slot);
     return &c;
 }
@@ -764,14 +841,27 @@ void prepare_shape(const ParticleSystem* ps, const ShapeModule& s, PreparedShape
                         const Vector3 c0{out.renderer_l2w.m[0], out.renderer_l2w.m[1], out.renderer_l2w.m[2]};
                         const Vector3 c1{out.renderer_l2w.m[4], out.renderer_l2w.m[5], out.renderer_l2w.m[6]};
                         const Vector3 c2{out.renderer_l2w.m[8], out.renderer_l2w.m[9], out.renderer_l2w.m[10]};
-                        const Vector3 cof0 = cross(c1, c2);
-                        const Vector3 cof1 = cross(c2, c0);
-                        const Vector3 cof2 = cross(c0, c1);
-                        const float det = dot(c0, cof0);
-                        if (std::isfinite(det) && std::fabs(det) > 1e-20f) {
-                            const float sgn = det < 0.0f ? -1.0f : 1.0f;
-                            out.renderer_normal_to_world = Mat3::from_columns(cof0 * sgn, cof1 * sgn, cof2 * sgn);
-                        } else {
+                        const float max_col = std::max({length(c0), length(c1), length(c2)});
+                        bool normal_xform_ok = false;
+                        if (std::isfinite(max_col) && max_col > 0.0f) {
+                            const float inv_col = 1.0f / max_col;
+                            const Vector3 s0 = c0 * inv_col;
+                            const Vector3 s1 = c1 * inv_col;
+                            const Vector3 s2 = c2 * inv_col;
+                            const Vector3 cof0 = cross(s1, s2);
+                            const Vector3 cof1 = cross(s2, s0);
+                            const Vector3 cof2 = cross(s0, s1);
+                            const float det = dot(s0, cof0);
+                            const float max_cof = std::max({length(cof0), length(cof1), length(cof2)});
+                            if (std::isfinite(det) && std::fabs(det) > 1e-12f && std::isfinite(max_cof) &&
+                                max_cof > 0.0f) {
+                                const float scale = (det < 0.0f ? -1.0f : 1.0f) / max_cof;
+                                out.renderer_normal_to_world =
+                                    Mat3::from_columns(cof0 * scale, cof1 * scale, cof2 * scale);
+                                normal_xform_ok = true;
+                            }
+                        }
+                        if (!normal_xform_ok) {
                             out.renderer_normal_to_world = Mat3::rotation(fast_transform_rot(renderer_tf));
                         }
                     }
@@ -919,7 +1009,7 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
                     size_t ei = 0;
                     if (mc->edge_len_cdf.size() == nedges) {
                         const float u = r.value();
-                        const auto it = std::lower_bound(mc->edge_len_cdf.begin(), mc->edge_len_cdf.end(), u);
+                        const auto it = std::upper_bound(mc->edge_len_cdf.begin(), mc->edge_len_cdf.end(), u);
                         ei = std::min<size_t>(size_t(it - mc->edge_len_cdf.begin()), nedges - 1);
                     } else {
                         ei = size_t(r.next() % uint32_t(nedges));
@@ -958,7 +1048,7 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
                     size_t ti = 0;
                     if (mc->tri_area_cdf.size() == ntris) {
                         const float u = r.value();
-                        const auto it = std::lower_bound(mc->tri_area_cdf.begin(), mc->tri_area_cdf.end(), u);
+                        const auto it = std::upper_bound(mc->tri_area_cdf.begin(), mc->tri_area_cdf.end(), u);
                         ti = std::min<size_t>(size_t(it - mc->tri_area_cdf.begin()), ntris - 1);
                     } else {
                         ti = size_t(r.next() % uint32_t(ntris));
@@ -3418,6 +3508,17 @@ void forget_mesh_shape_cache(int32_t mesh_id) {
             g_mesh_shape_cache[i] = MeshShapeCache{};
             g_mesh_shape_use[i] = 0;
         }
+    }
+}
+
+void set_mesh_shape_cache_budget_for_test(size_t max_total_bytes) {
+    g_mesh_shape_cache_budget_override = max_total_bytes;
+}
+
+void clear_mesh_shape_cache_for_test() {
+    for (size_t i = 0; i < kMeshShapeCacheSlots; ++i) {
+        g_mesh_shape_cache[i] = MeshShapeCache{};
+        g_mesh_shape_use[i] = 0;
     }
 }
 

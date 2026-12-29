@@ -2584,6 +2584,132 @@ void particles_u2020_minmax() {
     expect(ps->particle_count() == 3, "ParticleSystem.Emit_Internal emits particles");
     expect(get_col_events(ps_w, wrap(go), nullptr) == 0, "GetCollisionEvents returns 0 safely");
 
+    // Unity 2020-2022 vs Unity 6 return-type ABI dispatch on module *_Injected object getters:
+    // ShapeModule getters return Il2CppObject* wrappers when the managed return type is IL2CPP_TYPE_CLASS
+    // (Unity 2020-2022), while MainModule::get_customSimulationSpace_Injected returns a GCHandle when
+    // the managed return type is IL2CPP_TYPE_I (Unity 6).
+    {
+        auto get_mesh_inj = test_icall<intptr_t (*)(Il2CppObject**)>(
+            "UnityEngine.ParticleSystem/ShapeModule::get_mesh_Injected(UnityEngine.ParticleSystem/ShapeModule&)");
+        auto get_mr_inj = test_icall<intptr_t (*)(Il2CppObject**)>(
+            "UnityEngine.ParticleSystem/ShapeModule::get_meshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&)");
+        auto get_smr_inj = test_icall<intptr_t (*)(Il2CppObject**)>(
+            "UnityEngine.ParticleSystem/ShapeModule::get_skinnedMeshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&)");
+        auto get_sp_inj = test_icall<intptr_t (*)(Il2CppObject**)>(
+            "UnityEngine.ParticleSystem/ShapeModule::get_sprite_Injected(UnityEngine.ParticleSystem/ShapeModule&)");
+        auto get_sr_inj = test_icall<intptr_t (*)(Il2CppObject**)>(
+            "UnityEngine.ParticleSystem/ShapeModule::get_spriteRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&)");
+        auto get_tex_inj = test_icall<intptr_t (*)(Il2CppObject**)>(
+            "UnityEngine.ParticleSystem/ShapeModule::get_texture_Injected(UnityEngine.ParticleSystem/ShapeModule&)");
+        auto get_cspace_inj = test_icall<intptr_t (*)(Il2CppObject**)>(
+            "UnityEngine.ParticleSystem/MainModule::get_customSimulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&)");
+
+        static int ps_tok, shape_tok, main_tok, ps_img_tok, class_ret_tok, intptr_ret_tok;
+        auto prev_from_name2 = il2cpp::il2cpp_class_from_name;
+        auto prev_get_image = il2cpp::il2cpp_class_get_image;
+        auto prev_img_count = il2cpp::il2cpp_image_get_class_count;
+        auto prev_img_cls = il2cpp::il2cpp_image_get_class;
+        auto prev_decl = il2cpp::il2cpp_class_get_declaring_type;
+        auto prev_cls_name = il2cpp::il2cpp_class_get_name;
+        auto prev_get_method = il2cpp::il2cpp_class_get_method_from_name;
+        auto prev_ret_type = il2cpp::il2cpp_method_get_return_type;
+        auto prev_type_enum = il2cpp::il2cpp_type_get_type;
+
+        // Only expose top-level ParticleSystem via il2cpp_class_from_name so the nested-class
+        // scan over il2cpp_image_get_class / il2cpp_class_get_declaring_type is exercised directly.
+        il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+            if (std::strcmp(ns, "UnityEngine") == 0 && std::strcmp(name, "ParticleSystem") == 0) return klass(ps_tok);
+            return nullptr;
+        };
+        il2cpp::il2cpp_class_get_image = [](Il2CppClass* k) -> const Il2CppImage* {
+            return k == klass(ps_tok) ? reinterpret_cast<const Il2CppImage*>(&ps_img_tok) : nullptr;
+        };
+        il2cpp::il2cpp_image_get_class_count = [](const Il2CppImage* img) -> size_t {
+            return img == reinterpret_cast<const Il2CppImage*>(&ps_img_tok) ? 3u : 0u;
+        };
+        il2cpp::il2cpp_image_get_class = [](const Il2CppImage* img, size_t idx) -> const Il2CppClass* {
+            if (img != reinterpret_cast<const Il2CppImage*>(&ps_img_tok)) return nullptr;
+            if (idx == 0) return klass(ps_tok);
+            if (idx == 1) return klass(shape_tok);
+            if (idx == 2) return klass(main_tok);
+            return nullptr;
+        };
+        il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass* k) -> Il2CppClass* {
+            return (k == klass(shape_tok) || k == klass(main_tok)) ? klass(ps_tok) : nullptr;
+        };
+        il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* {
+            if (k == klass(ps_tok)) return "ParticleSystem";
+            if (k == klass(shape_tok)) return "ShapeModule";
+            if (k == klass(main_tok)) return "MainModule";
+            return "";
+        };
+        il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int argc) -> const MethodInfo* {
+            if (argc != 1 || !name) return nullptr;
+            if (k == klass(shape_tok)) return reinterpret_cast<const MethodInfo*>(&class_ret_tok);
+            if (k == klass(main_tok)) return reinterpret_cast<const MethodInfo*>(&intptr_ret_tok);
+            return nullptr;
+        };
+        il2cpp::il2cpp_method_get_return_type = [](const MethodInfo* m) -> const Il2CppType* {
+            return reinterpret_cast<const Il2CppType*>(m);
+        };
+        il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
+            if (t == reinterpret_cast<const Il2CppType*>(&class_ret_tok)) return IL2CPP_TYPE_CLASS;
+            return IL2CPP_TYPE_I;
+        };
+
+        auto* mesh = new render::Mesh();
+        auto* mr = new render::MeshRenderer();
+        auto* smr = new render::SkinnedMeshRenderer();
+        auto* sp = new render::Sprite();
+        auto* sr = new render::SpriteRenderer();
+        auto* tex = new render::Texture2D();
+        go->add_component(mr);
+        go->add_component(smr);
+        go->add_component(sr);
+        Il2CppObject* mesh_w = wrap(mesh);
+        Il2CppObject* mr_w = wrap(mr);
+        Il2CppObject* smr_w = wrap(smr);
+        Il2CppObject* sp_w = wrap(sp);
+        Il2CppObject* sr_w = wrap(sr);
+        Il2CppObject* tex_w = wrap(tex);
+        Il2CppObject* tf_w = wrap(go->transform());
+
+        ps->edit().shape.mesh_id = mesh->instance_id;
+        ps->edit().shape.mesh_renderer_id = mr->instance_id;
+        ps->edit().shape.skinned_mesh_renderer_id = smr->instance_id;
+        ps->edit().shape.sprite_id = sp->instance_id;
+        ps->edit().shape.sprite_renderer_id = sr->instance_id;
+        ps->edit().shape.texture_id = tex->instance_id;
+        ps->edit().main.custom_space_id = go->transform()->instance_id;
+
+        const int handles_before = handles;
+        expect(get_mesh_inj(&ps_w) == reinterpret_cast<intptr_t>(mesh_w) &&
+                   get_mr_inj(&ps_w) == reinterpret_cast<intptr_t>(mr_w) &&
+                   get_smr_inj(&ps_w) == reinterpret_cast<intptr_t>(smr_w) &&
+                   get_sp_inj(&ps_w) == reinterpret_cast<intptr_t>(sp_w) &&
+                   get_sr_inj(&ps_w) == reinterpret_cast<intptr_t>(sr_w) &&
+                   get_tex_inj(&ps_w) == reinterpret_cast<intptr_t>(tex_w) && handles == handles_before,
+               "Unity 2020-2022 ShapeModule *_Injected object getters return managed wrappers directly");
+
+        const intptr_t cspace_h = get_cspace_inj(&ps_w);
+        expect(cspace_h != 0 && cspace_h != reinterpret_cast<intptr_t>(tf_w) && handles == handles_before + 1,
+               "Unity 6 IL2CPP_TYPE_I module *_Injected object getter returns GCHandle");
+
+        il2cpp::il2cpp_class_from_name = prev_from_name2;
+        il2cpp::il2cpp_class_get_image = prev_get_image;
+        il2cpp::il2cpp_image_get_class_count = prev_img_count;
+        il2cpp::il2cpp_image_get_class = prev_img_cls;
+        il2cpp::il2cpp_class_get_declaring_type = prev_decl;
+        il2cpp::il2cpp_class_get_name = prev_cls_name;
+        il2cpp::il2cpp_class_get_method_from_name = prev_get_method;
+        il2cpp::il2cpp_method_get_return_type = prev_ret_type;
+        il2cpp::il2cpp_type_get_type = prev_type_enum;
+
+        retire_object(mesh);
+        retire_object(sp);
+        retire_object(tex);
+    }
+
     player::destroy_immediate(go);
 }
 
