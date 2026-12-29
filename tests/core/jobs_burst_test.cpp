@@ -1261,6 +1261,107 @@ void test_jobs_deferred_array_patching() {
         expect_eq(shared_mem[0], 142, "ScheduleMode.Run writes to shared NativeArray memory");
     }
 
+    // Regression: distinct wrapperJobType vs userJobType (like IJobFilter / IJobChunk JobWrapper).
+    // Scheduled copy must copy the full wrapper struct (not truncate to sizeof(userJobType)),
+    // and deferred NativeArray fields inside both the wrapper and nested userJob must patch at
+    // their wrapper-relative offsets.
+    {
+        struct NestedUserJob {
+            MockNativeArray user_deferred;
+            int32_t user_scalar = 0;
+        };
+        struct DistinctJobWrapper {
+            uint64_t wrapper_header = 0;
+            MockNativeArray wrapper_deferred;
+            NestedUserJob job_data;
+            int32_t wrapper_tail = 0;
+        };
+        struct WrapperObserve {
+            uint64_t saw_header = 0;
+            int32_t saw_tail = 0;
+            int32_t saw_wrapper_len = -1;
+            int32_t saw_user_len = -1;
+        };
+        static WrapperObserve g_wrap_obs{};
+        g_wrap_obs = {};
+
+        auto wrap_exec = +[](void* /*target*/, void* data_ptr, intptr_t /*add*/, intptr_t /*patch*/, void* /*ranges*/,
+                             int32_t /*idx*/) {
+            auto* w = static_cast<DistinctJobWrapper*>(data_ptr);
+            g_wrap_obs.saw_header = w->wrapper_header;
+            g_wrap_obs.saw_tail = w->wrapper_tail;
+            g_wrap_obs.saw_wrapper_len = w->wrapper_deferred.m_Length;
+            g_wrap_obs.saw_user_len = w->job_data.user_deferred.m_Length;
+            if (w->wrapper_deferred.m_Buffer && w->wrapper_deferred.m_Length > 0) {
+                static_cast<int32_t*>(w->wrapper_deferred.m_Buffer)[0] = 777;
+            }
+            if (w->job_data.user_deferred.m_Buffer && w->job_data.user_deferred.m_Length > 0) {
+                static_cast<int32_t*>(w->job_data.user_deferred.m_Buffer)[0] = 888;
+            }
+            w->job_data.user_scalar = 999;
+            w->wrapper_tail = -1;
+        };
+
+        MockClass user_cls{"Test", "NestedUserJob", nullptr, int32_t(sizeof(NestedUserJob)),
+                           int32_t(hdr + sizeof(NestedUserJob)), true, false, {}};
+        user_cls.fields.push_back({"user_deferred",
+                                   hdr + offsetof(NestedUserJob, user_deferred),
+                                   0,
+                                   {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
+
+        MockClass wrapper_cls{"Test", "DistinctJobWrapper", nullptr, int32_t(sizeof(DistinctJobWrapper)),
+                              int32_t(hdr + sizeof(DistinctJobWrapper)), true, false, {}};
+        wrapper_cls.fields.push_back({"wrapper_deferred",
+                                      hdr + offsetof(DistinctJobWrapper, wrapper_deferred),
+                                      0,
+                                      {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
+        wrapper_cls.fields.push_back({"job_data",
+                                      hdr + offsetof(DistinctJobWrapper, job_data),
+                                      0,
+                                      {IL2CPP_TYPE_VALUETYPE, &user_cls}});
+
+        dom_state.classes.push_back(&user_cls);
+        dom_state.classes.push_back(&wrapper_cls);
+
+        FakeDn2CppDelegate wrap_del{};
+        wrap_del.method = reinterpret_cast<void*>(wrap_exec);
+        intptr_t rd_wrap = create_rd5(reinterpret_cast<Il2CppReflectionType*>(&wrapper_cls),
+                                      reinterpret_cast<Il2CppReflectionType*>(&user_cls),
+                                      reinterpret_cast<Il2CppObject*>(&wrap_del), nullptr, nullptr);
+        expect(rd_wrap != 0, "CreateJobReflectionData with distinct wrapperJobType and userJobType succeeded");
+
+        int32_t wrap_backing[2] = {0, 0};
+        int32_t user_backing[3] = {0, 0, 0};
+        MockUnsafeList wrap_list{wrap_backing, 2, 4};
+        MockUnsafeList user_list{user_backing, 3, 4};
+        void* tagged_wrap = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&wrap_list) | uintptr_t(1));
+        void* tagged_user = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&user_list) | uintptr_t(1));
+
+        DistinctJobWrapper wjob{};
+        wjob.wrapper_header = 0xCAFEBABE12345678ULL;
+        wjob.wrapper_deferred = {tagged_wrap, 0, 0};
+        wjob.job_data.user_deferred = {tagged_user, 0, 0};
+        wjob.job_data.user_scalar = 55;
+        wjob.wrapper_tail = 12345;
+
+        JobScheduleParameters wparams{};
+        wparams.schedule_mode = 2;  // ScheduleMode.Single -> copies full wrapper struct
+        wparams.reflection_data = rd_wrap;
+        wparams.job_data_ptr = reinterpret_cast<intptr_t>(&wjob);
+        schedule(&wparams, &handle);
+
+        expect_eq(g_wrap_obs.saw_header, 0xCAFEBABE12345678ULL, "wrapper scheduled copy preserved wrapper_header");
+        expect_eq(g_wrap_obs.saw_tail, 12345, "wrapper scheduled copy did NOT truncate wrapper_tail");
+        expect_eq(g_wrap_obs.saw_wrapper_len, 2, "wrapper-level deferred NativeArray patched");
+        expect_eq(g_wrap_obs.saw_user_len, 3, "nested userJob deferred NativeArray patched at wrapper-relative offset");
+        expect_eq(wrap_backing[0], 777, "wrapper deferred NativeArray wrote to shared memory");
+        expect_eq(user_backing[0], 888, "nested userJob deferred NativeArray wrote to shared memory");
+        expect_eq(wjob.job_data.user_scalar, 55, "wrapper scheduled copy isolated nested user_scalar");
+        expect_eq(wjob.wrapper_tail, 12345, "wrapper scheduled copy isolated wrapper_tail");
+        expect(wjob.wrapper_deferred.m_Buffer == tagged_wrap, "caller wrapper_deferred remained tagged");
+        expect(wjob.job_data.user_deferred.m_Buffer == tagged_user, "caller user_deferred remained tagged");
+    }
+
     // Regression: unavailable dn2cpp field offsets (SIZE_MAX) and out-of-bounds field offsets
     // must be rejected safely during CreateJobReflectionData without out-of-bounds reads/writes.
     {

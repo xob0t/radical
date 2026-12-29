@@ -633,7 +633,10 @@ intptr_t create_job_reflection_data_impl(Il2CppReflectionType* wrapper_job_type,
         }
     }
 
-    Il2CppReflectionType* inspect_type = user_job_type ? user_job_type : wrapper_job_type;
+    // JobDataPtr always points to wrapper_job_type (which equals user_job_type for IJob/IJobParallelFor,
+    // and encloses user_job_type plus wrapper fields for IJobFilter/IJobChunk). Fall back to user_job_type
+    // only when wrapper_job_type is null.
+    Il2CppReflectionType* inspect_type = wrapper_job_type ? wrapper_job_type : user_job_type;
     if (inspect_type && il2cpp::il2cpp_class_from_system_type && il2cpp::il2cpp_class_value_size) {
         if (Il2CppClass* job_klass = il2cpp::il2cpp_class_from_system_type(inspect_type)) {
             const int32_t job_size_i = il2cpp::il2cpp_class_value_size(job_klass, nullptr);
