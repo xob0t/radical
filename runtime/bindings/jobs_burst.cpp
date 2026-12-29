@@ -275,6 +275,7 @@ struct JobsLayout {
     size_t job_handle_size = sizeof(JobHandleV6);
 
     size_t params_size = sizeof(JobScheduleParametersV6);
+    size_t params_schedule_mode_off = offsetof(JobScheduleParametersV6, schedule_mode);
     size_t params_reflection_data_off = offsetof(JobScheduleParametersV6, reflection_data);
     size_t params_job_data_ptr_off = offsetof(JobScheduleParametersV6, job_data_ptr);
 
@@ -373,6 +374,7 @@ JobsLayout resolve_jobs_layout_for_domain(const Il2CppDomain* domain) {
                 // If JobScheduleParameters isn't found below, align fallback offsets to the detected JobHandle size.
                 if (layout.job_handle_size == sizeof(JobHandleLegacy) && sizeof(JobHandleLegacy) != sizeof(JobHandleV6)) {
                     layout.params_size = sizeof(JobScheduleParametersLegacy);
+                    layout.params_schedule_mode_off = offsetof(JobScheduleParametersLegacy, schedule_mode);
                     layout.params_reflection_data_off = offsetof(JobScheduleParametersLegacy, reflection_data);
                     layout.params_job_data_ptr_off = offsetof(JobScheduleParametersLegacy, job_data_ptr);
                 }
@@ -393,6 +395,10 @@ JobsLayout resolve_jobs_layout_for_domain(const Il2CppDomain* domain) {
                     layout.params_size = size_t(sz);
                     layout.params_reflection_data_off = refl_off;
                     layout.params_job_data_ptr_off = data_off;
+                    size_t mode_off = 0;
+                    if (read_struct_field_offset(jp, "ScheduleMode", hdr, sizeof(int32_t), size_t(sz), mode_off)) {
+                        layout.params_schedule_mode_off = mode_off;
+                    }
                 }
             }
         }
@@ -450,8 +456,9 @@ void zero_job_handle(void* handle, const JobsLayout& layout) {
 // --- Deferred NativeList -> NativeArray job struct patching ------------------------------
 
 struct DeferredArrayPatch {
-    size_t buffer_offset = 0;  // offset of NativeArray<T>.m_Buffer (void*) inside job struct
-    size_t length_offset = 0;  // offset of NativeArray<T>.m_Length (int32_t) inside job struct
+    size_t buffer_offset = 0;     // offset of NativeArray<T>.m_Buffer (void*) inside job struct
+    size_t length_offset = 0;     // offset of NativeArray<T>.m_Length (int32_t) inside job struct
+    size_t allocator_offset = 0;  // offset of NativeArray<T>.m_AllocatorLabel (int32_t) inside job struct
 };
 
 bool is_deferred_array_container(Il2CppClass* klass, Il2CppClass* deferred_attr_class) {
@@ -506,11 +513,14 @@ void collect_deferred_array_patches(Il2CppClass* klass, size_t base_offset, size
         if (is_deferred_array_container(fk, deferred_attr_class)) {
             size_t buf_rel = 0;
             size_t len_rel = 0;
+            size_t alloc_rel = 0;
             if (read_struct_field_offset(fk, "m_Buffer", hdr, sizeof(void*), fk_size, buf_rel) &&
-                read_struct_field_offset(fk, "m_Length", hdr, sizeof(int32_t), fk_size, len_rel)) {
+                read_struct_field_offset(fk, "m_Length", hdr, sizeof(int32_t), fk_size, len_rel) &&
+                read_struct_field_offset(fk, "m_AllocatorLabel", hdr, sizeof(int32_t), fk_size, alloc_rel)) {
                 out.push_back(DeferredArrayPatch{
                     field_off + buf_rel,
                     field_off + len_rel,
+                    field_off + alloc_rel,
                 });
             }
         } else {
@@ -519,10 +529,13 @@ void collect_deferred_array_patches(Il2CppClass* klass, size_t base_offset, size
     }
 }
 
-// NativeList<T>.AsDeferredJobArray() encodes m_Buffer = (byte*)m_ListData + 1 and m_Length = 0.
-// Before executing a job, untag any such NativeArray<T> field by reading Ptr (offset 0) and
-// m_length (offset sizeof(void*)) from the UnsafeList<T> header, and restore the original
-// tagged values on scope exit (even on exception) so ScheduleByRef reuse remains valid.
+// NativeList<T>.AsDeferredJobArray() calls
+//   NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray((byte*)m_ListData + 1, 0, Allocator.Invalid)
+// producing m_Buffer = (byte*)m_ListData + 1, m_Length = 0, and m_AllocatorLabel = Allocator.Invalid (0).
+// In contrast, NativeArray<T>.GetSubArray(start, length) sets m_AllocatorLabel = Allocator.None (1),
+// and owning NativeArrays require Allocator >= Temp (2). Checking m_Length == 0 && m_AllocatorLabel == 0
+// before decoding the tagged pointer avoids false positives on empty odd-aligned subarrays such as
+// NativeArray<byte>.GetSubArray(1, 0).
 struct DeferredArrayPatchScope {
     struct Saved {
         size_t buffer_offset;
@@ -539,11 +552,11 @@ struct DeferredArrayPatchScope {
         job_bytes = static_cast<uint8_t*>(job_data_ptr);
         for (const DeferredArrayPatch& p : patches) {
             int32_t old_len = 0;
+            int32_t old_alloc = 0;
             std::memcpy(&old_len, job_bytes + p.length_offset, sizeof(old_len));
-            // Only NativeList.AsDeferredJobArray() has m_Length == 0 with LSB-tagged m_Buffer.
-            // Checking old_len == 0 first prevents mistaking a valid odd-aligned NativeArray<byte>
-            // subarray (m_Length > 0, odd m_Buffer) for a deferred UnsafeList header pointer.
-            if (old_len != 0) continue;
+            std::memcpy(&old_alloc, job_bytes + p.allocator_offset, sizeof(old_alloc));
+            constexpr int32_t kAllocatorInvalid = 0;
+            if (old_len != 0 || old_alloc != kAllocatorInvalid) continue;
             uintptr_t raw_buf = 0;
             std::memcpy(&raw_buf, job_bytes + p.buffer_offset, sizeof(raw_buf));
             if ((raw_buf & uintptr_t(1)) == 0u) continue;
@@ -578,6 +591,7 @@ struct JobReflectionData {
     Il2CppGCHandle gc_handle0 = nullptr;
     const MethodInfo* invoke_method = nullptr;  // IL2CPP: ExecuteJobFunction.Invoke (5 params)
     bool is_dn2cpp = false;
+    size_t job_data_size = 0;
     std::vector<DeferredArrayPatch> deferred_array_patches;
 
     ~JobReflectionData() {
@@ -625,6 +639,7 @@ intptr_t create_job_reflection_data_impl(Il2CppReflectionType* wrapper_job_type,
             const int32_t job_size_i = il2cpp::il2cpp_class_value_size(job_klass, nullptr);
             if (job_size_i > 0) {
                 const size_t job_size = size_t(job_size_i);
+                data->job_data_size = job_size;
                 const Il2CppDomain* dom = il2cpp::il2cpp_domain_get ? il2cpp::il2cpp_domain_get() : nullptr;
                 const size_t hdr = domain_object_header_size(dom);
                 Il2CppClass* deferred_attr = find_class_in_domain(
@@ -647,8 +662,10 @@ void execute_job_sync(const void* parameters, intptr_t additional_ptr, intptr_t 
                       int32_t total_iteration_count, int32_t batch_size, const JobsLayout& layout) {
     if (!parameters) return;
     const auto* params_bytes = static_cast<const uint8_t*>(parameters);
+    int32_t schedule_mode = 0;
     intptr_t reflection_data_raw = 0;
     intptr_t job_data_raw = 0;
+    std::memcpy(&schedule_mode, params_bytes + layout.params_schedule_mode_off, sizeof(schedule_mode));
     std::memcpy(&reflection_data_raw, params_bytes + layout.params_reflection_data_off, sizeof(reflection_data_raw));
     std::memcpy(&job_data_raw, params_bytes + layout.params_job_data_ptr_off, sizeof(job_data_raw));
     if (reflection_data_raw == 0) return;
@@ -681,16 +698,32 @@ void execute_job_sync(const void* parameters, intptr_t additional_ptr, intptr_t 
     }
 
     void* job_data_ptr = reinterpret_cast<void*>(job_data_raw);
+    void* exec_job_ptr = job_data_ptr;
+    // Unity copies scheduled job structs (ScheduleMode != Run (0), including ScheduleByRef) so
+    // scalar field writes inside Execute stay private to the scheduled copy while native-container
+    // pointer writes still target shared memory. ScheduleMode.Run (0, Run/RunByRef) executes in-place.
+    alignas(std::max_align_t) uint8_t job_copy_inline[256];
+    std::vector<uint8_t> job_copy_heap;
+    if (schedule_mode != 0 && job_data_ptr && data->job_data_size > 0) {
+        if (data->job_data_size <= sizeof(job_copy_inline)) {
+            std::memcpy(job_copy_inline, job_data_ptr, data->job_data_size);
+            exec_job_ptr = job_copy_inline;
+        } else {
+            job_copy_heap.resize(data->job_data_size);
+            std::memcpy(job_copy_heap.data(), job_data_ptr, data->job_data_size);
+            exec_job_ptr = job_copy_heap.data();
+        }
+    }
     int32_t job_index = 0;
 
-    DeferredArrayPatchScope patch_scope(job_data_ptr, data->deferred_array_patches);
+    DeferredArrayPatchScope patch_scope(exec_job_ptr, data->deferred_array_patches);
     ExecutingJobScope exec_scope;
     if (data->is_dn2cpp) {
-        managed::invoke_dn2cpp_delegate(del, "JobsUtility.Execute", job_data_ptr, additional_ptr,
+        managed::invoke_dn2cpp_delegate(del, "JobsUtility.Execute", exec_job_ptr, additional_ptr,
                                         buffer_range_patch_data, static_cast<void*>(ranges_buf), job_index);
     } else if (data->invoke_method && il2cpp::il2cpp_runtime_invoke) {
         void* args[5] = {
-            job_data_ptr,               // ref T data (byref)
+            exec_job_ptr,               // ref T data (byref)
             &additional_ptr,            // IntPtr additionalPtr
             &buffer_range_patch_data,   // IntPtr bufferRangePatchData
             ranges_buf,                 // ref JobRanges ranges (byref)

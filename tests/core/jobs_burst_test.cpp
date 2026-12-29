@@ -1084,6 +1084,8 @@ void test_jobs_deferred_array_patching() {
         {"m_Buffer", hdr + offsetof(MockNativeArray, m_Buffer), 0, {IL2CPP_TYPE_PTR, nullptr}});
     native_array_cls.fields.push_back(
         {"m_Length", hdr + offsetof(MockNativeArray, m_Length), 0, {IL2CPP_TYPE_I4, nullptr}});
+    native_array_cls.fields.push_back(
+        {"m_AllocatorLabel", hdr + offsetof(MockNativeArray, m_AllocatorLabel), 0, {IL2CPP_TYPE_I4, nullptr}});
 
     MockClass nested_holder_cls{"Test", "MockNestedHolder", nullptr, int32_t(sizeof(MockNestedHolder)),
                                 int32_t(hdr + sizeof(MockNestedHolder)), true, false, {}};
@@ -1192,6 +1194,73 @@ void test_jobs_deferred_array_patching() {
            "odd-aligned NativeArray<byte> with m_Length>0 was NOT mispatched as deferred list");
     expect_eq(job.observed_normal_len, 4, "odd-aligned NativeArray<byte> length preserved");
 
+    // Regression: a valid NativeArray<byte>.GetSubArray(1, 0) has an odd m_Buffer AND m_Length == 0,
+    // with m_AllocatorLabel == Allocator.None (1). Pass an unmapped odd address (0x1001) to prove
+    // DeferredArrayPatchScope never dereferences it as an UnsafeList header!
+    void* unmapped_odd_subarray = reinterpret_cast<void*>(uintptr_t(0x1001));
+    job.normal_items = {unmapped_odd_subarray, 0, 1};  // Allocator.None == 1
+    job.observed_normal_ptr = nullptr;
+    job.observed_normal_len = -1;
+    params.reflection_data = rd_defer;
+    schedule_defer(&params, 4, &list_hdr, nullptr, &handle);
+    expect(job.observed_normal_ptr == unmapped_odd_subarray,
+           "empty odd-aligned NativeArray<byte>.GetSubArray(1,0) was NOT dereferenced or mispatched");
+    expect_eq(job.observed_normal_len, 0, "empty odd-aligned NativeArray<byte> length preserved as 0");
+
+    // Regression: ScheduleMode != Run (0) (Schedule / ScheduleByRef / ScheduleParallel) must execute
+    // on a copy of the job struct so scalar field writes stay private to the scheduled copy while
+    // native-container writes still target shared memory. ScheduleMode == Run (0) executes in-place.
+    {
+        struct IsolationJob {
+            MockNativeArray out_buf;
+            int32_t scalar = 0;
+        };
+        auto iso_exec = +[](void* /*target*/, void* data_ptr, intptr_t /*add*/, intptr_t /*patch*/, void* /*ranges*/,
+                            int32_t /*idx*/) {
+            auto* j = static_cast<IsolationJob*>(data_ptr);
+            j->scalar += 100;
+            if (j->out_buf.m_Buffer && j->out_buf.m_Length > 0) {
+                static_cast<int32_t*>(j->out_buf.m_Buffer)[0] = j->scalar;
+            }
+        };
+        MockClass iso_cls{"Test", "IsolationJob", nullptr, int32_t(sizeof(IsolationJob)),
+                          int32_t(hdr + sizeof(IsolationJob)), true, false, {}};
+        iso_cls.fields.push_back(
+            {"out_buf", hdr + offsetof(IsolationJob, out_buf), 0, {IL2CPP_TYPE_GENERICINST, &native_array_cls}});
+        dom_state.classes.push_back(&iso_cls);
+
+        FakeDn2CppDelegate iso_del{};
+        iso_del.method = reinterpret_cast<void*>(iso_exec);
+        intptr_t rd_iso = create_rd5(nullptr, reinterpret_cast<Il2CppReflectionType*>(&iso_cls),
+                                     reinterpret_cast<Il2CppObject*>(&iso_del), nullptr, nullptr);
+
+        int32_t shared_mem[1] = {0};
+        IsolationJob iso_job{{shared_mem, 1, 2}, 42};
+        JobScheduleParameters iso_params{};
+        iso_params.reflection_data = rd_iso;
+        iso_params.job_data_ptr = reinterpret_cast<intptr_t>(&iso_job);
+
+        // 1. ScheduleMode.Single (2) -> caller scalar must remain 42, shared_mem[0] becomes 142.
+        iso_params.schedule_mode = 2;
+        schedule(&iso_params, &handle);
+        expect_eq(iso_job.scalar, 42, "ScheduleMode.Single (ScheduleByRef) does NOT mutate caller scalar");
+        expect_eq(shared_mem[0], 142, "ScheduleMode.Single still writes to shared NativeArray memory");
+
+        // 2. ScheduleMode.Parallel (1) -> caller scalar must remain 42, shared_mem[0] becomes 142.
+        shared_mem[0] = 0;
+        iso_params.schedule_mode = 1;
+        schedule(&iso_params, &handle);
+        expect_eq(iso_job.scalar, 42, "ScheduleMode.Parallel does NOT mutate caller scalar");
+        expect_eq(shared_mem[0], 142, "ScheduleMode.Parallel still writes to shared NativeArray memory");
+
+        // 3. ScheduleMode.Run (0, RunByRef) -> executes in-place, caller scalar becomes 142.
+        shared_mem[0] = 0;
+        iso_params.schedule_mode = 0;
+        schedule(&iso_params, &handle);
+        expect_eq(iso_job.scalar, 142, "ScheduleMode.Run (RunByRef) mutates caller scalar in-place");
+        expect_eq(shared_mem[0], 142, "ScheduleMode.Run writes to shared NativeArray memory");
+    }
+
     // Regression: unavailable dn2cpp field offsets (SIZE_MAX) and out-of-bounds field offsets
     // must be rejected safely during CreateJobReflectionData without out-of-bounds reads/writes.
     {
@@ -1199,6 +1268,8 @@ void test_jobs_deferred_array_patching() {
                              int32_t(hdr + sizeof(MockNativeArray)), true, false, {}};
         bad_na_cls.fields.push_back({"m_Buffer", std::numeric_limits<size_t>::max(), 0, {IL2CPP_TYPE_PTR, nullptr}});
         bad_na_cls.fields.push_back({"m_Length", hdr + offsetof(MockNativeArray, m_Length), 0, {IL2CPP_TYPE_I4, nullptr}});
+        bad_na_cls.fields.push_back(
+            {"m_AllocatorLabel", hdr + offsetof(MockNativeArray, m_AllocatorLabel), 0, {IL2CPP_TYPE_I4, nullptr}});
 
         MockClass bad_job_cls{"Test", "MockBadOffsetsJob", nullptr, int32_t(sizeof(MockDeferredJob)),
                               int32_t(hdr + sizeof(MockDeferredJob)), true, false, {}};
