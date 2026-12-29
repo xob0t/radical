@@ -1220,6 +1220,27 @@ int main(int argc, char** argv) {
         std::printf("Direct bool0/obj0 + struct fallback + cctor promotion checks OK\n");
     }
 
+    // 16. ECMA-335 pseudo-custom attributes (NonSerialized, Serializable, In, Out, Optional)
+    //     on fields, types (including non-inherited Derived & enums), parameters, and open generics.
+    {
+        const MethodInfo* pseudo_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "PseudoCustomAttributesProbe", 0);
+        CHECK(pseudo_m != nullptr, "found GameBehaviour.PseudoCustomAttributesProbe");
+        exc = nullptr;
+        Il2CppObject* pseudo_box = il2cpp::il2cpp_runtime_invoke(pseudo_m, nullptr, nullptr, &exc);
+        if (exc) {
+            char pbuf[512] = {0};
+            il2cpp::il2cpp_format_exception(exc, pbuf, sizeof(pbuf));
+            std::fprintf(stderr, "PseudoCustomAttributesProbe threw: %s\n", pbuf);
+        }
+        CHECK(exc == nullptr && pseudo_box != nullptr, "PseudoCustomAttributesProbe threw no exception");
+        int32_t pseudo_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(pseudo_box));
+        if (pseudo_rc != 0) {
+            std::fprintf(stderr, "PseudoCustomAttributesProbe returned error code %d\n", pseudo_rc);
+        }
+        CHECK(pseudo_rc == 0, "PseudoCustomAttributesProbe returned 0");
+        std::printf("ECMA-335 pseudo-custom attributes checks OK\n");
+    }
+
     std::printf("DN2CPP_RADICAL_HOST_TEST_OK ret=%d report=%s exc=%s\n", ret, g_last_report.c_str(), exc_buf);
     return 0;
 }
