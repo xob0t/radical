@@ -278,11 +278,11 @@ int main() {
         trunc.vertical_overflow = 0;  // Truncate
         layout_text(*asset_font, u"ABC", trunc, l);
         check(l.lines.size() == 1 && l.verts.size() == 12 && near(l.extents[3], 36.0f),
-              "serialized Font 36pt Truncate in 41.151px rect keeps 1 line (%zu verts)", l.verts.size());
+              "serialized Font 36pt Truncate in 41.151px rect keeps 1 line (%d verts)", int(l.verts.size()));
 
         // 2. Dynamic TTF FontFace without serialized asset metrics (hhea ascender=750, descender=-250, lineGap=200):
         //    must match serialized Font asset identically.
-        auto make_linegap_ttf = []() {
+        auto make_hhea_ttf = [](int ascender, int descender, int line_gap) {
             using namespace test_fonts;
             std::vector<std::vector<uint8_t>> glyphs(3);
             glyphs[1] = simple_glyph({{{0, 0}, {0, 700}, {500, 700}, {500, 0}}});
@@ -297,14 +297,14 @@ int main() {
             return sfnt(0x00010000, {{"cmap", common_cmap({{'A', 1}, {'B', 2}})},
                                      {"glyf", glyf.b},
                                      {"head", common_head(true)},
-                                     {"hhea", common_hhea(3, 750, -250, 200)},
+                                     {"hhea", common_hhea(3, ascender, descender, line_gap)},
                                      {"hmtx", common_hmtx(3, -1)},
                                      {"loca", loca.b},
                                      {"maxp", common_maxp(3, false)}});
         };
         auto* face_font = new Font();
         face_font->name = "face_linegap";
-        face_font->data_bytes = make_linegap_ttf();
+        face_font->data_bytes = make_hhea_ttf(750, -250, 200);
         face_font->line_metrics(42, a, d, h, adv);
         check(near(a, 31.5f) && near(d, -10.5f) && near(h, 42.0f) && near(adv, 50.4f),
               "dynamic FontFace with positive hhea.lineGap at 42pt: asc=%g desc=%g h=%g adv=%g", a, d, h, adv);
@@ -315,7 +315,10 @@ int main() {
         check(near(l.extents[3], 92.4f) && l.lines.size() == 2,
               "dynamic FontFace 2-line height uses line_advance (42 + 50.4 = 92.4, got %g)", l.extents[3]);
 
-        // 3. Custom font with ascent == descent == 0 falls back to line_spacing for single-line height.
+        // 3. Custom bitmap fonts (!has_font_data()):
+        //    - ascent == descent == 0 falls back to line_spacing.
+        //    - ascent > 0, descent == 0, line_spacing > ascent (typical Unity Custom Font where inspector does not
+        //      expose m_Descent) must NOT shrink line_height to ascent; it falls back to line_advance.
         auto* custom_font = new Font();
         custom_font->name = "custom_no_ascent";
         custom_font->font_size = 16.0f;
@@ -324,11 +327,84 @@ int main() {
         check(a == 0.0f && d == 0.0f && h == 20.0f && adv == 20.0f,
               "custom Font with zero ascent/descent falls back to line_spacing for line_height");
 
+        auto* custom_ascent_only = new Font();
+        custom_ascent_only->name = "custom_ascent_only";
+        custom_ascent_only->font_size = 16.0f;
+        custom_ascent_only->ascent = 12.0f;
+        custom_ascent_only->descent = 0.0f;
+        custom_ascent_only->line_spacing = 20.0f;
+        custom_ascent_only->line_metrics(16, a, d, h, adv);
+        check(!custom_ascent_only->has_font_data() && near(a, 12.0f) && d == 0.0f && near(h, 20.0f) && near(adv, 20.0f),
+              "custom bitmap Font with ascent>0, descent==0 keeps line_height==line_advance (got h=%g adv=%g)", h, adv);
+        custom_ascent_only->line_metrics(32, a, d, h, adv);
+        check(near(a, 24.0f) && d == 0.0f && near(h, 40.0f) && near(adv, 40.0f),
+              "custom bitmap Font with ascent>0, descent==0 scaled keeps line_height==line_advance (got h=%g adv=%g)",
+              h, adv);
+
+        // 4. Dynamic serialized font with ascent > 0, descent == 0:
+        //    - When FontFace has negative hhea.descender, serialized descent == 0 is unpopulated -> fall back to
+        //      line_advance.
+        //    - When FontFace confirms hhea.descender == 0, descent == 0 is a true zero-descender font -> use span.
+        auto* dyn_unpopulated_desc = new Font();
+        dyn_unpopulated_desc->name = "dyn_unpopulated_desc";
+        dyn_unpopulated_desc->data_bytes = make_hhea_ttf(750, -250, 200);
+        dyn_unpopulated_desc->font_size = 16.0f;
+        dyn_unpopulated_desc->ascent = 12.0f;
+        dyn_unpopulated_desc->descent = 0.0f;
+        dyn_unpopulated_desc->line_spacing = 19.2f;
+        dyn_unpopulated_desc->line_metrics(42, a, d, h, adv);
+        check(near(a, 31.5f) && d == 0.0f && near(h, 50.4f) && near(adv, 50.4f),
+              "dynamic serialized Font with descent==0 and negative hhea.descender falls back to line_advance (h=%g adv=%g)",
+              h, adv);
+
+        auto* dyn_zero_desc = new Font();
+        dyn_zero_desc->name = "dyn_zero_desc";
+        dyn_zero_desc->data_bytes = make_hhea_ttf(800, 0, 200);
+        dyn_zero_desc->font_size = 16.0f;
+        dyn_zero_desc->ascent = 12.8f;
+        dyn_zero_desc->descent = 0.0f;
+        dyn_zero_desc->line_spacing = 16.0f;
+        dyn_zero_desc->line_metrics(40, a, d, h, adv);
+        check(near(a, 32.0f) && d == 0.0f && near(h, 32.0f) && near(adv, 40.0f),
+              "dynamic serialized Font with descent==0 and hhea.descender==0 uses span (h=%g adv=%g)", h, adv);
+
+        // 5. Dynamic FontFace with negative hhea.lineGap:
+        //    - Mild negative lineGap (0 < step < span): line_height stays span, line_advance uses step.
+        //    - Extreme negative lineGap (step <= 0): line_advance clamps to line_height.
+        auto* face_mild_neg_gap = new Font();
+        face_mild_neg_gap->name = "face_mild_neg_gap";
+        face_mild_neg_gap->data_bytes = make_hhea_ttf(750, -250, -100);
+        face_mild_neg_gap->line_metrics(40, a, d, h, adv);
+        check(near(a, 30.0f) && near(d, -10.0f) && near(h, 40.0f) && near(adv, 36.0f),
+              "dynamic FontFace with mild negative hhea.lineGap: h=%g adv=%g (0 < step < span)", h, adv);
+
+        auto* face_zero_step = new Font();
+        face_zero_step->name = "face_zero_step";
+        face_zero_step->data_bytes = make_hhea_ttf(750, -250, -1000);
+        face_zero_step->line_metrics(40, a, d, h, adv);
+        check(near(a, 30.0f) && near(d, -10.0f) && near(h, 40.0f) && near(adv, 40.0f),
+              "dynamic FontFace with hhea.lineGap yielding step==0 clamps line_advance to line_height (h=%g adv=%g)",
+              h, adv);
+
+        auto* face_extreme_neg_gap = new Font();
+        face_extreme_neg_gap->name = "face_extreme_neg_gap";
+        face_extreme_neg_gap->data_bytes = make_hhea_ttf(750, -250, -1200);
+        face_extreme_neg_gap->line_metrics(40, a, d, h, adv);
+        check(near(a, 30.0f) && near(d, -10.0f) && near(h, 40.0f) && near(adv, 40.0f),
+              "dynamic FontFace with extreme negative hhea.lineGap (step<0) clamps line_advance to line_height (h=%g adv=%g)",
+              h, adv);
+
         if (render::Texture2D* t = asset_font->texture()) player::destroy_immediate(t);
         if (render::Texture2D* t = face_font->texture()) player::destroy_immediate(t);
         player::destroy_immediate(asset_font);
         player::destroy_immediate(face_font);
         player::destroy_immediate(custom_font);
+        player::destroy_immediate(custom_ascent_only);
+        player::destroy_immediate(dyn_unpopulated_desc);
+        player::destroy_immediate(dyn_zero_desc);
+        player::destroy_immediate(face_mild_neg_gap);
+        player::destroy_immediate(face_zero_step);
+        player::destroy_immediate(face_extreme_neg_gap);
         flush_graveyard();
     }
     return test::summary("font_atlas");

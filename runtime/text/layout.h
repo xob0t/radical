@@ -47,8 +47,8 @@ public:
     virtual bool dynamic() const = 0;
     virtual int base_size() const = 0;  // the font's own size
     // The line's metrics at a pixel size: ascent (up from the baseline), descent (negative), single-line height
-    // (ascent - descent, or line_advance when ascent - descent <= 0), and line advance (baseline-to-baseline step at
-    // lineSpacing == 1, including any line gap).
+    // (ascent - descent when descent is populated, or line_advance otherwise), and line advance (baseline-to-baseline
+    // step at lineSpacing == 1, including any line gap).
     virtual void line_metrics(int size, float& ascent, float& descent, float& line_height, float& line_advance) = 0;
     // The glyph at a size and style, made ready to draw (a dynamic font renders and places it in its texture). Its
     // texture coordinates are valid until the next call that makes a glyph.

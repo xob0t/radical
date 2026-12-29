@@ -139,8 +139,15 @@ void Font::line_metrics(int size, float& asc, float& desc, float& line_height, f
         asc = ascent * k;
         desc = descent * k;
         line_advance = line_spacing * k;
+        // Unity's Custom Font inspector does not expose m_Descent, so custom bitmap fonts routinely serialize
+        // m_Ascent > 0 with m_Descent == 0 and m_LineSpacing > m_Ascent. Only treat asc - desc as the single-line
+        // height when descent is populated (< 0), or when a dynamic font's FontFace confirms descender == 0.
+        bool has_valid_descent = descent < 0.0f;
+        if (!has_valid_descent && descent == 0.0f && has_font_data()) {
+            if (FontFace* f = face(); f && f->metrics().descender == 0) has_valid_descent = true;
+        }
         const float span = asc - desc;
-        line_height = span > 0.0f ? span : line_advance;
+        line_height = (has_valid_descent && span > 0.0f) ? span : line_advance;
         return;
     }
     if (FontFace* f = face()) {

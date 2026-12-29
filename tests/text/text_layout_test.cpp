@@ -199,8 +199,8 @@ int main() {
             s.vertical_overflow = 0;  // Truncate
             TextLayout l = run(u"Yes", s, &gap_font);
             check(l.lines.size() == 1 && l.verts.size() == 12 && near(l.extents[3], 36.0f),
-                  "positive lineGap Truncate keeps 36pt line in 41.151px rect (%zu lines, %zu verts)",
-                  l.lines.size(), l.verts.size());
+                  "positive lineGap Truncate keeps 36pt line in 41.151px rect (%d lines, %d verts)",
+                  int(l.lines.size()), int(l.verts.size()));
 
             // Still truncates when the rect is genuinely shorter than the single-line box (36 px).
             s.extents_y = 35.0f;
@@ -320,8 +320,46 @@ int main() {
             s.vertical_overflow = 0;
             TextLayout l = run(u"Yes", s, &gap_font);
             check(l.lines.size() == 1 && l.verts.size() == 12 && near(l.extents[3], 18.0f),
-                  "positive lineGap Truncate at 0.5x scale keeps 1 line (%zu lines, %g px)",
-                  l.lines.size(), l.extents[3]);
+                  "positive lineGap Truncate at 0.5x scale keeps 1 line (%d lines, %g px)",
+                  int(l.lines.size()), l.extents[3]);
+        }
+
+        // 7. line_spacing == 0.0f: single line keeps its line_height, subsequent lines add 0 advance (overlap on the
+        //    same baseline), and leading is -line_height.
+        {
+            TextSettings s = base();
+            s.font_size = 42;
+            s.extents_x = 500;
+            s.extents_y = 200;
+            s.vertical_overflow = 1;
+            s.line_spacing = 0.0f;
+
+            TextLayout l = run(u"A", s, &gap_font);
+            check(l.lines.size() == 1 && l.lines[0].height == 42 && near(l.lines[0].leading, -42.0f) &&
+                      near(l.extents[3], 42.0f),
+                  "line_spacing==0 single line: height=42, leading=-42, extents.h=42 (%d, %g, %g)",
+                  l.lines.empty() ? -1 : l.lines[0].height, l.lines.empty() ? 0.0f : l.lines[0].leading,
+                  l.extents[3]);
+
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.size() == 2 && near(l.extents[3], 42.0f) && l.verts.size() == 8 &&
+                      l.verts[3].position[1] == 68.0f && l.verts[7].position[1] == 68.0f &&
+                      near(l.lines[0].leading, -42.0f) && near(l.lines[1].leading, -42.0f),
+                  "line_spacing==0 multi-line: baselines coincide at 68, extents.h=42, leading=-42 (%g, %g, %g)",
+                  l.verts.size() >= 8 ? l.verts[7].position[1] : -999.0f, l.extents[3],
+                  l.lines.size() >= 2 ? l.lines[1].leading : 0.0f);
+
+            s.vertical_overflow = 0;  // Truncate
+            s.extents_y = 42.0f;
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.size() == 2 && l.verts.size() == 8,
+                  "line_spacing==0 Truncate fits both lines when rect height == line_height (%d lines)",
+                  int(l.lines.size()));
+
+            s.extents_y = 41.0f;
+            l = run(u"A\nB", s, &gap_font);
+            check(l.lines.empty() && l.verts.empty(),
+                  "line_spacing==0 Truncate drops all lines when rect height < line_height");
         }
     }
 
