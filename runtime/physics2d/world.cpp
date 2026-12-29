@@ -73,6 +73,7 @@ uint64_t g_live_gen = 0;  // bumped each time refresh_live() rebuilds the live l
 // Steps begun (step's prep): a MovePosition/MoveRotation requested before a step its body missed (no b2Body then) is
 // dropped, as that step's prep would have dropped it.
 uint32_t g_prep_serial = 0;
+uint32_t g_write_driver_serial = 0;  // bumped per step writeback pass for step_driver_serial matching
 Settings g_settings;
 bool g_settings_read = false;
 EventSink g_sink = nullptr;
@@ -996,6 +997,25 @@ bool ancestor_written(const Transform* t) {
     return false;
 }
 
+// True when `t`'s nearest simulated ancestor Rigidbody2D (skipping empty or non-simulated intermediate Transforms)
+// is an awake non-static body written during the current step (g_write_driver_serial). Matches Unity Physics2D's rule:
+// simulated Kinematic children follow their nearest simulated ancestor when that ancestor is an awake Dynamic or
+// Kinematic body, while Static or sleeping ancestors block propagation.
+bool nearest_ancestor_drove(const Transform* t) {
+    if (!t) return false;
+    for (const Transform* p = t->parent; p; p = p->parent) {
+        const GameObject* go = p->game_object;
+        if (!go || !alive(go)) continue;
+        for (Component* comp : go->components) {
+            if (!comp || comp->class_id != ClassID::Rigidbody2D || !alive(comp)) continue;
+            auto* anc = static_cast<Rigidbody2D*>(comp);
+            if (!anc->body || !anc->body->IsEnabled()) continue;
+            return anc->step_driver_serial == g_write_driver_serial;
+        }
+    }
+    return false;
+}
+
 bool g_any_interp_displayed = false;
 
 // Writes an interpolated/extrapolated visual pose onto `rb`'s Transform without touching `rb->synced` (which stays
@@ -1569,6 +1589,10 @@ void create_body(Rigidbody2D* rb) {
     rb->interp_displayed = false;
     rb->interp_written_version = 0;
     rb->body_pose_dirty = false;
+    rb->step_driver_serial = 0;
+    rb->step_moved_pos = false;
+    rb->step_moved_rot = false;
+    rb->step_held = false;
     apply_mass(rb);
 }
 
@@ -1600,6 +1624,10 @@ void destroy_body(Rigidbody2D* rb) {
     rb->interp_displayed = false;
     rb->interp_written_version = 0;
     rb->body_pose_dirty = false;
+    rb->step_driver_serial = 0;
+    rb->step_moved_pos = false;
+    rb->step_moved_rot = false;
+    rb->step_held = false;
     rb->has_synced = false;
     rb->has_synced_transform_pose = false;
     rb->synced_transform_version = 0;
@@ -4831,11 +4859,14 @@ void step(float dt, uint32_t layers) {
             if (!b) continue;
             if (s.restore_vel || s.restore_ang) b->SetUnclampedMove(false, false);
             if (s.held) {
+                s.rb->step_held = true;
                 b->SetTransform(s.pos, s.angle);
                 b->SetLinearVelocity(s.vel);
                 b->SetAngularVelocity(s.ang_vel);
                 continue;
             }
+            s.rb->step_moved_pos = s.restore_vel;
+            s.rb->step_moved_rot = s.restore_ang;
             if (b->GetType() == b2_kinematicBody && (s.restore_vel || s.restore_ang)) {
                 b2Vec2 p = s.restore_vel ? s.move_target : b->GetPosition();
                 float a = s.restore_ang ? s.move_angle : b->GetAngle();
@@ -4862,9 +4893,15 @@ void step(float dt, uint32_t layers) {
             }
         }
     }
-    // Moved bodies write their poses back to their Transforms, parents before children: a child body keeps its own
-    // pose when its parent's body moved it. Sleeping bodies whose pose and Transform already match rb->synced (with
-    // no moved ancestor body, no pending body_pose_dirty, and no displayed interpolation) skip write_pose().
+    // Moved bodies write their poses back to their Transforms, parents before children.
+    // Unity Physics2D:
+    // - A simulated Kinematic child whose nearest simulated ancestor Rigidbody2D is an awake non-static body rides
+    //   with its ancestor's Transform (syncing b2Body from Transform and waking up), except on channel(s) explicitly
+    //   targeted by MovePosition / MoveRotation this step.
+    // - Dynamic and Static children (and Kinematic children under a Static, sleeping, or non-Rigidbody2D ancestor)
+    //   keep their own b2Body world pose, rewriting Transform if an ancestor moved.
+    // - Sleeping non-driven bodies whose pose and Transform already match rb->synced (with no moved ancestor, no
+    //   pending body_pose_dirty, and no displayed interpolation) skip write_pose().
     {
         static profile::Counter* p_write = nullptr;
         profile::Scope timed(physics_counter(p_write, "physics2d: write_pose"));
@@ -4881,9 +4918,55 @@ void step(float dt, uint32_t layers) {
             g_write_order_parent_gen = parent_gen;
         }
         g_written_parent_transforms.clear();
+        if (++g_write_driver_serial == 0) {
+            g_write_driver_serial = 1;
+            for (Rigidbody2D* rb : g_bodies) rb->step_driver_serial = 0;
+        }
+        bool any_driver_with_children = false;
         for (const auto& [depth, rb] : g_write_order) {
+            const bool moved_pos = rb->step_moved_pos;
+            const bool moved_rot = rb->step_moved_rot;
+            const bool held = rb->step_held;
+            rb->step_moved_pos = false;
+            rb->step_moved_rot = false;
+            rb->step_held = false;
             b2Body* b = rb->body;
-            if (!b || !b->IsEnabled() || (b->GetType() == b2_staticBody && !rb->body_pose_dirty)) {
+            if (!b || !b->IsEnabled()) {
+                clear_interp_display(rb);
+                continue;
+            }
+            Transform* tr = transform_of(rb);
+            const bool static_body = b->GetType() == b2_staticBody;
+            if (!held && depth > 0 && rb->body_type == 1 && any_driver_with_children &&
+                nearest_ancestor_drove(tr)) {
+                rb->interp_displayed = false;
+                rb->interp_written_version = 0;
+                rb->body_pose_dirty = false;
+                const Pose cur = tr ? transform_pose(tr) : Pose{};
+                const b2Vec2 cur_b2 = b->GetPosition();
+                const float cur_ang = b->GetAngle();
+                const b2Vec2 target_pos = moved_pos ? cur_b2 : b2Vec2{cur.x, cur.y};
+                const float target_ang = moved_rot ? cur_ang : cur.angle;
+                if (!tr || !std::isfinite(target_pos.x) || !std::isfinite(target_pos.y) ||
+                    !std::isfinite(target_ang)) {
+                    clear_interp_display(rb);
+                    continue;
+                }
+                if (target_pos.x != cur_b2.x || target_pos.y != cur_b2.y || target_ang != cur_ang) {
+                    b->SetTransform(target_pos, target_ang);
+                }
+                if (!b->IsAwake()) b->SetAwake(true);
+                Transform* written_t = write_pose(rb, target_pos, target_ang);
+                if (written_t && !written_t->children.empty()) g_written_parent_transforms.push_back(written_t);
+                rb->step_driver_serial = g_write_driver_serial;
+                if (!tr->children.empty()) any_driver_with_children = true;
+                rb->interp_to = {target_pos.x, target_pos.y, target_ang};
+                rb->interp_valid = rb->interpolation != 0;
+                continue;
+            }
+            const bool has_written_ancestor =
+                depth > 0 && !g_written_parent_transforms.empty() && ancestor_written(tr);
+            if (static_body && !rb->body_pose_dirty && !has_written_ancestor) {
                 clear_interp_display(rb);
                 continue;
             }
@@ -4899,8 +4982,8 @@ void step(float dt, uint32_t layers) {
                 (ang == rb->synced.angle || wrap_angle(ang) == rb->synced.angle) &&
                 (rb->has_synced_body_basis ||
                  (rb->pose_written_version != 0 && rb->pose_written_version == rb->synced_transform_version)) &&
-                (depth == 0 || g_written_parent_transforms.empty() || !ancestor_written(transform_of(rb)))) {
-                if (b->GetType() != b2_staticBody && rb->interpolation == 2) {
+                !has_written_ancestor) {
+                if (!static_body && rb->interpolation == 2) {
                     rb->interp_to = {p.x, p.y, ang};
                     rb->interp_valid = true;
                 } else {
@@ -4913,8 +4996,12 @@ void step(float dt, uint32_t layers) {
             rb->body_pose_dirty = false;
             Transform* written_t = write_pose(rb, p, ang);
             if (written_t && !written_t->children.empty()) g_written_parent_transforms.push_back(written_t);
+            if (!held && !static_body && b->IsAwake()) {
+                rb->step_driver_serial = g_write_driver_serial;
+                if (tr && !tr->children.empty()) any_driver_with_children = true;
+            }
             rb->interp_to = {p.x, p.y, ang};
-            rb->interp_valid = b->GetType() != b2_staticBody && rb->interpolation != 0;
+            rb->interp_valid = !static_body && rb->interpolation != 0;
         }
         g_any_interp_displayed = false;
     }
@@ -5728,6 +5815,10 @@ void reset_for_test() {
         rb->interp_displayed = false;
         rb->interp_written_version = 0;
         rb->body_pose_dirty = false;
+        rb->step_driver_serial = 0;
+        rb->step_moved_pos = false;
+        rb->step_moved_rot = false;
+        rb->step_held = false;
     }
     for (Joint2D* j : g_joints) {
         j->joint = nullptr;

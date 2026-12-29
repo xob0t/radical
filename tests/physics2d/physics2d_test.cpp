@@ -558,17 +558,27 @@ int main() {
         destroy(shot);
         destroy(wall);
 
+        // Nested bodies: a Dynamic child keeps its own world pose while a Kinematic child rides with its awake parent.
         GameObject* parent = make_go("parent", {0, 0, 0});
         Rigidbody2D* mover = add_body(parent, 1);
         GameObject* rider = make_go("rider", {0, 3, 0});
-        Rigidbody2D* own = add_body(rider, 1);
+        Rigidbody2D* own = add_body(rider, 0);
+        own->gravity_scale = 0;
+        GameObject* kin_rider = make_go("kin_rider", {0, 5, 0});
+        Rigidbody2D* kin_own = add_body(kin_rider, 1);
         player::set_parent(rider->transform(), parent->transform(), true);
+        player::set_parent(kin_rider->transform(), parent->transform(), true);
         steps(1);
         set_body_velocity(mover, {1, 0});
         steps(1);
         expect(std::fabs(parent->transform()->position().x - 0.02f) < 1e-5f, "the parent body moved");
         expect(std::fabs(rider->transform()->position().x) < 1e-5f && std::fabs(body_pose(own).x) < 1e-5f,
-               "the child body's Transform stays where its body is");
+               "the Dynamic child body's Transform stays where its body is");
+        expect(std::fabs(kin_rider->transform()->position().x - 0.02f) < 1e-5f &&
+                   std::fabs(kin_rider->transform()->local_position.x) < 1e-5f &&
+                   std::fabs(body_pose(kin_own).x - 0.02f) < 1e-5f,
+               "the Kinematic child body rides with its awake moving parent");
+        destroy(kin_rider);
         destroy(rider);
         destroy(parent);
     }
@@ -4782,8 +4792,8 @@ int main() {
             destroy(child);
             destroy(anc);
 
-            // Nested interpolated Rigidbody2D parent + child: both must keep interpolating across multiple sub-step
-            // frames without the parent's write falsely cancelling the child's interpolation.
+            // Nested interpolated Rigidbody2D parent + Dynamic child: both must keep interpolating independently across
+            // multiple sub-step frames without the parent's write falsely cancelling the child's interpolation.
             begin();
             set_substep_cache_enabled_for_test(cache_on);
             settings().gravity = {0, 0};
@@ -4791,7 +4801,8 @@ int main() {
             GameObject* c_go = make_go("interp_nest_c", {0.0f, 2.0f, 0.0f});
             c_go->transform()->set_parent(p_go->transform(), false);
             Rigidbody2D* p_rb = add_body(p_go, 1);
-            Rigidbody2D* c_rb = add_body(c_go, 1);
+            Rigidbody2D* c_rb = add_body(c_go, 0);
+            c_rb->gravity_scale = 0.0f;
             p_rb->interpolation = 1;
             c_rb->interpolation = 1;
             set_body_velocity(p_rb, {10.0f, 0.0f});  // 0 -> 0.2
@@ -7000,6 +7011,421 @@ int main() {
                     }
 
                     destroy(go);
+                    flush_graveyard();
+                }
+            }
+            set_substep_cache_enabled_for_test(true);
+        }
+
+        // 44. Nested Rigidbody2D synchronization (Unity 6000.3 parity):
+        //     - Simulated Kinematic child rides with an awake non-static ancestor Rigidbody2D (no drift across
+        //       patrols, localScale.x = +/-1 flips, rotations, offsets, FreezeAll, or sleeping initial state),
+        //       while MovePosition / MoveRotation still win on their targeted channel(s).
+        //     - Dynamic (awake, sleeping, FreezeAll) and Static children keep their own Box2D world pose when an
+        //       ancestor body writes its Transform; Static or sleeping ancestors block Kinematic propagation.
+        //     - External Transform moves sync all descendant body types; non-simulated children follow Transform.
+        {
+            auto near_f = [](float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; };
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            for (bool cache_on : {false, true}) {
+                const char* tag = cache_on ? "[cached] 44" : "[uncached] 44";
+
+                // 44a. Patrolling Dynamic parent (vx = +/-3, flipping localScale.x = +/-1) + Kinematic child at
+                //      localPosition = (0, 0, 0) over 200 steps (10 flips): zero drift + collider tracks parent.
+                {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = false;
+                    ContactFilter cf{};
+
+                    GameObject* p = make_go("patrol_parent", {100.0f, 5.0f, 0.0f});
+                    Rigidbody2D* prb = add_body(p, 0);  // Dynamic
+                    prb->gravity_scale = 0.0f;
+                    prb->linear_damping = 0.0f;
+                    GameObject* c = make_go("patrol_kin_child", {0.0f, 0.0f, 0.0f});
+                    c->transform()->set_parent(p->transform(), false);
+                    Rigidbody2D* crb = add_body(c, 1);  // Kinematic
+                    crb->sleep_mode = 2;  // StartAsleep: awake parent must wake and drive it
+                    Collider2D* ccol = add_box(c, {0.5f, 0.5f}, false);
+                    sync_transforms();
+                    expect(!crb->body->IsAwake(), (std::string(tag) + "a: child starts asleep").c_str());
+
+                    float dir = 1.0f;
+                    bool locked_all = true;
+                    for (int leg = 0; leg < 10; leg++) {
+                        set_scale(p, {dir, 1.0f, 1.0f});
+                        set_body_velocity(prb, {3.0f * dir, 0.0f});
+                        for (int s = 0; s < 20; s++) {
+                            simulate(0.02f);
+                            const Vector3 pp = p->transform()->position();
+                            const Vector3 cp = c->transform()->position();
+                            const Vector3 clp = c->transform()->local_position;
+                            const Pose crbp = body_pose(crb);
+                            if (!near_f(clp.x, 0.0f) || !near_f(clp.y, 0.0f) ||
+                                !near_f(cp.x, pp.x) || !near_f(crbp.x, pp.x) || !crb->body->IsAwake()) {
+                                locked_all = false;
+                            }
+                        }
+                        const Vector3 pp = p->transform()->position();
+                        const auto hits = overlap_point({pp.x, pp.y}, cf);
+                        if (std::find(hits.begin(), hits.end(), ccol) == hits.end()) locked_all = false;
+                        dir = -dir;
+                    }
+                    expect(locked_all,
+                           (std::string(tag) + "a: Kinematic child stays locked at localPosition=(0,0,0) across 200 steps and 10 scale flips").c_str());
+
+                    // Kinematic child with FreezeAll still rides with awake Dynamic parent.
+                    crb->constraints = 7;
+                    body_changed(crb);
+                    set_body_velocity(prb, {3.0f, 0.0f});
+                    simulate(0.02f);
+                    expect(near_f(c->transform()->local_position.x, 0.0f) &&
+                               near_f(c->transform()->position().x, p->transform()->position().x) &&
+                               near_f(body_pose(crb).x, p->transform()->position().x),
+                           (std::string(tag) + "a: Kinematic child with FreezeAll still rides with parent").c_str());
+
+                    // Kinematic child with simulated=false follows parent Transform without moving disabled b2Body.
+                    const float before_unsim_x = body_pose(crb).x;
+                    crb->simulated = false;
+                    body_changed(crb);
+                    simulate(0.02f);
+                    expect(near_f(c->transform()->local_position.x, 0.0f) &&
+                               near_f(c->transform()->position().x, p->transform()->position().x) &&
+                               near_f(body_pose(crb).x, before_unsim_x),
+                           (std::string(tag) + "a: simulated=false Kinematic child follows Transform without updating b2Body").c_str());
+
+                    destroy(p);
+                    flush_graveyard();
+                }
+
+                // 44b. Kinematic child velocity vs parent awake/sleep transition, MovePosition, MoveRotation,
+                //      and pushing a Dynamic box while riding with Dynamic parent.
+                {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = false;
+
+                    // Awake stationary Dynamic parent suppresses Kinematic child linearVelocity until parent sleeps.
+                    GameObject* p = make_go("sleep_trans_p", {100.0f, 0.0f, 0.0f});
+                    Rigidbody2D* prb = add_body(p, 0);
+                    prb->gravity_scale = 0.0f;
+                    GameObject* c = make_go("sleep_trans_c", {0.0f, 0.0f, 0.0f});
+                    c->transform()->set_parent(p->transform(), false);
+                    Rigidbody2D* crb = add_body(c, 1);
+                    sync_transforms();
+                    set_body_velocity(crb, {1.0f, 0.0f});
+                    for (int i = 0; i < 5; i++) simulate(0.02f);
+                    expect(prb->body->IsAwake() && near_f(c->transform()->position().x, 100.0f) &&
+                               near_f(body_pose(crb).x, 100.0f),
+                           (std::string(tag) + "b: awake Dynamic parent holds Kinematic child despite child velocity").c_str());
+                    prb->body->SetAwake(false);
+                    simulate(0.02f);
+                    expect(!prb->body->IsAwake() && near_f(c->transform()->position().x, 100.02f) &&
+                               near_f(body_pose(crb).x, 100.02f),
+                           (std::string(tag) + "b: sleeping Dynamic parent lets Kinematic child move by velocity").c_str());
+
+                    // MovePosition and MoveRotation on Kinematic child win on their respective channel(s).
+                    p->transform()->set_position({100.0f, 0.0f, 0.0f});
+                    c->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+                    sync_transforms();
+                    set_body_velocity(prb, {3.0f, 0.0f});
+                    set_body_velocity(crb, {0.0f, 0.0f});
+                    crb->move_position = true;
+                    crb->move_target = {105.0f, 0.0f};
+                    note_move(crb, true, false);
+                    simulate(0.02f);
+                    expect(near_f(p->transform()->position().x, 100.06f) &&
+                               near_f(c->transform()->position().x, 105.0f) &&
+                               near_f(c->transform()->local_position.x, 4.94f) &&
+                               near_f(body_pose(crb).x, 105.0f),
+                           (std::string(tag) + "b: MovePosition overrides position channel on Kinematic child").c_str());
+                    // Next step without MovePosition rides along at new localPosition = 4.94.
+                    simulate(0.02f);
+                    expect(near_f(p->transform()->position().x, 100.12f) &&
+                               near_f(c->transform()->position().x, 105.06f) &&
+                               near_f(c->transform()->local_position.x, 4.94f) &&
+                               near_f(body_pose(crb).x, 105.06f),
+                           (std::string(tag) + "b: step after MovePosition rides at updated localPosition").c_str());
+                    // MoveRotation alone rotates child while position continues riding with parent.
+                    crb->move_rotation = true;
+                    crb->move_angle = 45.0f * kDegToRad;
+                    note_move(crb, false, true);
+                    simulate(0.02f);
+                    expect(near_f(p->transform()->position().x, 100.18f) &&
+                               near_f(c->transform()->position().x, 105.12f) &&
+                               near_f(c->transform()->local_position.x, 4.94f) &&
+                               near_f(body_pose(crb).angle, 45.0f * kDegToRad, 1e-3f) &&
+                               near_f(transform_pose(c->transform()).angle, 45.0f * kDegToRad, 1e-3f),
+                           (std::string(tag) + "b: MoveRotation alone rotates Kinematic child while position rides with parent").c_str());
+
+                    // Kinematic child riding with Dynamic parent physically pushes a Dynamic box.
+                    GameObject* p2 = make_go("pusher_parent", {200.0f, 0.0f, 0.0f});
+                    Rigidbody2D* p2rb = add_body(p2, 0);
+                    p2rb->gravity_scale = 0.0f;
+                    GameObject* c2 = make_go("pusher_child", {0.0f, 0.0f, 0.0f});
+                    c2->transform()->set_parent(p2->transform(), false);
+                    Rigidbody2D* c2rb = add_body(c2, 1);
+                    add_box(c2, {1.0f, 1.0f}, false);
+                    GameObject* box = make_go("pushed_box", {201.2f, 0.0f, 0.0f});
+                    Rigidbody2D* boxrb = add_body(box, 0);
+                    boxrb->gravity_scale = 0.0f;
+                    add_box(box, {1.0f, 1.0f}, false);
+                    sync_transforms();
+                    set_body_velocity(p2rb, {10.0f, 0.0f});
+                    for (int i = 0; i < 5; i++) simulate(0.02f);
+                    expect(near_f(c2->transform()->local_position.x, 0.0f) &&
+                               near_f(body_pose(c2rb).x, p2->transform()->position().x) &&
+                               box->transform()->position().x > 201.35f,
+                           (std::string(tag) + "b: riding Kinematic child pushes Dynamic obstacle while staying locked").c_str());
+
+                    destroy(box);
+                    destroy(p2);
+                    destroy(p);
+                    flush_graveyard();
+                }
+
+                // 44c. Static and Dynamic children (awake, sleeping, FreezeAll), Static parent rb.position,
+                //      and external Transform moves on parent.
+                {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = false;
+
+                    GameObject* p = make_go("mixed_parent", {100.0f, 0.0f, 0.0f});
+                    Rigidbody2D* prb = add_body(p, 0);
+                    prb->gravity_scale = 0.0f;
+
+                    GameObject* cs = make_go("child_static", {0.0f, 0.0f, 0.0f});
+                    cs->transform()->set_parent(p->transform(), false);
+                    Rigidbody2D* csrb = add_body(cs, 2);  // Static
+
+                    GameObject* cd_awake = make_go("child_dyn_awake", {0.0f, 0.0f, 0.0f});
+                    cd_awake->transform()->set_parent(p->transform(), false);
+                    Rigidbody2D* cd_awake_rb = add_body(cd_awake, 0);
+                    cd_awake_rb->gravity_scale = 0.0f;
+
+                    GameObject* cd_sleep = make_go("child_dyn_sleep", {0.0f, 0.0f, 0.0f});
+                    cd_sleep->transform()->set_parent(p->transform(), false);
+                    Rigidbody2D* cd_sleep_rb = add_body(cd_sleep, 0);
+                    cd_sleep_rb->gravity_scale = 0.0f;
+                    cd_sleep_rb->sleep_mode = 2;
+
+                    GameObject* cd_freeze = make_go("child_dyn_freeze", {0.0f, 0.0f, 0.0f});
+                    cd_freeze->transform()->set_parent(p->transform(), false);
+                    Rigidbody2D* cd_freeze_rb = add_body(cd_freeze, 0);
+                    cd_freeze_rb->gravity_scale = 0.0f;
+                    cd_freeze_rb->constraints = 7;  // FreezeAll (box2d_type == b2_kinematicBody, Unity Dynamic)
+
+                    sync_transforms();
+                    set_body_velocity(prb, {3.0f, 0.0f});
+                    simulate(0.02f);
+                    expect(near_f(p->transform()->position().x, 100.06f) &&
+                               near_f(cs->transform()->position().x, 100.0f) &&
+                               near_f(cs->transform()->local_position.x, -0.06f) &&
+                               near_f(body_pose(csrb).x, 100.0f) &&
+                               near_f(cd_awake->transform()->position().x, 100.0f) &&
+                               near_f(cd_awake->transform()->local_position.x, -0.06f) &&
+                               near_f(cd_sleep->transform()->position().x, 100.0f) &&
+                               near_f(cd_sleep->transform()->local_position.x, -0.06f) &&
+                               !cd_sleep_rb->body->IsAwake() &&
+                               near_f(cd_freeze->transform()->position().x, 100.0f) &&
+                               near_f(cd_freeze->transform()->local_position.x, -0.06f),
+                           (std::string(tag) + "c: Static and Dynamic (awake/sleep/FreezeAll) children keep world pose").c_str());
+
+                    // Static parent moved via set_body_position does NOT drive Kinematic child (not awake).
+                    GameObject* sp = make_go("stat_parent", {100.0f, 10.0f, 0.0f});
+                    Rigidbody2D* sprb = add_body(sp, 2);
+                    GameObject* sk = make_go("stat_p_kin_c", {0.0f, 0.0f, 0.0f});
+                    sk->transform()->set_parent(sp->transform(), false);
+                    Rigidbody2D* skrb = add_body(sk, 1);
+                    sync_transforms();
+                    set_body_position(sprb, {105.0f, 10.0f});
+                    simulate(0.02f);
+                    expect(near_f(sp->transform()->position().x, 105.0f) &&
+                               near_f(sk->transform()->position().x, 100.0f) &&
+                               near_f(sk->transform()->local_position.x, -5.0f) &&
+                               near_f(body_pose(skrb).x, 100.0f),
+                           (std::string(tag) + "c: Static parent set_body_position does not drive Kinematic child").c_str());
+
+                    // External Transform.set_position on parent moves all child body types together.
+                    GameObject* tp = make_go("tmove_parent", {100.0f, 20.0f, 0.0f});
+                    Rigidbody2D* tprb = add_body(tp, 0);
+                    tprb->gravity_scale = 0.0f;
+                    GameObject* tk = make_go("tmove_k", {0.0f, 0.0f, 0.0f});
+                    tk->transform()->set_parent(tp->transform(), false);
+                    Rigidbody2D* tkrb = add_body(tk, 1);
+                    GameObject* ts = make_go("tmove_s", {0.0f, 0.0f, 0.0f});
+                    ts->transform()->set_parent(tp->transform(), false);
+                    Rigidbody2D* tsrb = add_body(ts, 2);
+                    GameObject* td = make_go("tmove_d", {0.0f, 0.0f, 0.0f});
+                    td->transform()->set_parent(tp->transform(), false);
+                    Rigidbody2D* tdrb = add_body(td, 0);
+                    tdrb->gravity_scale = 0.0f;
+                    tdrb->sleep_mode = 2;
+                    sync_transforms();
+                    tp->transform()->set_position({105.0f, 20.0f, 0.0f});
+                    simulate(0.02f);
+                    expect(near_f(body_pose(tkrb).x, 105.0f) && near_f(tk->transform()->local_position.x, 0.0f) &&
+                               near_f(body_pose(tsrb).x, 105.0f) && near_f(ts->transform()->local_position.x, 0.0f) &&
+                               near_f(body_pose(tdrb).x, 105.0f) && near_f(td->transform()->local_position.x, 0.0f) &&
+                               tdrb->body->IsAwake(),
+                           (std::string(tag) + "c: external Transform move on parent syncs Static/Kinematic/Dynamic children").c_str());
+
+                    destroy(tp);
+                    destroy(sp);
+                    destroy(p);
+                    flush_graveyard();
+                }
+
+                // 44d. Nested rotation, negative parent scale with local offset + local rotation, 3-level chains,
+                //      and interpolation with a riding Kinematic child.
+                {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = false;
+
+                    // Rotating Dynamic parent (w = 90 deg/s) + Kinematic child at local (1, 0, 0).
+                    GameObject* rp = make_go("rot_parent", {100.0f, 0.0f, 0.0f});
+                    Rigidbody2D* rprb = add_body(rp, 0);
+                    rprb->gravity_scale = 0.0f;
+                    rprb->angular_damping = 0.0f;
+                    GameObject* rc = make_go("rot_kin_child", {1.0f, 0.0f, 0.0f});
+                    rc->transform()->set_parent(rp->transform(), false);
+                    Rigidbody2D* rcrb = add_body(rc, 1);
+                    sync_transforms();
+                    set_body_angular_velocity(rprb, 90.0f);
+                    for (int i = 0; i < 5; i++) simulate(0.02f);  // 9 deg
+                    const float a9 = 9.0f * kDegToRad;
+                    expect(near_f(rc->transform()->local_position.x, 1.0f) &&
+                               near_f(rc->transform()->local_position.y, 0.0f) &&
+                               near_f(rc->transform()->position().x, 100.0f + std::cos(a9), 1e-3f) &&
+                               near_f(rc->transform()->position().y, std::sin(a9), 1e-3f) &&
+                               near_f(body_pose(rcrb).x, 100.0f + std::cos(a9), 1e-3f) &&
+                               near_f(body_pose(rcrb).y, std::sin(a9), 1e-3f) &&
+                               near_f(body_pose(rcrb).angle, a9, 1e-3f),
+                           (std::string(tag) + "d: rotating Dynamic parent orbits Kinematic child preserving local offset").c_str());
+
+                    // Moving Dynamic parent with localScale.x = -1 + Kinematic child with offset (2,0) & localRot 30 deg.
+                    GameObject* np = make_go("neg_scale_p", {100.0f, 30.0f, 0.0f});
+                    set_scale(np, {-1.0f, 1.0f, 1.0f});
+                    Rigidbody2D* nprb = add_body(np, 0);
+                    nprb->gravity_scale = 0.0f;
+                    GameObject* nc = make_go("neg_scale_c", {2.0f, 0.0f, 0.0f});
+                    nc->transform()->set_parent(np->transform(), false);
+                    nc->transform()->set_local_rotation({0.0f, 0.0f, std::sin(15.0f * kDegToRad), std::cos(15.0f * kDegToRad)});
+                    Rigidbody2D* ncrb = add_body(nc, 1);
+                    sync_transforms();
+                    set_body_velocity(nprb, {3.0f, 0.0f});
+                    simulate(0.02f);
+                    expect(near_f(np->transform()->position().x, 100.06f) &&
+                               near_f(nc->transform()->local_position.x, 2.0f) &&
+                               near_f(nc->transform()->position().x, 98.06f) &&
+                               near_f(body_pose(ncrb).x, 98.06f) &&
+                               near_f(body_pose(ncrb).angle, -30.0f * kDegToRad, 1e-3f),
+                           (std::string(tag) + "d: negative parent scale preserves Kinematic child local offset and mirrored angle").c_str());
+
+                    // 3-level chains:
+                    //   (1) Dyn(awake) -> Empty -> Kin: Kin rides with Dyn.
+                    //   (2) Dyn(awake) -> Kin -> Kin: both ride with Dyn.
+                    //   (3) Dyn(awake) -> Static -> Kin(vx=1): Static blocks propagation, Kin moves by vx=1.
+                    //   (4) Dyn(awake) -> Dyn(sleep) -> Kin(vx=1): sleeping Dyn blocks propagation, Kin moves by vx=1.
+                    GameObject* c1_p = make_go("c1_p", {100.0f, 40.0f, 0.0f});
+                    Rigidbody2D* c1_prb = add_body(c1_p, 0);
+                    c1_prb->gravity_scale = 0.0f;
+                    GameObject* c1_m = make_go("c1_m", {0.0f, 0.0f, 0.0f});
+                    c1_m->transform()->set_parent(c1_p->transform(), false);
+                    GameObject* c1_g = make_go("c1_g", {0.0f, 0.0f, 0.0f});
+                    c1_g->transform()->set_parent(c1_m->transform(), false);
+                    Rigidbody2D* c1_grb = add_body(c1_g, 1);
+
+                    GameObject* c2_p = make_go("c2_p", {100.0f, 50.0f, 0.0f});
+                    Rigidbody2D* c2_prb = add_body(c2_p, 0);
+                    c2_prb->gravity_scale = 0.0f;
+                    GameObject* c2_m = make_go("c2_m", {0.0f, 0.0f, 0.0f});
+                    c2_m->transform()->set_parent(c2_p->transform(), false);
+                    Rigidbody2D* c2_mrb = add_body(c2_m, 1);
+                    GameObject* c2_g = make_go("c2_g", {0.0f, 0.0f, 0.0f});
+                    c2_g->transform()->set_parent(c2_m->transform(), false);
+                    Rigidbody2D* c2_grb = add_body(c2_g, 1);
+
+                    GameObject* c3_p = make_go("c3_p", {100.0f, 60.0f, 0.0f});
+                    Rigidbody2D* c3_prb = add_body(c3_p, 0);
+                    c3_prb->gravity_scale = 0.0f;
+                    GameObject* c3_m = make_go("c3_m", {0.0f, 0.0f, 0.0f});
+                    c3_m->transform()->set_parent(c3_p->transform(), false);
+                    add_body(c3_m, 2);  // Static
+                    GameObject* c3_g = make_go("c3_g", {0.0f, 0.0f, 0.0f});
+                    c3_g->transform()->set_parent(c3_m->transform(), false);
+                    Rigidbody2D* c3_grb = add_body(c3_g, 1);
+
+                    GameObject* c4_p = make_go("c4_p", {100.0f, 70.0f, 0.0f});
+                    Rigidbody2D* c4_prb = add_body(c4_p, 0);
+                    c4_prb->gravity_scale = 0.0f;
+                    GameObject* c4_m = make_go("c4_m", {0.0f, 0.0f, 0.0f});
+                    c4_m->transform()->set_parent(c4_p->transform(), false);
+                    Rigidbody2D* c4_mrb = add_body(c4_m, 0);
+                    c4_mrb->gravity_scale = 0.0f;
+                    c4_mrb->sleep_mode = 2;  // StartAsleep
+                    GameObject* c4_g = make_go("c4_g", {0.0f, 0.0f, 0.0f});
+                    c4_g->transform()->set_parent(c4_m->transform(), false);
+                    Rigidbody2D* c4_grb = add_body(c4_g, 1);
+
+                    sync_transforms();
+                    set_body_velocity(c1_prb, {3.0f, 0.0f});
+                    set_body_velocity(c2_prb, {3.0f, 0.0f});
+                    set_body_velocity(c3_prb, {3.0f, 0.0f});
+                    set_body_velocity(c3_grb, {1.0f, 0.0f});
+                    set_body_velocity(c4_prb, {3.0f, 0.0f});
+                    set_body_velocity(c4_grb, {1.0f, 0.0f});
+                    simulate(0.02f);
+
+                    expect(near_f(c1_g->transform()->position().x, 100.06f) && near_f(body_pose(c1_grb).x, 100.06f) &&
+                               near_f(c2_m->transform()->position().x, 100.06f) && near_f(body_pose(c2_mrb).x, 100.06f) &&
+                               near_f(c2_g->transform()->position().x, 100.06f) && near_f(body_pose(c2_grb).x, 100.06f) &&
+                               near_f(c3_m->transform()->position().x, 100.0f) &&
+                               near_f(c3_g->transform()->position().x, 100.02f) && near_f(body_pose(c3_grb).x, 100.02f) &&
+                               near_f(c4_m->transform()->position().x, 100.0f) && !c4_mrb->body->IsAwake() &&
+                               near_f(c4_g->transform()->position().x, 100.02f) && near_f(body_pose(c4_grb).x, 100.02f),
+                           (std::string(tag) + "d: 3-level chains match Unity propagation/blocking rules").c_str());
+
+                    // Interpolated Dynamic parent + riding Kinematic child (interpolation = None and Interpolate).
+                    GameObject* ip = make_go("interp_ride_p", {0.0f, 80.0f, 0.0f});
+                    Rigidbody2D* iprb = add_body(ip, 0);
+                    iprb->gravity_scale = 0.0f;
+                    iprb->interpolation = 1;
+                    GameObject* ic0 = make_go("interp_ride_c0", {0.0f, 0.0f, 0.0f});
+                    ic0->transform()->set_parent(ip->transform(), false);
+                    Rigidbody2D* ic0rb = add_body(ic0, 1);
+                    ic0rb->interpolation = 0;
+                    GameObject* ic1 = make_go("interp_ride_c1", {1.0f, 0.0f, 0.0f});
+                    ic1->transform()->set_parent(ip->transform(), false);
+                    Rigidbody2D* ic1rb = add_body(ic1, 1);
+                    ic1rb->interpolation = 1;
+                    sync_transforms();
+                    set_body_velocity(iprb, {10.0f, 0.0f});
+                    fixed_update(0.02f, 0.02);    // 0.0 -> 0.2
+                    frame_update(0.01f, 0.03);    // t = 0.5 -> 0.1
+                    const float c0_mid = ic0->transform()->position().x;
+                    const float c1_mid = ic1->transform()->position().x;
+                    reset_interpolation();
+                    fixed_update(0.02f, 0.04);    // 0.2 -> 0.4
+                    expect(near_f(c0_mid, 0.1f) && near_f(c1_mid, 1.1f) &&
+                               near_f(ic0->transform()->local_position.x, 0.0f) &&
+                               near_f(ic1->transform()->local_position.x, 1.0f) &&
+                               near_f(body_pose(ic0rb).x, 0.4f) && near_f(body_pose(ic1rb).x, 1.4f),
+                           (std::string(tag) + "d: interpolated Dynamic parent + Kinematic children stay locked across interp/reset").c_str());
+
+                    destroy(ip);
+                    destroy(c4_p);
+                    destroy(c3_p);
+                    destroy(c2_p);
+                    destroy(c1_p);
+                    destroy(np);
+                    destroy(rp);
                     flush_graveyard();
                 }
             }
