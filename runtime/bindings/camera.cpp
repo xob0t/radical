@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "assets/settings.h"
 #include "bindings/direct.h"
 #include "bindings/marshal.h"
 #include "core/class_cache.h"
@@ -733,12 +734,36 @@ RADICAL_ICALL("UnityEngine.Camera::ResetWorldToCameraMatrix_Injected(System.IntP
 RADICAL_ICALL("UnityEngine.Camera::get_transparencySortMode_Injected(System.IntPtr)", int32_t,
               camera_get_transparency_sort_mode, (intptr_t self)) {
     Camera* c = object_cast<Camera>(self);
-    return c ? c->transparency_sort_mode : 0;
+    if (!c) return 0;
+    return c->has_custom_transparency_sort_mode ? c->transparency_sort_mode
+                                                : assets::settings().transparency_sort_mode;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::set_transparencySortMode_Injected(System.IntPtr,UnityEngine.TransparencySortMode)",
               void, camera_set_transparency_sort_mode, (intptr_t self, int32_t mode)) {
-    if (Camera* c = object_cast<Camera>(self)) c->transparency_sort_mode = mode;
+    if (Camera* c = object_cast<Camera>(self)) c->set_transparency_sort_mode(mode);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_transparencySortAxis_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              camera_get_transparency_sort_axis, (intptr_t self, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (!ret) return;
+    if (!c) {
+        *ret = {0.0f, 0.0f, 1.0f};
+        return;
+    }
+    *ret = c->has_custom_transparency_sort_axis ? c->transparency_sort_axis
+                                                : assets::settings().transparency_sort_axis;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_transparencySortAxis_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              camera_set_transparency_sort_axis, (intptr_t self, const Vector3* axis)) {
+    if (Camera* c = object_cast<Camera>(self); c && axis) c->set_transparency_sort_axis(*axis);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ResetTransparencySortSettings_Injected(System.IntPtr)", void,
+              camera_reset_transparency_sort_settings, (intptr_t self)) {
+    if (Camera* c = object_cast<Camera>(self)) c->reset_transparency_sort_settings();
 }
 
 RADICAL_ICALL(
@@ -796,6 +821,9 @@ RADICAL_ICALL("UnityEngine.Camera::CopyFrom_Injected(System.IntPtr,System.IntPtr
     dst->target_display = src->target_display;
     dst->stereo_target_eye = src->stereo_target_eye;
     dst->transparency_sort_mode = src->transparency_sort_mode;
+    dst->transparency_sort_axis = src->transparency_sort_axis;
+    dst->has_custom_transparency_sort_mode = src->has_custom_transparency_sort_mode;
+    dst->has_custom_transparency_sort_axis = src->has_custom_transparency_sort_axis;
     dst->has_custom_projection = src->has_custom_projection;
     dst->custom_projection = src->custom_projection;
     dst->has_custom_world_to_camera = src->has_custom_world_to_camera;
@@ -979,6 +1007,12 @@ RADICAL_DIRECT_VOID1("UnityEngine.Camera::set_worldToCameraMatrix_Injected(Unity
 RADICAL_DIRECT_VOID0("UnityEngine.Camera::ResetWorldToCameraMatrix()", camera_reset_w2c_direct, camera_reset_w2c)
 RADICAL_DIRECT_PROP("UnityEngine.Camera", transparencySortMode, int32_t, "UnityEngine.TransparencySortMode",
                     camera_get_transparency_sort_mode, camera_set_transparency_sort_mode)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_transparencySortAxis_Injected(UnityEngine.Vector3&)",
+                     camera_get_transparency_sort_axis_direct, camera_get_transparency_sort_axis, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::set_transparencySortAxis_Injected(UnityEngine.Vector3&)",
+                     camera_set_transparency_sort_axis_direct, camera_set_transparency_sort_axis, const Vector3*)
+RADICAL_DIRECT_VOID0("UnityEngine.Camera::ResetTransparencySortSettings()",
+                     camera_reset_transparency_sort_settings_direct, camera_reset_transparency_sort_settings)
 RADICAL_DIRECT_VOID2("UnityEngine.Camera::CalculateObliqueMatrix_Injected(UnityEngine.Vector4&,UnityEngine.Matrix4x4&)",
                      camera_calculate_oblique_matrix_direct, camera_calculate_oblique_matrix, const Vector4*, Matrix4*)
 

@@ -291,7 +291,8 @@ struct SceneCull {
     Matrix4 vp_mat;
     Frustum frustum;
     Vector3 cam_pos, fwd;
-    bool ortho_z_fwd;
+    ResolvedTransparencySort trans_sort;
+    bool opaque_z_fwd;
     bool persp_sq_opaque;
     bool persp_sq_transparent;
     bool tbdr_opaque_sort;
@@ -329,11 +330,19 @@ struct SceneCull {
 };
 
 float SceneCull::distance_of(const Vector3& wp, bool transparent) const {
-    if (ortho_z_fwd) return wp.z - cam_pos.z;
+    if (transparent) {
+        if (trans_sort.z_fwd) return wp.z - cam_pos.z;
+        const float dx = wp.x - cam_pos.x, dy = wp.y - cam_pos.y, dz = wp.z - cam_pos.z;
+        if (trans_sort.use_axis) return dx * trans_sort.axis.x + dy * trans_sort.axis.y + dz * trans_sort.axis.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (persp_sq_transparent && d2 < 1e38f) return d2;
+        return std::sqrt(d2);
+    }
+    if (opaque_z_fwd) return wp.z - cam_pos.z;
     const float dx = wp.x - cam_pos.x, dy = wp.y - cam_pos.y, dz = wp.z - cam_pos.z;
     if (cam->orthographic) return dx * fwd.x + dy * fwd.y + dz * fwd.z;
     const float d2 = dx * dx + dy * dy + dz * dz;
-    if ((transparent ? persp_sq_transparent : persp_sq_opaque) && d2 < 1e38f) return d2;
+    if (persp_sq_opaque && d2 < 1e38f) return d2;
     return std::sqrt(d2);
 }
 
@@ -1690,12 +1699,15 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
             fwd = rotate(ct->rotation(), Vector3{0, 0, 1});
         }
     }
-    const bool ortho_z_fwd = cam->orthographic && fwd.x == 0.0f && fwd.y == 0.0f && fwd.z == 1.0f;
+    const bool opaque_z_fwd = cam->orthographic && fwd.x == 0.0f && fwd.y == 0.0f && fwd.z == 1.0f;
+    const assets::Settings& cfg = assets::settings();
+    const ResolvedTransparencySort trans_sort =
+        resolve_transparency_sort(cam, fwd, cfg.transparency_sort_mode, cfg.transparency_sort_axis);
     // Perspective sort order is preserved by squared distance unless a particle in that bucket applies
     // a non-zero linear sortingFudge offset. Avoiding std::sqrt saves substantial VFP time on ARMv7.
     bool persp_sq_opaque = !cam->orthographic;
-    bool persp_sq_transparent = !cam->orthographic;
-    if (!cam->orthographic && have_particles) {
+    bool persp_sq_transparent = !trans_sort.use_axis;
+    if ((persp_sq_opaque || persp_sq_transparent) && have_particles) {
         for (particles::ParticleSystem* ps : nonempty_particles) {
             if (!ps || ps->is_destroyed() || ps->particles.empty()) continue;
             GameObject* go = ps->game_object;
@@ -1784,7 +1796,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                    frustum,
                    cam_pos,
                    fwd,
-                   ortho_z_fwd,
+                   trans_sort,
+                   opaque_z_fwd,
                    persp_sq_opaque,
                    persp_sq_transparent,
                    tbdr_opaque_sort_enabled(),

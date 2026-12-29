@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <strings.h>
 #include <vector>
@@ -16,6 +17,7 @@
 #define RADICAL_BATCH_NEON 0
 #endif
 
+#include "assets/settings.h"
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "render/camera.h"
@@ -968,18 +970,36 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         cam_pos = t->position();
         fwd = rotate(t->rotation(), Vector3{0, 0, 1});
     }
+    const assets::Settings& cfg = assets::settings();
+    const ResolvedTransparencySort trans_sort =
+        resolve_transparency_sort(cam, fwd, cfg.transparency_sort_mode, cfg.transparency_sort_axis);
     struct Key {
         Item* it;
         int queue;
         float dist;
     };
     std::vector<Key> keys;
+    keys.reserve(items.size());
     for (Item& it : items) {
         // The queued mesh's bounds, not a page copy's.
-        Vector3 c = it.q->quad_data ? Vector3{0, 0, it.q->quad_sort_z} : it.q->matrix.point(it.q->mesh->center);
-        Vector3 d{c.x - cam_pos.x, c.y - cam_pos.y, c.z - cam_pos.z};
-        float dist = cam->orthographic ? d.x * fwd.x + d.y * fwd.y + d.z * fwd.z : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
-        keys.push_back({&it, it.q->material->queue(), dist});
+        const int queue = it.q->material->queue();
+        float dist = 0.0f;
+        if (queue > 2500) {
+            const Vector3 c = it.q->quad_data ? Vector3{0, 0, it.q->quad_sort_z} : it.q->matrix.point(it.q->mesh->center);
+            if (trans_sort.z_fwd) {
+                dist = c.z - cam_pos.z;
+            } else {
+                const Vector3 d{c.x - cam_pos.x, c.y - cam_pos.y, c.z - cam_pos.z};
+                if (trans_sort.use_axis) {
+                    dist = d.x * trans_sort.axis.x + d.y * trans_sort.axis.y + d.z * trans_sort.axis.z;
+                } else {
+                    const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+                    dist = (d2 < 1e38f) ? d2 : std::sqrt(d2);
+                }
+            }
+            if (std::isnan(dist)) dist = std::numeric_limits<float>::infinity();
+        }
+        keys.push_back({&it, queue, dist});
     }
     // Queue order; transparent (above 2500) back to front; ties keep call order.
     std::stable_sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {

@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "assets/settings.h"
 #include "bindings/direct.h"
 #include "bindings/marshal.h"
 #include "core/log.h"
@@ -340,6 +341,26 @@ RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::Internal_GetSettingsForRe
 
 RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::get_lightsUseLinearIntensity()", bool, graphics_settings_linear_lights, ()) {
     return false;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::get_transparencySortMode()", int32_t,
+              graphics_settings_get_transparency_sort_mode, ()) {
+    return assets::settings().transparency_sort_mode;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::set_transparencySortMode(UnityEngine.TransparencySortMode)", void,
+              graphics_settings_set_transparency_sort_mode, (int32_t mode)) {
+    assets::set_transparency_sort_mode(mode);
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::get_transparencySortAxis_Injected(UnityEngine.Vector3&)", void,
+              graphics_settings_get_transparency_sort_axis, (Vector3* ret)) {
+    if (ret) *ret = assets::settings().transparency_sort_axis;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::set_transparencySortAxis_Injected(UnityEngine.Vector3&)", void,
+              graphics_settings_set_transparency_sort_axis, (const Vector3* axis)) {
+    if (axis) assets::set_transparency_sort_axis(*axis);
 }
 
 RADICAL_ICALL("UnityEngine.Experimental.Rendering.BuiltinRuntimeReflectionSystem::BuiltinUpdate()", bool,

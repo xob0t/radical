@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/math.h"
 #include "serialize/classes.h"
 
 namespace radical::serialize {
@@ -51,6 +52,9 @@ struct Settings {
     // format (CameraHDRMode: 1 FP16, 2 R11G11B10).
     bool tier_use_hdr = true;
     int32_t tier_hdr_mode = 1;
+    // GraphicsSettings transparent sorting defaults (m_TransparencySortMode / m_TransparencySortAxis).
+    int32_t transparency_sort_mode = 0;  // TransparencySortMode.Default
+    Vector3 transparency_sort_axis{0.0f, 0.0f, 1.0f};
     // InputManager axes, for the input system later (no devices yet).
     std::vector<serialize::unity::InputAxis> input_axes;
     // TagManager
@@ -69,6 +73,8 @@ const Settings& settings();
 void set_shadow_distance(float distance);
 void set_shadow_cascades(const serialize::unity::QualitySettings::Cascades& cascades);
 void set_anisotropic_filtering(int32_t mode);
+void set_transparency_sort_mode(int32_t mode);
+void set_transparency_sort_axis(const Vector3& axis);
 
 // Save current player overrides and select a profile. Returns false when no profiles were loaded.
 bool select_quality(int32_t index, int32_t live_vsync, int32_t live_lights);

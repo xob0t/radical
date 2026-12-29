@@ -178,6 +178,14 @@ std::vector<uint8_t> build_schema() {
         };
         gs_nodes.insert(gs_nodes.end(), t.begin(), t.end());
     }
+    const std::vector<NodeSpec> gs_sort = {
+        {1, "int", "m_TransparencySortMode", 4, 0},
+        {1, "Vector3f", "m_TransparencySortAxis", 12, 0},
+        {2, "float", "x", 4, 0},
+        {2, "float", "y", 4, 0},
+        {2, "float", "z", 4, 0},
+    };
+    gs_nodes.insert(gs_nodes.end(), gs_sort.begin(), gs_sort.end());
 
     std::vector<NodeSpec> bs_nodes = {
         {0, "BuildSettings", "Base", -1, 0},
@@ -334,8 +342,9 @@ std::vector<uint8_t> make_player_settings(bool corrupt_late_string, const char* 
     return b;
 }
 
-// GraphicsSettings' three tiers: (hdrMode, useHDR) each, the other fields as Unity's defaults.
-std::vector<uint8_t> make_graphics_settings(const int32_t hdr_mode[3], const bool use_hdr[3]) {
+// GraphicsSettings' three tiers: (hdrMode, useHDR) each, plus transparency sort mode & axis.
+std::vector<uint8_t> make_graphics_settings(const int32_t hdr_mode[3], const bool use_hdr[3],
+                                            int32_t sort_mode = 0, float ax = 0.0f, float ay = 0.0f, float az = 1.0f) {
     std::vector<uint8_t> b;
     for (int i = 0; i < 3; i++) {
         push_le32(b, 1);  // renderingPath: Forward
@@ -346,6 +355,15 @@ std::vector<uint8_t> make_graphics_settings(const int32_t hdr_mode[3], const boo
         b.push_back(1);
         b.push_back(use_hdr[i] ? 1 : 0);
     }
+    push_le32(b, uint32_t(sort_mode));
+    auto push_f32 = [&](float v) {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        push_le32(b, u);
+    };
+    push_f32(ax);
+    push_f32(ay);
+    push_f32(az);
     return b;
 }
 
@@ -487,21 +505,26 @@ void run_unit_tests() {
         const bool on[3] = {false, true, true};
         fs.add("data/globalgamemanagers", build_ggm({
             {129, make_player_settings(false)},
-            {30, make_graphics_settings(modes, on)},
+            {30, make_graphics_settings(modes, on, 3, 0.0f, 1.0f, -0.25f)},
         }));
         AssetDatabase db(fs, "data", "schemas");
         Settings s = read_settings(db);
         expect(s.tier_hdr_mode == 2, "graphics: Tier3's hdrMode R11G11B10");
         expect(s.tier_use_hdr, "graphics: Tier3's useHDR");
+        expect(s.transparency_sort_mode == 3, "graphics: m_TransparencySortMode CustomAxis");
+        expect(s.transparency_sort_axis.x == 0.0f && s.transparency_sort_axis.y == 1.0f &&
+                   s.transparency_sort_axis.z == -0.25f,
+               "graphics: m_TransparencySortAxis deserialized");
 
         MapFileSystem fs2;
         fs2.add("schemas/6000.3.23f1.bin", schema_bytes);
         const int32_t modes2[3] = {2, 2, 1};
         const bool off[3] = {true, true, false};
-        fs2.add("data/globalgamemanagers", build_ggm({{30, make_graphics_settings(modes2, off)}}));
+        fs2.add("data/globalgamemanagers", build_ggm({{30, make_graphics_settings(modes2, off, 2, 0.0f, 0.0f, 1.0f)}}));
         AssetDatabase db2(fs2, "data", "schemas");
         Settings s2 = read_settings(db2);
         expect(s2.tier_hdr_mode == 1 && !s2.tier_use_hdr, "graphics: Tier3's FP16 with HDR off");
+        expect(s2.transparency_sort_mode == 2, "graphics: m_TransparencySortMode Orthographic");
 
         MapFileSystem fs3;
         fs3.add("schemas/6000.3.23f1.bin", schema_bytes);
@@ -509,6 +532,9 @@ void run_unit_tests() {
         AssetDatabase db3(fs3, "data", "schemas");
         Settings s3 = read_settings(db3);
         expect(s3.tier_hdr_mode == 1 && s3.tier_use_hdr, "graphics: none keeps FP16 with HDR on");
+        expect(s3.transparency_sort_mode == 0 && s3.transparency_sort_axis.x == 0.0f &&
+                   s3.transparency_sort_axis.y == 0.0f && s3.transparency_sort_axis.z == 1.0f,
+               "graphics: none keeps Default sort mode and (0,0,1) axis");
     }
 
     // 3. Missing PlayerSettings object altogether -> pure app.info fallback.
