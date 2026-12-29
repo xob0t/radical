@@ -1013,6 +1013,26 @@ int main(int argc, char** argv) {
         std::printf("Direct bool0/obj0 + struct fallback + cctor promotion checks OK\n");
     }
 
+    // 16. AppDomain.CurrentDomain.GetAssemblies() enumeration, snapshot identity, and reflection property lookup.
+    {
+        const MethodInfo* asms_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "LoadedAssembliesProbe", 0);
+        CHECK(asms_m != nullptr, "found GameBehaviour.LoadedAssembliesProbe");
+        exc = nullptr;
+        Il2CppObject* asms_box = il2cpp::il2cpp_runtime_invoke(asms_m, inst, nullptr, &exc);
+        if (exc != nullptr) {
+            char asms_exc_buf[512] = {0};
+            il2cpp::il2cpp_format_exception(exc, asms_exc_buf, sizeof(asms_exc_buf));
+            std::fprintf(stderr, "LoadedAssembliesProbe threw: %s\n", asms_exc_buf);
+        }
+        CHECK(exc == nullptr && asms_box != nullptr, "LoadedAssembliesProbe threw no exception");
+        int32_t asms_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(asms_box));
+        if (asms_rc != 0) {
+            std::fprintf(stderr, "LoadedAssembliesProbe failed at check code %d\n", asms_rc);
+        }
+        CHECK(asms_rc == 0, "LoadedAssembliesProbe returned 0");
+        std::printf("LoadedAssembliesProbe OK\n");
+    }
+
     std::printf("DN2CPP_RADICAL_HOST_TEST_OK ret=%d report=%s exc=%s\n", ret, g_last_report.c_str(), exc_buf);
     return 0;
 }

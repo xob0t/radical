@@ -2110,7 +2110,7 @@ index 626202f..14f09ff 100644
  #else
  // Real MSVC (cl.exe) has no 128-bit integer type, not even as an extension
 diff --git a/runtime/core/intrinsics/dn2cpp_system_io.cpp b/runtime/core/intrinsics/dn2cpp_system_io.cpp
-index 2d4cccd..8769cc6 100644
+index 2d4cccd..5f99575 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_io.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_io.cpp
 @@ -83,7 +83,22 @@ constexpr size_t kDn2cppMaxPathBytes = 4096;
@@ -2864,7 +2864,7 @@ index 41ddd3b..c7db8e4 100644
  }
  
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs b/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
-index 48d9540..f6c3e2b 100644
+index 48d9540..f113d90 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
 @@ -500,7 +500,11 @@ internal sealed partial class Compilation
@@ -2897,10 +2897,38 @@ index 48d9540..f6c3e2b 100644
          // Reflection enters a reflected slot through the slot, which reaches the runtime
          // override standing for it.
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
-index aa5ec03..58d6ebc 100644
+index aa5ec03..b026387 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
-@@ -3974,9 +3974,9 @@ internal sealed partial class Compilation
+@@ -204,7 +204,7 @@ internal sealed partial class Compilation
+             }
+             return;
+         }
+-        // Retention/reflection cannot revive CoreCLR's native GC and JIT leaves.
++        // Retained callables replay the same runtime primitives as direct calls.
+         if (CoreIntrinsics.HasCallableBody(m, CallableBody.CutReplay) && TryNoteCutCallable(m))
+         {
+             _predTrace.TryAdd(m, _currentScan);
+@@ -337,16 +337,8 @@ internal sealed partial class Compilation
+         // time, which --measure cannot see at all (it emits no C++).
+         if (IsAbsentNetworkPalMember(m.DeclaringClass, m.Name))
+             return;
+-        // AssemblyLoadContext runtime-load internals + the GetLoadedAssemblies
+-        // enumeration query. Their CALL SITES are handled at emit
+-        // (MethodCompiler.EmitManagedCall — a trap for the load primitives, an empty
+-        // array for GetLoadedAssemblies), so their real bodies must not enter the tree.
+-        // GetLoadedAssemblies in particular carries a QCall-marshalling body
+-        // (ObjectHandleOnStack over GetLoadedAssembliesInternal) that would otherwise be
+-        // scanned and mis-emitted; cut it here, the cut half of that route-with-cut.
+-        if (CoreIntrinsics.IsAssemblyLoadContextRuntimeLoad(m.DeclaringClass.FullName, m.Name)
+-            || (m.DeclaringClass.FullName == "System.Runtime.Loader.AssemblyLoadContext"
+-                && m.Name == "GetLoadedAssemblies"))
++        // EmitManagedCall traps attempts to load a new assembly into this image.
++        if (CoreIntrinsics.IsAssemblyLoadContextRuntimeLoad(m.DeclaringClass.FullName, m.Name))
+             return;
+         if (AddReachable(m))
+         {
+@@ -3974,9 +3966,9 @@ internal sealed partial class Compilation
          ReachUsedVirtual(ed.GetEnumerator);
          ReachUsedVirtual(ed.GetCurrent);
          ReachUsedVirtual(ed.MoveNext);
@@ -2913,7 +2941,7 @@ index aa5ec03..58d6ebc 100644
      }
  
      /// <summary><see cref="ReachEnumeration"/> for a lowered foreach (the Join/Concat/
-@@ -3985,7 +3985,7 @@ internal sealed partial class Compilation
+@@ -3985,7 +3977,7 @@ internal sealed partial class Compilation
      {
          ReachEnumeration(ed);
          ReachUsedVirtual(ed.Dispose);
@@ -2922,7 +2950,7 @@ index aa5ec03..58d6ebc 100644
      }
  
      /// <summary>Resolves the non-generic <c>System.Collections.IEnumerable</c> + its
-@@ -4005,7 +4005,7 @@ internal sealed partial class Compilation
+@@ -4005,7 +3997,7 @@ internal sealed partial class Compilation
          if (ge is null || ge.VtableSlot < 0)
              return null;
          ReachUsedVirtual(ge);
@@ -2931,7 +2959,7 @@ index aa5ec03..58d6ebc 100644
          return (itf, ge);
      }
  
-@@ -4019,7 +4019,7 @@ internal sealed partial class Compilation
+@@ -4019,7 +4011,7 @@ internal sealed partial class Compilation
              return null;
          NoteArrayInterfaceDispatch(itf);
          ReachUsedVirtual(clone);
@@ -2940,7 +2968,7 @@ index aa5ec03..58d6ebc 100644
          return (itf, clone);
      }
  
-@@ -4125,7 +4125,7 @@ internal sealed partial class Compilation
+@@ -4125,7 +4117,7 @@ internal sealed partial class Compilation
          // (Add/Insert/Remove/...) stay unreached unless the program dispatches them,
          // and an unused IList<T>.Contains doesn't drag EqualityComparer<T> in.
          foreach (var itf in cls.Interfaces)
@@ -3009,7 +3037,7 @@ index 4bf2c7a..e03eba2 100644
          "dn2cpp_alloc_type_associated(", // RuntimeHelpers.AllocateTypeAssociatedMemory
          "dn2cpp_newarr_",           // every array-allocation variant (i4/ref/n, _t, _atomic_t)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.cs b/src/Dn2Cpp.Transpiler/Compilation.cs
-index cf68ada..e11c57c 100644
+index cf68ada..e3cd086 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.cs
 @@ -560,6 +560,7 @@ internal sealed partial class Compilation
@@ -3092,11 +3120,109 @@ index cf68ada..e11c57c 100644
          ArrayNongenericInterfaces = itfs;
          return true;
      }
+@@ -5471,6 +5476,19 @@ internal sealed partial class Compilation
+     internal bool ReflectionInvokeUsed => _reflectionInvokeUsed;
+ 
+     internal bool NeedsRuntimeClassConstructor { get; set; }
++    internal bool NeedsCompiledAssemblies { get; set; }
++    internal HashSet<string>? IntrinsicAssemblyOwners { get; private set; }
++
++    // An inline intrinsic can supply both the body and the runtime type handle.
++    // Neither then appears in the emitted method/type sets. Ignore planning trials.
++    internal void NoteIntrinsicOwner(ClassInfo? owner)
++    {
++        if (Phase != EmitPhase.Emission || owner is null || owner.Module.AssemblyName == "System.Private.CoreLib")
++            return;
++        if (owner.IntrinsicCppName is not null || CoreIntrinsics.IsIntrinsicType(owner.FullName)
++            || CoreIntrinsics.RuntimeTypeInfoSymbol(owner) is not null)
++            (IntrinsicAssemblyOwners ??= new(StringComparer.Ordinal)).Add(owner.Module.AssemblyName);
++    }
+ 
+     // Argument-bearing activation requires constructor signatures for runtime binding,
+     // including rows whose bodies are absent. The capability selects no constructor body.
+diff --git a/src/Dn2Cpp.Transpiler/CoreIntrinsics.Intercepts.cs b/src/Dn2Cpp.Transpiler/CoreIntrinsics.Intercepts.cs
+index 4c47b9d..1ded2bd 100644
+--- a/src/Dn2Cpp.Transpiler/CoreIntrinsics.Intercepts.cs
++++ b/src/Dn2Cpp.Transpiler/CoreIntrinsics.Intercepts.cs
+@@ -1022,6 +1022,7 @@ internal static partial class CoreIntrinsics
+             || IsThreadingPrivate(mi)
+             || IsDateTimeLeapSecondSupport(mi)
+             || IsCultureInfoBaseConstructor(mi)
++            || IsLoadedAssemblyQuery(mi)
+             || IsCoreClrGcMemoryQuery(mi)
+             || IsCoreClrFinalizerWorker(mi)
+             || IsCoreClrGcSettingsLeaf(mi)
+@@ -3295,6 +3296,15 @@ internal static partial class CoreIntrinsics
+             && signature.ReturnType is { Kind: TypeKind.Primitive, Primitive: PrimitiveTypeCode.UInt32 };
+     }
+ 
++    // AppDomain and the managed AssemblyLoadContext iterator call this
++    // parameterless wrapper. Its private QCall overload instead takes an out handle.
++    internal static bool IsLoadedAssemblyQuery(MethodInfo method) =>
++        method.Name == "GetLoadedAssemblies" && method.IsStatic
++        && method.DeclaringClass.FullName == "System.Runtime.Loader.AssemblyLoadContext"
++        && method.Module.AssemblyName == "System.Private.CoreLib"
++        && method.Signature is { Header.RawValue: 0, ParameterTypes.Length: 0,
++            ReturnType: { Kind: TypeKind.SZArray, Element.Class.FullName: "System.Reflection.Assembly" } };
++
+     // Public GetTotalMemory(bool) keeps its stabilization loop over this native query.
+     internal static bool IsCoreClrGcMemoryQuery(MethodInfo method)
+     {
+@@ -3698,7 +3708,8 @@ internal static partial class CoreIntrinsics
+         new(CallableBody.VectorMagnitudeGuard, extra: IsVectorMagnitudeManagedGuard),
+         new(CallableBody.VectorEstimateGuard, opaque: OpaqueRow.Listed, extra: IsGenericVectorEstimate),
+ 
+-        // Retention and reflection cannot revive CoreCLR's native GC and JIT leaves.
++        // Retention and reflection must use the same lowering as a direct call.
++        new(CallableBody.CutReplay, nameGate: "GetLoadedAssemblies", extra: IsLoadedAssemblyQuery),
+         new(CallableBody.CutReplay, extra: IsCoreClrGcMemoryQuery),
+         new(CallableBody.CutReplay, extra: IsCoreClrFinalizerWorker),
+         new(CallableBody.CutReplay, extra: IsCoreClrGcSettingsLeaf),
 diff --git a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
-index e0971c2..3cd2704 100644
+index e0971c2..c148642 100644
 --- a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
 +++ b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
-@@ -1733,6 +1733,7 @@ internal static partial class CoreIntrinsics
+@@ -332,20 +332,23 @@ internal static partial class CoreIntrinsics
+         // Process.get_TotalProcessorTime cut just below, not through anything here.
+         // AssemblyLoadContext plumbing bounded to benign defaults (the surrounding
+         // machinery of the LOAD trapped by IsAssemblyLoadContextRuntimeLoad — see its
+-        // doc for why only the load traps and the rest default). All three are the same
++        // doc for why only the load traps and the rest default). These have the same
+         // posture as the DotnetModuleBackend's ALC-reload bookkeeping cuts
+         // (AddTypeForAlcReloading / TrackAlcForUnloading):
+         //  - InitializeAssemblyLoadContext (the [LibraryImport] that mints the native
+         //    ALC): default 0 handle. Creating an ALC object is harmless until something
+         //    loads into it, and AssemblyLoadContext.Default's init runs this eagerly, so
+         //    a trap here would abort startup.
+-        //  - GetLoadContextForAssembly (which context loaded an assembly): default null,
+-        //    a benign "no custom context" answer.
++        //  - QCallAssembly cannot read a CoreCLR native handle from an interned
++        //    RuntimeAssembly wrapper. Both the handle and the custom context are
++        //    absent, so the managed GetLoadContext returns Default for it.
+         //  - PrepareForAssemblyLoadContextRelease (unload bookkeeping, from the ALC
+         //    finalizer): no-op. Tears down a native ALC never created here; a finalizer
+         //    must not throw.
+         [("System.Runtime.Loader.AssemblyLoadContext", "<InitializeAssemblyLoadContext>g____PInvoke|0_0")]
+             = BoundedVerdict.Silent,
++        [("System.Reflection.RuntimeAssembly", "GetUnderlyingNativeHandle")]
++            = BoundedVerdict.Silent,
+         [("System.Runtime.Loader.AssemblyLoadContext", "GetLoadContextForAssembly")]
+             = BoundedVerdict.Silent,
+         [("System.Runtime.Loader.AssemblyLoadContext", "PrepareForAssemblyLoadContextRelease")]
+@@ -1310,9 +1313,9 @@ internal static partial class CoreIntrinsics
+     /// defaults instead (see s_boundedMethods). Creating an ALC object and querying a
+     /// context are harmless until something loads INTO the context, and trapping them would
+     /// abort startup — <c>AssemblyLoadContext.Default</c>'s own initialization runs the
+-    /// object ctor eagerly. GetLoadedAssemblies answers an empty array at its own call-site
+-    /// arm for the same startup-safety reason, and PrepareForAssemblyLoadContextRelease is
+-    /// unload bookkeeping bounded to a no-op (a finalizer must not throw).</para></summary>
++    /// object ctor eagerly. GetLoadedAssemblies enumerates the linked image, and
++    /// PrepareForAssemblyLoadContextRelease is unload bookkeeping bounded to a no-op
++    /// (a finalizer must not throw).</para></summary>
+     public static bool IsAssemblyLoadContextRuntimeLoad(string declType, string name) =>
+         declType == "System.Runtime.Loader.AssemblyLoadContext"
+         && name == "<LoadFromPath>g____PInvoke|5_0";
+@@ -1733,6 +1736,7 @@ internal static partial class CoreIntrinsics
          // CppTypes.KindOf special: the C++ type string is what the arms agree
          // on; the stack kind is arm-divergent (see there).
          ["System.RuntimeTypeHandle"] = "const Dn2CppTypeInfo*",
@@ -3358,10 +3484,22 @@ index fb9a1a4..96c7d10 100644
                      // SetValue that runs the getter to initialize the type reports it.
                      if (uninitialized is not null)
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-index 03b013e..fbba36b 100644
+index 03b013e..ffed9e6 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-@@ -3724,6 +3724,30 @@ internal sealed partial class CppEmitter
+@@ -1219,7 +1219,10 @@ internal sealed partial class CppEmitter
+         // emission forward-declares (EmittedClasses) — else an undeclared t_ at the C++ compile.
+         AssertNamedStructsDefined();
+         Timing.Mark("emit-typeinfos");
+-        EmitTypeRegistry(o.BeginDataBlock());
++        var compiledAssemblies = _c.NeedsCompiledAssemblies ? new HashSet<string>(StringComparer.Ordinal) : null;
++        EmitTypeRegistry(o.BeginDataBlock(), compiledAssemblies);
++        if (compiledAssemblies is not null)
++            EmitCompiledAssemblies(o, compiledAssemblies, compiledMethods);
+         EmitBindingStandIns(o.Data);
+         EmitRuntimeTemplates(o.Data);
+         EmitTypeBinds(o.Data);
+@@ -3724,6 +3727,30 @@ internal sealed partial class CppEmitter
      /// epilogue references type-infos only for types that are really there.</summary>
      internal bool IsEmitted(ClassInfo cls) => _emit.Contains(cls);
  
@@ -3392,7 +3530,7 @@ index 03b013e..fbba36b 100644
      /// <summary>The noted SZArray element types, keyed by the mangle that names
      /// their emitted <c>ti_arr_&lt;key&gt;</c> symbol — exposed so a backend
      /// epilogue can register the precise array type-infos of this compilation.</summary>
-@@ -5531,7 +5555,7 @@ internal sealed partial class CppEmitter
+@@ -5531,7 +5558,7 @@ internal sealed partial class CppEmitter
          // The C++ struct chains through its base, so o-> also reaches inherited fields.
          string store = $"o->{field.CppName} = {value};";
          return declared.ContainsGcReferences()
@@ -3401,7 +3539,7 @@ index 03b013e..fbba36b 100644
              : store;
      }
  
-@@ -5711,10 +5735,10 @@ internal sealed partial class CppEmitter
+@@ -5711,10 +5738,10 @@ internal sealed partial class CppEmitter
              pre.Add(tagged
                  ? $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref_t({elemExprs.Count}, {ti});"
                  : $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref({elemExprs.Count});");
@@ -3414,7 +3552,7 @@ index 03b013e..fbba36b 100644
          }
          else if (hdr == "Dn2CppArrayI4*")
          {
-@@ -5854,9 +5878,9 @@ internal sealed partial class CppEmitter
+@@ -5854,9 +5881,9 @@ internal sealed partial class CppEmitter
  
      // This pointer spelling is a value payload, not a managed object reference.
      private static bool IsRuntimeTypeHandleValue(TypeDesc type) =>
@@ -3426,7 +3564,67 @@ index 03b013e..fbba36b 100644
  
      /// <summary>Emits (once per distinct C++ ABI shape) the signature-deduplicated
      /// invoker thunk for a reachable method and returns its name. The thunk
-@@ -7639,10 +7663,11 @@ internal sealed partial class CppEmitter
+@@ -6249,7 +6276,7 @@ internal sealed partial class CppEmitter
+     /// <summary>Assembly-scoped names resolve leaves and generic definitions.
+     /// Handles without a name (constructed types, structurally named arrays) live in a
+     /// pointer-only identity index for structural lookup and enumeration.</summary>
+-    private void EmitTypeRegistry(StringBuilder sb)
++    private void EmitTypeRegistry(StringBuilder sb, HashSet<string>? compiledAssemblies)
+     {
+         sb.AppendLine("// ---- type name registry (Type.GetType) ----");
+         var seen = new HashSet<(string Name, string? Assembly)>();
+@@ -6291,8 +6318,12 @@ internal sealed partial class CppEmitter
+             }
+             return true;
+         }
+-        void Add(string? name, string handle, string? assembly = null)
++        void Add(string? name, string handle, string? assembly = null, bool runtimeSeed = false)
+         {
++            // A nameless handle still belongs to its assembly. The unconditional
++            // runtime seed table alone is not evidence of a linked module.
++            if (!runtimeSeed && compiledAssemblies is not null && !string.IsNullOrEmpty(assembly))
++                compiledAssemblies.Add(assembly);
+             if (name is not null && _namelessTypeInfos.Contains(handle.Substring(1)))
+                 name = null;
+             if (name is null)
+@@ -6315,7 +6346,7 @@ internal sealed partial class CppEmitter
+         // resolved through this table, an unresolved one binds to null WITHOUT failing the
+         // load, and eh_catch_matches aborts the process the first time it is tested.
+         foreach (var (name, handle) in CoreIntrinsics.RuntimeTypeInfoRows())
+-            Add(name, handle, CoreIntrinsics.RuntimeTypeInfoAssemblyName(name));
++            Add(name, handle, CoreIntrinsics.RuntimeTypeInfoAssemblyName(name), runtimeSeed: true);
+         // A runtime-template level is not a CLR type. Its synthesized clones
+         // are interned separately by definition and ordered arguments.
+         foreach (var cls in EmittedClasses.Where(c => !c.IsEnum && !IsCanonicalWorld(c)
+@@ -6780,6 +6811,27 @@ internal sealed partial class CppEmitter
+             reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+     }
+ 
++    // The assembly registry also covers reference-only inputs for name lookup.
++    // Discovery is restricted to owners of emitted bodies and type identities.
++    private void EmitCompiledAssemblies(CppOutput output, HashSet<string> names, List<MethodInfo> methods)
++    {
++        names.Add(_c.AppModule.AssemblyName);
++        names.Add("System.Private.CoreLib");
++        if (_c.IntrinsicAssemblyOwners is { } owners)
++            names.UnionWith(owners);
++        foreach (var method in methods)
++            names.Add(method.Module.AssemblyName);
++        // A preservation root can retain a runtime handle without a referencing IL token.
++        foreach (var type in _c.ReferencedTypes.Concat(_c.ForceEmittedClasses))
++            if (CoreIntrinsics.RuntimeTypeInfoSymbol(type) is not null)
++                names.Add(type.Module.AssemblyName);
++        names.Remove("");
++        output.Header.AppendLine($"inline constexpr int32_t dn2cpp_compiled_assembly_count = {names.Count};");
++        output.Header.AppendLine("extern const char* const dn2cpp_compiled_assemblies[];");
++        var literals = names.OrderBy(n => n, StringComparer.Ordinal).Select(CppUtf8Literal);
++        output.Data.AppendLine($"const char* const dn2cpp_compiled_assemblies[] = {{ {string.Join(", ", literals)} }};");
++    }
++
+     /// <summary>Assembly registry: one entry per loaded module (app + -r references),
+     /// keyed by assembly simple name, with the module's reflectable assembly-level custom attributes.
+     /// Backs Assembly.GetCustomAttributes/IsDefined on any Assembly handle
+@@ -7639,10 +7691,11 @@ internal sealed partial class CppEmitter
              sb.AppendLine("    intptr_t ip = (intptr_t)p;");
              sb.AppendLine($"    auto* dg = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
              sb.AppendLine($"    ((Dn2CppObject*)dg)->type = {TypeInfoRef(cls, "Marshal function-pointer delegate wrapper")};");
@@ -3440,7 +3638,7 @@ index 03b013e..fbba36b 100644
              sb.AppendLine("    return (Dn2CppObject*)dg;");
              sb.AppendLine("}");
          }
-@@ -8358,12 +8383,10 @@ internal sealed partial class CppEmitter
+@@ -8358,12 +8411,10 @@ internal sealed partial class CppEmitter
              // marshal-out: native -> managed (string decoded; a native-replaced pointer freed).
              o.Data.AppendLine($"void dn2cpp_marshalout_{cls.CppName}({tn}* src, {tm}* dst, {tn}* insnap)");
              o.Data.AppendLine("{");
@@ -3455,7 +3653,7 @@ index 03b013e..fbba36b 100644
              o.Data.AppendLine("}");
          }
          o.Header.AppendLine();
-@@ -9268,6 +9291,8 @@ internal sealed partial class CppEmitter
+@@ -9268,6 +9319,8 @@ internal sealed partial class CppEmitter
              return ise;
          // These runtime representations are sized only for the cache's gap walk;
          // ordinary explicit-layout support retains its existing field policy.
@@ -3464,7 +3662,7 @@ index 03b013e..fbba36b 100644
          if (taskCache)
          {
              switch (ct)
-@@ -9783,9 +9808,10 @@ internal sealed partial class CppEmitter
+@@ -9783,9 +9836,10 @@ internal sealed partial class CppEmitter
          o.Data.AppendLine("// ---- static array-init blobs (RVA field data) ----");
          for (int i = 0; i < _literals.Blobs.Count; i++)
          {
@@ -3477,7 +3675,7 @@ index 03b013e..fbba36b 100644
              var bytes = _literals.Blobs[i];
              for (int j = 0; j < bytes.Length; j++)
              {
-@@ -10255,6 +10281,11 @@ internal sealed class CppOutput
+@@ -10255,6 +10309,11 @@ internal sealed class CppOutput
          _metaBytes += block.Length + 1;
      }
  
@@ -3813,10 +4011,42 @@ index 56dfcb3..a799be3 100644
                      BranchTo((int)use.Operand, emitGoto: true, $"{hasValue} {(whenNonNull ? "!=" : "==")} 0");
                  else if (whenNonNull)
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
-index 916ea9f..a727107 100644
+index 916ea9f..5dafee8 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
-@@ -432,6 +432,9 @@ internal sealed partial class MethodCompiler
+@@ -330,7 +330,8 @@ internal sealed partial class MethodCompiler
+             && CoreIntrinsics.ScEnumHasFlag.Matches(_c.MemberRefParentTypeName(_module, mrh), n);
+     }
+ 
+-    /// <summary>Runs a precise-init (non-beforefieldinit) declaring type's cctor before any
++    /// <summary>Records the defining assembly of an inline intrinsic and runs a
++    /// precise-init (non-beforefieldinit) declaring type's cctor before any
+     /// call route can replace the method and return, for every call trigger the
+     /// reachability scan reaches it from: a static method, an instance constructor (a
+     /// base-constructor call, a struct constructor on a local) and an instance method of a
+@@ -342,11 +343,11 @@ internal sealed partial class MethodCompiler
+     /// static call names is not a trigger: only the body that runs triggers its type, the
+     /// resolved implementation through the dispatch's own guard and the interface's
+     /// default body through its entry guard.</summary>
+-    private void EnsureCallCctorBefore(EntityHandle handle)
++    private void PrepareCallOwner(EntityHandle handle)
+     {
+         if (handle.Kind == HandleKind.MethodSpecification)
+         {
+-            EnsureCallCctorBefore(
++            PrepareCallOwner(
+                 _reader.GetMethodSpecification((MethodSpecificationHandle)handle).Method);
+             return;
+         }
+@@ -388,6 +389,7 @@ internal sealed partial class MethodCompiler
+             return;
+         }
+ 
++        _c.NoteIntrinsicOwner(cls);
+         if (cls is not { IsBeforeFieldInit: false, IntrinsicCppName: null }
+             || !isStatic && !isCtor && !cls.IsValueType
+             || isStatic && cls.IsInterface && _constrained is not null)
+@@ -432,6 +434,9 @@ internal sealed partial class MethodCompiler
          if (cc.Rva == 0 && Compilation.IsFrameworkEventSourceProvider(owner))
              return call;
          NoteCctorEnsure(cc);
@@ -3826,14 +4056,53 @@ index 916ea9f..a727107 100644
          return $"({cc.CppName}__ensure(), {call})";
      }
  
-@@ -467,6 +470,7 @@ internal sealed partial class MethodCompiler
+@@ -467,9 +472,10 @@ internal sealed partial class MethodCompiler
          _callIsVirtual = isCallvirt;
          if (_unsupportedAlignedEdges is not null && TryEmitUnsupportedAlignedEdge(insn)) return;
          var handle = SRME.EntityHandle(insn.Token);
 +        if (_monoFloat) NarrowFloatArguments(handle);
          TaintCanonicalVectorOperation(handle, includeFixed: true);
          if (_constrained?.Class is { } vectorReceiver) TaintCanonicalVectorOwner(vectorReceiver);
-         EnsureCallCctorBefore(handle);
+-        EnsureCallCctorBefore(handle);
++        PrepareCallOwner(handle);
+         if (Comp.TryResolveTaskFactoryApm(Module, handle, Method.Context) is { } apm)
+         {
+             EmitManagedCall(apm, isCallvirt);
+@@ -2075,34 +2081,6 @@ internal sealed partial class MethodCompiler
+             return;
+         }
+ 
+-        // AppDomain.GetAssemblies -> AssemblyLoadContext.GetLoadedAssemblies: an AOT binary
+-        // collapses every input IL module into one image, so there is no run-time-mutable
+-        // set of loaded assemblies to enumerate. Answer with an empty Assembly[] — never
+-        // null: CommandRegistry.RegisterCommands iterates it in its ctor at startup, and a
+-        // null would NPE the process before it runs. Reflection-driven discovery that scans
+-        // this set finds nothing (a documented degrade, not a crash); a trap here would take
+-        // out startup on a value-returning query no static analysis can answer.
+-        // The empty array must carry the DECLARED element identity (a typed Assembly[]
+-        // via EmitEmptyArray's precise ti_arr_ handle + SZArray static type), never the
+-        // shared object[] handle: LINQ's `source is Assembly[]` fast path and the
+-        // IEnumerable<Assembly> boundary both read the runtime type, and an
+-        // object[]-tagged result correctly REFUSES interface dispatch as
+-        // IEnumerable<Assembly> — aborting exactly the GetAssemblies().Where(...)
+-        // startup scan the degrade exists to keep alive.
+-        if (callee.DeclaringClass.FullName == "System.Runtime.Loader.AssemblyLoadContext"
+-            && callee.Name == "GetLoadedAssemblies")
+-        {
+-            PopArgs(callee, hasThis: !callee.IsStatic);
+-            if (callee.Signature.ReturnType is { Kind: TypeKind.SZArray, Element: { } asmElem })
+-            {
+-                EmitEmptyArray(asmElem);
+-                return;
+-            }
+-            string rt = CppTypes.Of(callee.Signature.ReturnType);
+-            Push(StackKind.Ref, rt, $"({rt})dn2cpp_newarr_ref(0)");
+-            return;
+-        }
+-
+         if (_constrained is { } c && isCallvirt)
+         {
+             EmitConstrainedCall(callee, c);
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.AwaitersTasks.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.AwaitersTasks.cs
 index 025ab41..2dee24e 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.AwaitersTasks.cs
@@ -3920,7 +4189,7 @@ index 28d6db5..644ad87 100644
                  return true;
              }
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs
-index eb990b3..df832d2 100644
+index eb990b3..71f804c 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs
 @@ -248,9 +248,9 @@ internal sealed partial class MethodCompiler
@@ -3956,6 +4225,25 @@ index eb990b3..df832d2 100644
                  return true;
              }
              // NB: CopyBlock/InitBlock are non-generic, so they arrive on the
+@@ -437,6 +437,18 @@ internal sealed partial class MethodCompiler
+     /// runtime plumbing, so there is nothing worth falling through to.</para></summary>
+     private void EmitRuntimePrimitive(MethodInfo callee)
+     {
++        if (CoreIntrinsics.IsLoadedAssemblyQuery(callee))
++        {
++            // Each query owns its typed snapshot. Elements share identity with
++            // Type.Assembly and GetEntryAssembly, even across repeated queries.
++            Comp.NeedsCompiledAssemblies = true;
++            var element = callee.Signature.ReturnType.Element!;
++            Comp.NoteArrayEnumerableElement(element);
++            EmitNewarr(element, "dn2cpp_compiled_assembly_count");
++            Emit("for (int32_t i = 0; i < dn2cpp_compiled_assembly_count; ++i)");
++            Emit($"    dn2cpp_gc_store_ref(&{Top.Expr}->data[i], dn2cpp_asm_wrap(dn2cpp_compiled_assemblies[i], DN2CPP_ASM_KIND_ASSEMBLY));");
++            return;
++        }
+         if (CoreIntrinsics.IsCultureInfoBaseConstructor(callee))
+         {
+             for (int i = 0; i <= callee.Signature.ParameterTypes.Length; i++) Pop();
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.InterpString.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.InterpString.cs
 index 69ec283..18ce73b 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.InterpString.cs
@@ -4275,7 +4563,7 @@ index 6f8b3e0..cf4002c 100644
          // — every generic overload. The real bodies route through ArraySortHelper<T>.Default
          // (CreateInstanceForAnotherGenericParameter: a runtime type-loader operation with no
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
-index 3ee2171..046fe4a 100644
+index 3ee2171..be92d8e 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
 @@ -494,8 +494,10 @@ internal sealed partial class MethodCompiler
@@ -4306,7 +4594,20 @@ index 3ee2171..046fe4a 100644
          TaintCanonicalVectorOperation(handle, includeFixed: false);
          var promiseCtor = handle.Kind == HandleKind.MemberReference
              ? _c.TryResolveTaskLifecycleReference(_module, (MemberReferenceHandle)handle, _method.Context)
-@@ -2130,6 +2134,8 @@ internal sealed partial class MethodCompiler
+@@ -847,7 +851,12 @@ internal sealed partial class MethodCompiler
+                     TranslateArrayConstructor(parent, mr);
+                     return;
+                 }
++                _c.NoteIntrinsicOwner(parent.Class);
+             }
++            // A runtime constructor can bypass ordinary ctor resolution. Resolve
++            // the defining module, not the facade named by an AssemblyRef.
++            else if (mr.Parent.Kind == HandleKind.TypeReference && _c.Phase == EmitPhase.Emission)
++                _c.NoteIntrinsicOwner(_c.ResolveTypeRef(_module, (TypeReferenceHandle)mr.Parent)?.Class);
+         }
+ 
+         if (handle.Kind == HandleKind.MemberReference
+@@ -2130,6 +2139,8 @@ internal sealed partial class MethodCompiler
                      $"{_method.DeclaringClass.FullName}.{_method.Name}: a delegate target without a preserved method identity is not supported");
              string dg = NewTemp(cls.CppStructName + "*");
              Emit($"{dg} = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
@@ -4315,7 +4616,7 @@ index 3ee2171..046fe4a 100644
              Emit($"((Dn2CppObject*){dg})->type = &{cls.CppTypeInfoName};");
              Emit($"{dg}->f_target = {Cast(target, "Dn2CppObject*")};");
              Emit($"{dg}->f_method = {Cast(fnPtr, "void*")};");
-@@ -2283,7 +2289,6 @@ internal sealed partial class MethodCompiler
+@@ -2283,7 +2294,6 @@ internal sealed partial class MethodCompiler
                      : "&" + _c.NoteDelegateIdentity(delegateMethod, fnPtr.DelegateVirtual);
                  Emit($"{dg}->f_identity = {identity};");
              }
@@ -4323,7 +4624,7 @@ index 3ee2171..046fe4a 100644
              _stack.Add(new StackEntry(dg, StackKind.Ref, cls.CppStructName + "*"));
              return;
          }
-@@ -2342,7 +2347,8 @@ internal sealed partial class MethodCompiler
+@@ -2342,7 +2352,8 @@ internal sealed partial class MethodCompiler
                + RgctxSlotAccess(RgctxSlotKind.ClassAlloc, _callSiteToken, "newobj", cls.FullName)
              : "&" + cls.CppTypeInfoName;
          string obj = NewTemp(cls.CppStructName + "*");
@@ -4333,7 +4634,7 @@ index 3ee2171..046fe4a 100644
          Emit($"((Dn2CppObject*){obj})->type = {allocTi};");
          // Register with Boehm's finalizer queue only for a type whose effective
          // Finalize is actually reached — a program with no finalizable type never
-@@ -2369,6 +2375,38 @@ internal sealed partial class MethodCompiler
+@@ -2369,6 +2380,38 @@ internal sealed partial class MethodCompiler
          _stack.Add(new StackEntry(obj, StackKind.Ref, cls.CppStructName + "*", StaticType: TypeDesc.MakeClass(cls)));
      }
  

@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Formatters.Binary;
@@ -497,6 +498,18 @@ namespace RadicalBridgeTest
         public void Reset() { _step = 0; _cur = null; }
     }
 
+    // Helper types for reflection discovery via AppDomain.CurrentDomain.GetAssemblies()
+    // (mirrors Unity Addressables AddressablesRuntimeProperties.EvaluateProperty).
+    public class RuntimePropertyBase
+    {
+        public static string BasePlatformTag { get { return "radical-base-prop"; } }
+    }
+
+    public class RuntimePropertyProvider : RuntimePropertyBase
+    {
+        public static string BuildTarget { get { return "radical-runtime-prop"; } }
+    }
+
     public class GameBehaviour : UnityEngine.MonoBehaviour
     {
         public static int FinalizedCount;
@@ -913,6 +926,60 @@ namespace RadicalBridgeTest
 
             if (TrailingCatchWhileTrue(15) != 15) return 4;
             if (TrailingCatchAfter() != 42) return 5;
+            return 0;
+        }
+
+        public int LoadedAssembliesProbe()
+        {
+            Assembly[] first = AppDomain.CurrentDomain.GetAssemblies();
+            Assembly[] second = AppDomain.CurrentDomain.GetAssemblies();
+            if (first == null || first.Length == 0) return 1;
+            if (first.GetType() != typeof(Assembly[])) return 2;
+            if (second == null || second.Length != first.Length) return 3;
+            if (object.ReferenceEquals(first, second)) return 4;
+
+            for (int i = 0; i < first.Length; i++)
+            {
+                if (first[i] == null || !object.ReferenceEquals(first[i], second[i]))
+                    return 5;
+            }
+
+            if (first.Where(a => a != null).Count() != first.Length) return 6;
+
+            var seenNames = new HashSet<string>(StringComparer.Ordinal);
+            Assembly userAsm = null;
+            Assembly coreAsm = null;
+            Type providerType = null;
+            Assembly providerAsm = null;
+
+            foreach (Assembly asm in first)
+            {
+                string name = asm.GetName().Name;
+                if (string.IsNullOrEmpty(name) || !seenNames.Add(name))
+                    return 7;
+                if (name == "UnityBridgeTest") userAsm = asm;
+                if (name == "System.Private.CoreLib") coreAsm = asm;
+                Type found = asm.GetType("RadicalBridgeTest.RuntimePropertyProvider", false);
+                if (found != null)
+                {
+                    providerType = found;
+                    providerAsm = asm;
+                }
+            }
+
+            if (userAsm == null || !object.ReferenceEquals(userAsm, typeof(GameBehaviour).Assembly)) return 8;
+            if (coreAsm == null || !object.ReferenceEquals(coreAsm, typeof(object).Assembly)) return 9;
+            if (providerType != typeof(RuntimePropertyProvider)) return 10;
+            if (!object.ReferenceEquals(providerAsm, userAsm)) return 11;
+            if (Array.IndexOf(providerAsm.GetTypes(), providerType) < 0) return 12;
+
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy;
+            PropertyInfo ownProp = providerType.GetProperty("BuildTarget", flags);
+            if (ownProp == null || !object.Equals(ownProp.GetValue(null), "radical-runtime-prop")) return 13;
+
+            PropertyInfo baseProp = providerType.GetProperty("BasePlatformTag", flags);
+            if (baseProp == null || !object.Equals(baseProp.GetValue(null), "radical-base-prop")) return 14;
+
             return 0;
         }
 

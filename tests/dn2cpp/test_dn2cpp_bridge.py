@@ -243,6 +243,39 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
         if "alignas(8)" not in line:
             sys.exit(f"FAIL: RVA blob lacks 8-byte alignment: {line}")
 
+    # 2g. Compiled-assemblies table visibility across split TUs: generated.h declares
+    # dn2cpp_compiled_assembly_count + extern dn2cpp_compiled_assemblies[], generated.cpp
+    # defines the table with distinct names, and body chunks (generated_b*.cpp) consume it.
+    hdr_text = (gen_dir / "generated.h").read_text(encoding="utf-8", errors="replace")
+    primary_text = (gen_dir / "generated.cpp").read_text(encoding="utf-8", errors="replace")
+    cnt_m = re.search(r"^inline constexpr int32_t dn2cpp_compiled_assembly_count = (\d+);", hdr_text, re.M)
+    if not cnt_m or int(cnt_m.group(1)) < 2:
+        sys.exit("FAIL: generated.h missing dn2cpp_compiled_assembly_count >= 2")
+    if not re.search(r"^extern const char\* const dn2cpp_compiled_assemblies\[\];", hdr_text, re.M):
+        sys.exit("FAIL: generated.h missing extern dn2cpp_compiled_assemblies[] declaration")
+    def_m = re.search(r"^const char\* const dn2cpp_compiled_assemblies\[\] = \{ ([^}]+) \};", primary_text, re.M)
+    if not def_m:
+        sys.exit("FAIL: generated.cpp missing dn2cpp_compiled_assemblies[] definition")
+    emitted_asms = re.findall(r'"([^"]+)"', def_m.group(1))
+    if len(emitted_asms) != int(cnt_m.group(1)) or len(set(emitted_asms)) != len(emitted_asms):
+        sys.exit(f"FAIL: dn2cpp_compiled_assemblies count/uniqueness mismatch: {emitted_asms}")
+    for want_asm in ("UnityBridgeTest", "System.Private.CoreLib"):
+        if want_asm not in emitted_asms:
+            sys.exit(f"FAIL: dn2cpp_compiled_assemblies missing {want_asm!r}: {emitted_asms}")
+    body_chunks = sorted(gen_dir.glob("generated_b*.cpp"))
+    if not body_chunks:
+        sys.exit("FAIL: expected split body chunks (generated_b*.cpp)")
+    decl_pos = hdr_text.find("extern const char* const dn2cpp_compiled_assemblies[];")
+    hdr_loop_pos = hdr_text.find("dn2cpp_compiled_assemblies[i]")
+    if hdr_loop_pos >= 0 and hdr_loop_pos < decl_pos:
+        sys.exit("FAIL: inline body in generated.h uses dn2cpp_compiled_assemblies before its declaration")
+    chunk_texts = [c.read_text(encoding="utf-8", errors="replace") for c in body_chunks]
+    if hdr_loop_pos < 0 and not any("dn2cpp_compiled_assemblies[i]" in t for t in chunk_texts):
+        sys.exit("FAIL: expected dn2cpp_compiled_assemblies[i] loop in generated.h (inline) or generated_b*.cpp")
+    if not any("GameBehaviour_LoadedAssembliesProbe" in t for t in chunk_texts):
+        sys.exit("FAIL: expected GameBehaviour_LoadedAssembliesProbe in a split body chunk (generated_b*.cpp)")
+    print(f"compiled assemblies table OK ({len(emitted_asms)} entries across {len(body_chunks)} body chunk(s))")
+
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = runtime_build.resolve() if runtime_build else (work / "rt-build")
     # bdwgc from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE), as tools/recovered/build.py
@@ -390,7 +423,263 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
     run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script], ".NET 4 round trip", 120, cwd=work)
     print(run([host_exe, game_dll, bf_file, net4_file], "host_test .NET 4 round trip", 120).stdout)
     print(f"NET4 BIDIRECTIONAL INTEROP PASSED ({net4_file.stat().st_size} bytes from .NET 4.x deserialized by dn2cpp)!")
+
+    # 8. AssemblyLoadContext.GetLoadedAssemblies() + AssemblyLoadContext.Default.Assemblies + single-file emission.
+    check_assembly_load_context(p, cli, fw, work, rt_build)
     print("ALL DN2CPP BRIDGE CHECKS PASSED!")
+
+
+ALC_PROBE_CS = r"""
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
+
+namespace AlcProbe
+{
+    public class BaseSettings
+    {
+        public static string BaseValue => "alc-base-val";
+    }
+
+    public class RuntimeSettings : BaseSettings
+    {
+        public static string OwnValue => "alc-own-val";
+    }
+
+    public static class Probe
+    {
+        public static int Run()
+        {
+            Assembly[] appDomain = AppDomain.CurrentDomain.GetAssemblies();
+            Assembly[] appDomain2 = AppDomain.CurrentDomain.GetAssemblies();
+            if (appDomain == null || appDomain.Length == 0) return 1;
+            if (appDomain.GetType() != typeof(Assembly[])) return 2;
+            if (appDomain2 == null || appDomain2.Length != appDomain.Length) return 3;
+            if (ReferenceEquals(appDomain, appDomain2)) return 4;
+
+            for (int i = 0; i < appDomain.Length; i++)
+            {
+                if (appDomain[i] == null || !ReferenceEquals(appDomain[i], appDomain2[i]))
+                    return 5;
+            }
+
+            if (!VerifyDiscovery(appDomain)) return 6;
+            if (!VerifyDiscovery(AssemblyLoadContext.Default.Assemblies)) return 7;
+
+            // Default.Assemblies must yield the exact same interned Assembly instances.
+            Assembly[] fromDefault = AssemblyLoadContext.Default.Assemblies.ToArray();
+            if (fromDefault.Length != appDomain.Length) return 8;
+            for (int i = 0; i < appDomain.Length; i++)
+            {
+                if (!ReferenceEquals(fromDefault[i], appDomain[i]))
+                    return 9;
+            }
+
+            // Reflective call to internal AssemblyLoadContext.GetLoadedAssemblies() exercises CutReplay.
+            MethodInfo internalQuery = typeof(AssemblyLoadContext).GetMethod(
+                "GetLoadedAssemblies", BindingFlags.Static | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+            if (internalQuery == null) return 10;
+            Assembly[] reflected = internalQuery.Invoke(null, null) as Assembly[];
+            if (reflected == null || reflected.Length != appDomain.Length || ReferenceEquals(reflected, appDomain))
+                return 11;
+            for (int i = 0; i < reflected.Length; i++)
+            {
+                if (!ReferenceEquals(reflected[i], appDomain[i]))
+                    return 12;
+            }
+
+            return 0;
+        }
+
+        private static bool VerifyDiscovery(IEnumerable<Assembly> assemblies)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            Assembly probeAsm = null;
+            Assembly coreAsm = null;
+            Type settingsType = null;
+            int count = 0;
+
+            foreach (Assembly asm in assemblies)
+            {
+                if (asm == null) return false;
+                count++;
+                string name = asm.GetName().Name;
+                if (string.IsNullOrEmpty(name) || !seen.Add(name))
+                    return false;
+                if (name == "AlcProbe") probeAsm = asm;
+                if (name == "System.Private.CoreLib") coreAsm = asm;
+                Type t = asm.GetType("AlcProbe.RuntimeSettings", false);
+                if (t != null) settingsType = t;
+            }
+
+            if (count < 2) return false;
+            if (!ReferenceEquals(probeAsm, typeof(Probe).Assembly)) return false;
+            if (!ReferenceEquals(coreAsm, typeof(object).Assembly)) return false;
+            if (settingsType != typeof(RuntimeSettings)) return false;
+
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy;
+            PropertyInfo ownProp = settingsType.GetProperty("OwnValue", flags);
+            PropertyInfo baseProp = settingsType.GetProperty("BaseValue", flags);
+            if (ownProp == null || !Equals(ownProp.GetValue(null), "alc-own-val")) return false;
+            if (baseProp == null || !Equals(baseProp.GetValue(null), "alc-base-val")) return false;
+            return true;
+        }
+    }
+}
+"""
+
+ALC_HOST_CPP = r"""
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include "scripting/il2cpp_api.h"
+
+static void* resolve_export(const char* name, void* ctx) {
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(ctx), name));
+}
+
+static Il2CppClass* find_class_any(const char* ns, const char* name) {
+    size_t count = 0;
+    const Il2CppAssembly** asms = il2cpp::il2cpp_domain_get_assemblies(il2cpp::il2cpp_domain_get(), &count);
+    for (size_t i = 0; i < count; ++i) {
+        const Il2CppImage* img = il2cpp::il2cpp_assembly_get_image(asms[i]);
+        if (Il2CppClass* k = il2cpp::il2cpp_class_from_name(img, ns, name)) return k;
+    }
+    return nullptr;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    HMODULE dll = LoadLibraryA(argv[1]);
+    if (!dll || !il2cpp::load(resolve_export, dll) || il2cpp::il2cpp_init("AlcProbe") != 1) return 3;
+    Il2CppClass* cls = find_class_any("AlcProbe", "Probe");
+    if (!cls) return 4;
+    const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(cls, "Run", 0);
+    if (!m) return 5;
+    Il2CppException* exc = nullptr;
+    Il2CppObject* box = il2cpp::il2cpp_runtime_invoke(m, nullptr, nullptr, &exc);
+    if (exc != nullptr) {
+        char buf[512] = {0};
+        il2cpp::il2cpp_format_exception(exc, buf, sizeof(buf));
+        std::fprintf(stderr, "AlcProbe.Probe.Run threw: %s\n", buf);
+        return 6;
+    }
+    if (!box) return 7;
+    int32_t rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(box));
+    if (rc != 0) {
+        std::fprintf(stderr, "AlcProbe.Probe.Run failed with code %d\n", rc);
+        return 8;
+    }
+    std::printf("ALC_PROBE_OK\n");
+    return 0;
+}
+"""
+
+
+def _find_roslyn_csc(dotnet):
+    sdk_root = Path(dotnet).resolve().parent / "sdk"
+    if not sdk_root.is_dir():
+        return None
+    hits = sorted(sdk_root.glob("*/Roslyn/bincore/csc.dll"))
+    return hits[-1] if hits else None
+
+
+def check_assembly_load_context(p, cli, fw, work, rt_build):
+    roslyn_csc = _find_roslyn_csc(p.dotnet)
+    if not roslyn_csc:
+        sys.exit(f"FAIL: Roslyn csc.dll not found under {Path(p.dotnet).resolve().parent / 'sdk'}")
+
+    alc_work = work / "alc-probe"
+    gen_dir = alc_work / "gen"
+    alc_work.mkdir(parents=True, exist_ok=True)
+
+    probe_cs = alc_work / "AlcProbe.cs"
+    probe_cs.write_text(ALC_PROBE_CS, encoding="utf-8")
+    probe_dll = alc_work / "AlcProbe.dll"
+    refs = [
+        fw / "System.Private.CoreLib.dll",
+        fw / "System.Runtime.dll",
+        fw / "System.Runtime.Loader.dll",
+        fw / "System.Linq.dll",
+        fw / "System.Collections.dll",
+    ]
+    run([p.dotnet, "exec", roslyn_csc, "-nologo", "-target:library", "-nostdlib",
+         *[f"-r:{r}" for r in refs], f"-out:{probe_dll}", probe_cs],
+        "roslyn csc AlcProbe.cs", CSC_TIMEOUT)
+
+    # Transpile in single-file mode (DN2CPP_SPLIT_BYTES=0) to verify both single-file and split emission.
+    env = clean_env()
+    env["DOTNET_PROCESSOR_COUNT"] = "2"
+    env["DN2CPP_SPLIT_BYTES"] = "0"
+    run([p.dotnet, "--fx-version", fw.name, cli, probe_dll, "--auto-ref", "--no-ildiet", "-o", gen_dir],
+        "transpile AlcProbe.dll (single-file)", TRANSPILE_TIMEOUT, env=env)
+
+    if list(gen_dir.glob("generated_b*.cpp")):
+        sys.exit("FAIL: DN2CPP_SPLIT_BYTES=0 unexpectedly emitted split body chunks")
+    hdr_text = (gen_dir / "generated.h").read_text(encoding="utf-8", errors="replace")
+    primary_text = (gen_dir / "generated.cpp").read_text(encoding="utf-8", errors="replace")
+    if "const char* const dn2cpp_compiled_assemblies[]" not in primary_text:
+        sys.exit("FAIL: single-file generated.cpp missing dn2cpp_compiled_assemblies[] definition")
+    if "dn2cpp_compiled_assemblies[i]" not in primary_text and "dn2cpp_compiled_assemblies[i]" not in hdr_text:
+        sys.exit("FAIL: single-file output missing dn2cpp_compiled_assemblies[i] loop")
+
+    gen_srcs = sorted(gen_dir.glob("generated*.cpp"))
+    inc_flags = [
+        f"-I{ROOT / 'runtime' / 'dn2cpp'}",
+        f"-I{p.dn2cpp / 'runtime' / 'core'}",
+        f"-I{p.dn2cpp / 'third_party' / 'bdwgc-upstream' / 'include'}",
+        f"-I{gen_dir}",
+    ]
+    common_flags = [
+        "-std=gnu++17", *build.DN2CPP_PC_OPT_DEFAULT.split(), "-fexceptions", "-Wno-invalid-offsetof",
+        "-fno-strict-overflow", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
+        "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
+        "-DRADICAL_DN2CPP_BUILD_DLL", "-DRADICAL_DN2CPP_WRAP_PINVOKE", "-pipe", "-Wa,-mbig-obj",
+    ]
+    objs = []
+    for src in [
+        ROOT / "runtime" / "dn2cpp" / "dn2cpp_radical.cpp",
+        ROOT / "runtime" / "dn2cpp" / "dn2cpp_nrbf.cpp",
+        *gen_srcs,
+    ]:
+        obj = alc_work / (src.stem + ".o")
+        run(["g++", *common_flags, *inc_flags, "-c", src, "-o", obj], f"g++ alc {src.name}", 900)
+        objs.append(obj)
+
+    alc_game_dll = alc_work / "GameAssembly.dll"
+    run([
+        "g++", "-shared", "-static-libgcc", "-static-libstdc++",
+        "-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE",
+        "-Wl,--wrap=_Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii",
+        "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
+        "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
+        "-o", alc_game_dll,
+        *objs,
+        rt_build / "libdn2cpp_runtime.a",
+        rt_build / "libdn2cpp_gc.a",
+        "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
+        "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
+        "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
+    ], "link AlcProbe GameAssembly.dll", 600)
+
+    alc_host_cpp = alc_work / "alc_host.cpp"
+    alc_host_cpp.write_text(ALC_HOST_CPP, encoding="utf-8")
+    alc_host_exe = alc_work / "alc_host.exe"
+    run([
+        "g++", "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-parameter", "-static",
+        f"-I{ROOT / 'runtime'}",
+        alc_host_cpp,
+        ROOT / "runtime" / "scripting" / "il2cpp_api.cpp",
+        ROOT / "runtime" / "core" / "log.cpp",
+        ROOT / "runtime" / "core" / "native_thread.cpp",
+        "-o", alc_host_exe,
+    ], "g++ alc_host.cpp", 600)
+    out = run([alc_host_exe, alc_game_dll], "alc_host", 120).stdout
+    if "ALC_PROBE_OK" not in out:
+        sys.exit(f"FAIL: alc_host did not print ALC_PROBE_OK:\n{out}")
+    print("AssemblyLoadContext + single-file emission probe PASSED!")
 
 
 if __name__ == "__main__":
