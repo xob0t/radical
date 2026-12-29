@@ -2,9 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <string>
 
 namespace radical::text {
 
@@ -510,43 +508,102 @@ bool parse_cff_dict(const uint8_t* p, uint32_t n, std::vector<CffDictEntry>& out
         }
         double v;
         if (b == 28) {
-            if (i + 3 > n) return false;
+            if (n - i < 3) return false;
             v = double(int16_t(uint16_t(p[i + 1]) << 8 | p[i + 2]));
             i += 3;
         } else if (b == 29) {
-            if (i + 5 > n) return false;
+            if (n - i < 5) return false;
             v = double(int32_t(uint32_t(p[i + 1]) << 24 | uint32_t(p[i + 2]) << 16 | uint32_t(p[i + 3]) << 8 | p[i + 4]));
             i += 5;
-        } else if (b == 30) {  // real: BCD nibbles terminated by 0xf
+        } else if (b == 30) {  // real: BCD nibbles terminated by 0xf (locale-independent)
             i++;
-            std::string s;
             bool done = false;
+            bool neg = false;
+            bool seen_any = false;
+            bool seen_dot = false;
+            bool has_mant_digit = false;
+            bool in_exp = false;
+            bool exp_neg = false;
+            bool has_exp_digit = false;
+            uint64_t mant = 0;
+            int sig_digits = 0;
+            int scale_exp = 0;
+            int exp_val = 0;
+            constexpr int kExpClamp = 10000;
             while (i < n && !done) {
                 const uint8_t byte = p[i++];
                 for (int half = 0; half < 2 && !done; half++) {
                     const int nib = half ? (byte & 0xf) : (byte >> 4);
-                    if (nib <= 9) s += char('0' + nib);
-                    else if (nib == 0xa) s += '.';
-                    else if (nib == 0xb) s += 'E';
-                    else if (nib == 0xc) s += "E-";
-                    else if (nib == 0xd) return false;  // reserved nibble
-                    else if (nib == 0xe) s += '-';
-                    else if (nib == 0xf) done = true;
+                    if (nib == 0xf) {
+                        done = true;
+                    } else if (nib <= 9) {
+                        seen_any = true;
+                        if (in_exp) {
+                            has_exp_digit = true;
+                            if (exp_val < kExpClamp) exp_val = std::min(kExpClamp, exp_val * 10 + nib);
+                        } else {
+                            has_mant_digit = true;
+                            if (mant == 0 && nib == 0) {
+                                if (seen_dot && scale_exp > -kExpClamp) scale_exp--;
+                            } else if (sig_digits < 18) {
+                                mant = mant * 10 + uint64_t(nib);
+                                sig_digits++;
+                                if (seen_dot && scale_exp > -kExpClamp) scale_exp--;
+                            } else if (!seen_dot && scale_exp < kExpClamp) {
+                                scale_exp++;
+                            }
+                        }
+                    } else if (nib == 0xa) {
+                        if (in_exp || seen_dot) return false;
+                        seen_dot = true;
+                        seen_any = true;
+                    } else if (nib == 0xb || nib == 0xc) {
+                        if (in_exp || !has_mant_digit) return false;
+                        in_exp = true;
+                        exp_neg = (nib == 0xc);
+                        seen_any = true;
+                    } else if (nib == 0xe) {
+                        if (seen_any) return false;
+                        neg = true;
+                        seen_any = true;
+                    } else {  // 0xd: reserved nibble
+                        return false;
+                    }
                 }
             }
-            if (!done || s.empty()) return false;
-            char* endptr = nullptr;
-            v = std::strtod(s.c_str(), &endptr);
-            if (endptr != s.c_str() + s.size()) return false;
+            if (!done || !has_mant_digit || (in_exp && !has_exp_digit)) return false;
+            static constexpr double kPow10[] = {
+                1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+            };
+            const int total_exp = scale_exp + (exp_neg ? -exp_val : exp_val);
+            if (mant == 0) {
+                v = 0.0;
+            } else if (total_exp == 0) {
+                v = double(mant);
+            } else if (total_exp > 0 && total_exp <= 22) {
+                v = double(mant) * kPow10[total_exp];
+            } else if (total_exp < 0 && total_exp >= -22) {
+                v = double(mant) / kPow10[-total_exp];
+            } else if (total_exp > 308) {
+                return false;
+            } else if (total_exp < -350) {
+                v = 0.0;
+            } else if (total_exp < -300) {
+                v = (double(mant) * std::pow(10.0, double(total_exp + 300))) / 1e300;
+            } else {
+                v = double(mant) * std::pow(10.0, double(total_exp));
+            }
+            if (neg) v = -v;
         } else if (b >= 32 && b <= 246) {
             v = double(int(b) - 139);
             i++;
         } else if (b >= 247 && b <= 250) {
-            if (i + 2 > n) return false;
+            if (n - i < 2) return false;
             v = double((int(b) - 247) * 256 + int(p[i + 1]) + 108);
             i += 2;
         } else if (b >= 251 && b <= 254) {
-            if (i + 2 > n) return false;
+            if (n - i < 2) return false;
             v = double(-(int(b) - 251) * 256 - int(p[i + 1]) - 108);
             i += 2;
         } else {
@@ -652,7 +709,19 @@ bool FontFace::init_cff() {
         } else if (fds_fmt == 3) {
             if (fds_avail < 5) return false;
             const uint32_t n_ranges = r.u16(fds_off + 1);
+            if (num_glyphs_ > 0 && n_ranges == 0) return false;
             if (uint64_t(fds_avail) < 5 + uint64_t(n_ranges) * 3) return false;
+            if (n_ranges > 0) {
+                uint32_t prev = r.u16(fds_off + 3);
+                if (prev != 0) return false;
+                for (uint32_t i = 1; i < n_ranges; i++) {
+                    const uint32_t cur = r.u16(fds_off + 3 + i * 3);
+                    if (cur <= prev) return false;
+                    prev = cur;
+                }
+                const uint32_t sentinel = r.u16(fds_off + 3 + n_ranges * 3);
+                if (sentinel <= prev) return false;
+            }
         } else {
             return false;
         }

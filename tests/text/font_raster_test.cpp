@@ -275,15 +275,66 @@ int main() {
                   "parse_cff_dict decodes BCD real in double");
         }
 
-        // Malformed BCD reals (unterminated or reserved nibble 0xd) are rejected.
-        const uint8_t unterminated_real[] = {30, 0x12, 0x34};
-        const uint8_t reserved_nibble[] = {30, 0x1d, 0xff, 21};
-        entries.clear();
-        check(!detail::parse_cff_dict(unterminated_real, sizeof(unterminated_real), entries),
-              "parse_cff_dict rejects unterminated BCD real");
-        entries.clear();
-        check(!detail::parse_cff_dict(reserved_nibble, sizeof(reserved_nibble), entries),
-              "parse_cff_dict rejects reserved BCD real nibble 0xd");
+        // 1-byte (32..246), 2-byte positive (247..250), 2-byte negative (251..254), and 3-byte (28) integer boundaries.
+        {
+            const uint8_t int_bounds[] = {
+                32, 246, 247, 0, 250, 255, 21,           // -107, 107, 108, 1131
+                251, 0, 254, 255, 28, 0x80, 0x00, 28, 0x7f, 0xff, 21,  // -108, -1131, -32768, 32767
+            };
+            entries.clear();
+            check(detail::parse_cff_dict(int_bounds, sizeof(int_bounds), entries) && entries.size() == 2 &&
+                      entries[0].nargs == 4 && entries[1].nargs == 4 &&
+                      entries[0].args[0] == -107.0 && entries[0].args[1] == 107.0 &&
+                      entries[0].args[2] == 108.0 && entries[0].args[3] == 1131.0 &&
+                      entries[1].args[0] == -108.0 && entries[1].args[1] == -1131.0 &&
+                      entries[1].args[2] == -32768.0 && entries[1].args[3] == 32767.0,
+                  "parse_cff_dict decodes 1/2/3-byte integer boundary values");
+        }
+
+        // Valid edge BCD reals: .5, 5., 0, -0.0, 1E-9999, 1230E-1, 0.001.
+        {
+            auto check_real = [](const std::vector<uint8_t>& bytes, double want, double tol, const char* label,
+                                 bool check_neg_zero = false) {
+                std::vector<uint8_t> d = bytes;
+                d.push_back(21);
+                std::vector<detail::CffDictEntry> e;
+                const bool ok = detail::parse_cff_dict(d.data(), uint32_t(d.size()), e) && e.size() == 1 &&
+                                e[0].nargs == 1 && std::fabs(e[0].args[0] - want) <= tol &&
+                                (!check_neg_zero || std::signbit(e[0].args[0]));
+                check(ok, "parse_cff_dict valid BCD real %s", label);
+            };
+            check_real({30, 0xa5, 0xff}, 0.5, 0.0, ".5");
+            check_real({30, 0x5a, 0xff}, 5.0, 0.0, "5.");
+            check_real({30, 0x0f}, 0.0, 0.0, "0");
+            check_real({30, 0xe0, 0xa0, 0xff}, -0.0, 0.0, "-0.0", true);
+            check_real({30, 0x1c, 0x99, 0x99, 0xff}, 0.0, 0.0, "1E-9999");
+            check_real({30, 0x12, 0x30, 0xc1, 0xff}, 123.0, 0.0, "1230E-1");
+            check_real({30, 0x0a, 0x00, 0x1f}, 0.001, 1e-15, "0.001");
+        }
+
+        // Malformed BCD reals are rejected.
+        {
+            auto check_bad_real = [](const std::vector<uint8_t>& bytes, const char* label) {
+                std::vector<detail::CffDictEntry> e;
+                check(!detail::parse_cff_dict(bytes.data(), uint32_t(bytes.size()), e),
+                      "parse_cff_dict rejects malformed BCD real %s", label);
+            };
+            check_bad_real({30, 0x12, 0x34}, "unterminated");
+            check_bad_real({30, 0x1d, 0xff, 21}, "reserved nibble 0xd");
+            check_bad_real({30, 0x1b, 0xff, 21}, "1E");
+            check_bad_real({30, 0x1c, 0xff, 21}, "1E-");
+            check_bad_real({30, 0xaf, 21}, ".");
+            check_bad_real({30, 0xef, 21}, "-");
+            check_bad_real({30, 0xea, 0xff, 21}, "-.");
+            check_bad_real({30, 0xee, 0x1f, 21}, "--1");
+            check_bad_real({30, 0x1a, 0x2a, 0x3f, 21}, "1.2.3");
+            check_bad_real({30, 0xff, 21}, "empty 30 0xff");
+            check_bad_real({30, 0x1b, 0x99, 0x99, 0xff, 21}, "1E9999 overflow");
+            check_bad_real({30, 0x1b, 0xe2, 0xff, 21}, "1E + 0xe + 2");
+            check_bad_real({30, 0xb5, 0xff, 21}, "E5");
+            check_bad_real({30, 0x1b, 0x2b, 0x3f, 21}, "1E2E3");
+            check_bad_real({30, 0x1e, 0xe2, 0xff, 21}, "1--2");
+        }
 
         // cff_dict_u32_in_range guards unsigned casts cleanly.
         uint32_t out_u32 = 0;
@@ -502,6 +553,77 @@ int main() {
             out.u8(255);  // corrupt Private DICT byte
             check(FontFace::parse(test_fonts::make_otf_from_cff(std::move(out.b))) == nullptr,
                   "corrupt FD Private DICT inside CID-keyed FDArray fails FontFace::parse");
+        }
+
+        // FDSelect Format 0 / Format 3 validation (truncation, n_ranges == 0, first[0] != 0, non-monotone ranges).
+        {
+            auto make_cid_with_fdselect = [&](const std::vector<uint8_t>& fdselect_bytes) {
+                test_fonts::Buf notdef;
+                notdef.u8(14);
+                const std::vector<uint8_t> cs_idx = test_fonts::cff_index(
+                    {notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b, notdef.b});
+                const std::vector<uint8_t> empty = test_fonts::cff_index({});
+                test_fonts::Buf fd0;
+                test_fonts::dict_int(fd0, 0), test_fonts::dict_int(fd0, 0), fd0.u8(18);
+                const std::vector<uint8_t> fdarray = test_fonts::cff_index({fd0.b});
+                test_fonts::Buf top_probe;
+                test_fonts::dict_int(top_probe, 0), top_probe.u8(17);
+                test_fonts::dict_int(top_probe, 0), top_probe.u8(12), top_probe.u8(36);
+                test_fonts::dict_int(top_probe, 0), top_probe.u8(12), top_probe.u8(37);
+                const size_t cs_off = 4 + good_name.size() + test_fonts::cff_index({top_probe.b}).size() + empty.size() * 2;
+                const size_t fda_off = cs_off + cs_idx.size();
+                const size_t fds_off = fda_off + fdarray.size();
+
+                test_fonts::Buf top;
+                test_fonts::dict_int(top, int(cs_off)), top.u8(17);
+                test_fonts::dict_int(top, int(fda_off)), top.u8(12), top.u8(36);
+                test_fonts::dict_int(top, int(fds_off)), top.u8(12), top.u8(37);
+
+                test_fonts::Buf out;
+                out.u8(1), out.u8(0), out.u8(4), out.u8(4);
+                out.bytes(good_name);
+                out.bytes(test_fonts::cff_index({top.b}));
+                out.bytes(empty);
+                out.bytes(empty);
+                out.bytes(cs_idx);
+                out.bytes(fdarray);
+                out.bytes(fdselect_bytes);  // placed at end of CFF so truncation hits cff_len_
+                return test_fonts::make_otf_from_cff(std::move(out.b));
+            };
+
+            // Valid Format 0 (8 glyphs) and Format 3 (sentinel != num_glyphs_ is allowed).
+            check(FontFace::parse(make_cid_with_fdselect({0, 0, 0, 0, 0, 0, 0, 0, 0})) != nullptr,
+                  "valid FDSelect Format 0 parses");
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 1, 0, 0, 0, 0, 10})) != nullptr,
+                  "valid FDSelect Format 3 with sentinel > num_glyphs parses");
+
+            // Truncated Format 0 (only 7 glyph entries for 8 glyphs).
+            check(FontFace::parse(make_cid_with_fdselect({0, 0, 0, 0, 0, 0, 0, 0})) == nullptr,
+                  "truncated FDSelect Format 0 is rejected");
+
+            // Truncated Format 3 (header < 5 bytes, and missing sentinel byte).
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 1, 0})) == nullptr,
+                  "FDSelect Format 3 shorter than 5 bytes is rejected");
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 1, 0, 0, 0, 0})) == nullptr,
+                  "truncated FDSelect Format 3 missing sentinel is rejected");
+
+            // Format 3 with n_ranges == 0 when num_glyphs_ > 0.
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 0, 0, 8})) == nullptr,
+                  "FDSelect Format 3 with n_ranges == 0 is rejected");
+
+            // Format 3 with first[0] != 0.
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 1, 0, 1, 0, 0, 8})) == nullptr,
+                  "FDSelect Format 3 with first[0] != 0 is rejected");
+
+            // Format 3 with non-monotone ranges (duplicate first, decreasing first, sentinel <= last first).
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 8})) == nullptr,
+                  "FDSelect Format 3 with duplicate range first is rejected");
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 2, 0, 0, 0, 0, 4, 0, 0, 2})) == nullptr,
+                  "FDSelect Format 3 with sentinel < last first is rejected");
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 2, 0, 0, 0, 0, 4, 0, 0, 4})) == nullptr,
+                  "FDSelect Format 3 with sentinel == last first is rejected");
+            check(FontFace::parse(make_cid_with_fdselect({3, 0, 3, 0, 0, 0, 0, 5, 0, 0, 3, 0, 0, 8})) == nullptr,
+                  "FDSelect Format 3 with decreasing range first is rejected");
         }
     }
 
