@@ -262,6 +262,16 @@ struct ShapeModuleData {
     float spherical_direction = 0;
     float random_position = 0;
     bool align_to_direction = false;
+    int32_t placement_mode = 0;
+    int32_t mesh_shape_type_alt = -1;
+    int32_t mesh_material_index = 0;
+    float mesh_normal_offset = 0;
+    float mesh_scale_legacy = std::numeric_limits<float>::quiet_NaN();
+    bool use_mesh_material_index = false;
+    bool use_mesh_colors = true;
+    u::PPtr mesh;
+    u::PPtr mesh_renderer;
+    u::PPtr skinned_mesh_renderer;
     u::PPtr sprite;
     u::PPtr sprite_renderer;
 };
@@ -284,6 +294,16 @@ const ser::Field kShapeModuleFields[] = {
     SER_FLD(ShapeModuleData, "sphericalDirectionAmount", F32, spherical_direction),
     SER_FLD(ShapeModuleData, "randomPositionAmount", F32, random_position),
     SER_FLD(ShapeModuleData, "alignToDirection", Bool, align_to_direction),
+    SER_FLD(ShapeModuleData, "placementMode", I32, placement_mode),
+    SER_FLD(ShapeModuleData, "m_MeshShapeType", I32, mesh_shape_type_alt),
+    SER_FLD(ShapeModuleData, "m_MeshMaterialIndex", I32, mesh_material_index),
+    SER_FLD(ShapeModuleData, "m_MeshNormalOffset", F32, mesh_normal_offset),
+    SER_FLD(ShapeModuleData, "m_MeshScale", F32, mesh_scale_legacy),
+    SER_FLD(ShapeModuleData, "m_UseMeshMaterialIndex", Bool, use_mesh_material_index),
+    SER_FLD(ShapeModuleData, "m_UseMeshColors", Bool, use_mesh_colors),
+    SER_STRUCT(ShapeModuleData, "m_Mesh", mesh, &u::PPtr::kFields),
+    SER_STRUCT(ShapeModuleData, "m_MeshRenderer", mesh_renderer, &u::PPtr::kFields),
+    SER_STRUCT(ShapeModuleData, "m_SkinnedMeshRenderer", skinned_mesh_renderer, &u::PPtr::kFields),
     SER_STRUCT(ShapeModuleData, "m_Sprite", sprite, &u::PPtr::kFields),
     SER_STRUCT(ShapeModuleData, "m_SpriteRenderer", sprite_renderer, &u::PPtr::kFields),
 };
@@ -853,7 +873,22 @@ void apply_config(ser::ObjectHandle h, const ParticleSystemData& d, SystemConfig
     s.spherical_direction = sh.spherical_direction;
     s.random_position = sh.random_position;
     s.align_to_direction = sh.align_to_direction;
-    if (s.enabled && (s.type == kSprite || s.type == kSpriteRenderer)) {
+    s.mesh_shape_type = sh.mesh_shape_type_alt >= 0 ? sh.mesh_shape_type_alt : sh.placement_mode;
+    s.mesh_material_index = sh.mesh_material_index;
+    s.mesh_normal_offset = sh.mesh_normal_offset;
+    s.use_mesh_material_index = sh.use_mesh_material_index;
+    s.use_mesh_colors = sh.use_mesh_colors;
+    if (!std::isnan(sh.mesh_scale_legacy) &&
+        (s.type == kMesh || s.type == kMeshRenderer || s.type == kSkinnedMeshRenderer)) {
+        s.scale = {sh.mesh_scale_legacy, sh.mesh_scale_legacy, sh.mesh_scale_legacy};
+    }
+    if (s.type == kMesh) {
+        s.mesh_id = load_object_id(h, sh.mesh);
+    } else if (s.type == kMeshRenderer) {
+        s.mesh_renderer_id = load_object_id(h, sh.mesh_renderer);
+    } else if (s.type == kSkinnedMeshRenderer) {
+        s.skinned_mesh_renderer_id = load_object_id(h, sh.skinned_mesh_renderer);
+    } else if (s.enabled && (s.type == kSprite || s.type == kSpriteRenderer)) {
         s.sprite_id = load_object_id(h, sh.sprite);
         s.sprite_renderer_id = load_object_id(h, sh.sprite_renderer);
     }
@@ -1132,13 +1167,17 @@ void remap_references(ParticleSystem* ps, int32_t (*remap)(int32_t, void*), void
     auto mapped = [&](int32_t id) { return id ? remap(id, ctx) : 0; };
     const SystemConfig& c = ps->cfg();
     bool changed = mapped(c.main.custom_space_id) != c.main.custom_space_id ||
-                   mapped(c.shape.sprite_renderer_id) != c.shape.sprite_renderer_id;
+                   mapped(c.shape.sprite_renderer_id) != c.shape.sprite_renderer_id ||
+                   mapped(c.shape.mesh_renderer_id) != c.shape.mesh_renderer_id ||
+                   mapped(c.shape.skinned_mesh_renderer_id) != c.shape.skinned_mesh_renderer_id;
     if (c.sub_emitters)
         for (const SubEmitter& e : c.sub_emitters.raw()->emitters) changed = changed || mapped(e.system_id) != e.system_id;
     if (!changed) return;
     SystemConfig& w = ps->edit();
     w.main.custom_space_id = mapped(w.main.custom_space_id);
     w.shape.sprite_renderer_id = mapped(w.shape.sprite_renderer_id);
+    w.shape.mesh_renderer_id = mapped(w.shape.mesh_renderer_id);
+    w.shape.skinned_mesh_renderer_id = mapped(w.shape.skinned_mesh_renderer_id);
     if (w.sub_emitters)
         for (SubEmitter& e : w.sub_emitters.ensure().emitters) e.system_id = mapped(e.system_id);
 }

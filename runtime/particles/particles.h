@@ -32,9 +32,9 @@
 // rotation over lifetime and by speed, noise (a value-noise field, not Unity's exact one), texture sheet animation
 // (grid and sprites), sub-emitters (birth: the sub-system's rate and bursts over the parent particle's age, along its
 // path; death: the same schedule run from where it died, for one duration).
-// Mesh emission shapes start at the shape origin without sampling the mesh. Unsupported features include collision,
-// triggers, external forces, lights, trails, custom data, lifetime by emitter speed, ring buffer mode and custom
-// vertex streams. See docs/plan.md.
+// Mesh, MeshRenderer and SkinnedMeshRenderer shapes sample vertices, edges and triangles with normal offset, submesh
+// filtering and vertex colors. Unsupported features include collision, triggers, external forces, lights, trails,
+// custom data, lifetime by emitter speed, ring buffer mode and custom vertex streams. See docs/plan.md.
 #pragma once
 
 #include <cstdint>
@@ -268,6 +268,12 @@ struct ShapeModule {
     bool align_to_direction = false;
     int32_t sprite_id = 0, sprite_renderer_id = 0;  // Sprite / SpriteRenderer shapes, by instance id
     int32_t texture_id = 0;
+    int32_t mesh_id = 0, mesh_renderer_id = 0, skinned_mesh_renderer_id = 0;  // Mesh / MeshRenderer / SkinnedMeshRenderer shapes, by instance id
+    int32_t mesh_shape_type = 0;      // ParticleSystemMeshShapeType (serialized placementMode): 0 Vertex, 1 Edge, 2 Triangle
+    int32_t mesh_material_index = 0;  // submesh index when use_mesh_material_index is true
+    float mesh_normal_offset = 0;
+    bool use_mesh_material_index = false;
+    bool use_mesh_colors = true;      // Unity default: true
 };
 
 struct VelocityModule {
@@ -641,8 +647,9 @@ void step(ParticleSystem* ps, float dt);
 
 // Sets the run seed and clears the automatic seed counters for all hierarchy hashes.
 void reset_auto_seed(uint32_t seed = 0x5eed1234u);
-// Memory used by the automatic seed counters (for the stats log).
+// Memory used by the automatic seed counters and mesh shape sampling cache (for the stats log).
 HeapBytes identity_plays_memory();
+HeapBytes mesh_shape_cache_memory();
 
 // Systems that currently have at least one live particle (O(1) maintained in simulate.cpp).
 const std::vector<ParticleSystem*>& nonempty_systems();

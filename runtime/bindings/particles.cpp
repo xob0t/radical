@@ -1162,11 +1162,65 @@ PS_MODULE_PROP(ShapeModule, shape, radiusSpread, float, "System.Single", v.radiu
 PS_MODULE_PROP(ShapeModule, shape, arcMode, int32_t, "UnityEngine.ParticleSystemShapeMultiModeValue", v.arc.mode,
                v.arc.mode = x, 0)
 PS_MODULE_PROP(ShapeModule, shape, arcSpread, float, "System.Single", v.arc.spread, v.arc.spread = x, 0.0f)
+PS_MODULE_PROP(ShapeModule, shape, meshShapeType, int32_t, "UnityEngine.ParticleSystemMeshShapeType",
+               v.mesh_shape_type, v.mesh_shape_type = x, 0)
+PS_MODULE_PROP(ShapeModule, shape, normalOffset, float, "System.Single", v.mesh_normal_offset,
+               v.mesh_normal_offset = x, 0.0f)
+PS_MODULE_PROP(ShapeModule, shape, useMeshMaterialIndex, bool, "System.Boolean", v.use_mesh_material_index,
+               v.use_mesh_material_index = x, false)
+PS_MODULE_PROP(ShapeModule, shape, meshMaterialIndex, int32_t, "System.Int32", v.mesh_material_index,
+               v.mesh_material_index = x, 0)
+PS_MODULE_PROP(ShapeModule, shape, useMeshColors, bool, "System.Boolean", v.use_mesh_colors, v.use_mesh_colors = x,
+               true)
 
-// Unity 2020 static injected ShapeModule setters.
+// Unity 2020 static injected ShapeModule getters/setters.
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_shapeType_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              int32_t, shape_get_shape_type_injected, (ModuleRef* m)) {
+    return ShapeModule_get_shapeType(m);
+}
 RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_shapeType_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.ParticleSystemShapeType)",
               void, shape_set_shape_type_injected, (ModuleRef* m, int32_t v)) {
     ShapeModule_set_shapeType(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_meshShapeType_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              int32_t, shape_get_mesh_shape_type_injected, (ModuleRef* m)) {
+    return ShapeModule_get_meshShapeType(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_meshShapeType_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.ParticleSystemMeshShapeType)",
+              void, shape_set_mesh_shape_type_injected, (ModuleRef* m, int32_t v)) {
+    ShapeModule_set_meshShapeType(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_normalOffset_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              float, shape_get_normal_offset_injected, (ModuleRef* m)) {
+    return ShapeModule_get_normalOffset(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_normalOffset_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)",
+              void, shape_set_normal_offset_injected, (ModuleRef* m, float v)) {
+    ShapeModule_set_normalOffset(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_useMeshMaterialIndex_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              bool, shape_get_use_mesh_material_index_injected, (ModuleRef* m)) {
+    return ShapeModule_get_useMeshMaterialIndex(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_useMeshMaterialIndex_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Boolean)",
+              void, shape_set_use_mesh_material_index_injected, (ModuleRef* m, bool v)) {
+    ShapeModule_set_useMeshMaterialIndex(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_meshMaterialIndex_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              int32_t, shape_get_mesh_material_index_injected, (ModuleRef* m)) {
+    return ShapeModule_get_meshMaterialIndex(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_meshMaterialIndex_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Int32)",
+              void, shape_set_mesh_material_index_injected, (ModuleRef* m, int32_t v)) {
+    ShapeModule_set_meshMaterialIndex(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_useMeshColors_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              bool, shape_get_use_mesh_colors_injected, (ModuleRef* m)) {
+    return ShapeModule_get_useMeshColors(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_useMeshColors_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Boolean)",
+              void, shape_set_use_mesh_colors_injected, (ModuleRef* m, bool v)) {
+    ShapeModule_set_useMeshColors(m, v);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_radius_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)",
               void, shape_set_radius_injected, (ModuleRef* m, float v)) {
@@ -1245,6 +1299,81 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_texture_Injected(Unit
         Object* o = object_from_ptr(t);
         ps->edit().shape.texture_id = o ? o->instance_id : 0;
     }
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_mesh_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              intptr_t, shape_get_mesh, (ModuleRef * m)) {
+    ParticleSystem* ps = sys(m);
+    return ps ? managed::return_object(find_object(ps->cfg().shape.mesh_id)) : 0;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_mesh_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)",
+              void, shape_set_mesh, (ModuleRef * m, intptr_t mesh)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        auto* obj = object_cast<render::Mesh>(mesh);
+        ps->edit().shape.mesh_id = obj ? obj->instance_id : 0;
+    }
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_mesh_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.Mesh)",
+              void, shape_set_mesh_2020, (ModuleRef * m, Il2CppObject* mesh)) {
+    shape_set_mesh(m, managed::cached_ptr(mesh));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_mesh()", Il2CppObject*, shape_get_mesh_direct,
+              (ModuleRef * m)) {
+    ParticleSystem* ps = sys(m);
+    return ps ? managed::wrapper_of(find_object(ps->cfg().shape.mesh_id)) : nullptr;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_mesh(UnityEngine.Mesh)", void, shape_set_mesh_direct,
+              (ModuleRef * m, Il2CppObject* mesh)) {
+    shape_set_mesh(m, managed::cached_ptr(mesh));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_meshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              intptr_t, shape_get_mesh_renderer, (ModuleRef * m)) {
+    ParticleSystem* ps = sys(m);
+    return ps ? managed::return_object(find_object(ps->cfg().shape.mesh_renderer_id)) : 0;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_meshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)",
+              void, shape_set_mesh_renderer, (ModuleRef * m, intptr_t r)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        auto* mr = object_cast<render::MeshRenderer>(r);
+        ps->edit().shape.mesh_renderer_id = mr ? mr->instance_id : 0;
+    }
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_meshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.MeshRenderer)",
+              void, shape_set_mesh_renderer_2020, (ModuleRef * m, Il2CppObject* r)) {
+    shape_set_mesh_renderer(m, managed::cached_ptr(r));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_meshRenderer()", Il2CppObject*,
+              shape_get_mesh_renderer_direct, (ModuleRef * m)) {
+    ParticleSystem* ps = sys(m);
+    return ps ? managed::wrapper_of(find_object(ps->cfg().shape.mesh_renderer_id)) : nullptr;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_meshRenderer(UnityEngine.MeshRenderer)", void,
+              shape_set_mesh_renderer_direct, (ModuleRef * m, Il2CppObject* r)) {
+    shape_set_mesh_renderer(m, managed::cached_ptr(r));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_skinnedMeshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&)",
+              intptr_t, shape_get_skinned_mesh_renderer, (ModuleRef * m)) {
+    ParticleSystem* ps = sys(m);
+    return ps ? managed::return_object(find_object(ps->cfg().shape.skinned_mesh_renderer_id)) : 0;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_skinnedMeshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)",
+              void, shape_set_skinned_mesh_renderer, (ModuleRef * m, intptr_t r)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        auto* smr = object_cast<render::SkinnedMeshRenderer>(r);
+        ps->edit().shape.skinned_mesh_renderer_id = smr ? smr->instance_id : 0;
+    }
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_skinnedMeshRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.SkinnedMeshRenderer)",
+              void, shape_set_skinned_mesh_renderer_2020, (ModuleRef * m, Il2CppObject* r)) {
+    shape_set_skinned_mesh_renderer(m, managed::cached_ptr(r));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_skinnedMeshRenderer()", Il2CppObject*,
+              shape_get_skinned_mesh_renderer_direct, (ModuleRef * m)) {
+    ParticleSystem* ps = sys(m);
+    return ps ? managed::wrapper_of(find_object(ps->cfg().shape.skinned_mesh_renderer_id)) : nullptr;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_skinnedMeshRenderer(UnityEngine.SkinnedMeshRenderer)", void,
+              shape_set_skinned_mesh_renderer_direct, (ModuleRef * m, Il2CppObject* r)) {
+    shape_set_skinned_mesh_renderer(m, managed::cached_ptr(r));
 }
 
 // --- Other modules ----------------------------------------------------------------------------------------------------

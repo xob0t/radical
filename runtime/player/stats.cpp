@@ -770,8 +770,9 @@ void log_memory(const char* when) {
     const HeapBytes first_use_list = first_use::list_memory();
     const HeapBytes physics_steps = physics2d::step_cache_memory();
     const HeapBytes particle_plays = particles::identity_plays_memory();
-    const size_t tables_cost =
-        ptm.find_index.cost + ptm.script_lists.cost + first_use_list.cost + physics_steps.cost + particle_plays.cost;
+    const HeapBytes particle_mesh_shapes = particles::mesh_shape_cache_memory();
+    const size_t tables_cost = ptm.find_index.cost + ptm.script_lists.cost + first_use_list.cost + physics_steps.cost +
+                               particle_plays.cost + particle_mesh_shapes.cost;
     const double db_cache_structs_mib = mib(double(dbm.cached_structs.cost));
     const double db_cache_raw_mib = mib(double(dbm.cached_raw_blobs.cost));
     const double asset_tables_mib = mib(double(atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.exec_order.cost));

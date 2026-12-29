@@ -16,6 +16,9 @@
 #include "particles/internal.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/matrix.h"
+#include "render/objects.h"
+#include "render/renderer.h"
 #include "core/mutex.h"
 
 namespace radical::particles {
@@ -427,12 +430,218 @@ Quaternion euler_deg(Vector3 e) {
     return axis(e.y, 1) * axis(e.x, 0) * axis(e.z, 2);
 }
 
+// --- Mesh emission shape sampling cache ---------------------------------------------------------------------------
+//
+// Caches CPU vertex positions, unit normals, vertex colors, triangle indices, and lazy area/edge-length CDFs for
+// meshes sampled by ShapeModule (Mesh / MeshRenderer / SkinnedMeshRenderer). Keyed by (mesh_id, revision, submesh
+// range) so shared meshes hit one entry with zero per-particle heap allocations. Cleared via forget_mesh_shape_cache
+// when a Mesh retires or is destroyed.
+
+struct MeshShapeCache {
+    int32_t mesh_id = 0;
+    uint64_t revision = 0;
+    int32_t submesh_start = 0;
+    int32_t submesh_count = 0;
+    bool submesh_filtered = false;
+    bool ok = false;
+    bool has_normals = false;
+    bool has_colors = false;
+    bool tri_cdf_built = false;
+    bool edge_cdf_built = false;
+    std::vector<Vector3> positions;
+    std::vector<Vector3> normals;
+    std::vector<Color> colors;
+    std::vector<uint32_t> submesh_verts;  // sorted unique vertex indices when submesh_filtered
+    std::vector<uint32_t> tri_indices;    // 3 * num_tris (Triangles + Quads expanded)
+    std::vector<float> tri_area_cdf;      // num_tris, normalized [0, 1] (empty if total area == 0)
+    std::vector<float> edge_len_cdf;      // 3 * num_tris, normalized [0, 1] (empty if total length == 0)
+};
+
+constexpr size_t kMeshShapeCacheSlots = 16;
+MeshShapeCache g_mesh_shape_cache[kMeshShapeCacheSlots];
+uint64_t g_mesh_shape_use[kMeshShapeCacheSlots] = {};
+uint64_t g_mesh_shape_clock = 0;
+
+void ensure_tri_area_cdf(MeshShapeCache& c) {
+    if (c.tri_cdf_built) return;
+    c.tri_cdf_built = true;
+    const size_t ntris = c.tri_indices.size() / 3;
+    if (ntris == 0) return;
+    c.tri_area_cdf.resize(ntris);
+    double total = 0.0;
+    for (size_t t = 0; t < ntris; ++t) {
+        const Vector3& a = c.positions[c.tri_indices[t * 3 + 0]];
+        const Vector3& b = c.positions[c.tri_indices[t * 3 + 1]];
+        const Vector3& d = c.positions[c.tri_indices[t * 3 + 2]];
+        const float area2 = length(cross(b - a, d - a));
+        if (std::isfinite(area2) && area2 > 0.0f) total += double(area2);
+        c.tri_area_cdf[t] = float(total);
+    }
+    if (total > 0.0) {
+        const double inv = 1.0 / total;
+        for (size_t t = 0; t < ntris; ++t) c.tri_area_cdf[t] = float(double(c.tri_area_cdf[t]) * inv);
+        c.tri_area_cdf.back() = 1.0f;
+    } else {
+        c.tri_area_cdf.clear();
+    }
+}
+
+void ensure_edge_len_cdf(MeshShapeCache& c) {
+    if (c.edge_cdf_built) return;
+    c.edge_cdf_built = true;
+    const size_t ntris = c.tri_indices.size() / 3;
+    if (ntris == 0) return;
+    const size_t nedges = ntris * 3;
+    c.edge_len_cdf.resize(nedges);
+    double total = 0.0;
+    for (size_t t = 0; t < ntris; ++t) {
+        const uint32_t i0 = c.tri_indices[t * 3 + 0];
+        const uint32_t i1 = c.tri_indices[t * 3 + 1];
+        const uint32_t i2 = c.tri_indices[t * 3 + 2];
+        const float l0 = length(c.positions[i1] - c.positions[i0]);
+        const float l1 = length(c.positions[i2] - c.positions[i1]);
+        const float l2 = length(c.positions[i0] - c.positions[i2]);
+        if (std::isfinite(l0) && l0 > 0.0f) total += double(l0);
+        c.edge_len_cdf[t * 3 + 0] = float(total);
+        if (std::isfinite(l1) && l1 > 0.0f) total += double(l1);
+        c.edge_len_cdf[t * 3 + 1] = float(total);
+        if (std::isfinite(l2) && l2 > 0.0f) total += double(l2);
+        c.edge_len_cdf[t * 3 + 2] = float(total);
+    }
+    if (total > 0.0) {
+        const double inv = 1.0 / total;
+        for (size_t e = 0; e < nedges; ++e) c.edge_len_cdf[e] = float(double(c.edge_len_cdf[e]) * inv);
+        c.edge_len_cdf.back() = 1.0f;
+    } else {
+        c.edge_len_cdf.clear();
+    }
+}
+
+const MeshShapeCache* acquire_mesh_shape_cache(const render::Mesh* m, int32_t sub_start, int32_t sub_count,
+                                               int32_t placement_mode, int8_t& out_slot) {
+    out_slot = -1;
+    if (!m || m->is_destroyed()) return nullptr;
+    const int32_t mid = m->instance_id;
+    const uint64_t rev = m->revision();
+    size_t lru_slot = 0;
+    size_t same_key_slot = kMeshShapeCacheSlots;
+    for (size_t i = 0; i < kMeshShapeCacheSlots; ++i) {
+        MeshShapeCache& c = g_mesh_shape_cache[i];
+        if (c.mesh_id == mid && c.submesh_start == sub_start && c.submesh_count == sub_count) {
+            if (c.revision == rev) {
+                g_mesh_shape_use[i] = ++g_mesh_shape_clock;
+                if (!c.ok) return nullptr;
+                if (placement_mode == 1) ensure_edge_len_cdf(c);
+                else if (placement_mode == 2) ensure_tri_area_cdf(c);
+                out_slot = int8_t(i);
+                return &c;
+            }
+            same_key_slot = i;
+        }
+        if (g_mesh_shape_use[i] < g_mesh_shape_use[lru_slot]) lru_slot = i;
+    }
+    const size_t slot = same_key_slot < kMeshShapeCacheSlots ? same_key_slot : lru_slot;
+    g_mesh_shape_use[slot] = ++g_mesh_shape_clock;
+    MeshShapeCache& c = g_mesh_shape_cache[slot];
+    c = MeshShapeCache{};
+    c.mesh_id = mid;
+    c.revision = rev;
+    c.submesh_start = sub_start;
+    c.submesh_count = sub_count;
+    const int32_t total_sub = m->submesh_count();
+    c.submesh_filtered = (sub_start != 0 || sub_count != total_sub);
+
+    const int nv = m->vertex_count();
+    if (nv <= 0 || !m->has_channel(0) || !m->ensure_cpu_data()) return nullptr;
+    std::vector<uint8_t> bytes;
+    if (!m->read_channel(0, gfx::AttribFormat::Float32, 3, bytes) || bytes.size() != size_t(nv) * sizeof(Vector3))
+        return nullptr;
+    c.positions.resize(size_t(nv));
+    std::memcpy(c.positions.data(), bytes.data(), bytes.size());
+
+    if (m->has_channel(1) && m->read_channel(1, gfx::AttribFormat::Float32, 3, bytes) &&
+        bytes.size() == size_t(nv) * sizeof(Vector3)) {
+        c.normals.resize(size_t(nv));
+        std::memcpy(c.normals.data(), bytes.data(), bytes.size());
+        for (Vector3& n : c.normals) {
+            const float len = length(n);
+            n = (std::isfinite(len) && len > 1e-6f) ? (n * (1.0f / len)) : Vector3{0, 1, 0};
+        }
+        c.has_normals = true;
+    }
+
+    if (m->has_channel(3) && m->read_channel(3, gfx::AttribFormat::Float32, 4, bytes) &&
+        bytes.size() == size_t(nv) * sizeof(Color)) {
+        c.colors.resize(size_t(nv));
+        std::memcpy(c.colors.data(), bytes.data(), bytes.size());
+        if (const render::MeshBlob* cb = m->channel(3); cb && cb->dim < 4) {
+            for (Color& col : c.colors) col.a = 1.0f;
+        }
+        c.has_colors = true;
+    }
+
+    std::vector<uint32_t> idx;
+    const uint32_t unv = uint32_t(nv);
+    for (int32_t si = sub_start; si < sub_start + sub_count; ++si) {
+        if (si < 0 || si >= total_sub) continue;
+        if (!m->read_indices(si, /*apply_base_vertex=*/true, idx) || idx.empty()) continue;
+        if (c.submesh_filtered) {
+            c.submesh_verts.reserve(c.submesh_verts.size() + idx.size());
+            for (uint32_t v : idx) {
+                if (v < unv) c.submesh_verts.push_back(v);
+            }
+        }
+        const int topo = m->topology(si);
+        if (topo == 0) {  // Triangles
+            c.tri_indices.reserve(c.tri_indices.size() + idx.size() - idx.size() % 3);
+            for (size_t i = 0; i + 2 < idx.size(); i += 3) {
+                const uint32_t a = idx[i], b = idx[i + 1], d = idx[i + 2];
+                if (a < unv && b < unv && d < unv) {
+                    c.tri_indices.push_back(a);
+                    c.tri_indices.push_back(b);
+                    c.tri_indices.push_back(d);
+                }
+            }
+        } else if (topo == 2) {  // Quads -> two triangles
+            c.tri_indices.reserve(c.tri_indices.size() + (idx.size() / 4) * 6);
+            for (size_t q = 0; q + 3 < idx.size(); q += 4) {
+                const uint32_t a = idx[q], b = idx[q + 1], d = idx[q + 2], e = idx[q + 3];
+                if (a < unv && b < unv && d < unv && e < unv) {
+                    c.tri_indices.push_back(a);
+                    c.tri_indices.push_back(b);
+                    c.tri_indices.push_back(d);
+                    c.tri_indices.push_back(a);
+                    c.tri_indices.push_back(d);
+                    c.tri_indices.push_back(e);
+                }
+            }
+        }
+    }
+    if (c.submesh_filtered && !c.submesh_verts.empty()) {
+        std::sort(c.submesh_verts.begin(), c.submesh_verts.end());
+        c.submesh_verts.erase(std::unique(c.submesh_verts.begin(), c.submesh_verts.end()), c.submesh_verts.end());
+    }
+
+    c.ok = !c.positions.empty();
+    if (!c.ok) return nullptr;
+    if (placement_mode == 1) ensure_edge_len_cdf(c);
+    else if (placement_mode == 2) ensure_tri_area_cdf(c);
+    out_slot = int8_t(slot);
+    return &c;
+}
+
 // Per-system emitter shape invariants, prepared once per step (or once for an entire prewarm).
 struct PreparedShape {
     bool enabled = false;
     bool has_rot = false;
     bool has_scale = false;
     bool has_sprite = false;
+    bool use_renderer_xform = false;
+    int8_t mesh_cache_slot = -1;
+    int32_t mesh_id = 0;
+    uint64_t mesh_rev = 0;
+    int32_t mesh_sub_start = 0;
+    int32_t mesh_sub_count = 0;
     float radius = 0.0f;
     float thick = 1.0f;
     float inner_dim2 = 0.0f;
@@ -441,10 +650,18 @@ struct PreparedShape {
     float sprite_w = 0.0f, sprite_h = 0.0f;
     Vector2 sprite_pivot{0, 0};
     Mat3 rot;
+    render::Matrix4 renderer_l2w = render::Matrix4::identity();
+    Mat3 renderer_normal_to_world;
 };
 
-void prepare_shape(const ShapeModule& s, PreparedShape& out) {
+void prepare_shape(const ParticleSystem* ps, const ShapeModule& s, PreparedShape& out) {
     out.enabled = s.enabled;
+    out.use_renderer_xform = false;
+    out.mesh_cache_slot = -1;
+    out.mesh_id = 0;
+    out.mesh_rev = 0;
+    out.mesh_sub_start = 0;
+    out.mesh_sub_count = 0;
     if (!s.enabled) return;
     out.radius = s.radius.value;
     out.thick = std::clamp(s.radius_thickness, 0.0f, 1.0f);
@@ -490,15 +707,88 @@ void prepare_shape(const ShapeModule& s, PreparedShape& out) {
             }
             break;
         }
+        case kMesh:
+        case kMeshRenderer:
+        case kSkinnedMeshRenderer: {
+            const render::Mesh* m = nullptr;
+            const Transform* renderer_tf = nullptr;
+            int32_t base_start = 0;
+            int32_t base_count = 0;
+            if (s.type == kMesh) {
+                if (s.mesh_id) m = fast_object_cast<render::Mesh>(find_object(s.mesh_id));
+            } else if (s.type == kMeshRenderer) {
+                if (s.mesh_renderer_id) {
+                    if (auto* mr = fast_object_cast<render::MeshRenderer>(find_object(s.mesh_renderer_id));
+                        mr && !mr->is_destroyed()) {
+                        m = mr->active_mesh();
+                        renderer_tf = mr->render_transform();
+                        if (mr->batch_count > 0) {
+                            base_start = mr->first_submesh;
+                            base_count = mr->batch_count;
+                        }
+                    }
+                }
+            } else if (s.skinned_mesh_renderer_id) {
+                if (auto* smr = fast_object_cast<render::SkinnedMeshRenderer>(find_object(s.skinned_mesh_renderer_id));
+                    smr && !smr->is_destroyed()) {
+                    m = smr->active_mesh();
+                    renderer_tf = smr->render_transform();
+                }
+            }
+            if (m && !m->is_destroyed()) {
+                const int32_t total_sub = m->submesh_count();
+                if (base_count <= 0) {
+                    base_start = 0;
+                    base_count = total_sub;
+                } else if (base_start < 0 || base_start + base_count > total_sub) {
+                    break;
+                }
+                int32_t sub_start = base_start;
+                int32_t sub_count = base_count;
+                if (s.use_mesh_material_index) {
+                    if (s.mesh_material_index < 0 || s.mesh_material_index >= base_count) break;
+                    sub_start = base_start + s.mesh_material_index;
+                    sub_count = 1;
+                }
+                int8_t slot = -1;
+                if (acquire_mesh_shape_cache(m, sub_start, sub_count, s.mesh_shape_type, slot)) {
+                    out.mesh_cache_slot = slot;
+                    out.mesh_id = m->instance_id;
+                    out.mesh_rev = m->revision();
+                    out.mesh_sub_start = sub_start;
+                    out.mesh_sub_count = sub_count;
+                    const Transform* ps_tf = (ps && ps->game_object) ? ps->game_object->transform() : nullptr;
+                    if (renderer_tf && !renderer_tf->is_destroyed() && renderer_tf != ps_tf) {
+                        out.use_renderer_xform = true;
+                        out.renderer_l2w = render::transform_local_to_world(renderer_tf);
+                        const Vector3 c0{out.renderer_l2w.m[0], out.renderer_l2w.m[1], out.renderer_l2w.m[2]};
+                        const Vector3 c1{out.renderer_l2w.m[4], out.renderer_l2w.m[5], out.renderer_l2w.m[6]};
+                        const Vector3 c2{out.renderer_l2w.m[8], out.renderer_l2w.m[9], out.renderer_l2w.m[10]};
+                        const Vector3 cof0 = cross(c1, c2);
+                        const Vector3 cof1 = cross(c2, c0);
+                        const Vector3 cof2 = cross(c0, c1);
+                        const float det = dot(c0, cof0);
+                        if (std::isfinite(det) && std::fabs(det) > 1e-20f) {
+                            const float sgn = det < 0.0f ? -1.0f : 1.0f;
+                            out.renderer_normal_to_world = Mat3::from_columns(cof0 * sgn, cof1 * sgn, cof2 * sgn);
+                        } else {
+                            out.renderer_normal_to_world = Mat3::rotation(fast_transform_rot(renderer_tf));
+                        }
+                    }
+                }
+            }
+            break;
+        }
         default: break;
     }
 }
 
-// A point and direction of the shape in emitter space (before the emitter's scale).
+// A point and direction of the shape in emitter space (before the emitter's scale), plus optional mesh vertex color.
 void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, int32_t index, int32_t count,
-                  Vector3& pos, Vector3& dir) {
+                  Vector3& pos, Vector3& dir, Color& mesh_color, bool& has_mesh_color) {
     pos = {0, 0, 0};
     dir = {0, 0, 1};
+    has_mesh_color = false;
     if (!ps_shape.enabled) return;
     const ShapeModule& s = ps->cfg().shape;
     const float radius = ps_shape.radius;
@@ -603,7 +893,133 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
             dir = {0, 0, 1};
             break;
         }
-        default: break;  // Mesh shapes start at the shape origin before the transform and random offset.
+        case kMesh:
+        case kMeshRenderer:
+        case kSkinnedMeshRenderer: {
+            const MeshShapeCache* mc = nullptr;
+            if (ps_shape.mesh_cache_slot >= 0 && ps_shape.mesh_cache_slot < int8_t(kMeshShapeCacheSlots)) {
+                const MeshShapeCache& cand = g_mesh_shape_cache[size_t(ps_shape.mesh_cache_slot)];
+                if (cand.ok && cand.mesh_id == ps_shape.mesh_id && cand.revision == ps_shape.mesh_rev &&
+                    cand.submesh_start == ps_shape.mesh_sub_start && cand.submesh_count == ps_shape.mesh_sub_count) {
+                    mc = &cand;
+                }
+            }
+            if (!mc) break;
+            auto face_normal_or_up = [](const Vector3& a, const Vector3& b, const Vector3& d) -> Vector3 {
+                const Vector3 fn = cross(b - a, d - a);
+                const float len = length(fn);
+                return (std::isfinite(len) && len > 1e-6f) ? (fn * (1.0f / len)) : Vector3{0, 1, 0};
+            };
+            Vector3 normal{0, 1, 0};
+            bool sampled = false;
+            if (s.mesh_shape_type == 1) {  // Edge
+                const size_t ntris = mc->tri_indices.size() / 3;
+                if (ntris > 0) {
+                    const size_t nedges = ntris * 3;
+                    size_t ei = 0;
+                    if (mc->edge_len_cdf.size() == nedges) {
+                        const float u = r.value();
+                        const auto it = std::lower_bound(mc->edge_len_cdf.begin(), mc->edge_len_cdf.end(), u);
+                        ei = std::min<size_t>(size_t(it - mc->edge_len_cdf.begin()), nedges - 1);
+                    } else {
+                        ei = size_t(r.next() % uint32_t(nedges));
+                    }
+                    const size_t ti = ei / 3;
+                    const size_t side = ei % 3;
+                    const uint32_t i0 = mc->tri_indices[ti * 3 + side];
+                    const uint32_t i1 = mc->tri_indices[ti * 3 + ((side + 1) % 3)];
+                    const float t = r.value();
+                    pos = mc->positions[i0] + (mc->positions[i1] - mc->positions[i0]) * t;
+                    if (mc->has_normals) {
+                        const Vector3 n = mc->normals[i0] + (mc->normals[i1] - mc->normals[i0]) * t;
+                        const float len = length(n);
+                        normal = (std::isfinite(len) && len > 1e-6f)
+                                     ? (n * (1.0f / len))
+                                     : face_normal_or_up(mc->positions[mc->tri_indices[ti * 3 + 0]],
+                                                         mc->positions[mc->tri_indices[ti * 3 + 1]],
+                                                         mc->positions[mc->tri_indices[ti * 3 + 2]]);
+                    } else {
+                        normal = face_normal_or_up(mc->positions[mc->tri_indices[ti * 3 + 0]],
+                                                   mc->positions[mc->tri_indices[ti * 3 + 1]],
+                                                   mc->positions[mc->tri_indices[ti * 3 + 2]]);
+                    }
+                    if (s.use_mesh_colors && mc->has_colors) {
+                        const Color& c0 = mc->colors[i0];
+                        const Color& c1 = mc->colors[i1];
+                        mesh_color = {c0.r + (c1.r - c0.r) * t, c0.g + (c1.g - c0.g) * t,
+                                      c0.b + (c1.b - c0.b) * t, c0.a + (c1.a - c0.a) * t};
+                        has_mesh_color = true;
+                    }
+                    sampled = true;
+                }
+            } else if (s.mesh_shape_type == 2) {  // Triangle
+                const size_t ntris = mc->tri_indices.size() / 3;
+                if (ntris > 0) {
+                    size_t ti = 0;
+                    if (mc->tri_area_cdf.size() == ntris) {
+                        const float u = r.value();
+                        const auto it = std::lower_bound(mc->tri_area_cdf.begin(), mc->tri_area_cdf.end(), u);
+                        ti = std::min<size_t>(size_t(it - mc->tri_area_cdf.begin()), ntris - 1);
+                    } else {
+                        ti = size_t(r.next() % uint32_t(ntris));
+                    }
+                    const uint32_t i0 = mc->tri_indices[ti * 3 + 0];
+                    const uint32_t i1 = mc->tri_indices[ti * 3 + 1];
+                    const uint32_t i2 = mc->tri_indices[ti * 3 + 2];
+                    const float su = std::sqrt(r.value());
+                    const float v = r.value();
+                    const float b0 = 1.0f - su;
+                    const float b1 = su * (1.0f - v);
+                    const float b2 = su * v;
+                    const Vector3& p0 = mc->positions[i0];
+                    const Vector3& p1 = mc->positions[i1];
+                    const Vector3& p2 = mc->positions[i2];
+                    pos = p0 * b0 + p1 * b1 + p2 * b2;
+                    if (mc->has_normals) {
+                        const Vector3 n = mc->normals[i0] * b0 + mc->normals[i1] * b1 + mc->normals[i2] * b2;
+                        const float len = length(n);
+                        normal = (std::isfinite(len) && len > 1e-6f) ? (n * (1.0f / len))
+                                                                     : face_normal_or_up(p0, p1, p2);
+                    } else {
+                        normal = face_normal_or_up(p0, p1, p2);
+                    }
+                    if (s.use_mesh_colors && mc->has_colors) {
+                        const Color& c0 = mc->colors[i0];
+                        const Color& c1 = mc->colors[i1];
+                        const Color& c2 = mc->colors[i2];
+                        mesh_color = {c0.r * b0 + c1.r * b1 + c2.r * b2, c0.g * b0 + c1.g * b1 + c2.g * b2,
+                                      c0.b * b0 + c1.b * b1 + c2.b * b2, c0.a * b0 + c1.a * b1 + c2.a * b2};
+                        has_mesh_color = true;
+                    }
+                    sampled = true;
+                }
+            } else {  // Vertex (0, default)
+                uint32_t vi = 0;
+                if (mc->submesh_filtered) {
+                    if (!mc->submesh_verts.empty()) {
+                        vi = mc->submesh_verts[size_t(r.next() % uint32_t(mc->submesh_verts.size()))];
+                        sampled = true;
+                    }
+                } else if (!mc->positions.empty()) {
+                    vi = r.next() % uint32_t(mc->positions.size());
+                    sampled = true;
+                }
+                if (sampled) {
+                    pos = mc->positions[vi];
+                    normal = mc->has_normals ? mc->normals[vi] : Vector3{0, 1, 0};
+                    if (s.use_mesh_colors && mc->has_colors) {
+                        mesh_color = mc->colors[vi];
+                        has_mesh_color = true;
+                    }
+                }
+            }
+            if (sampled) {
+                if (s.mesh_normal_offset != 0.0f) pos = pos + normal * s.mesh_normal_offset;
+                dir = normal;
+            }
+            break;
+        }
+        default: break;
     }
     // The shape's own transform.
     if (ps_shape.has_scale) pos = mul(pos, s.scale);
@@ -658,7 +1074,7 @@ struct PreparedSpawn {
 void prepare_spawn(const ParticleSystem* ps, const Frame& f, PreparedSpawn& out) {
     const SystemConfig& c = ps->cfg();
     const MainModule& m = c.main;
-    prepare_shape(c.shape, out.shape);
+    prepare_shape(ps, c.shape, out.shape);
     out.start_color_const = (m.start_color.mode == kColor);
     out.start_color_packed = out.start_color_const ? pack_color(m.start_color.max_color) : 0u;
     out.inherit_vel_on = c.inherit_velocity && c.inherit_velocity.raw()->enabled;
@@ -839,7 +1255,16 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
         (overrides && overrides->start_lifetime_set) ? overrides->particle.start_lifetime : eval_with_rng(m.start_lifetime, tn, r);
     if (!(life > 0) && !(life == 0.0f && age == 0.0f)) return;
     Vector3 spos, sdir;
-    sample_shape(ps, sp.shape, r, index, count, spos, sdir);
+    Color mesh_color{1, 1, 1, 1};
+    bool has_mesh_color = false;
+    sample_shape(ps, sp.shape, r, index, count, spos, sdir, mesh_color, has_mesh_color);
+    const bool use_renderer_xform = sp.shape.use_renderer_xform && !world_origin;
+    Vector3 wdir{0, 1, 0};
+    if (use_renderer_xform) {
+        const Vector3 wn = sp.shape.renderer_normal_to_world * sdir;
+        const float wlen = length(wn);
+        wdir = (std::isfinite(wlen) && wlen > 1e-6f) ? (wn * (1.0f / wlen)) : Vector3{0, 1, 0};
+    }
     const float speed = eval_with_rng(m.start_speed, tn, r);
     if (overrides && overrides->start_size_set) {
         p.start_size = overrides->particle.start_size;
@@ -861,16 +1286,26 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
         } else {
             p.rotation = {0.0f, 0.0f, eval_with_rng(m.start_rotation, tn, r)};
         }
-        if (sp.align_to_dir) p.rotation.z += detmath::atan2(sdir.x, sdir.y);
+        if (sp.align_to_dir) {
+            const Vector3 adir =
+                use_renderer_xform ? (f.emitter_rot_is_identity ? wdir : f.emitter_rot.transposed() * wdir) : sdir;
+            p.rotation.z += detmath::atan2(adir.x, adir.y);
+        }
     }
     if (overrides && overrides->start_color_set) {
         p.start_color = overrides->particle.start_color;
-    } else if (sp.start_color_const && inherit_color == 0xffffffffu) {
+    } else if (sp.start_color_const && inherit_color == 0xffffffffu && !has_mesh_color) {
         r.next();
         p.start_color = sp.start_color_packed;
     } else {
         Color col = m.start_color.eval(tn, r.value());
         if (inherit_color != 0xffffffffu) col = mul_color(col, inherit_color);
+        if (has_mesh_color) {
+            col.r *= mesh_color.r;
+            col.g *= mesh_color.g;
+            col.b *= mesh_color.b;
+            col.a *= mesh_color.a;
+        }
         p.start_color = pack_color(col);
     }
     p.angular_velocity =
@@ -884,7 +1319,9 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
     const bool in_local_space = f.is_local_space;
     const Vector3 local = sp.has_shape_scale ? mul(spos, f.shape_scale) : spos;
     Vector3 shape_sim_pos;
-    if (in_local_space && !world_origin) {
+    if (use_renderer_xform) {
+        shape_sim_pos = world_to_sim_point(f, sp.shape.renderer_l2w.point(spos));
+    } else if (in_local_space && !world_origin) {
         // Avoid round-tripping through world space in Local simulation space.
         shape_sim_pos = (m.scaling_mode == 2) ? local : spos;
     } else {
@@ -900,7 +1337,9 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
     }
     if (overrides && overrides->position_set) {
         if (overrides->apply_shape_to_position) {
-            if (in_local_space) {
+            if (use_renderer_xform) {
+                p.position = overrides->particle.position + f.world_to_sim * sp.shape.renderer_l2w.vector(spos);
+            } else if (in_local_space) {
                 p.position = overrides->particle.position + shape_sim_pos;
             } else {
                 const Vector3 shape_off = f.emitter_rot_is_identity ? local : (f.emitter_rot * local);
@@ -915,8 +1354,12 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
     if (overrides && overrides->velocity_set) {
         p.velocity = overrides->particle.velocity;
     } else {
-        const Vector3 sv = sdir * speed;
-        p.velocity = f.local_to_sim_is_identity ? sv : (f.local_to_sim * sv);
+        if (use_renderer_xform) {
+            p.velocity = f.world_to_sim * (wdir * speed);
+        } else {
+            const Vector3 sv = sdir * speed;
+            p.velocity = f.local_to_sim_is_identity ? sv : (f.local_to_sim * sv);
+        }
         if (sp.inherit_vel_on && !world_origin) {
             const float k = eval_with_rng(c.inherit_velocity.raw()->curve, tn, r);
             if (!sp.emitter_vel_zero) p.velocity = p.velocity + f.world_to_sim * (ps->emitter_velocity * k);
@@ -2953,5 +3396,29 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
 }
 
 HeapBytes identity_plays_memory() { return unordered_heap_bytes(g_identity_plays); }
+
+HeapBytes mesh_shape_cache_memory() {
+    HeapBytes h;
+    for (const MeshShapeCache& c : g_mesh_shape_cache) {
+        h.add(c.positions.capacity() * sizeof(Vector3));
+        h.add(c.normals.capacity() * sizeof(Vector3));
+        h.add(c.colors.capacity() * sizeof(Color));
+        h.add(c.submesh_verts.capacity() * sizeof(uint32_t));
+        h.add(c.tri_indices.capacity() * sizeof(uint32_t));
+        h.add(c.tri_area_cdf.capacity() * sizeof(float));
+        h.add(c.edge_len_cdf.capacity() * sizeof(float));
+    }
+    return h;
+}
+
+void forget_mesh_shape_cache(int32_t mesh_id) {
+    if (!mesh_id) return;
+    for (size_t i = 0; i < kMeshShapeCacheSlots; ++i) {
+        if (g_mesh_shape_cache[i].mesh_id == mesh_id) {
+            g_mesh_shape_cache[i] = MeshShapeCache{};
+            g_mesh_shape_use[i] = 0;
+        }
+    }
+}
 
 }  // namespace radical::particles
