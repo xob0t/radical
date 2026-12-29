@@ -79,12 +79,19 @@ const ser::Field kTierFields[] = {
 const ser::FieldTable kTierTable = {"TierSettings", kTierFields, 2};
 struct GraphicsData {
     TierData tier3;
+    int32_t transparency_sort_mode = -1;
+    u::Vector3 transparency_sort_axis{0.0f, 0.0f, 1.0f};
 };
 const ser::Field kGraphicsFields[] = {
     {"m_TierSettings_Tier3", ser::FieldKind::Struct, static_cast<uint32_t>(offsetof(GraphicsData, tier3)), &kTierTable,
      nullptr, true},
+    {"m_TransparencySortMode", ser::FieldKind::I32,
+     static_cast<uint32_t>(offsetof(GraphicsData, transparency_sort_mode)), nullptr, nullptr, true},
+    {"m_TransparencySortAxis", ser::FieldKind::Struct,
+     static_cast<uint32_t>(offsetof(GraphicsData, transparency_sort_axis)), &u::Vector3::kFields, nullptr, true},
 };
-const ser::FieldTable kGraphicsTable = {"GraphicsSettings (tiers)", kGraphicsFields, 1};
+const ser::FieldTable kGraphicsTable = {"GraphicsSettings", kGraphicsFields,
+                                        sizeof(kGraphicsFields) / sizeof(kGraphicsFields[0])};
 constexpr int32_t kGraphicsSettingsClassId = 30;
 
 Settings g_settings;
@@ -238,6 +245,10 @@ Settings read_settings(ser::AssetDatabase& d) {
     if (ser::ObjectHandle gs = manager(d, kGraphicsSettingsClassId); gs && d.load_into(gs, kGraphicsTable, &gd)) {
         if (gd.tier3.hdr_mode == 1 || gd.tier3.hdr_mode == 2) s.tier_hdr_mode = gd.tier3.hdr_mode;
         s.tier_use_hdr = gd.tier3.use_hdr;
+        if (gd.transparency_sort_mode >= 0 && gd.transparency_sort_mode <= 3)
+            s.transparency_sort_mode = gd.transparency_sort_mode;
+        s.transparency_sort_axis = {gd.transparency_sort_axis.x, gd.transparency_sort_axis.y,
+                                    gd.transparency_sort_axis.z};
     }
     s.loaded = true;
 
@@ -249,8 +260,9 @@ Settings read_settings(ser::AssetDatabase& d) {
          s.time_scale);
     RLOG("settings", "QualitySettings: level %d '%s', vSyncCount %d, pixelLightCount %d", s.quality_level,
          s.quality_name.c_str(), s.vsync_count, s.pixel_light_count);
-    RLOG("settings", "GraphicsSettings: desktop tier HDR %s, %s", s.tier_use_hdr ? "on" : "off",
-         s.tier_hdr_mode == 2 ? "R11G11B10" : "FP16");
+    RLOG("settings", "GraphicsSettings: desktop tier HDR %s, %s, transparencySortMode %d axis (%g, %g, %g)",
+         s.tier_use_hdr ? "on" : "off", s.tier_hdr_mode == 2 ? "R11G11B10" : "FP16", s.transparency_sort_mode,
+         s.transparency_sort_axis.x, s.transparency_sort_axis.y, s.transparency_sort_axis.z);
     RLOG("settings",
          "InputManager: %zu axes; TagManager: %zu tags, %zu layers, %zu sorting layers; BuildSettings: %zu scenes",
          s.input_axes.size(), s.tags.size(), s.layers.size(), s.sorting_layers.size(), s.scenes.size());
@@ -290,6 +302,16 @@ void set_shadow_cascades(const serialize::unity::QualitySettings::Cascades& casc
 void set_anisotropic_filtering(int32_t mode) {
     (void)settings();
     g_settings.anisotropic_filtering = std::clamp(mode, 0, 2);
+}
+
+void set_transparency_sort_mode(int32_t mode) {
+    (void)settings();
+    g_settings.transparency_sort_mode = mode;
+}
+
+void set_transparency_sort_axis(const Vector3& axis) {
+    (void)settings();
+    g_settings.transparency_sort_axis = axis;
 }
 
 bool Settings::select_quality(int32_t index, int32_t live_vsync, int32_t live_lights) {

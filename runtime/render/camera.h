@@ -1,6 +1,7 @@
 // The native Camera (UnityEngine.Camera): what the renderer draws a camera's view from (render/renderer.h).
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -66,7 +67,12 @@ public:
     int32_t event_mask = -1;       // all layers
     int32_t target_display = 0;
     int32_t stereo_target_eye = 3; // StereoTargetEyeMask.Both
-    int32_t transparency_sort_mode = 0;  // TransparencySortMode.Default
+    static constexpr int32_t TransparencySortDefault = 0;
+    static constexpr int32_t TransparencySortPerspective = 1;
+    static constexpr int32_t TransparencySortOrthographic = 2;
+    static constexpr int32_t TransparencySortCustomAxis = 3;
+    int32_t transparency_sort_mode = TransparencySortDefault;
+    Vector3 transparency_sort_axis{0.0f, 0.0f, 1.0f};
     bool has_custom_projection = false;
     render::Matrix4 custom_projection = render::Matrix4::identity();
     bool has_custom_world_to_camera = false;
@@ -113,6 +119,50 @@ public:
 };
 
 RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);
+
+// Resolved transparent-queue sort configuration for a camera pass (applies only to queue > 2500;
+// opaque sorting always follows the camera's own projection).
+struct ResolvedTransparencySort {
+    bool use_axis = false;  // true for Orthographic / CustomAxis; false for Perspective (Euclidean distance)
+    bool z_fwd = false;     // true when use_axis and axis == (0, 0, 1) -> fast path (wp.z - cam_pos.z)
+    Vector3 axis{0.0f, 0.0f, 1.0f};
+};
+
+inline ResolvedTransparencySort resolve_transparency_sort(const Camera* cam, const Vector3& cam_fwd,
+                                                          int32_t global_mode, const Vector3& global_axis) {
+    int32_t mode = cam ? cam->transparency_sort_mode : Camera::TransparencySortDefault;
+    const bool from_camera = (mode != Camera::TransparencySortDefault);
+    if (!from_camera) mode = global_mode;
+    if (mode == Camera::TransparencySortDefault) {
+        mode = (cam && cam->orthographic) ? Camera::TransparencySortOrthographic
+                                          : Camera::TransparencySortPerspective;
+    }
+    ResolvedTransparencySort r;
+    if (mode == Camera::TransparencySortOrthographic) {
+        r.use_axis = true;
+        r.axis = cam_fwd;
+        r.z_fwd = (r.axis.x == 0.0f && r.axis.y == 0.0f && r.axis.z == 1.0f);
+    } else if (mode == Camera::TransparencySortCustomAxis) {
+        r.use_axis = true;
+        Vector3 raw = from_camera ? cam->transparency_sort_axis : global_axis;
+        const float len2 = raw.x * raw.x + raw.y * raw.y + raw.z * raw.z;
+        if (len2 > 1e-12f && std::isfinite(len2)) {
+            if (std::fabs(len2 - 1.0f) > 1e-6f) {
+                const float inv = 1.0f / std::sqrt(len2);
+                raw.x *= inv;
+                raw.y *= inv;
+                raw.z *= inv;
+            }
+            r.axis = raw;
+        } else {
+            r.axis = {0.0f, 0.0f, 0.0f};
+        }
+        r.z_fwd = (r.axis.x == 0.0f && r.axis.y == 0.0f && r.axis.z == 1.0f);
+    } else {
+        r.use_axis = false;
+    }
+    return r;
+}
 
 inline bool camera_is_active_and_enabled(const Camera* c) {
     return c && !c->is_destroyed() && !c->destroying && !c->persistent_asset && c->enabled && c->game_object &&
