@@ -1185,40 +1185,45 @@ int32_t load_resolved_scene(const ResolvedSceneTarget& target, int32_t load_mode
         }
     };
 
-    // Resolve and validate the exact scene SerializedFile BEFORE run_scene_load() can perform any
-    // destructive Single-mode unload of currently loaded scenes. For streamed-scene bundles, pin
-    // activation to the originating AssetBundle instance AND serialize::Bundle generation so an
-    // unloaded bundle neither wipes existing scenes nor aliases onto a replacement bundle's CAB-*.
-    serialize::SerializedFile* exact_file = nullptr;
-    if (target.bundle_instance_id != 0) {
-        auto* ab = fast_object_cast<AssetBundle>(find_object(target.bundle_instance_id));
-        std::shared_ptr<serialize::Bundle> orig_bundle = target.bundle_ref.lock();
-        if (!ab || ab->is_destroyed() || !orig_bundle || ab->bundle().get() != orig_bundle.get() ||
-            !assets::is_open()) {
-            RERROR("scene", "LoadScene('%s'): originating AssetBundle is no longer loaded", target.scene_path.c_str());
-            discard_pending();
-            return 0;
+    // Resolves the exact SerializedFile pinned to the originating AssetBundle instance AND
+    // serialize::Bundle generation (or BuildSettings level file). Called both before run_scene_load()
+    // (so an already-unloaded bundle fails before destroying outgoing Single-mode scenes) AND again
+    // inside fill() AFTER outgoing scenes unload (so a reentrant OnDestroy / sceneUnloaded callback
+    // calling AssetBundle.Unload(true) on the incoming bundle can never cause a UAF).
+    auto resolve_exact_file = [&]() -> serialize::SerializedFile* {
+        if (target.bundle_instance_id != 0) {
+            auto* ab = fast_object_cast<AssetBundle>(find_object(target.bundle_instance_id));
+            std::shared_ptr<serialize::Bundle> orig_bundle = target.bundle_ref.lock();
+            if (!ab || ab->is_destroyed() || !orig_bundle || ab->bundle().get() != orig_bundle.get() ||
+                !assets::is_open()) {
+                return nullptr;
+            }
+            return assets::db().file_in_bundle(orig_bundle.get(), target.file_name);
         }
-        exact_file = assets::db().file_in_bundle(orig_bundle.get(), target.file_name);
-        if (!exact_file) {
-            RERROR("scene", "LoadScene('%s'): scene file '%s' is no longer mounted in its originating AssetBundle",
-                   target.scene_path.c_str(), target.file_name.c_str());
-            discard_pending();
-            return 0;
-        }
-    } else {
-        exact_file = assets::is_open() ? assets::db().file(target.file_name) : nullptr;
-        if (!exact_file) {
+        return assets::is_open() ? assets::db().file(target.file_name) : nullptr;
+    };
+
+    if (!resolve_exact_file()) {
+        if (target.bundle_instance_id != 0) {
+            RERROR("scene", "LoadScene('%s'): originating AssetBundle is no longer loaded/mounted",
+                   target.scene_path.c_str());
+        } else {
             RERROR("scene", "LoadScene(%d '%s'): scene file '%s' not found", target.build_index,
                    target.scene_path.c_str(), target.file_name.c_str());
-            discard_pending();
-            return 0;
         }
+        discard_pending();
+        return 0;
     }
 
     const int32_t handle = run_scene_load(
         target.build_index, target.scene_path, load_mode,
         [&](assets::LoadedScene& loaded) {
+            serialize::SerializedFile* exact_file = resolve_exact_file();
+            if (!exact_file) {
+                RERROR("scene", "LoadScene('%s'): scene file '%s' was unloaded during scene transition",
+                       target.scene_path.c_str(), target.file_name.c_str());
+                return false;
+            }
             return assets::load_scene_file(exact_file, target.scene_path, loaded);
         },
         {}, pending_handle);

@@ -562,6 +562,17 @@ void AssetDatabase::release_object_table(SerializedFile* f) {
     f->release_object_table();
 }
 
+namespace {
+
+bool bundle_owns_entry(const Bundle* b, const std::string& ext_name) {
+    if (!b) return false;
+    if (b->find_entry(ext_name) != nullptr) return true;
+    const std::string base = base_name(ext_name);
+    return !base.empty() && b->find_entry(base) != nullptr;
+}
+
+}  // namespace
+
 SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     if (!from) return nullptr;
     if (file_id == 0) return from;
@@ -573,16 +584,24 @@ SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     if (!slot.resolved) {
         const std::string ext = external_name(from->externals()[static_cast<size_t>(file_id - 1)].path);
         SerializedFile* target = nullptr;
-        // Generation-aware resolution: if `from` belongs to a retired or active bundle that owns
-        // `ext`, resolve inside THAT bundle generation first (never crossing into a replacement
-        // bundle mounted at the same CAB-* name); fall back to active `file()` only for externals
-        // outside `from`'s own bundle.
+        bool owned_by_origin_bundle = false;
+        // Generation-aware resolution: if `from`'s own bundle (retired or active) OWNS an entry
+        // matching `ext`, resolve strictly inside THAT bundle generation (never falling through to
+        // active `files_` even if opening fails). Only fall through to active `file()` when `ext`
+        // is a genuine cross-bundle / external dependency outside `from`'s own bundle.
         if (auto rit = retired_file_owner_.find(from); rit != retired_file_owner_.end() && rit->second) {
-            target = file_in_retired_bundle(*rit->second, ext);
+            RetiredBundle& rb = *rit->second;
+            if (bundle_owns_entry(rb.bundle.get(), ext)) {
+                owned_by_origin_bundle = true;
+                target = file_in_retired_bundle(rb, ext);
+            }
         } else if (auto ait = file_bundle_.find(from); ait != file_bundle_.end() && ait->second) {
-            target = file_in_bundle(ait->second, ext);
+            if (bundle_owns_entry(ait->second, ext)) {
+                owned_by_origin_bundle = true;
+                target = file_in_bundle(ait->second, ext);
+            }
         }
-        if (!target) target = file(ext);
+        if (!owned_by_origin_bundle) target = file(ext);
         slot.target = target;
         slot.resolved = true;
     }
@@ -598,13 +617,26 @@ SerializedFile* AssetDatabase::external_if_open(SerializedFile* from, int32_t fi
         const ExternalSlot& slot = cit->second[static_cast<size_t>(file_id - 1)];
         if (slot.resolved) return slot.target;
     }
-    const std::string key = to_lower(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+    const std::string ext = external_name(from->externals()[static_cast<size_t>(file_id - 1)].path);
+    const std::string key = to_lower(ext);
     if (auto rit = retired_file_owner_.find(from); rit != retired_file_owner_.end() && rit->second) {
         const RetiredBundle& rb = *rit->second;
-        if (auto it = rb.files_by_key.find(key); it != rb.files_by_key.end()) return it->second;
-        const std::string base = to_lower(base_name(key));
-        if (!base.empty()) {
-            if (auto it = rb.files_by_key.find(base); it != rb.files_by_key.end()) return it->second;
+        if (bundle_owns_entry(rb.bundle.get(), ext)) {
+            if (auto it = rb.files_by_key.find(key); it != rb.files_by_key.end()) return it->second;
+            const std::string base = to_lower(base_name(key));
+            if (!base.empty()) {
+                if (auto it = rb.files_by_key.find(base); it != rb.files_by_key.end()) return it->second;
+            }
+            return nullptr;  // owned by this retired bundle but not opened yet; never leak active files_
+        }
+    } else if (auto ait = file_bundle_.find(from); ait != file_bundle_.end() && ait->second) {
+        if (bundle_owns_entry(ait->second, ext)) {
+            auto it = files_.find(key);
+            if (it != files_.end()) {
+                auto bit = file_bundle_.find(it->second.get());
+                if (bit != file_bundle_.end() && bit->second == ait->second) return it->second.get();
+            }
+            return nullptr;  // owned by this active bundle but not opened yet
         }
     }
     auto it = files_.find(key);

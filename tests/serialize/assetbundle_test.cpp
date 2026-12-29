@@ -1505,6 +1505,16 @@ void test_round2_regressions() {
 int g_r3_scene_loaded_events = 0;
 void count_r3_scene_loaded(int32_t) { ++g_r3_scene_loaded_events; }
 
+AssetBundle* g_r4_reentrant_unload_bundle = nullptr;
+int g_r4_scene_unloaded_fired = 0;
+void r4_reentrant_unload_on_scene_unloaded(int32_t) {
+    ++g_r4_scene_unloaded_fired;
+    if (AssetBundle* ab = g_r4_reentrant_unload_bundle) {
+        g_r4_reentrant_unload_bundle = nullptr;
+        assets::unload_asset_bundle(ab, /*unload_all_loaded_objects=*/true);
+    }
+}
+
 void test_round3_regressions() {
     TypeTree t_text = make_text_asset_tree();
     TypeTree t_ab = make_asset_bundle_tree();
@@ -1638,6 +1648,39 @@ void test_round3_regressions() {
         player::unload_scene_runtime(survivor_h);
         player::async_op_destroy(op_v2);
         assets::unload_asset_bundle(ab2, true);
+
+        // (c) Reentrant sceneUnloaded calling Unload(true) on the incoming streamed-scene AssetBundle
+        //     during a Single transition must re-validate inside fill() with zero UAF, zero sceneLoaded,
+        //     and clean removal of the pending SceneRecord!
+        {
+            const int32_t outgoing_h = player::add_empty_scene_for_test("OutgoingScene");
+            AssetBundle* ab_reent = assets::load_asset_bundle_from_memory(b_v1.data(), b_v1.size());
+            expect(ab_reent != nullptr, "reentrant-unload incoming streamed-scene bundle mounts");
+            intptr_t op_reent = player::queue_load_scene_async("PinnedRoom", -1, /*Single=*/0, false);
+            expect(op_reent != 0, "Single LoadSceneAsync queued for reentrant sceneUnloaded test");
+            const int32_t pending_reent = player::scene_at(player::scene_count() - 1);
+
+            g_r3_scene_loaded_events = 0;
+            g_r4_scene_unloaded_fired = 0;
+            g_r4_reentrant_unload_bundle = ab_reent;
+            player::set_scene_loaded_observer_for_test(count_r3_scene_loaded);
+            player::set_scene_unloaded_observer_for_test(r4_reentrant_unload_on_scene_unloaded);
+
+            player::tick_async_scene_ops_for_test("r4_reentrant_unload_during_single");
+
+            player::set_scene_unloaded_observer_for_test(nullptr);
+            player::set_scene_loaded_observer_for_test(nullptr);
+            g_r4_reentrant_unload_bundle = nullptr;
+
+            expect(g_r4_scene_unloaded_fired == 1, "outgoing sceneUnloaded fired and unloaded incoming bundle");
+            expect(!player::scene_is_loaded(outgoing_h), "outgoing scene unloaded");
+            expect(player::async_op_is_done(op_reent), "Single op completes cleanly after reentrant bundle Unload(true)");
+            expect_eq(g_r3_scene_loaded_events, 0,
+                      "reentrant Unload(true) of incoming bundle fails cleanly with zero sceneLoaded");
+            expect(player::find_scene(pending_reent) == nullptr,
+                   "pending SceneRecord cleaned up after reentrant Unload(true) failure");
+            player::async_op_destroy(op_reent);
+        }
     }
 
     // --- Regression 3: Generation-aware intra-bundle serialized externals across Unload(false) & reload ---
@@ -1701,7 +1744,17 @@ void test_round3_regressions() {
 
             // Open v2's external FIRST in mode == 2 so active files_["cab-ext-b"] is already populated!
             SerializedFile* ext_v2 = cab_a2 ? assets::db().external(cab_a2, 1) : nullptr;
+            if (mode == 2) {
+                // Before cab_a1's own retired CAB-ext-b is opened, external_if_open(cab_a1, 1) MUST
+                // return nullptr (never leak active files_["cab-ext-b"] from bundle v2!).
+                expect(cab_a1 && assets::db().external_if_open(cab_a1, 1) == nullptr,
+                       "external_if_open(cab_a1, 1) returns nullptr (does not leak v2 CAB-ext-b) before lazy open");
+            }
             SerializedFile* ext_v1_still = cab_a1 ? assets::db().external(cab_a1, 1) : nullptr;
+            if (mode == 2) {
+                expect(cab_a1 && assets::db().external_if_open(cab_a1, 1) == ext_v1_still,
+                       "external_if_open(cab_a1, 1) returns retired v1 CAB-ext-b once opened");
+            }
             expect(ext_v1_still != nullptr && (!ext_after_unload || ext_v1_still == ext_after_unload) &&
                        ext_v2 != nullptr && ext_v2 != ext_v1_still,
                    "v1 external stays pinned to retired CAB-ext-b while v2 resolves to distinct new CAB-ext-b (" + tag + ")");
