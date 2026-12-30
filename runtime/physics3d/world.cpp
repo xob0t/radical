@@ -659,6 +659,7 @@ struct World {
     bool force_full_struct_sync = true;
     // Reusable scratch buffers for incremental dirty-transform sync (zero steady-state allocations).
     std::vector<Transform*> dirty_buf, subtree_stack;
+    std::vector<uint32_t> controller_self_colliders;
     std::vector<DirtyCandidate> dirty_candidates;
     std::vector<WalkItem> walk_stack;
     std::vector<AffineWalkState> walk_affine;
@@ -5042,9 +5043,42 @@ int32_t move(CharacterController* c, Vector3 displacement) {
     auto& entry = it->second;
     const auto& time = player::state;
     const float dt = time.in_fixed_update ? time.fixed_step_delta_time : time.delta_time;
+
+    // Exclude non-CharacterController solid colliders on the controller's own GameObject and
+    // active descendants (matching Unity's CharacterController.Move hierarchy filtering).
+    // Descendant CharacterControllers and ancestor colliders (e.g. moving parent platforms)
+    // remain solid. Reuses scratch vectors so steady-state moves allocate nothing.
+    world.controller_self_colliders.clear();
+    if (Transform* root = c->game_object ? c->game_object->transform() : nullptr) {
+        world.subtree_stack.clear();
+        world.subtree_stack.push_back(root);
+        while (!world.subtree_stack.empty()) {
+            Transform* node = world.subtree_stack.back();
+            world.subtree_stack.pop_back();
+            if (!node || node->destroyed || node->destroying) continue;
+            GameObject* go = node->game_object;
+            if (!go || !go->active_self() || go->destroyed || go->destroying) continue;
+            if (go->has_activity_observer(GameObject::kObserverPhysics3D)) {
+                for (Component* comp : go->components) {
+                    if (!comp || comp == c || comp->destroyed || comp->destroying) continue;
+                    if (!is_physics3d_collider(comp->class_id) ||
+                        comp->class_id == ClassID::CharacterController)
+                        continue;
+                    if (!static_cast<Behaviour*>(comp)->enabled) continue;
+                    if (auto* trig = trigger_flag(comp); trig && *trig) continue;
+                    if (comp->creation != 0) world.controller_self_colliders.push_back(comp->creation);
+                }
+            }
+            for (Transform* ch : node->children)
+                if (ch) world.subtree_stack.push_back(ch);
+        }
+    }
+
     // Move takes a displacement, even at timeScale zero. PhysX still needs a positive elapsed time.
     auto result = world.scene->move_controller(entry.id, displacement, dt > 0 ? dt : 1.f / 60,
-                                                std::max(c->shape.min_move_distance, 0.f));
+                                                std::max(c->shape.min_move_distance, 0.f),
+                                                world.controller_self_colliders.data(),
+                                                world.controller_self_colliders.size());
     if (!result) return 0;
 
     auto* t = c->game_object->transform();

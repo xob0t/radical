@@ -1,0 +1,1 @@
+CharacterController.Move interaction with colliders in its own transform hierarchy: same GameObject, child static, child kinematic, child dynamic, child CharacterController, parent platform, reparented static wall, and child trigger callbacks. Requires RADICAL_PHYSICS3D.

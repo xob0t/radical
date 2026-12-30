@@ -33,7 +33,13 @@ struct Call {
     std::string message;
     Collision* arg;
 };
+struct TriggerCall {
+    MonoBehaviour* receiver;
+    std::string message;
+    Object* other;
+};
 std::vector<Call> calls;
+std::vector<TriggerCall> trigger_calls;
 std::function<void()> on_enter;
 int collision_type, point_type;
 
@@ -76,6 +82,11 @@ void install_methods() {
         if (message.find("OnCollision") == 0) {
             calls.push_back({script, message, static_cast<Collision*>(args[0])});
             if (on_enter && message == "OnCollisionEnter") on_enter();
+        } else if (message.find("OnTrigger") == 0) {
+            Object* other = args && args[0]
+                                ? reinterpret_cast<Object*>(managed::cached_ptr(static_cast<Il2CppObject*>(args[0])))
+                                : nullptr;
+            trigger_calls.push_back({script, message, other});
         }
         return nullptr;
     };
@@ -83,8 +94,17 @@ void install_methods() {
 
 size_t step() {
     calls.clear();
+    trigger_calls.clear();
     fixed_update(0.02f);
     return calls.size();
+}
+
+bool received_trigger(MonoBehaviour* mb, const char* message, Object* expected_other = nullptr) {
+    for (const auto& call : trigger_calls)
+        if (call.receiver == mb && call.message == message &&
+            (!expected_other || call.other == expected_other))
+            return true;
+    return false;
 }
 
 Collision* received(MonoBehaviour* mb, const char* message) {
@@ -315,6 +335,174 @@ void exercise() {
     expect(ignored_pair_count_for_test() == before_retire - 1 &&
            !get_ignore_native(intptr_t(sf_col), intptr_t(sb_col)),
            "retiring a collider purges its ignored pairs");
+
+    // CharacterController ignores solid colliders on its own GameObject and descendants
+    // (preventing self-ejection during PhysX overlap recovery), while preserving child trigger
+    // detection, parent moving-platform collisions, and unrelated kinematic obstacles.
+    {
+        // 1. Scaled parent -> CharacterController (layer 16) -> child BoxCollider + kinematic Rigidbody (layer 17).
+        auto* floor_go = player::create_game_object("HierFloor");
+        floor_go->layer = 0;
+        floor_go->transform()->set_position({120, -10.5f, 0});
+        auto* floor_col = add<BoxCollider>(floor_go);
+        floor_col->size = {40, 1, 40};
+
+        auto* scale_root = player::create_game_object("HierScaleRoot");
+        scale_root->transform()->set_position({120, 0, 0});
+        scale_root->transform()->local_scale = {5, 5, 5};
+
+        auto* walker_go = player::create_game_object("HierWalker");
+        walker_go->layer = 16;
+        walker_go->transform()->set_parent(scale_root->transform(), false);
+        walker_go->transform()->set_local_position({0, 0, 0});
+        auto* walker_cc = add<CharacterController>(walker_go);
+        walker_cc->shape.center = {0, -0.4f, 0};
+        walker_cc->shape.height = 1.6f;
+        walker_cc->shape.radius = 0.2f;
+        walker_cc->shape.skin_width = 0.1f;
+
+        auto* child_go = player::create_game_object("HierChildInteractor");
+        child_go->layer = 17;
+        child_go->transform()->set_parent(walker_go->transform(), false);
+        child_go->transform()->set_local_position({0, 0, 0});
+        auto* child_box = add<BoxCollider>(child_go);
+        child_box->size = {0.2f, 0.2f, 0.2f};
+        child_box->is_trigger = false;
+        auto* child_rb = add<Rigidbody>(child_go);
+        child_rb->dynamics.kinematic = true;
+        auto* child_log = listen(child_go);
+
+        // Trigger ahead on layer 20 that collides with layer 17 (child) but not layer 16 (controller).
+        auto* trig_go = player::create_game_object("HierTriggerAhead");
+        trig_go->layer = 20;
+        trig_go->transform()->set_position({123, 0, 0});
+        auto* trig_box = add<BoxCollider>(trig_go);
+        trig_box->size = {2, 6, 4};
+        trig_box->is_trigger = true;
+        settings().layers[20] &= ~(1u << 16);
+        settings().layers[16] &= ~(1u << 20);
+        settings().layers[20] |= (1u << 17);
+        settings().layers[17] |= (1u << 20);
+        settings().layers[16] |= (1u << 17);
+        settings().layers[17] |= (1u << 16);
+
+        // Walk forward 3.0 units in small steps: must NOT self-eject (X, Y, or Z) and must trigger child OnTriggerEnter.
+        bool saw_child_trigger = false;
+        for (int i = 0; i < 30; ++i) {
+            const Vector3 before = walker_go->transform()->position();
+            move(walker_cc, {0.1f, 0, 0});
+            const Vector3 after = walker_go->transform()->position();
+            expect_near(after.x - before.x, 0.1f, 0.02f, "child kinematic collider does not eject CharacterController");
+            expect_near(after.y - before.y, 0.0f, 0.02f, "no vertical self-ejection");
+            expect_near(after.z, 0.0f, 0.02f, "no lateral self-ejection");
+            step();
+            if (received_trigger(child_log, "OnTriggerEnter", trig_box)) saw_child_trigger = true;
+        }
+        expect(saw_child_trigger, "child kinematic collider still receives OnTriggerEnter with external trigger");
+
+        // Drop onto static floor: grounds cleanly without self-ejection.
+        int32_t drop_flags = 0;
+        for (int i = 0; i < 30; ++i) drop_flags |= move(walker_cc, {0, -0.5f, 0});
+        expect((drop_flags & ControllerMove::Below) != 0, "walker grounds cleanly on floor");
+
+        // 1b. Child trigger BoxCollider + kinematic Rigidbody moving into an external solid static collider.
+        auto* ct_root = player::create_game_object("ChildTrigRoot");
+        ct_root->transform()->set_position({140, 2, 0});
+        auto* ct_cc = add<CharacterController>(ct_root);
+        auto* ct_child = player::create_game_object("ChildTrigSensor");
+        ct_child->transform()->set_parent(ct_root->transform(), false);
+        auto* ct_trig = add<BoxCollider>(ct_child);
+        ct_trig->size = {1.2f, 1.2f, 1.2f};
+        ct_trig->is_trigger = true;
+        auto* ct_rb = add<Rigidbody>(ct_child);
+        ct_rb->dynamics.kinematic = true;
+        auto* ct_log = listen(ct_child);
+        auto* ext_solid_go = player::create_game_object("ExtSolidBox");
+        ext_solid_go->transform()->set_position({142.0f, 2, 0});
+        auto* ext_solid = add<BoxCollider>(ext_solid_go);
+        ext_solid->size = {1, 4, 4};
+        bool saw_child_sensor_enter = false;
+        for (int i = 0; i < 10; ++i) {
+            move(ct_cc, {0.1f, 0, 0});
+            step();
+            if (received_trigger(ct_log, "OnTriggerEnter", ext_solid)) saw_child_sensor_enter = true;
+        }
+        expect(saw_child_sensor_enter, "child trigger collider fires OnTriggerEnter with external solid collider");
+
+        // 2. Same-GameObject solid BoxCollider does not self-eject CharacterController.
+        auto* same_go = player::create_game_object("SameGoCC");
+        same_go->transform()->set_position({160, 2, 0});
+        auto* same_cc = add<CharacterController>(same_go);
+        auto* same_box = add<BoxCollider>(same_go);
+        same_box->size = {1, 1, 1};
+        const int32_t same_flags = move(same_cc, {0.5f, 0, 0});
+        expect(same_flags == 0 && std::fabs(same_go->transform()->position().x - 160.5f) < 0.02f,
+               "same-GameObject solid BoxCollider does not eject CharacterController");
+
+        // 3. Parent moving platform (ancestor kinematic Rigidbody + BoxCollider) STILL supports controller.
+        auto* plat_go = player::create_game_object("AncestorPlatform");
+        plat_go->transform()->set_position({200, 0, 0});
+        auto* plat_box = add<BoxCollider>(plat_go);
+        plat_box->size = {10, 1, 10};
+        auto* plat_rb = add<Rigidbody>(plat_go);
+        plat_rb->dynamics.kinematic = true;
+        auto* rider_go = player::create_game_object("PlatformRider");
+        rider_go->transform()->set_parent(plat_go->transform(), false);
+        rider_go->transform()->set_local_position({0, 2.0f, 0});
+        auto* rider_cc = add<CharacterController>(rider_go);
+        int32_t rider_flags = 0;
+        for (int i = 0; i < 10; ++i) rider_flags |= move(rider_cc, {0, -0.5f, 0});
+        expect((rider_flags & ControllerMove::Below) != 0 && rider_go->transform()->position().y > 1.0f,
+               "ancestor kinematic platform still supports child CharacterController");
+
+        // 4. Unrelated sibling kinematic Rigidbody + BoxCollider STILL blocks CharacterController.
+        auto* sib_cc_go = player::create_game_object("SibCC");
+        sib_cc_go->transform()->set_position({240, 2, 0});
+        auto* sib_cc = add<CharacterController>(sib_cc_go);
+        auto* sib_wall_go = player::create_game_object("SibKinWall");
+        sib_wall_go->transform()->set_position({242, 2, 0});
+        auto* sib_wall = add<BoxCollider>(sib_wall_go);
+        sib_wall->size = {1, 4, 4};
+        auto* sib_rb = add<Rigidbody>(sib_wall_go);
+        sib_rb->dynamics.kinematic = true;
+        const int32_t sib_flags = move(sib_cc, {4, 0, 0});
+        expect((sib_flags & ControllerMove::Sides) != 0 && sib_cc_go->transform()->position().x < 241.5f,
+               "unrelated kinematic BoxCollider still blocks CharacterController");
+
+        // 5. Reparenting a static collider into and out of the SAME controller's subtree while preserving
+        //    its world pose invalidates PhysX's static-geometry cache in both directions.
+        auto* rep_cc_go = player::create_game_object("ReparentCC");
+        rep_cc_go->transform()->set_position({280, 2, 0});
+        auto* rep_cc = add<CharacterController>(rep_cc_go);
+        auto* rep_wall_go = player::create_game_object("ReparentStaticWall");
+        rep_wall_go->transform()->set_position({281.35f, 2, 0});
+        auto* rep_wall = add<BoxCollider>(rep_wall_go);
+        rep_wall->size = {1, 4, 4};
+        const int32_t rep0 = move(rep_cc, {0.5f, 0, 0});
+        expect((rep0 & ControllerMove::Sides) != 0 && rep_cc_go->transform()->position().x < 280.35f,
+               "unparented static wall blocks CharacterController");
+        rep_wall_go->transform()->set_parent(rep_cc_go->transform(), true);
+        const int32_t rep1 = move(rep_cc, {0.5f, 0, 0});
+        expect(rep1 == 0 && rep_cc_go->transform()->position().x > 280.7f,
+               "static wall reparented under CharacterController is immediately ignored");
+        rep_wall_go->transform()->set_parent(nullptr, true);
+        move(rep_cc, {-0.2f, 0, 0});
+        const int32_t rep2 = move(rep_cc, {0.5f, 0, 0});
+        expect((rep2 & ControllerMove::Sides) != 0 && rep_cc_go->transform()->position().x < 280.85f,
+               "detached static wall blocks CharacterController again immediately");
+
+        // 6. Descendant CharacterController still blocks parent CharacterController (matching Unity).
+        auto* pcc_go = player::create_game_object("ParentCC");
+        pcc_go->transform()->set_position({320, 2, 0});
+        auto* pcc = add<CharacterController>(pcc_go);
+        auto* ccc_go = player::create_game_object("ChildCC");
+        ccc_go->transform()->set_parent(pcc_go->transform(), false);
+        ccc_go->transform()->set_local_position({1.5f, 0, 0});
+        add<CharacterController>(ccc_go);
+        const int32_t ccc_flags = move(pcc, {1.0f, 0, 0});
+        expect((ccc_flags & ControllerMove::Sides) != 0 && pcc_go->transform()->position().x < 320.6f,
+               "descendant CharacterController still blocks parent CharacterController");
+    }
 }
 
 }  // namespace

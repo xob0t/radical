@@ -362,8 +362,12 @@ public:
     bool remove_controller(ControllerId id);
     std::optional<Vector3> controller_position(ControllerId id) const;
     // Immediate sweep and slide. Supply displacement in metres, including any gravity.
+    // `ignored_colliders` lists collider IDs excluded from blocking this move (for example,
+    // colliders attached to the controller's own GameObject or descendant Transform subtree).
     std::optional<ControllerMove> move_controller(ControllerId id, Vector3 displacement, float seconds,
-                                                  float min_distance = 0.0001f);
+                                                  float min_distance = 0.0001f,
+                                                  const uint32_t* ignored_colliders = nullptr,
+                                                  size_t ignored_collider_count = 0);
 
     // Optional worker-pool dispatcher (e.g., FrameWorkers::dispatch) for read-only parallel phases
     // such as sample_trigger_pairs(). Pass nullptr to disable parallel dispatch.

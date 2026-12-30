@@ -1135,7 +1135,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
       add_test(NAME physics3d_vita_neon COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/physics3d/vita_neon_test.py
                ${CMAKE_SOURCE_DIR} ${_radical_physx_src} ${CMAKE_COMMAND} ${CMAKE_CXX_COMPILER})
       add_test(NAME physics3d_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
-               test physics3d-material physics3d-rotation-lock physics3d-trigger physics3d-sphere physics3d-collision physics3d-controller physics3d-mesh
+               test physics3d-material physics3d-rotation-lock physics3d-trigger physics3d-sphere physics3d-collision
+               physics3d-controller physics3d-controller-hierarchy physics3d-mesh
                physics3d-ccd physics3d-defaults physics3d-auto-sync physics3d-interpolation physics3d-interpolation-layer
                physics3d-joint-chain physics3d-joint-switch physics3d-joint-switch-filters physics3d-joint-axis
                physics3d-joint-scene-order physics3d-joint-scene-order-reverse
