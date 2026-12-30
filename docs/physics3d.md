@@ -1,6 +1,6 @@
 # Physics3D scene backend
 
-`runtime/physics3d/` implements a single-threaded CPU 3D physics backend over [PhysX 4.1.2](https://github.com/NVIDIAGameWorks/PhysX/tree/a2c0428acab643e60618c681b501e86f7fd558cc) (BSD 3-Clause), gated by `-DRADICAL_PHYSICS3D=ON` (default `OFF`; enabled for PS Vita VPKs via `vita.physics3d` in `game-pack.json` or `build.py --vita-physics3d`, [game-pack.md](game-pack.md)).
+`runtime/physics3d/` implements a CPU 3D physics backend over [PhysX 4.1.2](https://github.com/NVIDIAGameWorks/PhysX/tree/a2c0428acab643e60618c681b501e86f7fd558cc) (BSD 3-Clause), gated by `-DRADICAL_PHYSICS3D=ON` (default `OFF`; enabled for PS Vita VPKs via `vita.physics3d` in `game-pack.json` or `build.py --vita-physics3d`, [game-pack.md](game-pack.md)).
 
 ## Build and test
 
@@ -18,7 +18,7 @@ cmake -G Ninja -S runtime/physics3d -B work/physics3d-vita -DCMAKE_BUILD_TYPE=Re
 cmake --build work/physics3d-vita --target radical_physics3d_test -j5
 ```
 
-For offline builds, point `FETCHCONTENT_SOURCE_DIR_PHYSX_SDK` at a local checkout of the pinned PhysX commit (`physx/include`, `physx/source`, `pxshared/include`). `runtime/physics3d/platform.cmake` patches MinGW (Win32 foundation, SSE2, COFF linkage) and VitaSDK (Unix/newlib/pthreads, no affinity/PI/FP-trap calls) without starting worker pools.
+For offline builds, point `FETCHCONTENT_SOURCE_DIR_PHYSX_SDK` at a local checkout of the pinned PhysX commit (`physx/include`, `physx/source`, `pxshared/include`). `runtime/physics3d/platform.cmake` patches MinGW (Win32 foundation, SSE2, COFF linkage) and VitaSDK (Unix/newlib/pthreads, no affinity/PI/FP-trap calls); threading uses Radical's own `WorkerPool` (`runtime/physics3d/worker_pool.h`) rather than PhysX's default CPU dispatcher.
 
 ## Player integration (`runtime/physics3d/world.cpp`)
 
@@ -38,6 +38,6 @@ Shares one PhysX scene across loaded levels, reading gravity, default material, 
 
 ## Scene contract & unsupported features
 
-- **Scene API (`runtime/physics3d/scene.h`):** Single-threaded; positions in metres, positive dimensions, unit quaternions; 32-bit layer masks; `add` / `add_moving` / `add_controller` / `move_controller` / `step` / ray/sweep/overlap queries (`InitialOverlap::Include|Exclude`).
+- **Scene API (`runtime/physics3d/scene.h`) & threading (`worker_pool.h`):** Main-thread API with multi-threaded `PxCpuDispatcher` stepping (`RADICAL_PHYSICS_WORKERS`: defaults to `1` Core-2 worker + cooperative main thread on Vita, max `2`; defaults to `0` inline on PC/Linux, max `8`). `RADICAL_PARALLEL_TRIGGERS` controls parallel trigger-pair evaluation and `RADICAL_BATCH_COMPOUND_MASS` controls batched compound-body mass updates. Positions in metres, positive dimensions, unit quaternions; 32-bit layer masks; `add` / `add_moving` / `add_controller` / `move_controller` / `step` / ray/sweep/overlap queries (`InitialOverlap::Include|Exclude`).
 - **Not yet supported:** Runtime `PhysicMaterial` mutation, nonconvex triggers/dynamic meshes, primitive collider shear, `CharacterController.SimpleMove`/hit callbacks, `RigidbodyInterpolation.Extrapolate`, manual inertia tensors, joint break forces / force reporting / articulation bodies / other joint types, Unity 6 native Rigidbody/Joint binding ABIs (see [conformance.md](conformance.md)).
 - **Unity 2020 offline probes:** `tests/physics3d/{DetectionProbe,ForceProbe,ContactVelocityProbe}.cs` run via Unity 2020.3 `-batchmode -nographics -noaudio -quit -executeMethod <Probe>.Run`.

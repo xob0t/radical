@@ -18,7 +18,7 @@ The PC builder can reuse the last C++ translation in its own work directory. It 
 
 ## Fetch cache
 
-Pinned `FetchContent` dependencies (`Box2D`, `libogg`, `libvorbis`, `stb`, `Wuffs`, `LZ4`, `xxHash`, `bcdec`) clone once on the PC and atomically publish without `.git` into `%LOCALAPPDATA%\radical\fetch\<name>-<hash>`, reused via `FETCHCONTENT_SOURCE_DIR_<NAME>` across all checkouts. Explicit `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<dir>` still overrides.
+Pinned `FetchContent` dependencies (`Box2D`, `Recast/Detour`, `tlsf`, `libogg`, `libvorbis`, `stb`, `Wuffs`, `LZ4`, `xxHash`, `bcdec`) clone once on the PC and atomically publish without `.git` into `%LOCALAPPDATA%\radical\fetch\<name>-<hash>`, reused via `FETCHCONTENT_SOURCE_DIR_<NAME>` across all checkouts. Explicit `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<dir>` still overrides. (Optional `PhysX` uses its own sparse checkout in `runtime/physics3d/CMakeLists.txt`; override offline via `-DFETCHCONTENT_SOURCE_DIR_PHYSX_SDK=<dir>`.)
 
 ## Build-time log
 

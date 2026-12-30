@@ -1,6 +1,6 @@
 # Clean-Room IL-to-C++17 AOT Runtime (`dn2cpp` + Radical Bridge)
 
-`dn2cpp` is Radical's only PS Vita AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`) and builds Windows x64 `GameAssembly.dll` and [Linux x64 `GameAssembly.so`](linux.md) (`--arch linux-x64`). Built on MIT [`takuma-komatsu/dn2cpp`](https://github.com/takuma-komatsu/dn2cpp) and upstream MIT `bdwgc 8.2.8` with zero Unity `libil2cpp` or `global-metadata.dat`.
+`dn2cpp` is Radical's only PS Vita AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`) and also builds Windows x64 `GameAssembly.dll`, [Linux x64 `GameAssembly.so`](linux.md) (`--arch linux-x64`), and experimental [Nintendo Switch ARM64](switch.md) (`--arch switch-arm64`). Built on MIT [`takuma-komatsu/dn2cpp`](https://github.com/takuma-komatsu/dn2cpp) and upstream MIT `bdwgc 8.2.8` with zero Unity `libil2cpp` or `global-metadata.dat`.
 
 ## Architecture
 
