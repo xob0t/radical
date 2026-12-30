@@ -223,6 +223,40 @@ namespace detail {
 std::atomic<uint64_t> g_sprite_bounds_epoch{1};
 }  // namespace detail
 
+Vector2 Sprite::uv_from_local(float px, float py, float tw, float th) const {
+    if (!(tw > 0.0f) || !(th > 0.0f)) return {0.0f, 0.0f};
+    const int32_t pack_rot = packing_rotation();
+    const bool has_tr = texture_rect.width > 0.0f && texture_rect.height > 0.0f &&
+                        std::isfinite(texture_rect.x) && std::isfinite(texture_rect.y) &&
+                        std::isfinite(texture_rect.width) && std::isfinite(texture_rect.height);
+    if (has_tr) {
+        const float u0 = px * uv_transform.x + uv_transform.y;
+        const float v0 = py * uv_transform.z + uv_transform.w;
+        float u = u0;
+        float v = v0;
+        if (pack_rot == 1) {
+            u = 2.0f * texture_rect.x + texture_rect.width - u0;
+        } else if (pack_rot == 2) {
+            v = 2.0f * texture_rect.y + texture_rect.height - v0;
+        } else if (pack_rot == 3) {
+            u = 2.0f * texture_rect.x + texture_rect.width - u0;
+            v = 2.0f * texture_rect.y + texture_rect.height - v0;
+        } else if (pack_rot == 4) {
+            u = texture_rect.x + (v0 - texture_rect.y);
+            v = texture_rect.y + texture_rect.height - (u0 - texture_rect.x);
+        }
+        return {u / tw, v / th};
+    }
+    // Fallback when texture_rect is unset: transform around local origin before uv_transform.
+    float ux = px, uy = py;
+    if (pack_rot == 1) ux = -px;
+    else if (pack_rot == 2) uy = -py;
+    else if (pack_rot == 3) { ux = -px; uy = -py; }
+    else if (pack_rot == 4) { ux = py; uy = -px; }
+    return {(ux * uv_transform.x + uv_transform.y) / tw,
+            (uy * uv_transform.z + uv_transform.w) / th};
+}
+
 void Sprite::build_fallback_quad() {
     release_gpu_geometry();
     simplified_quad.reset();
@@ -249,12 +283,18 @@ void Sprite::build_fallback_quad() {
         {x1, y1, 0},
         {x1, y0, 0},
     };
-    uvs = {
-        {uv.x, uv.y},
-        {uv.x, uv.w},
-        {uv.z, uv.w},
-        {uv.z, uv.y},
-    };
+    const int32_t pack_rot = packing_rotation();
+    if (pack_rot == 1) {
+        uvs = {{uv.z, uv.y}, {uv.z, uv.w}, {uv.x, uv.w}, {uv.x, uv.y}};
+    } else if (pack_rot == 2) {
+        uvs = {{uv.x, uv.w}, {uv.x, uv.y}, {uv.z, uv.y}, {uv.z, uv.w}};
+    } else if (pack_rot == 3) {
+        uvs = {{uv.z, uv.w}, {uv.z, uv.y}, {uv.x, uv.y}, {uv.x, uv.w}};
+    } else if (pack_rot == 4) {
+        uvs = {{uv.x, uv.w}, {uv.z, uv.w}, {uv.z, uv.y}, {uv.x, uv.y}};
+    } else {
+        uvs = {{uv.x, uv.y}, {uv.x, uv.w}, {uv.z, uv.w}, {uv.z, uv.y}};
+    }
     indices = {0, 1, 2, 0, 2, 3};
     recompute_bounds();
 }
@@ -284,7 +324,6 @@ bool Sprite::override_geometry(const Vector2* verts, size_t vcount, const uint16
         std::isfinite(uv_transform.x) && std::isfinite(uv_transform.y) &&
         std::isfinite(uv_transform.z) && std::isfinite(uv_transform.w) &&
         (uv_transform.x != 0.0f || uv_transform.z != 0.0f);
-    const uint32_t pack_rot = (settings_raw >> 2) & 0xFu;
 
     std::vector<Vector3> new_positions(vcount);
     std::vector<Vector2> new_uvs(vcount);
@@ -303,13 +342,7 @@ bool Sprite::override_geometry(const Vector2* verts, size_t vcount, const uint16
         hi_y = std::max(hi_y, ly);
         Vector2 uv{0.0f, 0.0f};
         if (has_tex && has_uv_transform) {
-            float ux = lx, uy = ly;
-            if (pack_rot == 1) ux = -lx;
-            else if (pack_rot == 2) uy = -ly;
-            else if (pack_rot == 3) { ux = -lx; uy = -ly; }
-            else if (pack_rot == 4) { ux = ly; uy = -lx; }
-            uv = {(ux * uv_transform.x + uv_transform.y) / tw,
-                  (uy * uv_transform.z + uv_transform.w) / th};
+            uv = uv_from_local(lx, ly, tw, th);
         } else if (has_tex) {
             uv = {(rect.x + vx) / tw, (rect.y + vy) / th};
         } else {
@@ -8469,8 +8502,10 @@ Object* load_sprite(ser::ObjectHandle h) {
                         }
                     }
                 }
-                const bool has_uv_transform = (sp->uv_transform.x != 0.0f || sp->uv_transform.z != 0.0f);
-                const uint32_t pack_rot = (sp->settings_raw >> 2) & 0xFu;
+                const bool has_uv_transform =
+                    std::isfinite(sp->uv_transform.x) && std::isfinite(sp->uv_transform.y) &&
+                    std::isfinite(sp->uv_transform.z) && std::isfinite(sp->uv_transform.w) &&
+                    (sp->uv_transform.x != 0.0f || sp->uv_transform.z != 0.0f);
                 for (uint32_t i = 0; i < vcount; i++) {
                     const uint8_t* pp = bytes + stream_off[cpos.stream] + size_t(i) * stream_stride[cpos.stream] + cpos.offset;
                     float px = read_vcomp(cpos.format, pp);
@@ -8481,13 +8516,7 @@ Object* load_sprite(ser::ObjectHandle h) {
                         const uint8_t* up = bytes + stream_off[chs[4].stream] + size_t(i) * stream_stride[chs[4].stream] + chs[4].offset;
                         sp->uvs[i] = {read_vcomp(chs[4].format, up), read_vcomp(chs[4].format, up + uv_cs)};
                     } else if (has_uv_transform) {
-                        float ux = px, uy = py;
-                        if (pack_rot == 1) ux = -px;
-                        else if (pack_rot == 2) uy = -py;
-                        else if (pack_rot == 3) { ux = -px; uy = -py; }
-                        else if (pack_rot == 4) { ux = py; uy = -px; }
-                        sp->uvs[i] = {(ux * sp->uv_transform.x + sp->uv_transform.y) / tw,
-                                      (uy * sp->uv_transform.z + sp->uv_transform.w) / th};
+                        sp->uvs[i] = sp->uv_from_local(px, py, tw, th);
                     } else {
                         sp->uvs[i] = {0.0f, 0.0f};
                     }
