@@ -1199,44 +1199,81 @@ def asset_info(tex, sha=None):
         readable=bool(tex.m_IsReadable))
 
 
+def _close_unitypy_env(env):
+    """Closes any underlying file readers held by a loaded UnityPy environment."""
+    seen = set()
+    stack = []
+    for attr in ('files', 'cabs'):
+        mapping = getattr(env, attr, None)
+        if isinstance(mapping, dict):
+            stack.extend(mapping.values())
+    while stack:
+        item = stack.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        sub = getattr(item, 'files', None)
+        if isinstance(sub, dict):
+            stack.extend(sub.values())
+        reader = getattr(item, 'reader', item)
+        dispose = getattr(reader, 'dispose', None)
+        if callable(dispose):
+            try:
+                dispose()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+        else:
+            stream = getattr(reader, 'stream', None)
+            close = getattr(stream, 'close', None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+
+
+def _inventory_file(data_dir, name, textures, streams):
+    import UnityPy
+
+    env = UnityPy.load(str(data_dir / name))
+    plan_cache = {}
+    try:
+        for obj in env.objects:
+            if obj.assets_file.name != name or obj.type.name not in STREAMING_CLASSES:
+                continue
+            if obj.type.name == 'Texture2D':
+                t = obj.read()
+                info = asset_info(t)
+                textures.append({'file': name, 'path_id': obj.path_id, 'info': info.__dict__ | {'source_sha256': None}})
+                if info.data_kind == STREAM:
+                    streams.append({'file': name, 'path_id': obj.path_id, 'class': 'Texture2D', 'path': info.stream_path,
+                                    'offset': info.data_offset, 'size': info.data_size})
+                continue
+            if _can_skip_stream_parse(obj, plan_cache):
+                continue
+            try:
+                d = obj.parse_as_dict()
+            except Exception as e:  # noqa: BLE001
+                raise SubstError(f'{name} {obj.path_id} ({obj.type.name}): unreadable ({e}); its streams are unknown')
+            for sd in _find_streams(d):
+                p, off, size = sd.get('path') or sd.get('m_Source'), sd.get('offset', sd.get('m_Offset', 0)), sd.get('size', sd.get('m_Size', 0))
+                if p and size:
+                    streams.append({'file': name, 'path_id': obj.path_id, 'class': obj.type.name, 'path': p,
+                                    'offset': int(off), 'size': int(size)})
+    finally:
+        plan_cache.clear()
+        _close_unitypy_env(env)
+
+
 def inventory(data_dir, files=None):
     """{'textures': [{file, path_id, info: AssetInfo fields}], 'streams': [{file, path_id, class, path, offset, size}]}:
     every Texture2D and every streamed range of the classes that stream (UnityPy). When `files` is provided, only
     those serialized filenames under `data_dir` are scanned."""
-    import UnityPy
-
     data_dir = Path(data_dir)
     textures, streams = [], []
     names = serialized_files(data_dir) if files is None else files
     for i, name in enumerate(names):
-        env = UnityPy.load(str(data_dir / name))
-        plan_cache = {}
-        try:
-            for obj in env.objects:
-                if obj.assets_file.name != name or obj.type.name not in STREAMING_CLASSES:
-                    continue
-                if obj.type.name == 'Texture2D':
-                    t = obj.read()
-                    info = asset_info(t)
-                    textures.append({'file': name, 'path_id': obj.path_id, 'info': info.__dict__ | {'source_sha256': None}})
-                    if info.data_kind == STREAM:
-                        streams.append({'file': name, 'path_id': obj.path_id, 'class': 'Texture2D', 'path': info.stream_path,
-                                        'offset': info.data_offset, 'size': info.data_size})
-                    continue
-                if _can_skip_stream_parse(obj, plan_cache):
-                    continue
-                try:
-                    d = obj.parse_as_dict()
-                except Exception as e:  # noqa: BLE001
-                    raise SubstError(f'{name} {obj.path_id} ({obj.type.name}): unreadable ({e}); its streams are unknown')
-                for sd in _find_streams(d):
-                    p, off, size = sd.get('path') or sd.get('m_Source'), sd.get('offset', sd.get('m_Offset', 0)), sd.get('size', sd.get('m_Size', 0))
-                    if p and size:
-                        streams.append({'file': name, 'path_id': obj.path_id, 'class': obj.type.name, 'path': p,
-                                        'offset': int(off), 'size': int(size)})
-        finally:
-            plan_cache.clear()
-            del env
+        _inventory_file(data_dir, name, textures, streams)
         if (i + 1) % 8 == 0:
             gc.collect()
     gc.collect()

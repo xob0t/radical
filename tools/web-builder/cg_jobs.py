@@ -1458,7 +1458,7 @@ def collect_shaders_from_data_dir(
                         raise CgJobsError(
                             f"{norm}: failed to read BuildSettings object {obj.path_id}: {exc}"
                         ) from None
-                    scene_count = len(bs.get("scenes") or ())
+                    scene_count = max(scene_count, len(bs.get("scenes") or ()))
             exts = _collect_from_sf(norm, member)
             return True, scene_count, exts
 

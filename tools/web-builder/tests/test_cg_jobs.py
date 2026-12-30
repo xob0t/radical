@@ -1236,6 +1236,60 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
         self.assertEqual(peak_open, 1)
         self.assertEqual(open_now, set())
 
+    def test_collect_shaders_bundle_uses_max_build_settings_scene_count(self):
+        from unittest import mock
+        from types import SimpleNamespace
+        from UnityPy.files.BundleFile import BundleFile
+        from UnityPy.files.SerializedFile import SerializedFile
+
+        data_dir = self.tmp / "Bundle_Data"
+        data_dir.mkdir()
+        (data_dir / "data.unity3d").write_bytes(b"fake")
+
+        visited = []
+
+        class FakeSF(SerializedFile):
+            def __init__(self, fname, objs):
+                self.name = fname
+                self.objects = objs
+                self.externals = []
+
+        class FakeBundle(BundleFile):
+            def __init__(self, members):
+                self.files = members
+                self.reader = SimpleNamespace(dispose=lambda: None)
+
+        def _fake_obj(pid, class_id, tt):
+            return SimpleNamespace(path_id=pid, type=SimpleNamespace(value=class_id), read_typetree=lambda: tt)
+
+        class TrackingObjects(dict):
+            def __init__(self, fname, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._fname = fname
+
+            def values(self):
+                visited.append(self._fname)
+                return super().values()
+
+        members = {
+            "globalgamemanagers": FakeSF("globalgamemanagers", {
+                1: _fake_obj(1, 141, {"scenes": ["s0", "s1"]}),
+                2: _fake_obj(2, 141, {"scenes": ["s0"]}),
+            }),
+            "level0": FakeSF("level0", TrackingObjects("level0")),
+            "level1": FakeSF("level1", TrackingObjects("level1")),
+        }
+
+        def fake_load(path_str):
+            self.assertEqual(Path(path_str).name, "data.unity3d")
+            return SimpleNamespace(files={"data.unity3d": FakeBundle(members)})
+
+        with mock.patch("UnityPy.load", side_effect=fake_load):
+            shaders = cg_jobs.collect_shaders_from_data_dir(data_dir)
+
+        self.assertEqual(shaders, [])
+        self.assertEqual(visited, ["level0", "level1"])
+
 
 if __name__ == "__main__":
     unittest.main()

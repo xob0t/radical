@@ -948,6 +948,53 @@ class InventoryFastPathTest(unittest.TestCase):
             with self.assertRaisesRegex(subst.SubstError, 'unreadable'):
                 subst.inventory('/fake', files=['sharedassets0.assets'])
 
+    def test_inventory_disposes_readers_on_success_and_error(self):
+        import types
+        from unittest import mock
+
+        open_now = set()
+        peak_open = 0
+
+        def _make_env(name, fail=False):
+            open_now.add(name)
+            nonlocal peak_open
+            peak_open = max(peak_open, len(open_now))
+            af = types.SimpleNamespace(name=name)
+            if fail:
+                obj = types.SimpleNamespace(
+                    assets_file=af, path_id=2, type=types.SimpleNamespace(name='AudioClip'),
+                    _get_typetree_node=lambda: (_ for _ in ()).throw(RuntimeError('no tree')),
+                    parse_as_dict=lambda: (_ for _ in ()).throw(RuntimeError('boom')),
+                )
+            else:
+                tex = types.SimpleNamespace(
+                    m_Name='t', m_Width=4, m_Height=4, m_TextureFormat=4, m_MipCount=1,
+                    m_CompleteImageSize=64, m_StreamData=None, image_data=b'\x00' * 64, m_IsReadable=False,
+                )
+                obj = types.SimpleNamespace(
+                    assets_file=af, path_id=1, type=types.SimpleNamespace(name='Texture2D'),
+                    read=lambda t=tex: t,
+                )
+            sf = types.SimpleNamespace(
+                reader=types.SimpleNamespace(dispose=lambda n=name: open_now.discard(n)),
+            )
+            return types.SimpleNamespace(objects=[obj], files={name: sf})
+
+        with mock.patch.dict(sys.modules, {'UnityPy': types.SimpleNamespace(load=lambda p: _make_env(Path(p).name))}):
+            inv = subst.inventory('/fake', files=['a.assets', 'b.assets', 'c.assets'])
+        self.assertEqual(len(inv['textures']), 3)
+        self.assertEqual(peak_open, 1)
+        self.assertEqual(open_now, set())
+
+        def load_fail_second(p):
+            name = Path(p).name
+            return _make_env(name, fail=(name == 'b.assets'))
+
+        with mock.patch.dict(sys.modules, {'UnityPy': types.SimpleNamespace(load=load_fail_second)}):
+            with self.assertRaisesRegex(subst.SubstError, 'unreadable'):
+                subst.inventory('/fake', files=['a.assets', 'b.assets'])
+        self.assertEqual(open_now, set())
+
 
 if __name__ == '__main__':
     unittest.main()
