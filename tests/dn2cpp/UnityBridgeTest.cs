@@ -10,6 +10,7 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Formatters.Binary;
 using System.Text;
 using System.Globalization;
+using System.Threading;
 
 // Global-namespace nested-vs-top-level shadowing fixtures for il2cpp_class_from_name().
 // AAAOuter and AAAGenericOuter<T> sort alphabetically before ShadowTarget / GenericNestedTarget
@@ -2087,6 +2088,227 @@ namespace RadicalBridgeTest
             if (ps[2].GetCustomAttribute<OptionalAttribute>() == null) return 98;
 
             return 0;
+        }
+
+        // Regression probe for lazy reflection indexes:
+        //   - dn2cpp_assembly_get_types (CSR assembly-to-types index)
+        //   - dn2cpp_memberinfo_declaring_type (nested-to-declaring index)
+        //   - dn2cpp_type_registry_find_nested (handle-to-index lookup)
+        // Invoked BEFORE other reflection probes in host_test so the worker threads
+        // below race on the cold first-call initialization of all three indexes.
+        public static int ReflectionIndexProbe()
+        {
+            // Keep generic outer/nested closed instantiations reachable alongside open defs.
+            var keep1 = new IndexOuter.IndexMid.IndexInner { Marker = 1 };
+            var keep2 = new IndexGenericOuter<int>.Inner.Deep { Value = 2 };
+            var keep3 = new IndexGenericOuter<string>.Inner.Deep { Value = "s" };
+            var keep4 = new IndexGenericOuter<int>.GenericInner<string> { First = 3, Second = "t" };
+            if (keep1.Marker + keep2.Value + keep3.Value.Length + keep4.First + keep4.Second.Length <= 0)
+                return 1;
+
+            // 1. Multi-threaded first-call race across all lazy reflection indexes.
+            const int threadCount = 6;
+            var go = new ManualResetEvent(false);
+            int ready = 0;
+            int[] threadErrors = new int[threadCount];
+            Type[][] threadSelfTypes = new Type[threadCount][];
+            Thread[] threads = new Thread[threadCount];
+
+            for (int t = 0; t < threadCount; t++)
+            {
+                int slot = t;
+                threads[t] = new Thread(() =>
+                {
+                    Interlocked.Increment(ref ready);
+                    go.WaitOne();
+                    try
+                    {
+                        Assembly selfAsm = typeof(GameBehaviour).Assembly;
+                        Assembly coreAsm = typeof(int).Assembly;
+                        Assembly facadeAsm = Assembly.Load("mscorlib");
+
+                        Type[] selfTypes = selfAsm.GetTypes();
+                        Type[] coreTypes = coreAsm.GetTypes();
+                        Type[] facadeTypes = facadeAsm.GetTypes();
+
+                        if (selfTypes == null || selfTypes.Length == 0) { threadErrors[slot] = 101; return; }
+                        if (coreTypes == null || coreTypes.Length == 0) { threadErrors[slot] = 102; return; }
+                        if (facadeTypes == null || facadeTypes.Length != 0) { threadErrors[slot] = 103; return; }
+
+                        if (typeof(IndexOuter.IndexMid.IndexInner).DeclaringType != typeof(IndexOuter.IndexMid))
+                        { threadErrors[slot] = 104; return; }
+                        if (typeof(IndexGenericOuter<int>.Inner).DeclaringType != typeof(IndexGenericOuter<>))
+                        { threadErrors[slot] = 105; return; }
+                        if (Type.GetType("RadicalBridgeTest.IndexOuter+IndexMid+IndexInner") != typeof(IndexOuter.IndexMid.IndexInner))
+                        { threadErrors[slot] = 106; return; }
+
+                        threadSelfTypes[slot] = selfTypes;
+                    }
+                    catch
+                    {
+                        threadErrors[slot] = 199;
+                    }
+                });
+                threads[t].Start();
+            }
+
+            while (Volatile.Read(ref ready) < threadCount)
+                Thread.Yield();
+            go.Set();
+            for (int t = 0; t < threadCount; t++)
+                threads[t].Join();
+            go.Close();
+
+            for (int t = 0; t < threadCount; t++)
+            {
+                if (threadErrors[t] != 0) return threadErrors[t];
+                if (threadSelfTypes[t] == null || threadSelfTypes[t].Length != threadSelfTypes[0].Length)
+                    return 110;
+                for (int i = 0; i < threadSelfTypes[0].Length; i++)
+                    if (threadSelfTypes[t][i] != threadSelfTypes[0][i])
+                        return 111;
+            }
+
+            // 2. Assembly.GetTypes() exact membership, <Module> exclusion, and isolation across assemblies.
+            Assembly core = typeof(int).Assembly;
+            Assembly self = typeof(GameBehaviour).Assembly;
+            Assembly mscorlib = Assembly.Load("mscorlib");
+            Assembly covAsm = null;
+            Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
+            if (loaded == null || loaded.Length < 2) return 10;
+            for (int i = 0; i < loaded.Length; i++)
+            {
+                if (loaded[i] != null && loaded[i].GetName().Name == "CovariantOverride")
+                {
+                    covAsm = loaded[i];
+                    break;
+                }
+            }
+            if (covAsm == null) return 11;
+
+            Type[] coreList = core.GetTypes();
+            Type[] selfList = self.GetTypes();
+            Type[] covList = covAsm.GetTypes();
+            Type[] mscorlibList = mscorlib.GetTypes();
+
+            if (mscorlibList == null || mscorlibList.Length != 0) return 12;
+
+            // CoreLib checks: includes core primitives/System.Object, excludes user types and <Module>.
+            if (Array.IndexOf(coreList, typeof(int)) < 0) return 13;
+            if (Array.IndexOf(coreList, typeof(string)) < 0) return 14;
+            if (Array.IndexOf(coreList, typeof(object)) < 0) return 15;
+            if (Array.IndexOf(coreList, typeof(GameBehaviour)) >= 0) return 16;
+            for (int i = 0; i < coreList.Length; i++)
+                if (coreList[i] == null || coreList[i].Name == "<Module>" || coreList[i].FullName == "<Module>")
+                    return 17;
+
+            // User assembly checks: includes top-level, nested, and generic nested types, excludes CoreLib and <Module>.
+            if (Array.IndexOf(selfList, typeof(GameBehaviour)) < 0) return 20;
+            if (Array.IndexOf(selfList, typeof(IndexOuter)) < 0) return 21;
+            if (Array.IndexOf(selfList, typeof(IndexOuter.IndexMid)) < 0) return 22;
+            if (Array.IndexOf(selfList, typeof(IndexOuter.IndexMid.IndexInner)) < 0) return 23;
+            if (Array.IndexOf(selfList, typeof(IndexGenericOuter<>)) < 0) return 24;
+            if (Array.IndexOf(selfList, typeof(IndexGenericOuter<>.Inner)) < 0) return 25;
+            if (Array.IndexOf(selfList, typeof(IndexGenericOuter<>.Inner.Deep)) < 0) return 26;
+            if (Array.IndexOf(selfList, typeof(IndexGenericOuter<>.GenericInner<>)) < 0) return 27;
+            if (Array.IndexOf(selfList, typeof(int)) >= 0) return 28;
+            for (int i = 0; i < selfList.Length; i++)
+                if (selfList[i] == null || selfList[i].Name == "<Module>" || selfList[i].FullName == "<Module>")
+                    return 29;
+
+            // Secondary assembly with [ModuleInitializer] (real <Module> in registry): excludes <Module>, has CovProbe.
+            bool foundCovProbe = false;
+            bool foundCovDogLeaf = false;
+            for (int i = 0; i < covList.Length; i++)
+            {
+                Type ct = covList[i];
+                if (ct == null || ct.Name == "<Module>" || ct.FullName == "<Module>") return 30;
+                if (ct == typeof(GameBehaviour) || ct == typeof(int)) return 31;
+                if (ct.Name == "CovProbe") foundCovProbe = true;
+                if (ct.Name == "CovDogLeaf") foundCovDogLeaf = true;
+            }
+            if (!foundCovProbe || !foundCovDogLeaf) return 32;
+
+            // Repeated calls across all loaded assemblies: distinct array instances, identical deterministic order.
+            Type[][] baseline = new Type[loaded.Length][];
+            for (int a = 0; a < loaded.Length; a++)
+            {
+                baseline[a] = loaded[a].GetTypes();
+                if (baseline[a] == null) return 35;
+                for (int i = 0; i < baseline[a].Length; i++)
+                    if (baseline[a][i] == null || baseline[a][i].Name == "<Module>")
+                        return 36;
+            }
+            for (int pass = 0; pass < 20; pass++)
+            {
+                for (int a = 0; a < loaded.Length; a++)
+                {
+                    Type[] again = loaded[a].GetTypes();
+                    if (again == null || object.ReferenceEquals(again, baseline[a])) return 37;
+                    if (again.Length != baseline[a].Length) return 38;
+                    for (int i = 0; i < again.Length; i++)
+                        if (again[i] != baseline[a][i])
+                            return 39;
+                }
+            }
+
+            // 3. Type.DeclaringType: non-nested, single-level, multi-level, and open/closed generic nested types.
+            if (typeof(GameBehaviour).DeclaringType != null) return 40;
+            if (typeof(IndexOuter).DeclaringType != null) return 41;
+            if (typeof(IndexGenericOuter<>).DeclaringType != null) return 42;
+            if (typeof(IndexGenericOuter<int>).DeclaringType != null) return 43;
+            if (typeof(int).DeclaringType != null) return 44;
+
+            if (typeof(IndexOuter.IndexMid).DeclaringType != typeof(IndexOuter)) return 45;
+            Type midFromInner = typeof(IndexOuter.IndexMid.IndexInner).DeclaringType;
+            if (midFromInner != typeof(IndexOuter.IndexMid)) return 46;
+            if (midFromInner.DeclaringType != typeof(IndexOuter)) return 47;
+            if (midFromInner.DeclaringType.DeclaringType != null) return 48;
+
+            if (typeof(IndexGenericOuter<>.Inner).DeclaringType != typeof(IndexGenericOuter<>)) return 50;
+            if (typeof(IndexGenericOuter<int>.Inner).DeclaringType != typeof(IndexGenericOuter<>)) return 51;
+            if (typeof(IndexGenericOuter<string>.Inner).DeclaringType != typeof(IndexGenericOuter<>)) return 52;
+            if (typeof(IndexGenericOuter<>.Inner.Deep).DeclaringType != typeof(IndexGenericOuter<>.Inner)) return 53;
+            if (typeof(IndexGenericOuter<int>.Inner.Deep).DeclaringType != typeof(IndexGenericOuter<>.Inner)) return 54;
+            if (typeof(IndexGenericOuter<>.GenericInner<>).DeclaringType != typeof(IndexGenericOuter<>)) return 55;
+            if (typeof(IndexGenericOuter<int>.GenericInner<string>).DeclaringType != typeof(IndexGenericOuter<>)) return 56;
+
+            // 4. Nested type resolution (dn2cpp_type_registry_find_nested) over single/multi-level & case-insensitive names.
+            if (Type.GetType("RadicalBridgeTest.IndexOuter+IndexMid") != typeof(IndexOuter.IndexMid)) return 60;
+            if (Type.GetType("RadicalBridgeTest.IndexOuter+IndexMid+IndexInner") != typeof(IndexOuter.IndexMid.IndexInner)) return 61;
+            if (Type.GetType("radicalbridgetest.indexouter+indexmid+indexinner", false, true) != typeof(IndexOuter.IndexMid.IndexInner)) return 62;
+            if (Type.GetType("RadicalBridgeTest.IndexOuter+NoSuchNested") != null) return 63;
+            if (self.GetType("RadicalBridgeTest.IndexOuter+IndexMid+IndexInner") != typeof(IndexOuter.IndexMid.IndexInner)) return 64;
+
+            return 0;
+        }
+    }
+
+    public class IndexOuter
+    {
+        public class IndexMid
+        {
+            public class IndexInner
+            {
+                public int Marker;
+            }
+        }
+    }
+
+    public class IndexGenericOuter<T>
+    {
+        public class Inner
+        {
+            public class Deep
+            {
+                public T Value;
+            }
+        }
+
+        public class GenericInner<U>
+        {
+            public T First;
+            public U Second;
         }
     }
 }
