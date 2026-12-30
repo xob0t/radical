@@ -105,6 +105,44 @@ int main(int argc, char** argv) {
     // 3. Boot runtime.
     CHECK(il2cpp::il2cpp_init("RadicalDn2CppHostTest") == 1, "il2cpp_init succeeded");
 
+    // 3a. Cold-start lazy reflection index regression checks (Assembly.GetTypes, Type.DeclaringType,
+    // nested-type lookup, HasSameMetadataDefinitionAs, and multi-threaded first-call races).
+    // Run BEFORE any other managed probe so the worker threads race on cold index initialization.
+    {
+        Il2CppClass* early_game_cls = find_class_any("RadicalBridgeTest", "GameBehaviour");
+        CHECK(early_game_cls != nullptr, "found RadicalBridgeTest.GameBehaviour for reflection index probe");
+        const MethodInfo* idx_m = il2cpp::il2cpp_class_get_method_from_name(early_game_cls, "ReflectionIndexProbe", 0);
+        CHECK(idx_m != nullptr, "found GameBehaviour.ReflectionIndexProbe");
+        Il2CppException* idx_exc = nullptr;
+        Il2CppObject* idx_box = il2cpp::il2cpp_runtime_invoke(idx_m, nullptr, nullptr, &idx_exc);
+        if (idx_exc != nullptr) {
+            char ibuf[512] = {0};
+            il2cpp::il2cpp_format_exception(idx_exc, ibuf, sizeof(ibuf));
+            std::fprintf(stderr, "ReflectionIndexProbe threw: %s\n", ibuf);
+        }
+        CHECK(idx_exc == nullptr && idx_box != nullptr, "ReflectionIndexProbe threw no exception");
+        int32_t idx_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(idx_box));
+        if (idx_rc != 0) std::fprintf(stderr, "ReflectionIndexProbe failed at check code %d\n", idx_rc);
+        CHECK(idx_rc == 0, "ReflectionIndexProbe returned 0");
+
+        Il2CppClass* early_cov_cls = find_class_any("RadicalCovariantTest", "CovProbe");
+        CHECK(early_cov_cls != nullptr, "found RadicalCovariantTest.CovProbe");
+        const MethodInfo* md_m = il2cpp::il2cpp_class_get_method_from_name(early_cov_cls, "RunMetadataDefProbe", 0);
+        CHECK(md_m != nullptr, "found CovProbe.RunMetadataDefProbe");
+        idx_exc = nullptr;
+        Il2CppObject* md_box = il2cpp::il2cpp_runtime_invoke(md_m, nullptr, nullptr, &idx_exc);
+        if (idx_exc != nullptr) {
+            char mbuf[512] = {0};
+            il2cpp::il2cpp_format_exception(idx_exc, mbuf, sizeof(mbuf));
+            std::fprintf(stderr, "CovProbe.RunMetadataDefProbe threw: %s\n", mbuf);
+        }
+        CHECK(idx_exc == nullptr && md_box != nullptr, "CovProbe.RunMetadataDefProbe threw no exception");
+        int32_t md_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(md_box));
+        if (md_rc != 0) std::fprintf(stderr, "CovProbe.RunMetadataDefProbe failed at check code %d\n", md_rc);
+        CHECK(md_rc == 0, "CovProbe.RunMetadataDefProbe returned 0");
+        std::printf("Lazy reflection index checks (GetTypes, DeclaringType, nested lookup, MetadataDef, races) OK\n");
+    }
+
     // 3b. A nested type's icall, bound the way icalls::bind does: under the full name built from the
     // metadata (declaring types, parameter types), with no short-name fallback registered.
     Il2CppClass* ps_cls = find_class_any("UnityEngine", "ParticleSystem");

@@ -55,6 +55,17 @@ namespace RadicalCovariantTest
         public virtual int Code() => 42;
     }
 
+    public static class CovModuleInit
+    {
+        public static int InitCount;
+
+        [System.Runtime.CompilerServices.ModuleInitializer]
+        internal static void Init()
+        {
+            InitCount++;
+        }
+    }
+
     public static class CovProbe
     {
         public static int Run()
@@ -68,6 +79,18 @@ namespace RadicalCovariantTest
             if (a.Kind() != "dog") return 4;
             CovNonGenRoot r = b;
             if (r.Code() != 42) return 5;
+            return 0;
+        }
+
+        public static int RunMetadataDefProbe()
+        {
+            if (CovModuleInit.InitCount < 1) return 10;
+            if (!typeof(int).HasSameMetadataDefinitionAs(typeof(int))) return 11;
+            if (typeof(int).HasSameMetadataDefinitionAs(typeof(string))) return 12;
+            if (!typeof(object).HasSameMetadataDefinitionAs(typeof(object))) return 13;
+            if (!typeof(CovGenBase<int>).HasSameMetadataDefinitionAs(typeof(CovGenBase<string>))) return 14;
+            if (!typeof(CovDogLeaf).HasSameMetadataDefinitionAs(typeof(CovDogLeaf))) return 15;
+            if (typeof(CovDogLeaf).HasSameMetadataDefinitionAs(typeof(CovDog))) return 16;
             return 0;
         }
     }
@@ -415,6 +438,8 @@ def check_bridge(p, csc, roslyn_csc, cli, fw, work, runtime_build):
     code_slot = code_slots[0]
     if "CovNonGenRoot_Code_m" not in vt_entries[base_vt][code_slot] or "CovNonGenRoot_Code_m" not in vt_entries[leaf_vt][code_slot]:
         sys.exit(f"FAIL: CovNonGenRoot.Code shifted from slot {code_slot} in {base_vt} or {leaf_vt}")
+    if "<Module>" not in all_gen_text:
+        sys.exit("FAIL: expected <Module> type from [ModuleInitializer] in generated C++ so GetTypes() exclusion is exercised")
     print("reentrant + covariant-override vtable codegen check OK")
 
     # 2h. Isolated pseudo-custom-attribute regression checks (no-bloat, scan-order
