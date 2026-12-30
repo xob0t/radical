@@ -7,7 +7,7 @@ Radical's C++ engine compiles with `vitasdk` (`-DCMAKE_TOOLCHAIN_FILE=$VITASDK/s
 | Path | Role |
 |---|---|
 | `runtime/core/platform_vita.cpp`, `native_thread.h` | Clocks, memory, dirs, and GC-exempt `NativeThread`s (`__real_sceKernelCreateThread`, 256 KiB stack) |
-| `runtime/serialize/io_vita.cpp`, `fd_pool.h`, `block_cache.h` | 64-bit `sceIoPread` FS, 56-FD LRU pool (`RADICAL_IO_FD_CAP`/`LIMIT`), adaptive `malloc`-backed block cache (12 MiB startup -> 1 MiB post-frame-0, up to 8 MiB bursts when >= 24 MiB C heap free; `RADICAL_IO_CACHE_*BLOCKS`) |
+| `runtime/serialize/io_vita.cpp`, `fd_pool.h`, `block_cache.h` | 64-bit `sceIoPread` FS, 56-FD LRU pool (`RADICAL_IO_FD_CAP`, `RADICAL_IO_FD_LIMIT`), adaptive `malloc`-backed block cache (12 MiB startup -> 1 MiB post-frame-0, up to 8 MiB bursts with >= 4 MiB headroom above Vita's 48 MiB `soft_reserve`; `RADICAL_IO_CACHE_BLOCKS`, `RADICAL_IO_CACHE_POST_STARTUP_BLOCKS`) |
 | `runtime/gfx/gxm/device_gxm.cpp`, `gxm_memory.h`, `gxm.h` | `sceGxm` `gfx::Device`, CDRAM/LPDDR heaps, memory/GPU-wait stats, RGBA4444/Morton helpers |
 | `runtime/gfx/gxm/shader_compiler.cpp`, `shader_cache.{h,cpp}` | `SceShaccCg` compilation, RGXC/RGXP cache validation (`validate_gxp`), RCGJ job codec |
 | `runtime/render/program_source.{h,cpp}`, `builtin_cg.cpp` | Cg program registry ([vita-shaders.md](vita-shaders.md)) |
@@ -37,7 +37,7 @@ Probes validate GXM init/fences, `builtin-cg` compilation, `validate_gxp` corrup
 - **Stencil & depth retention (`gxm_surface_keep.h`):** Maps Unity CompareFunction/StencilOp 1:1 (two-sided only when faces differ; `front_ccw` matches console CW winding). Depth surfaces start non-storing and switch to force-store (`sceGxmDepthStencilSurfaceSetForceStoreMode`) on first stencil use or first lost depth/stencil test across a split, force-loading only while live.
 - **Textures & DMA:** Supports linear mip-0 (`RGBA8`, `BGRA8`, `R8`, `RG8`, `R16F`, `RG16F`, `RGBA16F`, `R32F`, `RG32F`, `RGBA4444`), swizzled POT `BC1`/`BC3`/`BC4`/`BC5` and uncompressed mip chains (`gxm_mips.h`), POT cubemaps (`sceGxmTextureInitCube`, `RADICAL_VITA_CUBEMAP_MAX_SIZE`), and paletted `P4_ABGR`/`P8_ABGR`. Unsupported block formats (BC7, NPOT BC) CPU-decode via `bcdec`; textures > 4096 start at the first fitting mip (or box-downscale on decode). Pre-swizzled uncached `DeviceImage` blocks DMA-copy to CDRAM via `sceDmacMemcpy` (`RADICAL_GXM_IMAGE_COPY=memcpy|clib`, `RADICAL_GXM_COPY_BENCH=1`).
 - **Buffers, programs & fences:** Static buffers use `RingSpace` span fencing; dynamic buffers retire in-flight memory on wrap; `update_buffer` uses a 1 MiB fenced transient ring. GXP blobs patch per vertex layout / blend state; uniforms pack from `ProgramLayout` reflection (`CrossUniform` lets vertex Cg read fragment-only uniforms). Every scene ends with a fragment notification fence (5 s timeout -> device-lost state).
-- **Diagnostics:** `RADICAL_GPU_PROFILE=1` (CPU submit counters -> `gpu-profile.tsv`), `RADICAL_GPU_PROFILE=gpu|gpu-split` + `RADICAL_GPU_PROFILE_WINDOW=<a-b>` (hardware scene times), `RADICAL_GXM_SKIP_DRAWS=<substr,...>` (diagnostic draw skip).
+- **Diagnostics:** `RADICAL_GPU_PROFILE=1` (CPU submit counters -> `gpu-profile.tsv`), `RADICAL_GPU_PROFILE=gpu|gpu-split` + `RADICAL_GPU_PROFILE_WINDOW=<a-b>` (hardware scene times), `RADICAL_GXM_SKIP_DRAWS=<substr,...>` (diagnostic draw skip), `RADICAL_GPU_DUMP_FRAME=<n>`, and CDRAM pressure thresholds `RADICAL_CDRAM_HEADROOM_MIB` / `RADICAL_CDRAM_EMERGENCY_MIB`.
 - **Vita3K readback:** `emu.sh` sets `disable-surface-sync: false`, `memory-mapping: double-buffer`, `async-pipeline-compilation: false`; `read_pixels` touches target pages and runs sync scenes (test-only).
 
 ## Shaders & audio threading summary
@@ -48,4 +48,4 @@ Probes validate GXM init/fences, `builtin-cg` compilation, `validate_gxp` corrup
 ## Known GXM & Vita gaps
 
 - **Vita3K two-sided stencil mirror:** Vita3K swaps front/back stencil winding relative to real console hardware; Radical follows the console.
-- **Unimplemented GXM features:** Linear/NPOT mip chains, runtime `GenerateMips`, MSAA, 3D textures, non-square BC swizzle validation, hardware instancing.
+- **Unimplemented GXM features:** Linear/NPOT mip chains, runtime `GenerateMips`, MSAA, 3D textures, non-square BC swizzle validation.

@@ -12,7 +12,7 @@ python -I tools/recovered/build.py --api-version
 
 - **`"il2cpp"` (default — recovered IL):** Verifies `game.binary` + `game.metadata` SHA-256 before Rewind (`recover` stage; `--rewind-output` only imports verified recover provenance), repairs IL + runs port passes/replacements/forbid checks (`repair`), links (`link`), converts/compiles (`il2cpp` with `--backend dn2cpp` or legacy Windows `--backend il2cpp`), and writes `recovered-build/<arch>[-<config>][-dn2cpp]` (`package`, with `radical-manifest.txt` verified by `radical.exe`).
 - **`"mono"` (direct Mono):** Copies only SHA-256-pinned `Managed/*.dll` files (`recover`, skipping Rewind), runs `repair` (passes, forbid checks, `replacement` / `new_assembly` compat shims), and compiles via `--backend dn2cpp` (`toolchain.unity` optional).
-- **Tested Unity versions:** `2020.3.*` (Mono), `6000.0.*` (IL2CPP), `6000.3.*` (Mono).
+- **Tested Unity versions:** `2019.4.*` (icall aliases), `2020.3.*` (Mono/IL2CPP), `6000.0.*` (IL2CPP), `6000.3.*` (Mono).
 - **Provenance & trust:** Every stage writes `provenance.json` (`link-provenance.json` for `link`) chained back to `recover`; downstream stages refuse tampered, mismatched, or cross-pack inputs. Build identity checks cannot be disabled. Radical is store-agnostic (legacy `game.steam_api` is rejected; ports stub store APIs via passes/replacements).
 - **Legacy PC `--backend il2cpp`:** Runs UnityLinker + `il2cpp.exe` (MSVC via Bee); compile errors resolve to single methods and gate only methods listed in `gate` (`Gate.cs`). Run `radical.exe` with paired `--game-assembly <dll>` and `--il2cpp-data <dir>` (plus optional `--plugins <dir>`). `tools/check_icall_names.py` checks bound icall names against a reference `GameAssembly.dll`; `tools/recovered/compare.py` compares non-Steam reference vs recovered runs.
 
@@ -41,6 +41,7 @@ Ports check these keys via `tools/port_locate.py` before invoking Radical tools:
 - `pipeline` (4): store-agnostic build identity, `vita` section + `gc_time_slice_ms`, stage provenance, direct-Mono support.
 - `run_harness` (3): `tools/coverage/common.py` & `nrbf.py`, explicit `RADICAL_TEST_CALLS_ALLOW`, `shot-<f>-rt-<cam>.png` ([run-harness.md](run-harness.md)).
 - `vita_target` (10): external local config for consoles/host, `dn2cpp`-only ARMv7 backend, `vita.cg_programs`, trophies/LiveArea, `Radical.Runtime.Target()`, `vita.gc_time_slice_ms` (default 3 ms incremental), `ux0:radical-data/` staging paths ([vita-game.md](vita-game.md)).
+- `vita_staging` (1): shared Vita3K host and console data-staging manifests and lock helpers (`tools/vita/vita_staging.py`; [port-vita.md](port-vita.md)).
 - `texture_pack` (8): frozen `LoadImage` pack format ([texture-pack.md](texture-pack.md)).
 - `texture_subst` (3): whole-texture substitution including `P4_ABGR`/`P8_ABGR` and pre-swizzled DXT ([texture-subst.md](texture-subst.md)).
 - `web_builder` (6): browser VPK base (`tools/web-builder/`).
@@ -95,8 +96,8 @@ Declared as `[MethodImpl(MethodImplOptions.InternalCall)]` externs in the `Radic
 | `Radical.Runtime.Target()` | Returns `"pc"` or `"vita"` (`vita_target` 6). |
 | `Radical.Trophy.Unlock(int)` / `Available()` | Native Vita trophy unlock (`0..127`) / availability (frozen). |
 | `Radical.Input.BackTouchSupported()` / `BackTouchCount()` / `GetBackTouch(int, out int, out float, out float, out int)` | Vita rear touch (`SCE_TOUCH_PORT_BACK`) or PC `RADICAL_INPUT_SCRIPT` `backtouch` events (normalized `0..1`, bottom-left). |
-| `Radical.Audio.CreateFsb5Clip(string bankPath, int subsound, bool stream)` | Creates a `DontUnloadUnusedAsset` `AudioClip` from an FSB5/RIFF bank under `StreamingAssets`/data. Free via `Object.Destroy(clip)` (`ReleaseFsb5Clip` is deprecated; `ClearFsb5BankCache()` drops cached bank header tables only—call only if bank files change at runtime). |
-| `Radical.Audio.SetBus` / `ClearBusEffects` / `AddBusCompressor` / `AddBusLimiter` / `AddBusReverb` / `SetBusSend` / `SetSourceBus` | Mixer buses (`1..63`, `0`=master), <=4 DSP effects/bus, up to 8 cycle-checked sends/bus, and source routing with input scale. |
+| `Radical.Audio.CreateFsb5Clip(string bankPath, int subsound, bool stream)` / `SetFsb5Key(string)` | Creates a `DontUnloadUnusedAsset` `AudioClip` from an FSB5/RIFF bank under `StreamingAssets`/data (optional decryption key via `SetFsb5Key`). Free via `Object.Destroy(clip)` (`ReleaseFsb5Clip` is deprecated; `ClearFsb5BankCache()` drops cached bank header tables only—call only if bank files change at runtime). |
+| `Radical.Audio.SetBus` / `ClearBusEffects` / `AddBusCompressor` / `AddBusLimiter` / `AddBusReverb` / `AddBusDistortion` / `SetBusSend` / `SetSourceBus` / `SetSourceFilters` / `SetBusTap` / `SetBusInputTap` / `GetBusSpectrum` / `GetBusInputSpectrum` | Mixer buses (`1..63`, `0`=master), <=4 DSP effects/bus, up to 8 cycle-checked sends/bus, source routing with input scale and per-source filters, and bus output/input spectrum taps. |
 | `Radical.TexturePack.Preload(string, int)` / `LoadImage(...)` | Frozen `LoadImage` texture-pack preload and stand-in adoption (`texture_pack` 8). |
 | `Radical.QuadBatch.Push` / `DrawNow` / `Flush` / `Discard` | Frozen 2D quad batcher (`texture_pack` 8). |
 

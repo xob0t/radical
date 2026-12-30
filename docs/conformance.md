@@ -52,5 +52,5 @@ Probes log exact bits (`f:<8 hex>`, `d:<16 hex>`, `p:<1e-4 int>`) via `Conf.Begi
 ## Regenerating goldens & CTest
 
 - Any edit under `tests/conformance/unity` changes the player source digest (`test` refuses mismatched players): rebuild `player`, rerun `goldens` (inspect `(CHANGED)` lines for determinism), and rerun `build` after `dn2cpp`/`tools/recovered` changes.
-- Player lookup order: `--player`, `RADICAL_CONFORMANCE_PLAYER`, `<checkout>/work/conformance/player`, `<main>/work/conformance/player`. Radical builds (`work/conformance/radical-<variant>`) stay per checkout.
+- Player lookup order: `--player`, `RADICAL_CONFORMANCE_PLAYER` (`RADICAL_CONFORMANCE_2020_PLAYER` with `--unity-2020`), `<checkout>/work/conformance/player`, `<main>/work/conformance/player`. Radical builds (`work/conformance/radical-<variant>`) stay per checkout.
 - **CTest:** `conformance_cases` runs `conformance.py check` everywhere. `unity_conformance`, `physics3d_conformance`, and `navmesh_conformance` skip (exit 77) if the player or builds are absent.

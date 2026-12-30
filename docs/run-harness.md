@@ -53,7 +53,7 @@ For checks without a launch, `common.verified_dn2cpp_assembly(game, PACK, PACKAG
 | `RADICAL_AUDIO_REAL_VOICES=<n>` | Overrides `AudioManager` real voice cap (`1..512`; Vita default caps at `min(m_RealVoiceCount, 16)`) | `runtime/audio/audio.cpp` |
 | `RADICAL_RUN_IN_BACKGROUND=0\|1` | Overrides `PlayerSettings.runInBackground` | `runtime/player/player.cpp` |
 | `RADICAL_XINPUT=0\|1` | Windows XInput override (`0` disables; `1` polls physical pads even when hidden/scripted) | `runtime/input/xinput_win32.cpp` |
-| `RADICAL_RENDER_SHOT=<a,b,..>` | Writes `shot-<frame>-backbuffer.png` and `shot-<frame>-rt-<camera>.png` into `RADICAL_RENDER_PROBE_DIR` | `runtime/render/probe.cpp` |
+| `RADICAL_RENDER_SHOT=<a,b,..>` | Writes `shot-<frame>-backbuffer.png` and `shot-<frame>-rt-<camera>.png` into `RADICAL_RENDER_PROBE_DIR` (`RADICAL_RENDER_PROBE`, `RADICAL_RENDER_PROBE_FRAME`, `RADICAL_RENDER_PROBE_SHADER` dump draw-call probe details) | `runtime/render/probe.cpp` |
 | `RADICAL_ANIM_TRACE=1` | Logs Animator clip/property bindings | `runtime/animation/animator_binding.cpp`, `animator_timeline.cpp` |
 | `RADICAL_LOG_FIELDS=1`, `RADICAL_LOG_SCENE_DUMP=1` | Per-MonoBehaviour field dumps / per-GameObject scene dumps (verbose, off by default) | `runtime/assets/scene.cpp` |
 | `RADICAL_LOG_SYNC=1` | Synchronous log writes (only for chasing unhandled crashes) | `runtime/core/log.cpp` |
@@ -74,7 +74,7 @@ For checks without a launch, `common.verified_dn2cpp_assembly(game, PACK, PACKAG
 | `RADICAL_FIRST_USE_TRACE=<file>`, `RADICAL_FIRST_USE=<file\|none>` | Records / loads first-use preload list (default `<data>/radical-first-use.txt` if present) | `runtime/player/first_use.cpp` |
 | `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: invokes allowlisted static methods (`RADICAL_TEST_CALLS_ALLOW=<sigs\|@file>`), `frame <n> load-scene <idx>`, or `frame <n> gc-collect` after checking sandboxed saves (Vita requires `--vita-test-controls`) | `runtime/player/test_calls.h` |
 
-**Relative path resolution:** CLI paths plus `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR`, `RADICAL_AUDIO=wav:`, `RADICAL_TEST_CALLS`, `RADICAL_TEST_CALLS_ALLOW=@`, and `RADICAL_ICALL_TRACE` resolve against the launch directory. After switching cwd to `<work>/run`, `RADICAL_DATA_OVERLAY`, `RADICAL_DRAW_LOG`, `RADICAL_FIRST_USE`, `RADICAL_FIRST_USE_TRACE`, `RADICAL_READ_ORDER_TRACE`, and `RADICAL_GPU_COST_SHADERS` resolve there. For engine cache/fast-path A/B switches, see [engine-switches.md](engine-switches.md).
+**Relative path resolution:** CLI paths plus `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR`, `RADICAL_AUDIO=wav:`, `RADICAL_TEST_CALLS`, `RADICAL_TEST_CALLS_ALLOW=@`, `RADICAL_ICALL_TRACE`, `RADICAL_TEXTURE_PACK`, `RADICAL_TEXTURE_SUBST`, and `RADICAL_CG_PROGRAMS` resolve against the launch directory. After switching cwd to `<work>/run`, `RADICAL_DATA_OVERLAY`, `RADICAL_DRAW_LOG`, `RADICAL_FIRST_USE`, `RADICAL_FIRST_USE_TRACE`, `RADICAL_READ_ORDER_TRACE`, and `RADICAL_GPU_COST_SHADERS` resolve there. For engine cache/fast-path A/B switches, see [engine-switches.md](engine-switches.md).
 
 ## Run outputs
 

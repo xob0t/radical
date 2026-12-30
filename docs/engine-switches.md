@@ -10,9 +10,16 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 |---|---|---|---|
 | `RADICAL_BATCHING` | once | Disables frame/material batching, tilemap bucketing, and canvas overlay compositing. | `runtime/render/batching.cpp` |
 | `RADICAL_GPU_SKIN` | once | Default **on** for reflected Vita palette programs. `0` forces CPU deformation. See [GXM shader buffers](#gxm-shader-buffers). | `runtime/render/skinning.cpp` |
+| `RADICAL_GPU_SKIN_SCALED` | once | Disables GPU vertex skinning for bones with uniform scale (falls back to CPU skinning). | `runtime/render/sprite.cpp` |
 | `RADICAL_PARALLEL_SKIN` | once (test hook) | Disables worker dispatch for CPU skinning. The main thread uses the same packed runs and ring writes. | `runtime/render/skinning.cpp` |
 | `RADICAL_GPU_INSTANCING` | once | Disables [GPU instancing](#gpu-instancing) of adjacent opaque meshes and mesh particles on GXM and D3D11. CPU batching and particle VB caching remain available. | `runtime/render/instancing.h` |
 | `RADICAL_DYNAMIC_BATCHING_3D` | once (test hook) | Disables Unity-style 3D dynamic mesh batching for contiguous small non-skinned `MeshRenderer` draws (`<= 300` verts, `<= 900` attributes; also off when `RADICAL_BATCHING=0`). | `runtime/render/batching.cpp` |
+| `RADICAL_DYNAMIC_MESH_GROUP` | once | Default **off** on Vita, **on** on PC. Controls dynamic mesh grouping across adjacent `MeshRenderer` draws. | `runtime/render/sprite.cpp` |
+| `RADICAL_TBDR_OPAQUE_SORT` | once | Default **on** on Vita, **off** on PC. Sorts opaque non-cutout drawables (`queue <= 2400`) by `(queue, shader_id, material_id, mesh_id, dist)` to reduce GXM state churn. | `runtime/render/scene_collect.cpp` |
+| `RADICAL_OPAQUE_FWDADD_BATCH` | once | Default **off**. `1` batches deferred opaque `ForwardAdd` light passes across contiguous opaque mesh runs on depth-attached render targets. | `runtime/render/pass_binding.cpp` |
+| `RADICAL_CAMERA_DEPTH_OPAQUES` | once | Disables rendering opaque shadow casters into a sampleable D32F `_CameraDepthTexture` (keeps the 1×1 far-plane fallback). | `runtime/render/renderer.cpp` |
+| `RADICAL_FORWARD_SPOT_SHADOWS` | once | Non-Vita. Disables forward-pass spotlight shadow rendering. | `runtime/render/legacy_shadow.cpp` |
+| `RADICAL_FORWARD_POINT_SHADOWS` | once | Non-Vita. Disables forward-pass point-light shadow rendering. | `runtime/render/legacy_shadow.cpp` |
 | `RADICAL_DRAW_PLAN` | once | Disables per-material pass draw plans (`execute_pass_draw_plan`); falls back to `draw_pass_resolved`. | `runtime/render/pass_binding.cpp` |
 | `RADICAL_FRUSTUM_CULL` | once | Disables camera frustum culling (`Frustum{}`); collects all visible-layer renderers. | `runtime/render/scene_collect.cpp`, `runtime/particles/render.cpp` |
 | `RADICAL_LIGHT_SCISSOR` | once | ForwardAdd point/spot passes stop clipping to projected screen-space scissor rects. | `runtime/render/lighting.cpp` |
@@ -33,8 +40,10 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 | `RADICAL_TILEMAP_ANIM_CACHE` | once (test hook) | Disables per-frame animated tilemap chunk snapshot caching (6 MiB GPU budget). | `runtime/render/tilemap.cpp` |
 | `RADICAL_CANVAS_CACHE` | once | Disables `CanvasDrawCache` geometry retention and overlay canvas compositing. | `runtime/render/ui.cpp` |
 | `RADICAL_PARTICLE_MULTICAM_CACHE` | once (test hook) | Disables same-frame cross-camera particle transient buffer reuse (`ParticleGeomCache`). | `runtime/particles/render.cpp` |
+| `RADICAL_PARTICLE_VB_CACHE` | once (test hook) | Disables persistent particle vertex buffer caching across frames. | `runtime/particles/render.cpp` |
 | `RADICAL_PARTICLE_FRUSTUM_CULL` | once (test hook) | Disables per-particle frustum culling in `append_quads_impl` (also off if `RADICAL_FRUSTUM_CULL=0`). | `runtime/particles/render.cpp` |
 | `RADICAL_SCENE_PREWARM` | each call | Disables load-time texture prewarming (`prewarm_objects_textures`, `prewarm_scene_textures`). | `runtime/render/scene_prewarm.cpp` |
+| `RADICAL_PREWARM_ACTIVE_ONLY` | each call | Default **off**. `1` restricts load-time texture prewarming to active GameObjects (explicit speculative first-use roots still enqueue). | `runtime/render/scene_prewarm.cpp` |
 | `RADICAL_CDRAM_LRU_EVICT` | each call | Disables cold-LRU CDRAM eviction fallback (`reclaim_cold_textures`) under memory pressure. | `runtime/render/scene_prewarm.cpp` |
 | `RADICAL_TEXTURE_SUBST_REUSE_HEADER` | on open | Default **on** for bound packs (`radical-textures.required`). `0` disables reusing validated non-readable texture headers across uploads. | `runtime/render/texture_subst.cpp` |
 | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 checks (default **off** for bound packs, **on** for unbound packs). | `runtime/render/texture_subst.cpp` |
@@ -56,6 +65,7 @@ On Vita, `RADICAL_SHADER_CACHE=<path|none>` overrides the precompiled GXP cache 
 |---|---|---|---|
 | `RADICAL_FIRST_USE_RESERVE_BLOCK` | scene load | Default **off**. `1` lets GXM pre-reserve the last shared 16 MiB CDRAM block during load when first-use uploads need it (keeping >= 8 MiB free). | `runtime/player/first_use.cpp` |
 | `RADICAL_UNLOAD_UNUSED_ASSETS` | each call | Skips freeing unused assets in `Resources.UnloadUnusedAssets` / scene unloads (still runs transition GC). | `runtime/player/player.cpp` |
+| `RADICAL_SKIP_TRIVIAL_SCENE_UNLOAD` | each call | Default **off**. `1` defers full `UnloadUnusedAssets` across trivial splash/loading-screen `LoadSceneMode.Single` chains. | `runtime/player/player.cpp` |
 | `RADICAL_UNLOAD_SLOT_MARKS` | once | Uses pointer hash sets instead of slot-indexed arrays for unload reachability marks. | `runtime/player/player.cpp` |
 | `RADICAL_UNLOAD_BATCH_FORGET` | once | Retires assets one-by-one instead of batched subsystem sweeps (`RenderForgetBatch`, `AnimationForgetBatch`, `ClipForgetBatch`). | `runtime/player/player.cpp` |
 | `RADICAL_UNLOAD_FAST_REF_SCAN` | once (test hook) | Disables precomputed `RefScanPlan` offset tables and batched ptr resolution in `for_each_managed_object_ref`. | `runtime/assets/managed_fields.cpp` |
@@ -72,6 +82,7 @@ On Vita, `RADICAL_SHADER_CACHE=<path|none>` overrides the precompiled GXP cache 
 |---|---|---|---|
 | `RADICAL_ANIM_PRELOAD_CURVES` | each clip load | Default **off**. Decode non-legacy clip bindings and curves with the asset, trading load time and heap for fewer reads and decodes on first playback. | `runtime/animation/load.cpp` |
 | `RADICAL_ANIM_SKIP_UNCHANGED` | once (test hook) | Disables skipping unchanged Animator writes (including O(1) held-clip skips) in supported property domains. | `runtime/animation/animator.cpp` |
+| `RADICAL_PARALLEL_ANIM` | once (test hook) | Disables parallel Animator evaluation across worker threads. | `runtime/animation/animator.cpp` |
 
 ## Adding or retiring a switch
 

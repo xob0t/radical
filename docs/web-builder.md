@@ -44,7 +44,7 @@ Additional public files in `vpk/sce_sys/` and `vpk/cg/` are packaged without the
 
 ## Custom builders
 
-Use `web_site.stage_assets` inside the port's temporary site directory. Supply an explicit list of files under `web/`, an optional `aot_module` from `tools/web-aot/`, and `port_py` and `radical_py` maps from destination name to repository-relative source path. The helper creates `web/py/files.json` and `packages.zip`, copies browser compiler modules and writes the layout. The port owns output checks, final directory replacement, game-specific routes, base policy and validation. Staged JS imports resolve within `web/`.
+Use `web_site.stage_assets` inside the port's temporary site directory. Supply an explicit list of files under `web/`, an optional `aot_module` from the port's `tools/web-aot/`, and `port_py` and `radical_py` maps from destination name to repository-relative source path. The helper creates `web/py/files.json` and `packages.zip`, copies browser compiler modules and writes the layout. The port owns output checks, final directory replacement, game-specific routes, base policy and validation. Staged JS imports resolve within `web/`.
 
 - `dxt=True` includes the block encoder. `py_runtime=True` includes verified Python setup, worker messaging, cancellation and bounded WORKERFS read buffering.
 - `mono=True` adds the shared .NET loader and direct-Mono worker. `bindMonoWorker` accepts the framework path, source prefix, loader and optional .NET boot inventory validator. Ports can replace stages for Rewind, older Unity versions or custom data processing.
