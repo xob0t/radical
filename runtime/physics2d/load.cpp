@@ -287,7 +287,7 @@ Object* load_effector(ser::ObjectHandle h) {
     return e;
 }
 
-// --- SpringJoint2D ----------------------------------------------------------------------------------------------
+// --- Joint2D (SpringJoint2D, HingeJoint2D, RelativeJoint2D, TargetJoint2D) --------------------------------------
 
 struct JointData {
     u::PPtr game_object;
@@ -341,6 +341,166 @@ Object* load_joint(ser::ObjectHandle h) {
     return j;
 }
 
+struct HingeJointData {
+    u::PPtr game_object;
+    bool enabled = true, enable_collision = false;
+    u::PPtr connected_body;
+    float break_force = std::numeric_limits<float>::infinity(), break_torque = std::numeric_limits<float>::infinity();
+    int32_t break_action = 3;
+    bool auto_configure_connected_anchor = true;
+    u::Vector2 anchor, connected_anchor;
+    bool use_connected_anchor = true;
+    bool use_motor = false;
+    float motor_speed = 0, motor_max_torque = 10000;
+    bool use_limits = false;
+    float limits_min = 0, limits_max = 359;
+};
+const ser::Field kHingeJointFields[] = {
+    PPTR(HingeJointData, "m_GameObject", game_object),
+    FLD(HingeJointData, "m_Enabled", Bool, enabled),
+    FLD(HingeJointData, "m_EnableCollision", Bool, enable_collision),
+    PPTR(HingeJointData, "m_ConnectedRigidBody", connected_body),
+    FLD(HingeJointData, "m_BreakForce", F32, break_force),
+    FLD(HingeJointData, "m_BreakTorque", F32, break_torque),
+    FLD(HingeJointData, "m_BreakAction", I32, break_action),
+    FLD(HingeJointData, "m_AutoConfigureConnectedAnchor", Bool, auto_configure_connected_anchor),
+    VEC2(HingeJointData, "m_Anchor", anchor),
+    VEC2(HingeJointData, "m_ConnectedAnchor", connected_anchor),
+    FLD(HingeJointData, "m_UseConnectedAnchor", Bool, use_connected_anchor),
+    FLD(HingeJointData, "m_UseMotor", Bool, use_motor),
+    FLD(HingeJointData, "m_Motor.m_MotorSpeed", F32, motor_speed),
+    FLD(HingeJointData, "m_Motor.m_MaximumMotorForce", F32, motor_max_torque),
+    FLD(HingeJointData, "m_UseLimits", Bool, use_limits),
+    FLD(HingeJointData, "m_AngleLimits.m_LowerAngle", F32, limits_min),
+    FLD(HingeJointData, "m_AngleLimits.m_UpperAngle", F32, limits_max),
+};
+TABLE(kHingeJointTable, "HingeJoint2D", kHingeJointFields);
+
+Object* load_hinge_joint(ser::ObjectHandle h) {
+    HingeJointData d;
+    if (!assets::db().load_into(h, kHingeJointTable, &d)) return nullptr;
+    auto* j = new Joint2D(ClassID::HingeJoint2D);
+    j->managed_class = assets::engine_class(int32_t(ClassID::HingeJoint2D));
+    j->enabled = d.enabled;
+    j->enable_collision = d.enable_collision;
+    j->break_force = d.break_force;
+    j->break_torque = d.break_torque;
+    j->break_action = d.break_action;
+    j->auto_configure_connected_anchor = d.auto_configure_connected_anchor;
+    j->anchor = {d.anchor.x, d.anchor.y};
+    j->connected_anchor = {d.connected_anchor.x, d.connected_anchor.y};
+    j->use_connected_anchor = d.use_connected_anchor;
+    j->use_motor = d.use_motor;
+    j->motor_speed = d.motor_speed;
+    j->motor_max_torque = d.motor_max_torque;
+    j->use_limits = d.use_limits;
+    j->limits_min = d.limits_min;
+    j->limits_max = d.limits_max;
+    assets::adopt(h, j);
+    j->connected_body_id = load_id(h, d.connected_body);
+    attach(h, d.game_object);
+    return j;
+}
+
+struct RelativeJointData {
+    u::PPtr game_object;
+    bool enabled = true, enable_collision = false;
+    u::PPtr connected_body;
+    float break_force = std::numeric_limits<float>::infinity(), break_torque = std::numeric_limits<float>::infinity();
+    int32_t break_action = 3;
+    float max_force = 10000, max_torque = 10000, correction_scale = 0.3f;
+    bool auto_configure_offset = true;
+    u::Vector2 linear_offset;
+    float angular_offset = 0;
+};
+const ser::Field kRelativeJointFields[] = {
+    PPTR(RelativeJointData, "m_GameObject", game_object),
+    FLD(RelativeJointData, "m_Enabled", Bool, enabled),
+    FLD(RelativeJointData, "m_EnableCollision", Bool, enable_collision),
+    PPTR(RelativeJointData, "m_ConnectedRigidBody", connected_body),
+    FLD(RelativeJointData, "m_BreakForce", F32, break_force),
+    FLD(RelativeJointData, "m_BreakTorque", F32, break_torque),
+    FLD(RelativeJointData, "m_BreakAction", I32, break_action),
+    FLD(RelativeJointData, "m_MaxForce", F32, max_force),
+    FLD(RelativeJointData, "m_MaxTorque", F32, max_torque),
+    FLD(RelativeJointData, "m_CorrectionScale", F32, correction_scale),
+    FLD(RelativeJointData, "m_AutoConfigureOffset", Bool, auto_configure_offset),
+    VEC2(RelativeJointData, "m_LinearOffset", linear_offset),
+    FLD(RelativeJointData, "m_AngularOffset", F32, angular_offset),
+};
+TABLE(kRelativeJointTable, "RelativeJoint2D", kRelativeJointFields);
+
+Object* load_relative_joint(ser::ObjectHandle h) {
+    RelativeJointData d;
+    if (!assets::db().load_into(h, kRelativeJointTable, &d)) return nullptr;
+    auto* j = new Joint2D(ClassID::RelativeJoint2D);
+    j->managed_class = assets::engine_class(int32_t(ClassID::RelativeJoint2D));
+    j->enabled = d.enabled;
+    j->enable_collision = d.enable_collision;
+    j->break_force = d.break_force;
+    j->break_torque = d.break_torque;
+    j->break_action = d.break_action;
+    j->max_force = d.max_force;
+    j->max_torque = d.max_torque;
+    j->correction_scale = d.correction_scale;
+    j->auto_configure_offset = d.auto_configure_offset;
+    j->linear_offset = {d.linear_offset.x, d.linear_offset.y};
+    j->angular_offset = d.angular_offset;
+    assets::adopt(h, j);
+    j->connected_body_id = load_id(h, d.connected_body);
+    attach(h, d.game_object);
+    return j;
+}
+
+struct TargetJointData {
+    u::PPtr game_object;
+    bool enabled = true, enable_collision = false;
+    u::PPtr connected_body;
+    float break_force = std::numeric_limits<float>::infinity(), break_torque = std::numeric_limits<float>::infinity();
+    int32_t break_action = 3;
+    u::Vector2 anchor, target;
+    bool auto_configure_target = true;
+    float max_force = 10000, damping_ratio = 1, frequency = 1;
+};
+const ser::Field kTargetJointFields[] = {
+    PPTR(TargetJointData, "m_GameObject", game_object),
+    FLD(TargetJointData, "m_Enabled", Bool, enabled),
+    FLD(TargetJointData, "m_EnableCollision", Bool, enable_collision),
+    PPTR(TargetJointData, "m_ConnectedRigidBody", connected_body),
+    FLD(TargetJointData, "m_BreakForce", F32, break_force),
+    FLD(TargetJointData, "m_BreakTorque", F32, break_torque),
+    FLD(TargetJointData, "m_BreakAction", I32, break_action),
+    VEC2(TargetJointData, "m_Anchor", anchor),
+    VEC2(TargetJointData, "m_Target", target),
+    FLD(TargetJointData, "m_AutoConfigureTarget", Bool, auto_configure_target),
+    FLD(TargetJointData, "m_MaxForce", F32, max_force),
+    FLD(TargetJointData, "m_DampingRatio", F32, damping_ratio),
+    FLD(TargetJointData, "m_Frequency", F32, frequency),
+};
+TABLE(kTargetJointTable, "TargetJoint2D", kTargetJointFields);
+
+Object* load_target_joint(ser::ObjectHandle h) {
+    TargetJointData d;
+    if (!assets::db().load_into(h, kTargetJointTable, &d)) return nullptr;
+    auto* j = new Joint2D(ClassID::TargetJoint2D);
+    j->managed_class = assets::engine_class(int32_t(ClassID::TargetJoint2D));
+    j->enabled = d.enabled;
+    j->enable_collision = d.enable_collision;
+    j->break_force = d.break_force;
+    j->break_torque = d.break_torque;
+    j->break_action = d.break_action;
+    j->anchor = {d.anchor.x, d.anchor.y};
+    j->target = {d.target.x, d.target.y};
+    j->auto_configure_target = d.auto_configure_target;
+    j->max_force = d.max_force;
+    j->damping_ratio = d.damping_ratio;
+    j->frequency = d.frequency;
+    assets::adopt(h, j);
+    j->connected_body_id = load_id(h, d.connected_body);
+    attach(h, d.game_object);
+    return j;
+}
+
 // --- AddComponent and Instantiate -------------------------------------------------------------------------------
 
 template <ClassID K>
@@ -352,7 +512,13 @@ Component* make_collider() {
 }
 Component* make_body() { return new Rigidbody2D(); }
 Component* make_effector() { return new PlatformEffector2D(); }
-Component* make_spring_joint() { return new Joint2D(ClassID::SpringJoint2D); }
+template <ClassID K>
+Component* make_joint() {
+    return new Joint2D(K);
+}
+void on_joint_added(Component* c) {
+    if (auto* j = fast_object_cast<Joint2D>(c)) configure_joint(j, true, true);
+}
 
 const bool g_registered = [] {
     assets::register_factory(ClassID::PhysicsMaterial2D, load_material);
@@ -362,6 +528,9 @@ const bool g_registered = [] {
         assets::register_factory(id, load_collider);
     assets::register_factory(ClassID::PlatformEffector2D, load_effector);
     assets::register_factory(ClassID::SpringJoint2D, load_joint);
+    assets::register_factory(ClassID::HingeJoint2D, load_hinge_joint);
+    assets::register_factory(ClassID::RelativeJoint2D, load_relative_joint);
+    assets::register_factory(ClassID::TargetJoint2D, load_target_joint);
     player::register_component_maker("UnityEngine.Rigidbody2D", make_body, clone_component);
     player::register_component_maker("UnityEngine.CircleCollider2D", make_collider<ClassID::CircleCollider2D>,
                                      clone_component);
@@ -377,9 +546,14 @@ const bool g_registered = [] {
                                      clone_component);
     player::register_component_maker("UnityEngine.PlatformEffector2D", make_effector, clone_component);
     // Unity configures a joint it adds (AddComponent) at once, from where its bodies are then.
-    player::register_component_maker("UnityEngine.SpringJoint2D", make_spring_joint, clone_component, [](Component* c) {
-        if (auto* j = fast_object_cast<Joint2D>(c)) configure_joint(j, true, true);
-    });
+    player::register_component_maker("UnityEngine.SpringJoint2D", make_joint<ClassID::SpringJoint2D>, clone_component,
+                                     on_joint_added);
+    player::register_component_maker("UnityEngine.HingeJoint2D", make_joint<ClassID::HingeJoint2D>, clone_component,
+                                     on_joint_added);
+    player::register_component_maker("UnityEngine.RelativeJoint2D", make_joint<ClassID::RelativeJoint2D>,
+                                     clone_component, on_joint_added);
+    player::register_component_maker("UnityEngine.TargetJoint2D", make_joint<ClassID::TargetJoint2D>, clone_component,
+                                     on_joint_added);
     return true;
 }();
 
@@ -471,6 +645,21 @@ Component* clone_component(const Component* src) {
         d->distance = s->distance;
         d->damping_ratio = s->damping_ratio;
         d->frequency = s->frequency;
+        d->use_connected_anchor = s->use_connected_anchor;
+        d->use_motor = s->use_motor;
+        d->motor_speed = s->motor_speed;
+        d->motor_max_torque = s->motor_max_torque;
+        d->use_limits = s->use_limits;
+        d->limits_min = s->limits_min;
+        d->limits_max = s->limits_max;
+        d->target = s->target;
+        d->auto_configure_target = s->auto_configure_target;
+        d->max_force = s->max_force;
+        d->max_torque = s->max_torque;
+        d->correction_scale = s->correction_scale;
+        d->auto_configure_offset = s->auto_configure_offset;
+        d->linear_offset = s->linear_offset;
+        d->angular_offset = s->angular_offset;
         return d;
     }
     return nullptr;

@@ -78,8 +78,11 @@ enum class ClassID : int32_t {
     CompositeCollider2D = 66,
     EdgeCollider2D = 68,
     CapsuleCollider2D = 70,
-    PlatformEffector2D = 251,
     SpringJoint2D = 231,
+    HingeJoint2D = 233,
+    PlatformEffector2D = 251,
+    RelativeJoint2D = 254,
+    TargetJoint2D = 257,
     // Lighting (runtime/render/lighting.h).
     Light = 108,
     RenderSettings = 104,

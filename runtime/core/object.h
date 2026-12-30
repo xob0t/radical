@@ -450,6 +450,9 @@ inline bool is_physics2d_component(ClassID id) noexcept {
         case ClassID::EdgeCollider2D:
         case ClassID::CapsuleCollider2D:
         case ClassID::SpringJoint2D:
+        case ClassID::HingeJoint2D:
+        case ClassID::RelativeJoint2D:
+        case ClassID::TargetJoint2D:
             return true;
         default:
             return false;
@@ -1182,7 +1185,8 @@ constexpr ClassIdBitset kBehaviourSmallBits = []() constexpr {
         ClassID::PlayableDirector, ClassID::SortingGroup, ClassID::Canvas, ClassID::CanvasGroup, ClassID::CircleCollider2D,
         ClassID::PolygonCollider2D, ClassID::BoxCollider2D, ClassID::CompositeCollider2D,
         ClassID::EdgeCollider2D, ClassID::CapsuleCollider2D, ClassID::PlatformEffector2D,
-        ClassID::SpringJoint2D, ClassID::Light, ClassID::MeshCollider, ClassID::BoxCollider,
+        ClassID::SpringJoint2D, ClassID::HingeJoint2D, ClassID::RelativeJoint2D, ClassID::TargetJoint2D,
+        ClassID::Light, ClassID::MeshCollider, ClassID::BoxCollider,
         ClassID::SphereCollider, ClassID::CapsuleCollider, ClassID::CharacterController,
         ClassID::ConstantForce, ClassID::NavMeshAgent, ClassID::NavMeshObstacle,
     };

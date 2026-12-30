@@ -664,6 +664,15 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
         case ClassID::PhysicsMaterial2D:
             h.add(sizeof(physics2d::PhysicsMaterial2D));
             break;
+        case ClassID::PlatformEffector2D:
+            h.add(sizeof(physics2d::PlatformEffector2D));
+            break;
+        case ClassID::SpringJoint2D:
+        case ClassID::HingeJoint2D:
+        case ClassID::RelativeJoint2D:
+        case ClassID::TargetJoint2D:
+            h.add(sizeof(physics2d::Joint2D));
+            break;
 #ifdef RADICAL_PHYSICS3D
         case ClassID::PhysicsMaterial:
             h.add(sizeof(physics3d::PhysicsMaterial));

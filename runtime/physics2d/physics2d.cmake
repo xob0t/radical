@@ -57,7 +57,8 @@ function(radical_box2d_write rel text)
 endfunction()
 
 set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_body.h include/box2d/b2_broad_phase.h include/box2d/b2_distance_joint.h
-  include/box2d/b2_dynamic_tree.h include/box2d/b2_fixture.h include/box2d/b2_math.h include/box2d/b2_world.h)
+  include/box2d/b2_dynamic_tree.h include/box2d/b2_fixture.h include/box2d/b2_math.h include/box2d/b2_mouse_joint.h
+  include/box2d/b2_revolute_joint.h include/box2d/b2_world.h)
 file(GLOB RADICAL_B2_HEADERS RELATIVE ${box2d_SOURCE_DIR} ${box2d_SOURCE_DIR}/include/box2d/*.h)
 list(REMOVE_ITEM RADICAL_B2_HEADERS ${RADICAL_B2_EDITED_HEADERS})
 foreach(h ${RADICAL_B2_HEADERS})
@@ -115,6 +116,61 @@ radical_box2d_replace(RADICAL_B2_DISTANCE_JOINT_CPP src/dynamics/b2_distance_joi
 radical_box2d_write(src/dynamics/b2_distance_joint.cpp "${RADICAL_B2_DISTANCE_JOINT_CPP}")
 list(REMOVE_ITEM RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/dynamics/b2_distance_joint.cpp)
 list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_distance_joint.cpp)
+
+# b2RevoluteJoint, as Unity's HingeJoint2D has it:
+# - SetLocalAnchors: update anchors in place (Transform scale or script anchor writes) without recreating the joint.
+# - SetUseConnectedAnchor: Unity 6's HingeJoint2D.useConnectedAnchor disables the point-to-point positional constraint
+#   while keeping motor and angle limits active.
+radical_box2d_read(RADICAL_B2_REVOLUTE_JOINT_H include/box2d/b2_revolute_joint.h)
+radical_box2d_replace(RADICAL_B2_REVOLUTE_JOINT_H include/box2d/b2_revolute_joint.h
+  "\tconst b2Vec2& GetLocalAnchorB() const  { return m_localAnchorB; }"
+  "\tconst b2Vec2& GetLocalAnchorB() const  { return m_localAnchorB; }\n\n\t/// Radical: set both local anchors (relative to each body's origin).\n\tvoid SetLocalAnchors(const b2Vec2& anchorA, const b2Vec2& anchorB) { m_localAnchorA = anchorA; m_localAnchorB = anchorB; }\n\n\t/// Radical: enable/disable the point-to-point positional constraint (Unity 6 HingeJoint2D.useConnectedAnchor).\n\tvoid SetUseConnectedAnchor(bool flag);\n\tbool GetUseConnectedAnchor() const { return m_useConnectedAnchor; }")
+radical_box2d_replace(RADICAL_B2_REVOLUTE_JOINT_H include/box2d/b2_revolute_joint.h
+  "\tbool m_enableLimit;"
+  "\tbool m_enableLimit;\n\tbool m_useConnectedAnchor;")
+radical_box2d_write(include/box2d/b2_revolute_joint.h "${RADICAL_B2_REVOLUTE_JOINT_H}")
+radical_box2d_read(RADICAL_B2_REVOLUTE_JOINT_CPP src/dynamics/b2_revolute_joint.cpp)
+radical_box2d_replace(RADICAL_B2_REVOLUTE_JOINT_CPP src/dynamics/b2_revolute_joint.cpp
+  "\tm_enableMotor = def->enableMotor;"
+  "\tm_enableMotor = def->enableMotor;\n\tm_useConnectedAnchor = true;")
+radical_box2d_replace(RADICAL_B2_REVOLUTE_JOINT_CPP src/dynamics/b2_revolute_joint.cpp
+  "void b2RevoluteJoint::EnableLimit(bool flag)"
+  "void b2RevoluteJoint::SetUseConnectedAnchor(bool flag)\n{\n\tif (flag != m_useConnectedAnchor)\n\t{\n\t\tm_bodyA->SetAwake(true);\n\t\tm_bodyB->SetAwake(true);\n\t\tm_useConnectedAnchor = flag;\n\t\tif (!flag) m_impulse.SetZero();\n\t}\n}\n\nvoid b2RevoluteJoint::EnableLimit(bool flag)")
+radical_box2d_replace(RADICAL_B2_REVOLUTE_JOINT_CPP src/dynamics/b2_revolute_joint.cpp
+  "\tif (m_enableMotor == false || fixedRotation)\n\t{\n\t\tm_motorImpulse = 0.0f;\n\t}"
+  "\tif (m_enableMotor == false || fixedRotation)\n\t{\n\t\tm_motorImpulse = 0.0f;\n\t}\n\n\tif (m_useConnectedAnchor == false)\n\t{\n\t\tm_impulse.SetZero();\n\t}")
+radical_box2d_replace(RADICAL_B2_REVOLUTE_JOINT_CPP src/dynamics/b2_revolute_joint.cpp
+  "\t// Solve point-to-point constraint\n\t{\n\t\tb2Vec2 Cdot = vB + b2Cross(wB, m_rB) - vA - b2Cross(wA, m_rA);"
+  "\t// Solve point-to-point constraint\n\tif (m_useConnectedAnchor)\n\t{\n\t\tb2Vec2 Cdot = vB + b2Cross(wB, m_rB) - vA - b2Cross(wA, m_rA);")
+radical_box2d_replace(RADICAL_B2_REVOLUTE_JOINT_CPP src/dynamics/b2_revolute_joint.cpp
+  "\t// Solve point-to-point constraint.\n\t{\n\t\tqA.Set(aA);"
+  "\t// Solve point-to-point constraint.\n\tif (m_useConnectedAnchor)\n\t{\n\t\tqA.Set(aA);")
+radical_box2d_write(src/dynamics/b2_revolute_joint.cpp "${RADICAL_B2_REVOLUTE_JOINT_CPP}")
+list(REMOVE_ITEM RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/dynamics/b2_revolute_joint.cpp)
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_revolute_joint.cpp)
+
+# b2MouseJoint, as Unity's TargetJoint2D has it:
+# - SetLocalAnchorB: allow an explicit body-local anchor instead of assuming the anchor starts on the target.
+# - SetSpringFrequency: Box2D 2.3's frequency/dampingRatio spring recomputed from bodyB's mass each step, with
+#   Unity's frequency <= 0 rigid limit (exact k -> inf limit: gamma = 0, beta = inv_dt) and overflow guards.
+radical_box2d_read(RADICAL_B2_MOUSE_JOINT_H include/box2d/b2_mouse_joint.h)
+radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_H include/box2d/b2_mouse_joint.h
+  "\tconst b2Vec2& GetTarget() const;"
+  "\tconst b2Vec2& GetTarget() const;\n\n\t/// Radical: set the local anchor on bodyB (relative to bodyB's origin).\n\tvoid SetLocalAnchorB(const b2Vec2& anchorB) { m_localAnchorB = anchorB; }\n\tconst b2Vec2& GetLocalAnchorB() const { return m_localAnchorB; }\n\n\t/// Radical: spring at frequency (Hz) and damping ratio from bodyB's mass each step (Box2D 2.3).\n\t/// frequencyHz <= 0 selects Unity's rigid mode (k -> inf limit, subject to maxForce).\n\tvoid SetSpringFrequency(float frequencyHz, float dampingRatio) { m_useFrequency = true; m_frequencyHz = frequencyHz; m_dampingRatio = dampingRatio; }")
+radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_H include/box2d/b2_mouse_joint.h
+  "\tb2Vec2 m_localAnchorB;"
+  "\tbool m_useFrequency = false;\n\tfloat m_frequencyHz = 0.0f;\n\tfloat m_dampingRatio = 0.0f;\n\tb2Vec2 m_localAnchorB;")
+radical_box2d_write(include/box2d/b2_mouse_joint.h "${RADICAL_B2_MOUSE_JOINT_H}")
+radical_box2d_read(RADICAL_B2_MOUSE_JOINT_CPP src/dynamics/b2_mouse_joint.cpp)
+radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_CPP src/dynamics/b2_mouse_joint.cpp
+  "#include \"box2d/b2_time_step.h\""
+  "#include \"box2d/b2_time_step.h\"\n#include <cmath>")
+radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_CPP src/dynamics/b2_mouse_joint.cpp
+  "\tfloat d = m_damping;\n\tfloat k = m_stiffness;\n\n\t// magic formulas\n\t// gamma has units of inverse mass.\n\t// beta has units of inverse time.\n\tfloat h = data.step.dt;\n\tm_gamma = h * (d + h * k);\n\tif (m_gamma != 0.0f)\n\t{\n\t\tm_gamma = 1.0f / m_gamma;\n\t}\n\tm_beta = h * k * m_gamma;"
+  "\t// magic formulas\n\t// gamma has units of inverse mass.\n\t// beta has units of inverse time.\n\tfloat h = data.step.dt;\n\tif (m_useFrequency)\n\t{\n\t\tbool soft = false;\n\t\tif (m_frequencyHz > 0.0f && std::isfinite(m_frequencyHz) && std::isfinite(m_dampingRatio))\n\t\t{\n\t\t\tfloat mass = m_bodyB->GetMass();\n\t\t\tfloat omega = 2.0f * b2_pi * m_frequencyHz;\n\t\t\tfloat d = 2.0f * mass * m_dampingRatio * omega;\n\t\t\tfloat k = mass * omega * omega;\n\t\t\tfloat denom = h * (d + h * k);\n\t\t\tif (std::isfinite(denom) && denom > 0.0f && std::isfinite(k))\n\t\t\t{\n\t\t\t\tfloat gamma = 1.0f / denom;\n\t\t\t\tfloat beta = h * k * gamma;\n\t\t\t\tif (std::isfinite(gamma) && std::isfinite(beta))\n\t\t\t\t{\n\t\t\t\t\tm_gamma = gamma;\n\t\t\t\t\tm_beta = beta;\n\t\t\t\t\tsoft = true;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tif (!soft)\n\t\t{\n\t\t\t// Exact k -> inf rigid limit (Unity frequency <= 0, or stiffness/denom overflow).\n\t\t\tm_gamma = 0.0f;\n\t\t\tm_beta = (m_bodyB->GetMass() > 0.0f) ? data.step.inv_dt : 0.0f;\n\t\t}\n\t}\n\telse\n\t{\n\t\tfloat d = m_damping;\n\t\tfloat k = m_stiffness;\n\t\tm_gamma = h * (d + h * k);\n\t\tif (m_gamma != 0.0f)\n\t\t{\n\t\t\tm_gamma = 1.0f / m_gamma;\n\t\t}\n\t\tm_beta = h * k * m_gamma;\n\t}")
+radical_box2d_write(src/dynamics/b2_mouse_joint.cpp "${RADICAL_B2_MOUSE_JOINT_CPP}")
+list(REMOVE_ITEM RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/dynamics/b2_mouse_joint.cpp)
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_mouse_joint.cpp)
 
 # No-pair sensor proxies: b2World::SetSensorPairs(false) keeps sensor fixtures in the broad-phase tree (queries and
 # ray casts find them) but out of pair finding, for a contact filter that rejects every pair with a sensor (Radical's

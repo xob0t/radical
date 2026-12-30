@@ -24,12 +24,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "assets/assets.h"
 #include "box2d/b2_distance_joint.h"
 #include "box2d/box2d.h"
 #include "core/object.h"
@@ -40,6 +44,7 @@
 #include "render/camera.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "test_assert.h"
 
 using namespace radical;
@@ -7568,6 +7573,1026 @@ int main() {
                 }
             }
             set_substep_cache_enabled_for_test(true);
+        }
+    }
+
+    // 45. HingeJoint2D, TargetJoint2D, and RelativeJoint2D: deserialization, simulation, Unity 6 + Unity 2020 icalls,
+    //     Instantiate cloning + connectedBody remapping, and for_each_native_ref parity.
+    {
+        auto near_f = [](float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; };
+        auto quat_z_deg = [](float deg) -> Quaternion {
+            const float half = deg * (3.14159265359f / 360.0f);
+            return {0.0f, 0.0f, std::sin(half), std::cos(half)};
+        };
+        // 45a. Deserialization of HingeJoint2D (233), RelativeJoint2D (254), and TargetJoint2D (257) from a synthetic
+        //      Unity 6 serialized file + RTTS schema.
+        {
+            namespace fs = std::filesystem;
+            begin();
+            auto push_le16 = [](std::vector<uint8_t>& b, uint16_t v) {
+                b.push_back(uint8_t(v));
+                b.push_back(uint8_t(v >> 8));
+            };
+            auto push_le32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                for (int i = 0; i < 4; i++) b.push_back(uint8_t(v >> (8 * i)));
+            };
+            auto push_le64 = [](std::vector<uint8_t>& b, uint64_t v) {
+                for (int i = 0; i < 8; i++) b.push_back(uint8_t(v >> (8 * i)));
+            };
+            auto push_be32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                for (int i = 3; i >= 0; i--) b.push_back(uint8_t(v >> (8 * i)));
+            };
+            auto push_be64 = [](std::vector<uint8_t>& b, uint64_t v) {
+                for (int i = 7; i >= 0; i--) b.push_back(uint8_t(v >> (8 * i)));
+            };
+            auto push_f32 = [&](std::vector<uint8_t>& b, float v) {
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                push_le32(b, u);
+            };
+            auto push_rtts_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+                push_le32(b, uint32_t(s.size()));
+                b.insert(b.end(), s.begin(), s.end());
+            };
+            auto push_unity_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+                push_le32(b, uint32_t(s.size()));
+                b.insert(b.end(), s.begin(), s.end());
+                while (b.size() % 4) b.push_back(0);
+            };
+            auto align4 = [](std::vector<uint8_t>& b) {
+                while (b.size() % 4) b.push_back(0);
+            };
+
+            struct NodeSpec {
+                uint8_t level;
+                const char* type;
+                const char* name;
+                int32_t byte_size;
+                uint32_t meta_flag;
+            };
+            constexpr uint32_t kAlign = 0x4000u;
+
+            const std::vector<NodeSpec> bs_nodes = {
+                {0, "BuildSettings", "Base", -1, 0},
+                {1, "vector", "scenes", -1, 0},
+                {2, "Array", "Array", -1, 0},
+                {3, "int", "size", 4, 0},
+                {3, "string", "data", -1, 0},
+                {4, "Array", "Array", -1, kAlign},
+                {5, "int", "size", 4, 0},
+                {5, "char", "data", 1, 0},
+            };
+            const std::vector<NodeSpec> go_nodes = {
+                {0, "GameObject", "Base", -1, 0},
+                {1, "vector", "m_Component", -1, 0},
+                {2, "Array", "Array", -1, 0},
+                {3, "int", "size", 4, 0},
+                {3, "ComponentPair", "data", 12, 0},
+                {4, "PPtr<Component>", "component", 12, 0},
+                {5, "int", "m_FileID", 4, 0},
+                {5, "SInt64", "m_PathID", 8, 0},
+                {1, "unsigned int", "m_Layer", 4, 0},
+                {1, "string", "m_Name", -1, 0},
+                {2, "Array", "Array", -1, kAlign},
+                {3, "int", "size", 4, 0},
+                {3, "char", "data", 1, 0},
+                {1, "UInt16", "m_Tag", 2, 0},
+                {1, "bool", "m_IsActive", 1, kAlign},
+            };
+            const std::vector<NodeSpec> tf_nodes = {
+                {0, "Transform", "Base", -1, 0},
+                {1, "PPtr<GameObject>", "m_GameObject", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "Quaternionf", "m_LocalRotation", 16, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0}, {2, "float", "z", 4, 0}, {2, "float", "w", 4, 0},
+                {1, "Vector3f", "m_LocalPosition", 12, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0}, {2, "float", "z", 4, 0},
+                {1, "Vector3f", "m_LocalScale", 12, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0}, {2, "float", "z", 4, 0},
+                {1, "vector", "m_Children", -1, 0},
+                {2, "Array", "Array", -1, 0},
+                {3, "int", "size", 4, 0},
+                {3, "PPtr<Transform>", "data", 12, 0},
+                {4, "int", "m_FileID", 4, 0}, {4, "SInt64", "m_PathID", 8, 0},
+                {1, "PPtr<Transform>", "m_Father", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+            };
+            const std::vector<NodeSpec> rb_nodes = {
+                {0, "Rigidbody2D", "Base", -1, 0},
+                {1, "PPtr<GameObject>", "m_GameObject", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "int", "m_BodyType", 4, 0},
+                {1, "bool", "m_Simulated", 1, kAlign},
+                {1, "float", "m_Mass", 4, 0},
+                {1, "float", "m_GravityScale", 4, 0},
+            };
+            const std::vector<NodeSpec> hinge_nodes = {
+                {0, "HingeJoint2D", "Base", -1, 0},
+                {1, "PPtr<GameObject>", "m_GameObject", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "UInt8", "m_Enabled", 1, kAlign},
+                {1, "bool", "m_EnableCollision", 1, kAlign},
+                {1, "PPtr<Rigidbody2D>", "m_ConnectedRigidBody", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "float", "m_BreakForce", 4, 0},
+                {1, "float", "m_BreakTorque", 4, 0},
+                {1, "int", "m_BreakAction", 4, 0},
+                {1, "bool", "m_AutoConfigureConnectedAnchor", 1, kAlign},
+                {1, "Vector2f", "m_Anchor", 8, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0},
+                {1, "Vector2f", "m_ConnectedAnchor", 8, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0},
+                {1, "bool", "m_UseConnectedAnchor", 1, kAlign},
+                {1, "bool", "m_UseMotor", 1, kAlign},
+                {1, "JointMotor2D", "m_Motor", 8, 0},
+                {2, "float", "m_MotorSpeed", 4, 0}, {2, "float", "m_MaximumMotorForce", 4, 0},
+                {1, "bool", "m_UseLimits", 1, kAlign},
+                {1, "JointAngleLimits2D", "m_AngleLimits", 8, 0},
+                {2, "float", "m_LowerAngle", 4, 0}, {2, "float", "m_UpperAngle", 4, 0},
+            };
+            const std::vector<NodeSpec> rel_nodes = {
+                {0, "RelativeJoint2D", "Base", -1, 0},
+                {1, "PPtr<GameObject>", "m_GameObject", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "UInt8", "m_Enabled", 1, kAlign},
+                {1, "bool", "m_EnableCollision", 1, kAlign},
+                {1, "PPtr<Rigidbody2D>", "m_ConnectedRigidBody", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "float", "m_BreakForce", 4, 0},
+                {1, "float", "m_BreakTorque", 4, 0},
+                {1, "int", "m_BreakAction", 4, 0},
+                {1, "float", "m_MaxForce", 4, 0},
+                {1, "float", "m_MaxTorque", 4, 0},
+                {1, "float", "m_CorrectionScale", 4, 0},
+                {1, "bool", "m_AutoConfigureOffset", 1, kAlign},
+                {1, "Vector2f", "m_LinearOffset", 8, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0},
+                {1, "float", "m_AngularOffset", 4, 0},
+            };
+            const std::vector<NodeSpec> tgt_nodes = {
+                {0, "TargetJoint2D", "Base", -1, 0},
+                {1, "PPtr<GameObject>", "m_GameObject", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "UInt8", "m_Enabled", 1, kAlign},
+                {1, "bool", "m_EnableCollision", 1, kAlign},
+                {1, "PPtr<Rigidbody2D>", "m_ConnectedRigidBody", 12, 0},
+                {2, "int", "m_FileID", 4, 0}, {2, "SInt64", "m_PathID", 8, 0},
+                {1, "float", "m_BreakForce", 4, 0},
+                {1, "float", "m_BreakTorque", 4, 0},
+                {1, "int", "m_BreakAction", 4, 0},
+                {1, "Vector2f", "m_Anchor", 8, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0},
+                {1, "Vector2f", "m_Target", 8, 0},
+                {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0},
+                {1, "bool", "m_AutoConfigureTarget", 1, kAlign},
+                {1, "float", "m_MaxForce", 4, 0},
+                {1, "float", "m_DampingRatio", 4, 0},
+                {1, "float", "m_Frequency", 4, 0},
+            };
+
+            std::vector<std::string> strings;
+            std::unordered_map<std::string, uint32_t> str_idx;
+            auto sid = [&](const std::string& s) -> uint32_t {
+                auto it = str_idx.find(s);
+                if (it != str_idx.end()) return it->second;
+                uint32_t id = uint32_t(strings.size());
+                strings.push_back(s);
+                str_idx[s] = id;
+                return id;
+            };
+            sid("");
+            struct ClassDef {
+                int32_t id;
+                const char* name;
+                const std::vector<NodeSpec>* nodes;
+            };
+            const ClassDef classes[] = {
+                {1, "GameObject", &go_nodes},
+                {4, "Transform", &tf_nodes},
+                {50, "Rigidbody2D", &rb_nodes},
+                {141, "BuildSettings", &bs_nodes},
+                {233, "HingeJoint2D", &hinge_nodes},
+                {254, "RelativeJoint2D", &rel_nodes},
+                {257, "TargetJoint2D", &tgt_nodes},
+            };
+            for (const auto& c : classes) {
+                sid(c.name);
+                for (const auto& n : *c.nodes) {
+                    sid(n.type);
+                    sid(n.name);
+                }
+            }
+            std::vector<uint8_t> schema;
+            schema.insert(schema.end(), {'R', 'T', 'T', 'S'});
+            push_le32(schema, 1);
+            push_rtts_str(schema, "6000.0.60f1");
+            push_rtts_str(schema, "synthetic joint2d schema");
+            push_le32(schema, uint32_t(strings.size()));
+            for (const std::string& s : strings) push_rtts_str(schema, s);
+            push_le32(schema, 0);
+            push_le32(schema, uint32_t(sizeof(classes) / sizeof(classes[0])));
+            for (const auto& c : classes) {
+                push_le32(schema, uint32_t(c.id));
+                push_le32(schema, sid(c.name));
+                push_le32(schema, sid(""));
+                push_le32(schema, 0);
+                push_le64(schema, 0);
+                push_le32(schema, uint32_t(c.nodes->size()));
+                for (const auto& n : *c.nodes) {
+                    schema.push_back(n.level);
+                    schema.push_back(0);
+                    push_le16(schema, 1);
+                    push_le32(schema, sid(n.type));
+                    push_le32(schema, sid(n.name));
+                    push_le32(schema, uint32_t(n.byte_size));
+                    push_le32(schema, n.meta_flag);
+                }
+            }
+
+            struct ObjSpec {
+                int64_t path_id;
+                int32_t class_id;
+                std::vector<uint8_t> payload;
+            };
+            auto ser_go = [&](const std::string& name, const std::vector<int64_t>& comps) {
+                std::vector<uint8_t> p;
+                push_le32(p, uint32_t(comps.size()));
+                for (int64_t cid : comps) {
+                    push_le32(p, 0u);
+                    push_le64(p, uint64_t(cid));
+                }
+                push_le32(p, 0u);
+                push_unity_str(p, name);
+                push_le16(p, 0u);
+                p.push_back(1);
+                align4(p);
+                return p;
+            };
+            auto ser_tf = [&](int64_t go_id) {
+                std::vector<uint8_t> p;
+                push_le32(p, 0u); push_le64(p, uint64_t(go_id));
+                push_f32(p, 0); push_f32(p, 0); push_f32(p, 0); push_f32(p, 1);
+                push_f32(p, 0); push_f32(p, 0); push_f32(p, 0);
+                push_f32(p, 1); push_f32(p, 1); push_f32(p, 1);
+                push_le32(p, 0u);
+                push_le32(p, 0u); push_le64(p, 0u);
+                return p;
+            };
+            auto ser_rb = [&](int64_t go_id, int32_t type) {
+                std::vector<uint8_t> p;
+                push_le32(p, 0u); push_le64(p, uint64_t(go_id));
+                push_le32(p, uint32_t(type));
+                p.push_back(1); align4(p);
+                push_f32(p, 1.0f);
+                push_f32(p, 0.0f);
+                return p;
+            };
+            std::vector<uint8_t> hinge_bin;
+            push_le32(hinge_bin, 0u); push_le64(hinge_bin, 10u);  // m_GameObject
+            hinge_bin.push_back(1); align4(hinge_bin);            // m_Enabled
+            hinge_bin.push_back(1); align4(hinge_bin);            // m_EnableCollision
+            push_le32(hinge_bin, 0u); push_le64(hinge_bin, 22u);  // m_ConnectedRigidBody
+            push_f32(hinge_bin, 120.0f);                          // m_BreakForce
+            push_f32(hinge_bin, 80.0f);                           // m_BreakTorque
+            push_le32(hinge_bin, 2u);                             // m_BreakAction = Disable
+            hinge_bin.push_back(0); align4(hinge_bin);            // m_AutoConfigureConnectedAnchor
+            push_f32(hinge_bin, 0.5f); push_f32(hinge_bin, -0.25f);
+            push_f32(hinge_bin, 1.5f); push_f32(hinge_bin, 2.5f);
+            hinge_bin.push_back(0); align4(hinge_bin);            // m_UseConnectedAnchor
+            hinge_bin.push_back(1); align4(hinge_bin);            // m_UseMotor
+            push_f32(hinge_bin, 135.0f); push_f32(hinge_bin, 450.0f);  // m_Motor
+            hinge_bin.push_back(1); align4(hinge_bin);            // m_UseLimits
+            push_f32(hinge_bin, -45.0f); push_f32(hinge_bin, 60.0f);   // m_AngleLimits
+
+            std::vector<uint8_t> rel_bin;
+            push_le32(rel_bin, 0u); push_le64(rel_bin, 10u);
+            rel_bin.push_back(1); align4(rel_bin);
+            rel_bin.push_back(0); align4(rel_bin);
+            push_le32(rel_bin, 0u); push_le64(rel_bin, 22u);
+            push_f32(rel_bin, 500.0f);
+            push_f32(rel_bin, 250.0f);
+            push_le32(rel_bin, 1u);
+            push_f32(rel_bin, 800.0f);
+            push_f32(rel_bin, 400.0f);
+            push_f32(rel_bin, 0.65f);
+            rel_bin.push_back(0); align4(rel_bin);
+            push_f32(rel_bin, 3.0f); push_f32(rel_bin, -2.0f);
+            push_f32(rel_bin, 25.0f);
+
+            std::vector<uint8_t> tgt_bin;
+            push_le32(tgt_bin, 0u); push_le64(tgt_bin, 10u);
+            tgt_bin.push_back(1); align4(tgt_bin);
+            tgt_bin.push_back(0); align4(tgt_bin);
+            push_le32(tgt_bin, 0u); push_le64(tgt_bin, 0u);
+            push_f32(tgt_bin, 999.0f);
+            push_f32(tgt_bin, 888.0f);
+            push_le32(tgt_bin, 3u);
+            push_f32(tgt_bin, 0.25f); push_f32(tgt_bin, 0.75f);
+            push_f32(tgt_bin, 4.0f); push_f32(tgt_bin, -3.0f);
+            tgt_bin.push_back(0); align4(tgt_bin);
+            push_f32(tgt_bin, 600.0f);
+            push_f32(tgt_bin, 0.85f);
+            push_f32(tgt_bin, 4.5f);
+
+            const std::vector<ObjSpec> objs = {
+                {10, 1, ser_go("joint_owner", {11, 12, 13, 14, 15})},
+                {11, 4, ser_tf(10)},
+                {12, 50, ser_rb(10, 0)},
+                {13, 233, hinge_bin},
+                {14, 254, rel_bin},
+                {15, 257, tgt_bin},
+                {20, 1, ser_go("joint_other", {21, 22})},
+                {21, 4, ser_tf(20)},
+                {22, 50, ser_rb(20, 1)},
+            };
+
+            auto build_file = [&](const std::vector<ObjSpec>& file_objs) {
+                std::vector<uint8_t> meta;
+                const char* ver = "6000.0.60f1";
+                meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+                push_le32(meta, 5);
+                meta.push_back(0);
+                push_le32(meta, uint32_t(file_objs.size()));
+                for (const auto& o : file_objs) {
+                    push_le32(meta, uint32_t(o.class_id));
+                    meta.push_back(0); meta.push_back(0xFF); meta.push_back(0xFF);
+                    for (int i = 0; i < 16; i++) meta.push_back(0);
+                }
+                push_le32(meta, uint32_t(file_objs.size()));
+                align4(meta);
+                std::vector<uint8_t> data;
+                std::vector<uint64_t> offsets(file_objs.size(), 0);
+                for (size_t i = 0; i < file_objs.size(); i++) {
+                    while (data.size() % 8) data.push_back(0);
+                    offsets[i] = data.size();
+                    data.insert(data.end(), file_objs[i].payload.begin(), file_objs[i].payload.end());
+                }
+                for (size_t i = 0; i < file_objs.size(); i++) {
+                    push_le64(meta, uint64_t(file_objs[i].path_id));
+                    push_le64(meta, offsets[i]);
+                    push_le32(meta, uint32_t(file_objs[i].payload.size()));
+                    push_le32(meta, uint32_t(i));
+                }
+                push_le32(meta, 0); push_le32(meta, 0); push_le32(meta, 0); meta.push_back(0);
+                const uint64_t data_offset = (48 + meta.size() + 15) & ~uint64_t(15);
+                const uint64_t file_size = data_offset + data.size();
+                std::vector<uint8_t> out;
+                push_be32(out, 0); push_be32(out, 0); push_be32(out, 22); push_be32(out, 0);
+                for (int i = 0; i < 4; i++) out.push_back(0);
+                push_be32(out, uint32_t(meta.size()));
+                push_be64(out, file_size);
+                push_be64(out, data_offset);
+                push_be64(out, 0);
+                out.insert(out.end(), meta.begin(), meta.end());
+                out.resize(size_t(data_offset), 0);
+                out.insert(out.end(), data.begin(), data.end());
+                return out;
+            };
+            std::vector<uint8_t> bs_payload;
+            push_le32(bs_payload, 1u);
+            push_unity_str(bs_payload, "Assets/JointScene.unity");
+            const std::vector<uint8_t> ggm_bin = build_file({{1, 141, bs_payload}});
+            const std::vector<uint8_t> asset_bin = build_file(objs);
+
+            const fs::path tmp = fs::temp_directory_path() / "radical_physics2d_joints_deser_test";
+            std::error_code ec;
+            fs::remove_all(tmp, ec);
+            fs::create_directories(tmp / "data", ec);
+            fs::create_directories(tmp / "schemas", ec);
+            {
+                std::ofstream f(tmp / "schemas" / "6000.0.60f1.bin", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(schema.data()), std::streamsize(schema.size()));
+            }
+            {
+                std::ofstream f(tmp / "data" / "globalgamemanagers", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(ggm_bin.data()), std::streamsize(ggm_bin.size()));
+            }
+            {
+                std::ofstream f(tmp / "data" / "sharedassets0.assets", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(asset_bin.data()), std::streamsize(asset_bin.size()));
+            }
+            const auto prev_cls_from_name = il2cpp::il2cpp_class_from_name;
+            if (!il2cpp::il2cpp_class_from_name) {
+                il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char*, const char*) -> Il2CppClass* {
+                    return nullptr;
+                };
+            }
+            const bool opened = assets::open((tmp / "data").string(), (tmp / "schemas").string());
+            expect(opened, "45a: synthetic joint2d asset DB opens");
+            auto* sf = opened ? assets::db().file("sharedassets0.assets") : nullptr;
+            auto* loaded_owner = sf ? fast_object_cast<GameObject>(assets::load(assets::db().find(sf, 10))) : nullptr;
+            auto* loaded_other = sf ? fast_object_cast<GameObject>(assets::load(assets::db().find(sf, 20))) : nullptr;
+            auto* loaded_other_rb = sf ? fast_object_cast<Rigidbody2D>(assets::load(assets::db().find(sf, 22))) : nullptr;
+            auto* loaded_hinge = sf ? fast_object_cast<Joint2D>(assets::load(assets::db().find(sf, 13))) : nullptr;
+            auto* loaded_rel = sf ? fast_object_cast<Joint2D>(assets::load(assets::db().find(sf, 14))) : nullptr;
+            auto* loaded_tgt = sf ? fast_object_cast<Joint2D>(assets::load(assets::db().find(sf, 15))) : nullptr;
+            expect(loaded_hinge && loaded_hinge->class_id == ClassID::HingeJoint2D &&
+                       loaded_hinge->game_object == loaded_owner &&
+                       loaded_hinge->connected_body_id == (loaded_other_rb ? loaded_other_rb->instance_id : -1) &&
+                       loaded_hinge->enable_collision && loaded_hinge->break_force == 120.0f &&
+                       loaded_hinge->break_torque == 80.0f && loaded_hinge->break_action == 2 &&
+                       !loaded_hinge->auto_configure_connected_anchor &&
+                       loaded_hinge->anchor.x == 0.5f && loaded_hinge->anchor.y == -0.25f &&
+                       loaded_hinge->connected_anchor.x == 1.5f && loaded_hinge->connected_anchor.y == 2.5f &&
+                       !loaded_hinge->use_connected_anchor && loaded_hinge->use_motor &&
+                       loaded_hinge->motor_speed == 135.0f && loaded_hinge->motor_max_torque == 450.0f &&
+                       loaded_hinge->use_limits && loaded_hinge->limits_min == -45.0f &&
+                       loaded_hinge->limits_max == 60.0f,
+                   "45a: HingeJoint2D deserializes all fields including nested m_Motor and m_AngleLimits");
+            expect(loaded_rel && loaded_rel->class_id == ClassID::RelativeJoint2D &&
+                       loaded_rel->game_object == loaded_owner &&
+                       loaded_rel->connected_body_id == (loaded_other_rb ? loaded_other_rb->instance_id : -1) &&
+                       loaded_rel->break_force == 500.0f && loaded_rel->break_torque == 250.0f &&
+                       loaded_rel->break_action == 1 && loaded_rel->max_force == 800.0f &&
+                       loaded_rel->max_torque == 400.0f && near_f(loaded_rel->correction_scale, 0.65f) &&
+                       !loaded_rel->auto_configure_offset && loaded_rel->linear_offset.x == 3.0f &&
+                       loaded_rel->linear_offset.y == -2.0f && loaded_rel->angular_offset == 25.0f,
+                   "45a: RelativeJoint2D deserializes all fields");
+            expect(loaded_tgt && loaded_tgt->class_id == ClassID::TargetJoint2D &&
+                       loaded_tgt->game_object == loaded_owner && loaded_tgt->connected_body_id == 0 &&
+                       loaded_tgt->break_force == 999.0f && loaded_tgt->break_torque == 888.0f &&
+                       loaded_tgt->anchor.x == 0.25f && loaded_tgt->anchor.y == 0.75f &&
+                       loaded_tgt->target.x == 4.0f && loaded_tgt->target.y == -3.0f &&
+                       !loaded_tgt->auto_configure_target && loaded_tgt->max_force == 600.0f &&
+                       near_f(loaded_tgt->damping_ratio, 0.85f) && loaded_tgt->frequency == 4.5f,
+                   "45a: TargetJoint2D deserializes all fields");
+            expect(loaded_hinge && player::verify_native_ref_mask_for_test(loaded_hinge) &&
+                       loaded_rel && player::verify_native_ref_mask_for_test(loaded_rel) &&
+                       loaded_tgt && player::verify_native_ref_mask_for_test(loaded_tgt),
+                   "45a: for_each_native_ref mask covers HingeJoint2D/RelativeJoint2D/TargetJoint2D connectedBody");
+            if (loaded_owner) destroy(loaded_owner);
+            if (loaded_other) destroy(loaded_other);
+            il2cpp::il2cpp_class_from_name = prev_cls_from_name;
+            flush_graveyard();
+            fs::remove_all(tmp, ec);
+        }
+
+        // 45b. HingeJoint2D: limits enforcement, motor rotation, referenceAngle/jointAngle/jointSpeed/limitState/
+        //      GetMotorTorque, useConnectedAnchor, and Unity 6 + Unity 2020 icalls.
+        {
+            begin();
+            settings().gravity = {0, 0};
+
+            struct JointMotor2DTest {
+                float speed;
+                float max_torque;
+            };
+            struct JointAngleLimits2DTest {
+                float min;
+                float max;
+            };
+            using GetBoolF = bool (*)(intptr_t);
+            using SetBoolF = void (*)(intptr_t, bool);
+            using GetFloatF = float (*)(intptr_t);
+            using GetIntF = int32_t (*)(intptr_t);
+            using GetMotorTorqueF = float (*)(intptr_t, float);
+            using GetMotorF = void (*)(intptr_t, JointMotor2DTest*);
+            using SetMotorF = void (*)(intptr_t, const JointMotor2DTest*);
+            using GetLimitsF = void (*)(intptr_t, JointAngleLimits2DTest*);
+            using SetLimitsF = void (*)(intptr_t, const JointAngleLimits2DTest*);
+            using GetVec2F = void (*)(intptr_t, Vector2*);
+            using SetVec2F = void (*)(intptr_t, const Vector2*);
+
+            auto h_get_use_motor = reinterpret_cast<GetBoolF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_useMotor_Injected(System.IntPtr)"));
+            auto h_set_use_motor = reinterpret_cast<SetBoolF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::set_useMotor_Injected(System.IntPtr,System.Boolean)"));
+            auto h_get_use_limits = reinterpret_cast<GetBoolF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_useLimits_Injected(System.IntPtr)"));
+            auto h_set_use_limits = reinterpret_cast<SetBoolF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::set_useLimits_Injected(System.IntPtr,System.Boolean)"));
+            auto h_get_use_conn = reinterpret_cast<GetBoolF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_useConnectedAnchor_Injected(System.IntPtr)"));
+            auto h_set_use_conn = reinterpret_cast<SetBoolF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::set_useConnectedAnchor_Injected(System.IntPtr,System.Boolean)"));
+            auto h_get_motor = reinterpret_cast<GetMotorF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_motor_Injected(System.IntPtr,UnityEngine.JointMotor2D&)"));
+            auto h_set_motor = reinterpret_cast<SetMotorF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::set_motor_Injected(System.IntPtr,UnityEngine.JointMotor2D&)"));
+            auto h_get_limits = reinterpret_cast<GetLimitsF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_limits_Injected(System.IntPtr,UnityEngine.JointAngleLimits2D&)"));
+            auto h_set_limits = reinterpret_cast<SetLimitsF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::set_limits_Injected(System.IntPtr,UnityEngine.JointAngleLimits2D&)"));
+            auto h_limit_state = reinterpret_cast<GetIntF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_limitState_Injected(System.IntPtr)"));
+            auto h_ref_angle = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_referenceAngle_Injected(System.IntPtr)"));
+            auto h_joint_angle = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_jointAngle_Injected(System.IntPtr)"));
+            auto h_joint_speed = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::get_jointSpeed_Injected(System.IntPtr)"));
+            auto h_motor_torque = reinterpret_cast<GetMotorTorqueF>(
+                icalls::registered_for_test("UnityEngine.HingeJoint2D::GetMotorTorque_Injected(System.IntPtr,System.Single)"));
+            auto a_get_anchor = reinterpret_cast<GetVec2F>(
+                icalls::registered_for_test("UnityEngine.AnchoredJoint2D::get_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+            auto a_set_anchor = reinterpret_cast<SetVec2F>(
+                icalls::registered_for_test("UnityEngine.AnchoredJoint2D::set_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+
+            expect(h_get_use_motor && h_set_use_motor && h_get_use_limits && h_set_use_limits && h_get_use_conn &&
+                       h_set_use_conn && h_get_motor && h_set_motor && h_get_limits && h_set_limits && h_limit_state &&
+                       h_ref_angle && h_joint_angle && h_joint_speed && h_motor_torque && a_get_anchor && a_set_anchor,
+                   "45b: all HingeJoint2D Unity 6 _Injected icalls are registered");
+            expect(icalls::registered_for_test("UnityEngine.HingeJoint2D::get_useMotor()") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::set_useMotor(System.Boolean)") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::get_useLimits()") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::set_useLimits(System.Boolean)") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::get_motor_Injected(UnityEngine.JointMotor2D&)") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::set_motor_Injected(UnityEngine.JointMotor2D&)") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::get_limits_Injected(UnityEngine.JointAngleLimits2D&)") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::set_limits_Injected(UnityEngine.JointAngleLimits2D&)") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::get_limitState()") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::get_referenceAngle()") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::get_jointAngle()") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::get_jointSpeed()") &&
+                       icalls::registered_for_test("UnityEngine.HingeJoint2D::GetMotorTorque(System.Single)") &&
+                       icalls::registered_for_test("UnityEngine.AnchoredJoint2D::get_anchor_Injected(UnityEngine.Vector2&)"),
+                   "45b: all HingeJoint2D + AnchoredJoint2D Unity 2020 direct icalls are registered");
+
+            GameObject* base_go = make_go("hinge_base", {500.0f, 500.0f, 0.0f});
+            base_go->transform()->set_local_rotation(quat_z_deg(15.0f));
+            Rigidbody2D* base_rb = add_body(base_go, 2);  // static
+            GameObject* arm_go = make_go("hinge_arm", {500.0f, 500.0f, 0.0f});
+            arm_go->transform()->set_local_rotation(quat_z_deg(-10.0f));
+            add_box(arm_go, {2, 0.5f});
+            Rigidbody2D* arm_rb = add_body(arm_go, 0);
+            arm_rb->gravity_scale = 0.0f;
+            arm_rb->angular_damping = 0.0f;
+            auto* hinge = new Joint2D(ClassID::HingeJoint2D);
+            hinge->connected_body_id = base_rb->instance_id;
+            arm_go->add_component(hinge);
+            const intptr_t hp = reinterpret_cast<intptr_t>(hinge);
+
+            // AnchoredJoint2D icall roundtrip on HingeJoint2D.
+            Vector2 anc{0.25f, 0.0f}, anc_out{0, 0};
+            a_set_anchor(hp, &anc);
+            a_get_anchor(hp, &anc_out);
+            expect(near_f(anc_out.x, 0.25f) && near_f(anc_out.y, 0.0f),
+                   "45b: AnchoredJoint2D anchor icalls work on HingeJoint2D");
+            anc = {0, 0};
+            a_set_anchor(hp, &anc);
+
+            // Enable motor without limits: motorSpeed = +180 deg/s drives jointAngle up and jointSpeed to +180.
+            JointMotor2DTest mot{180.0f, 500.0f}, mot_out{};
+            h_set_motor(hp, &mot);
+            h_get_motor(hp, &mot_out);
+            h_set_use_motor(hp, true);
+            expect(h_get_use_motor(hp) && mot_out.speed == 180.0f && mot_out.max_torque == 500.0f,
+                   "45b: HingeJoint2D motor and useMotor icalls roundtrip");
+            steps(20, 0.02f);
+            // referenceAngle = connected(15) - attached(-10) = +25 deg.
+            expect(near_f(h_ref_angle(hp), 25.0f, 0.2f),
+                   "45b: HingeJoint2D referenceAngle matches initial connected - attached angle");
+            expect(near_f(h_joint_speed(hp), 180.0f, 5.0f) && h_joint_angle(hp) > 30.0f &&
+                       h_limit_state(hp) == 0,
+                   ("45b: HingeJoint2D motor rotates body at target jointSpeed and advances jointAngle (spd=" +
+                    std::to_string(h_joint_speed(hp)) + " ang=" + std::to_string(h_joint_angle(hp)) +
+                    " lim=" + std::to_string(h_limit_state(hp)) + " w=" +
+                    std::to_string(arm_rb->body ? arm_rb->body->GetAngularVelocity() : -999.0f) +
+                    " I=" + std::to_string(arm_rb->body ? arm_rb->body->GetInertia() : -999.0f) + ")").c_str());
+
+            // Enable limits [-30, +30] and drive into UpperLimit (+30), then reverse into LowerLimit (-30).
+            JointAngleLimits2DTest lim{-30.0f, 30.0f}, lim_out{};
+            h_set_limits(hp, &lim);
+            h_get_limits(hp, &lim_out);
+            h_set_use_limits(hp, true);
+            expect(h_get_use_limits(hp) && lim_out.min == -30.0f && lim_out.max == 30.0f,
+                   "45b: HingeJoint2D limits and useLimits icalls roundtrip");
+            steps(30, 0.02f);
+            expect(h_joint_angle(hp) <= 32.0f && h_joint_angle(hp) >= 27.0f && h_limit_state(hp) == 2 &&
+                       std::fabs(h_motor_torque(hp, 0.02f)) > 1.0f,
+                   ("45b: HingeJoint2D enforces upper limit (ang=" + std::to_string(h_joint_angle(hp)) +
+                    " lim=" + std::to_string(h_limit_state(hp)) +
+                    " trq=" + std::to_string(h_motor_torque(hp, 0.02f)) + ")").c_str());
+
+            mot.speed = -180.0f;
+            h_set_motor(hp, &mot);
+            steps(40, 0.02f);
+            expect(h_joint_angle(hp) >= -32.0f && h_joint_angle(hp) <= -27.0f && h_limit_state(hp) == 1,
+                   ("45b: HingeJoint2D enforces lower limit (ang=" + std::to_string(h_joint_angle(hp)) +
+                    " lim=" + std::to_string(h_limit_state(hp)) + ")").c_str());
+
+            // EqualLimits (3) when min == max.
+            lim = {0.0f, 0.0f};
+            h_set_limits(hp, &lim);
+            steps(20, 0.02f);
+            expect(h_limit_state(hp) == 3, "45b: HingeJoint2D reports EqualLimits (3) when min == max");
+
+            // useConnectedAnchor = false allows free translation while keeping hinge alive.
+            expect(h_get_use_conn(hp), "45b: HingeJoint2D useConnectedAnchor defaults true");
+            h_set_use_conn(hp, false);
+            set_body_velocity(arm_rb, {5.0f, 0.0f});
+            steps(10, 0.02f);
+            expect(!h_get_use_conn(hp) && arm_go->transform()->position().x > 500.5f,
+                   ("45b: HingeJoint2D useConnectedAnchor=false frees linear translation (x=" +
+                    std::to_string(arm_go->transform()->position().x) + ")").c_str());
+
+            // NaN limits, motor params, and anchors must not poison the Box2D solver.
+            {
+                const float nan_f = std::numeric_limits<float>::quiet_NaN();
+                JointAngleLimits2DTest nan_lim{nan_f, 30.0f};
+                h_set_limits(hp, &nan_lim);
+                JointMotor2DTest nan_mot{nan_f, nan_f};
+                h_set_motor(hp, &nan_mot);
+                Vector2 nan_anc{nan_f, 0.0f};
+                a_set_anchor(hp, &nan_anc);
+                steps(5, 0.02f);
+                const Vector3 p_nan = arm_go->transform()->position();
+                const b2Vec2 v_nan = arm_rb->body ? arm_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                const float w_nan = arm_rb->body ? arm_rb->body->GetAngularVelocity() : 0.0f;
+                expect(std::isfinite(p_nan.x) && std::isfinite(p_nan.y) && std::isfinite(v_nan.x) &&
+                           std::isfinite(v_nan.y) && std::isfinite(w_nan) && std::isfinite(h_joint_angle(hp)),
+                       "45b: HingeJoint2D with NaN limits/motor/anchor keeps body position and velocity finite");
+                // Restore clean values before cloning check.
+                lim = {0.0f, 0.0f};
+                h_set_limits(hp, &lim);
+                mot = {-180.0f, 500.0f};
+                h_set_motor(hp, &mot);
+                anc = {0, 0};
+                a_set_anchor(hp, &anc);
+            }
+
+            // Instantiate cloning remaps connectedBody to cloned Rigidbody2D.
+            GameObject* root = make_go("hinge_prefab", {500.0f, 500.0f, 0.0f});
+            base_go->transform()->set_parent(root->transform(), true);
+            arm_go->transform()->set_parent(root->transform(), true);
+            GameObject* cloned_root = fast_object_cast<GameObject>(player::instantiate(root));
+            expect(cloned_root != nullptr, "45b: Instantiate clones hierarchy containing HingeJoint2D");
+            if (cloned_root) {
+                Transform* c_base_tf = cloned_root->transform()->children[0];
+                Transform* c_arm_tf = cloned_root->transform()->children[1];
+                Rigidbody2D* c_base_rb = nullptr;
+                Joint2D* c_hinge = nullptr;
+                for (Component* comp : c_base_tf->game_object->components)
+                    if (comp && comp->class_id == ClassID::Rigidbody2D) c_base_rb = static_cast<Rigidbody2D*>(comp);
+                for (Component* comp : c_arm_tf->game_object->components)
+                    if (comp && comp->class_id == ClassID::HingeJoint2D) c_hinge = static_cast<Joint2D*>(comp);
+                expect(c_hinge && c_base_rb && c_hinge->connected_body_id == c_base_rb->instance_id &&
+                           c_hinge->use_motor == hinge->use_motor && c_hinge->use_limits == hinge->use_limits &&
+                           c_hinge->limits_min == hinge->limits_min && c_hinge->limits_max == hinge->limits_max &&
+                           c_hinge->motor_speed == hinge->motor_speed &&
+                           c_hinge->use_connected_anchor == hinge->use_connected_anchor,
+                       "45b: cloned HingeJoint2D preserves properties and remaps connectedBody");
+                destroy(cloned_root);
+            }
+            destroy(root);
+            flush_graveyard();
+        }
+
+        // 45c. TargetJoint2D: pulls dynamic body toward target with autoConfigureTarget=false, updates target
+        //      dynamically in place, autoConfigureTarget=true, and still collides with static world colliders.
+        {
+            begin();
+            settings().gravity = {0, 0};
+
+            using GetBoolF = bool (*)(intptr_t);
+            using SetBoolF = void (*)(intptr_t, bool);
+            using GetFloatF = float (*)(intptr_t);
+            using SetFloatF = void (*)(intptr_t, float);
+            using GetVec2F = void (*)(intptr_t, Vector2*);
+            using SetVec2F = void (*)(intptr_t, const Vector2*);
+
+            auto t_get_anchor = reinterpret_cast<GetVec2F>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::get_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+            auto t_set_anchor = reinterpret_cast<SetVec2F>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::set_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+            auto t_get_target = reinterpret_cast<GetVec2F>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::get_target_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+            auto t_set_target = reinterpret_cast<SetVec2F>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::set_target_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+            auto t_get_auto = reinterpret_cast<GetBoolF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::get_autoConfigureTarget_Injected(System.IntPtr)"));
+            auto t_set_auto = reinterpret_cast<SetBoolF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::set_autoConfigureTarget_Injected(System.IntPtr,System.Boolean)"));
+            auto t_get_maxf = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::get_maxForce_Injected(System.IntPtr)"));
+            auto t_set_maxf = reinterpret_cast<SetFloatF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::set_maxForce_Injected(System.IntPtr,System.Single)"));
+            auto t_get_damp = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::get_dampingRatio_Injected(System.IntPtr)"));
+            auto t_set_damp = reinterpret_cast<SetFloatF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::set_dampingRatio_Injected(System.IntPtr,System.Single)"));
+            auto t_get_freq = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::get_frequency_Injected(System.IntPtr)"));
+            auto t_set_freq = reinterpret_cast<SetFloatF>(
+                icalls::registered_for_test("UnityEngine.TargetJoint2D::set_frequency_Injected(System.IntPtr,System.Single)"));
+
+            expect(t_get_anchor && t_set_anchor && t_get_target && t_set_target && t_get_auto && t_set_auto &&
+                       t_get_maxf && t_set_maxf && t_get_damp && t_set_damp && t_get_freq && t_set_freq,
+                   "45c: all TargetJoint2D Unity 6 _Injected icalls are registered");
+            expect(icalls::registered_for_test("UnityEngine.TargetJoint2D::get_anchor_Injected(UnityEngine.Vector2&)") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::set_anchor_Injected(UnityEngine.Vector2&)") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::get_target_Injected(UnityEngine.Vector2&)") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::set_target_Injected(UnityEngine.Vector2&)") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::get_autoConfigureTarget()") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::set_autoConfigureTarget(System.Boolean)") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::get_maxForce()") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::set_maxForce(System.Single)") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::get_dampingRatio()") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::set_dampingRatio(System.Single)") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::get_frequency()") &&
+                       icalls::registered_for_test("UnityEngine.TargetJoint2D::set_frequency(System.Single)"),
+                   "45c: all TargetJoint2D Unity 2020 direct icalls are registered");
+
+            GameObject* mover = make_go("target_mover", {0, 0, 0});
+            add_box(mover, {1, 1});
+            Rigidbody2D* rb = add_body(mover, 0);
+            rb->gravity_scale = 0.0f;
+            rb->constraints = 4;  // freeze rotation
+            auto* tj = new Joint2D(ClassID::TargetJoint2D);
+            mover->add_component(tj);
+            const intptr_t tp = reinterpret_cast<intptr_t>(tj);
+
+            t_set_auto(tp, false);
+            Vector2 tgt{5.0f, 0.0f}, tgt_out{};
+            t_set_target(tp, &tgt);
+            t_set_maxf(tp, 1000.0f);
+            t_set_damp(tp, 0.8f);
+            t_set_freq(tp, 3.0f);
+            t_get_target(tp, &tgt_out);
+            expect(!t_get_auto(tp) && near_f(tgt_out.x, 5.0f) && near_f(t_get_maxf(tp), 1000.0f) &&
+                       near_f(t_get_damp(tp), 0.8f) && near_f(t_get_freq(tp), 3.0f),
+                   "45c: TargetJoint2D icalls roundtrip");
+            steps(80, 0.02f);
+            b2Joint* live_before = tj->joint;
+            expect(live_before != nullptr && near_f(mover->transform()->position().x, 5.0f, 0.1f) &&
+                       near_f(mover->transform()->position().y, 0.0f, 0.1f),
+                   "45c: TargetJoint2D pulls dynamic body to target with autoConfigureTarget=false");
+
+            // Update target dynamically in place.
+            tgt = {5.0f, 4.0f};
+            t_set_target(tp, &tgt);
+            steps(80, 0.02f);
+            expect(tj->joint == live_before && near_f(mover->transform()->position().x, 5.0f, 0.1f) &&
+                       near_f(mover->transform()->position().y, 4.0f, 0.1f),
+                   "45c: updating TargetJoint2D target moves body in place without recreating Box2D joint");
+
+            // autoConfigureTarget=true snaps target to current anchor world position.
+            Vector2 anc{0.5f, 0.0f};
+            t_set_anchor(tp, &anc);
+            t_set_auto(tp, true);
+            t_get_target(tp, &tgt_out);
+            expect(near_f(tgt_out.x, mover->transform()->position().x + 0.5f, 0.05f) &&
+                       near_f(tgt_out.y, mover->transform()->position().y, 0.05f),
+                   "45c: TargetJoint2D autoConfigureTarget=true configures target at anchor world point");
+
+            // TargetJoint2D with default enableCollision=false must still collide with static world colliders.
+            GameObject* wall = make_go("target_wall", {7.0f, 4.0f, 0.0f});
+            add_box(wall, {1.0f, 4.0f});  // left face at x = 6.5
+            t_set_auto(tp, false);
+            anc = {0, 0};
+            t_set_anchor(tp, &anc);
+            tgt = {10.0f, 4.0f};
+            t_set_target(tp, &tgt);
+            steps(60, 0.02f);
+            expect(mover->transform()->position().x < 6.2f,
+                   "45c: TargetJoint2D does not disable collisions with static world colliders");
+
+            destroy(wall);
+            destroy(mover);
+
+            // Rigid mode (frequency == 0) stiffly pulls body to target, and huge/+Inf/NaN frequency stays finite.
+            GameObject* rigid_go = make_go("target_rigid", {0.0f, 0.0f, 0.0f});
+            add_box(rigid_go, {1, 1});
+            Rigidbody2D* rigid_rb = add_body(rigid_go, 0);
+            rigid_rb->gravity_scale = 0.0f;
+            rigid_rb->constraints = 4;  // freeze rotation
+            auto* rtj = new Joint2D(ClassID::TargetJoint2D);
+            rigid_go->add_component(rtj);
+            const intptr_t rtp = reinterpret_cast<intptr_t>(rtj);
+            t_set_auto(rtp, false);
+            t_set_maxf(rtp, 1000.0f);
+            t_set_damp(rtp, 0.0f);
+            t_set_freq(rtp, 0.0f);
+            tgt = {4.0f, -2.0f};
+            t_set_target(rtp, &tgt);
+            steps(40, 0.02f);
+            expect(near_f(rigid_go->transform()->position().x, 4.0f, 0.05f) &&
+                       near_f(rigid_go->transform()->position().y, -2.0f, 0.05f),
+                   ("45c: TargetJoint2D with frequency == 0 stiffly pulls body to target (pos=" +
+                    std::to_string(rigid_go->transform()->position().x) + "," +
+                    std::to_string(rigid_go->transform()->position().y) + ")").c_str());
+
+            const float inf_f = std::numeric_limits<float>::infinity();
+            const float nan_f = std::numeric_limits<float>::quiet_NaN();
+            for (const float test_freq : {1e20f, inf_f, nan_f}) {
+                t_set_freq(rtp, test_freq);
+                tgt = {6.0f, 1.0f};
+                t_set_target(rtp, &tgt);
+                steps(10, 0.02f);
+                const Vector3 p = rigid_go->transform()->position();
+                const b2Vec2 v = rigid_rb->body ? rigid_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                expect(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(v.x) && std::isfinite(v.y),
+                       "45c: TargetJoint2D with frequency = 1e20/+Inf/NaN keeps body position and velocity finite");
+            }
+            // Also verify non-finite target/dampingRatio/maxForce stay finite.
+            t_set_damp(rtp, nan_f);
+            t_set_maxf(rtp, inf_f);
+            tgt = {nan_f, inf_f};
+            t_set_target(rtp, &tgt);
+            steps(5, 0.02f);
+            {
+                const Vector3 p = rigid_go->transform()->position();
+                const b2Vec2 v = rigid_rb->body ? rigid_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                expect(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(v.x) && std::isfinite(v.y),
+                       "45c: TargetJoint2D with non-finite target/dampingRatio/maxForce keeps body finite");
+            }
+
+            destroy(rigid_go);
+            flush_graveyard();
+        }
+
+        // 45d. RelativeJoint2D: maintains linearOffset and angularOffset (autoConfigureOffset and manual) between
+        //      two bodies, updates target, and clones cleanly with connectedBody remapping.
+        {
+            begin();
+            settings().gravity = {0, 0};
+
+            using GetBoolF = bool (*)(intptr_t);
+            using SetBoolF = void (*)(intptr_t, bool);
+            using GetFloatF = float (*)(intptr_t);
+            using SetFloatF = void (*)(intptr_t, float);
+            using GetVec2F = void (*)(intptr_t, Vector2*);
+            using SetVec2F = void (*)(intptr_t, const Vector2*);
+
+            auto r_get_maxf = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_maxForce_Injected(System.IntPtr)"));
+            auto r_set_maxf = reinterpret_cast<SetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_maxForce_Injected(System.IntPtr,System.Single)"));
+            auto r_get_maxt = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_maxTorque_Injected(System.IntPtr)"));
+            auto r_set_maxt = reinterpret_cast<SetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_maxTorque_Injected(System.IntPtr,System.Single)"));
+            auto r_get_corr = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_correctionScale_Injected(System.IntPtr)"));
+            auto r_set_corr = reinterpret_cast<SetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_correctionScale_Injected(System.IntPtr,System.Single)"));
+            auto r_get_auto = reinterpret_cast<GetBoolF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_autoConfigureOffset_Injected(System.IntPtr)"));
+            auto r_set_auto = reinterpret_cast<SetBoolF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_autoConfigureOffset_Injected(System.IntPtr,System.Boolean)"));
+            auto r_get_lin = reinterpret_cast<GetVec2F>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_linearOffset_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+            auto r_set_lin = reinterpret_cast<SetVec2F>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_linearOffset_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+            auto r_get_ang = reinterpret_cast<GetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_angularOffset_Injected(System.IntPtr)"));
+            auto r_set_ang = reinterpret_cast<SetFloatF>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_angularOffset_Injected(System.IntPtr,System.Single)"));
+            auto r_get_tgt = reinterpret_cast<GetVec2F>(
+                icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_target_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+
+            expect(r_get_maxf && r_set_maxf && r_get_maxt && r_set_maxt && r_get_corr && r_set_corr &&
+                       r_get_auto && r_set_auto && r_get_lin && r_set_lin && r_get_ang && r_set_ang && r_get_tgt,
+                   "45d: all RelativeJoint2D Unity 6 _Injected icalls are registered");
+            expect(icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_maxForce()") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_maxForce(System.Single)") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_maxTorque()") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_maxTorque(System.Single)") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_correctionScale()") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_correctionScale(System.Single)") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_autoConfigureOffset()") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_autoConfigureOffset(System.Boolean)") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_linearOffset_Injected(UnityEngine.Vector2&)") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_linearOffset_Injected(UnityEngine.Vector2&)") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_angularOffset()") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::set_angularOffset(System.Single)") &&
+                       icalls::registered_for_test("UnityEngine.RelativeJoint2D::get_target_Injected(UnityEngine.Vector2&)"),
+                   "45d: all RelativeJoint2D Unity 2020 direct icalls are registered");
+
+            GameObject* leader = make_go("rel_leader", {2.0f, 1.0f, 0.0f});
+            Rigidbody2D* leader_rb = add_body(leader, 1);  // kinematic
+            GameObject* follower = make_go("rel_follower", {5.0f, 3.0f, 0.0f});
+            follower->transform()->set_local_rotation(quat_z_deg(20.0f));
+            add_box(follower, {1, 1});
+            Rigidbody2D* follower_rb = add_body(follower, 0);  // dynamic
+            follower_rb->gravity_scale = 0.0f;
+
+            auto* rj = new Joint2D(ClassID::RelativeJoint2D);
+            rj->connected_body_id = leader_rb->instance_id;
+            rj->auto_configure_offset = true;
+            follower->add_component(rj);
+            const intptr_t rp = reinterpret_cast<intptr_t>(rj);
+
+            steps(1, 0.02f);
+            Vector2 lin_out{}, tgt_out{};
+            r_get_lin(rp, &lin_out);
+            r_get_tgt(rp, &tgt_out);
+            expect(r_get_auto(rp) && near_f(lin_out.x, 3.0f, 1e-3f) && near_f(lin_out.y, 2.0f, 1e-3f) &&
+                       near_f(r_get_ang(rp), 20.0f, 0.1f) && near_f(tgt_out.x, 5.0f, 1e-3f) &&
+                       near_f(tgt_out.y, 3.0f, 1e-3f),
+                   "45d: RelativeJoint2D autoConfigureOffset computes initial linearOffset, angularOffset, and target");
+
+            // Move & rotate leader to (6, 1) rot 90 deg -> target = (6, 1) + R(90)*(3, 2) = (4, 4), angle = 110 deg.
+            r_set_maxf(rp, 5000.0f);
+            r_set_maxt(rp, 5000.0f);
+            r_set_corr(rp, 0.5f);
+            expect(r_get_maxf(rp) == 5000.0f && r_get_maxt(rp) == 5000.0f && near_f(r_get_corr(rp), 0.5f),
+                   "45d: RelativeJoint2D maxForce/maxTorque/correctionScale icalls roundtrip");
+            leader->transform()->set_position({6.0f, 1.0f, 0.0f});
+            leader->transform()->set_local_rotation(quat_z_deg(90.0f));
+            steps(40, 0.02f);
+            r_get_tgt(rp, &tgt_out);
+            const float follower_deg = transform_pose(follower->transform()).angle * (180.0f / 3.14159265359f);
+            expect(near_f(tgt_out.x, 4.0f, 0.05f) && near_f(tgt_out.y, 4.0f, 0.05f) &&
+                       near_f(follower->transform()->position().x, 4.0f, 0.1f) &&
+                       near_f(follower->transform()->position().y, 4.0f, 0.1f) &&
+                       near_f(follower_deg, 110.0f, 1.0f),
+                   "45d: RelativeJoint2D maintains rotated linearOffset and angularOffset as connectedBody moves");
+
+            // Manual offset change via icalls with autoConfigureOffset=false.
+            r_set_auto(rp, false);
+            Vector2 new_lin{0.0f, -2.0f};  // at leader rot 90 deg -> R(90)*(0, -2) = (2, 0) -> world (8, 1)
+            r_set_lin(rp, &new_lin);
+            r_set_ang(rp, -45.0f);  // target world angle = 90 - 45 = 45 deg
+            steps(40, 0.02f);
+            const float follower_deg2 = transform_pose(follower->transform()).angle * (180.0f / 3.14159265359f);
+            expect(near_f(follower->transform()->position().x, 8.0f, 0.1f) &&
+                       near_f(follower->transform()->position().y, 1.0f, 0.1f) &&
+                       near_f(follower_deg2, 45.0f, 1.0f),
+                   "45d: RelativeJoint2D tracks dynamically updated linearOffset and angularOffset");
+
+            // NaN correctionScale and non-finite offsets/forces must not poison the Box2D solver.
+            {
+                const float nan_f = std::numeric_limits<float>::quiet_NaN();
+                r_set_corr(rp, nan_f);
+                Vector2 nan_lin{nan_f, 1.0f};
+                r_set_lin(rp, &nan_lin);
+                r_set_ang(rp, nan_f);
+                r_set_maxf(rp, nan_f);
+                r_set_maxt(rp, nan_f);
+                steps(5, 0.02f);
+                const Vector3 p = follower->transform()->position();
+                const b2Vec2 v = follower_rb->body ? follower_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                const float w = follower_rb->body ? follower_rb->body->GetAngularVelocity() : 0.0f;
+                expect(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(v.x) && std::isfinite(v.y) &&
+                           std::isfinite(w),
+                       "45d: RelativeJoint2D with NaN correctionScale/offsets/forces keeps body finite");
+                // Restore clean values before cloning check.
+                r_set_corr(rp, 0.5f);
+                r_set_lin(rp, &new_lin);
+                r_set_ang(rp, -45.0f);
+                r_set_maxf(rp, 5000.0f);
+                r_set_maxt(rp, 5000.0f);
+            }
+
+            // Instantiate cloning remaps connectedBody to cloned Rigidbody2D.
+            {
+                GameObject* root = make_go("rel_prefab", {0.0f, 0.0f, 0.0f});
+                leader->transform()->set_parent(root->transform(), true);
+                follower->transform()->set_parent(root->transform(), true);
+                GameObject* cloned_root = fast_object_cast<GameObject>(player::instantiate(root));
+                expect(cloned_root != nullptr, "45d: Instantiate clones hierarchy containing RelativeJoint2D");
+                if (cloned_root) {
+                    Transform* c_leader_tf = cloned_root->transform()->children[0];
+                    Transform* c_follower_tf = cloned_root->transform()->children[1];
+                    Rigidbody2D* c_leader_rb = nullptr;
+                    Joint2D* c_rel = nullptr;
+                    for (Component* comp : c_leader_tf->game_object->components)
+                        if (comp && comp->class_id == ClassID::Rigidbody2D)
+                            c_leader_rb = static_cast<Rigidbody2D*>(comp);
+                    for (Component* comp : c_follower_tf->game_object->components)
+                        if (comp && comp->class_id == ClassID::RelativeJoint2D) c_rel = static_cast<Joint2D*>(comp);
+                    expect(c_rel && c_leader_rb && c_rel->connected_body_id == c_leader_rb->instance_id &&
+                               near_f(c_rel->max_force, rj->max_force) && near_f(c_rel->max_torque, rj->max_torque) &&
+                               near_f(c_rel->correction_scale, rj->correction_scale) &&
+                               c_rel->auto_configure_offset == rj->auto_configure_offset &&
+                               near_f(c_rel->linear_offset.x, rj->linear_offset.x) &&
+                               near_f(c_rel->linear_offset.y, rj->linear_offset.y) &&
+                               near_f(c_rel->angular_offset, rj->angular_offset),
+                           "45d: cloned RelativeJoint2D preserves properties and remaps connectedBody");
+                    destroy(cloned_root);
+                }
+                destroy(root);
+            }
+
+            // RelativeJoint2D with null connectedBody anchors to world origin.
+            {
+                GameObject* solo = make_go("rel_solo", {1.0f, 1.0f, 0.0f});
+                add_box(solo, {1, 1});
+                Rigidbody2D* solo_rb = add_body(solo, 0);
+                solo_rb->gravity_scale = 0.0f;
+                auto* srj = new Joint2D(ClassID::RelativeJoint2D);
+                srj->connected_body_id = 0;
+                srj->auto_configure_offset = false;
+                srj->linear_offset = {3.5f, -1.5f};
+                srj->angular_offset = 30.0f;
+                srj->max_force = 2000.0f;
+                srj->max_torque = 2000.0f;
+                srj->correction_scale = 0.5f;
+                solo->add_component(srj);
+                const intptr_t srp = reinterpret_cast<intptr_t>(srj);
+                steps(40, 0.02f);
+                Vector2 solo_tgt{};
+                r_get_tgt(srp, &solo_tgt);
+                const float solo_deg = transform_pose(solo->transform()).angle * (180.0f / 3.14159265359f);
+                expect(near_f(solo_tgt.x, 3.5f, 0.05f) && near_f(solo_tgt.y, -1.5f, 0.05f) &&
+                           near_f(solo->transform()->position().x, 3.5f, 0.1f) &&
+                           near_f(solo->transform()->position().y, -1.5f, 0.1f) && near_f(solo_deg, 30.0f, 1.0f),
+                       "45d: RelativeJoint2D with null connectedBody drives body to world-space offset and angle");
+                destroy(solo);
+            }
+
+            flush_graveyard();
         }
     }
 

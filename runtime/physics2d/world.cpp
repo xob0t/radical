@@ -705,6 +705,10 @@ PlatformEffector2D::~PlatformEffector2D() { begin_destroy(); }
 void PlatformEffector2D::on_retire() { Behaviour::on_retire(); }
 
 Joint2D::Joint2D(ClassID kind) : Behaviour(kind, DeferRegister{}) {
+    if (kind == ClassID::TargetJoint2D) {
+        damping_ratio = 1.0f;
+        frequency = 1.0f;
+    }
     registry_add(g_joints, this);
     g_joints_dirty = true;
     register_object();
@@ -1846,39 +1850,129 @@ void record_joint_basis(Rigidbody2D* rb) {
     rb->has_synced_joint_basis = true;
 }
 
+float finite_or(float v, float fallback = 0.0f) {
+    return std::isfinite(v) ? v : fallback;
+}
+
+float finite_nonneg(float v, float inf_cap = 1e30f) {
+    if (std::isfinite(v)) return std::max(0.0f, v);
+    return v > 0.0f ? inf_cap : 0.0f;
+}
+
+Vector2 finite_v2(Vector2 v) {
+    return {finite_or(v.x), finite_or(v.y)};
+}
+
+b2Vec2 finite_vec2(Vector2 v) {
+    return {finite_or(v.x), finite_or(v.y)};
+}
+
+float sanitize_target_frequency(float v) {
+    return (std::isfinite(v) && v > 0.0f) ? std::min(v, 1000000.0f) : 0.0f;
+}
+
 // The joint's Box2D anchors from its anchors: in its body's frame, and the connected body's (or the world's).
 void joint_anchors(const Joint2D* j, const Rigidbody2D* other, b2Vec2& la, b2Vec2& lb) {
     const Transform* ta = transform_of(j);
     const Transform* tb = other ? transform_of(other) : nullptr;
-    const Vector2 a = ta ? body_anchor(ta, j->anchor) : j->anchor;
-    const Vector2 b = tb ? body_anchor(tb, j->connected_anchor) : j->connected_anchor;
-    la = {a.x, a.y};
-    lb = {b.x, b.y};
+    const Vector2 raw_a = finite_v2(j->anchor);
+    const Vector2 a = ta ? body_anchor(ta, raw_a) : raw_a;
+    if (j->class_id == ClassID::TargetJoint2D) {
+        la = finite_vec2(a);
+        lb = {0.0f, 0.0f};
+        return;
+    }
+    const Vector2 raw_b = finite_v2(j->connected_anchor);
+    const Vector2 b = tb ? body_anchor(tb, raw_b) : raw_b;
+    la = finite_vec2(a);
+    lb = finite_vec2(b);
 }
 
-// Unity 6's SpringJoint2D: the spring at frequency and damping ratio, from each step's effective mass (physics2d.cmake's
-// b2DistanceJoint::SetSpringFrequency), free between Box2D's smallest length and b2_huge; rigid at frequency 0.
-void apply_joint_params(Joint2D* j, b2DistanceJoint* dj) {
-    const float length = std::max(j->distance, b2_linearSlop);
-    if (dj->GetLength() != length) dj->SetLength(length);  // SetLength also clears the joint's accumulated impulse
-    if (j->frequency > 0) {
-        dj->SetMaxLength(100000.0f * b2_lengthUnitsPerMeter);  // b2_huge
-        dj->SetMinLength(0);
-        dj->SetSpringFrequency(j->frequency, j->damping_ratio);
-    } else {
-        dj->SetSpringFrequency(0, 0);
-        dj->SetStiffness(0);
-        dj->SetDamping(0);
-        dj->SetMaxLength(100000.0f * b2_lengthUnitsPerMeter);
-        dj->SetMinLength(length);
-        dj->SetMaxLength(length);
+void update_joint_anchors(Joint2D* j, const b2Vec2& la, const b2Vec2& lb) {
+    const b2Vec2 safe_a{finite_or(la.x), finite_or(la.y)};
+    const b2Vec2 safe_b{finite_or(lb.x), finite_or(lb.y)};
+    switch (j->class_id) {
+        case ClassID::SpringJoint2D:
+            static_cast<b2DistanceJoint*>(j->joint)->SetLocalAnchors(safe_a, safe_b);
+            break;
+        case ClassID::HingeJoint2D:
+            static_cast<b2RevoluteJoint*>(j->joint)->SetLocalAnchors(safe_a, safe_b);
+            break;
+        case ClassID::TargetJoint2D:
+            static_cast<b2MouseJoint*>(j->joint)->SetLocalAnchorB(safe_a);
+            break;
+        case ClassID::RelativeJoint2D:
+            break;
+        default:
+            break;
+    }
+}
+
+void apply_joint_params(Joint2D* j) {
+    if (!j || !j->joint) return;
+    switch (j->class_id) {
+        case ClassID::SpringJoint2D: {
+            // Unity 6's SpringJoint2D: the spring at frequency and damping ratio, from each step's effective mass
+            // (physics2d.cmake's b2DistanceJoint::SetSpringFrequency), free between Box2D's smallest length and
+            // b2_huge; rigid at frequency 0.
+            auto* dj = static_cast<b2DistanceJoint*>(j->joint);
+            const float length = std::max(j->distance, b2_linearSlop);
+            if (dj->GetLength() != length) dj->SetLength(length);  // SetLength also clears accumulated impulse
+            if (j->frequency > 0) {
+                dj->SetMaxLength(100000.0f * b2_lengthUnitsPerMeter);  // b2_huge
+                dj->SetMinLength(0);
+                dj->SetSpringFrequency(j->frequency, j->damping_ratio);
+            } else {
+                dj->SetSpringFrequency(0, 0);
+                dj->SetStiffness(0);
+                dj->SetDamping(0);
+                dj->SetMaxLength(100000.0f * b2_lengthUnitsPerMeter);
+                dj->SetMinLength(length);
+                dj->SetMaxLength(length);
+            }
+            break;
+        }
+        case ClassID::HingeJoint2D: {
+            auto* rj = static_cast<b2RevoluteJoint*>(j->joint);
+            rj->SetUseConnectedAnchor(j->use_connected_anchor);
+            rj->EnableLimit(j->use_limits);
+            const float lmin = finite_or(j->limits_min);
+            const float lmax = finite_or(j->limits_max);
+            const float lo = std::min(lmin, lmax) * kDeg;
+            const float hi = std::max(lmin, lmax) * kDeg;
+            rj->SetLimits(lo, hi);
+            rj->EnableMotor(j->use_motor);
+            rj->SetMotorSpeed(finite_or(j->motor_speed) * kDeg);
+            rj->SetMaxMotorTorque(finite_nonneg(j->motor_max_torque));
+            break;
+        }
+        case ClassID::TargetJoint2D: {
+            auto* mj = static_cast<b2MouseJoint*>(j->joint);
+            mj->SetTarget(finite_vec2(j->target));
+            mj->SetMaxForce(finite_nonneg(j->max_force));
+            const float freq = sanitize_target_frequency(j->frequency);
+            const float damp = finite_nonneg(j->damping_ratio, 0.0f);
+            mj->SetSpringFrequency(freq, damp);
+            break;
+        }
+        case ClassID::RelativeJoint2D: {
+            auto* mj = static_cast<b2MotorJoint*>(j->joint);
+            mj->SetLinearOffset(finite_vec2(j->linear_offset));
+            mj->SetAngularOffset(finite_or(j->angular_offset) * kDeg);
+            mj->SetMaxForce(finite_nonneg(j->max_force));
+            mj->SetMaxTorque(finite_nonneg(j->max_torque));
+            mj->SetCorrectionFactor(std::clamp(finite_nonneg(j->correction_scale, 1.0f), 0.0f, 1.0f));
+            break;
+        }
+        default:
+            break;
     }
     j->built_params = j->params_version;
 }
 
-// Each joint is in the world exactly when it is enabled and active and both its bodies are. A joint whose bodies
+// Each joint is in the world exactly when it is enabled and active and its required bodies are. A joint whose bodies
 // changed (a body left and came back, connectedBody set) or whose enableCollision changed is made again, and auto
-// configured again as Unity does when it makes a joint; anchors, distance and spring change in place.
+// configured again as Unity does when it makes a joint; anchors and per-joint parameters change in place.
 void sync_joints(bool check_anchors) {
     if (g_joints.empty()) return;
     const bool cache_on = substep_cache_enabled();
@@ -1892,9 +1986,10 @@ void sync_joints(bool check_anchors) {
         if (g_live_joints.empty()) return;
         const uint64_t epoch = ++g_world_version_epoch;
         for (Joint2D* j : g_live_joints) {
-            if (!j->joint) continue;
+            if (!j->joint || j->class_id == ClassID::RelativeJoint2D) continue;
             const Transform* ta = transform_of(j);
-            Rigidbody2D* other = (j->connected_body_id && j->joint_b && j->joint_b != g_ground)
+            Rigidbody2D* other = (j->class_id != ClassID::TargetJoint2D && j->connected_body_id &&
+                                  j->joint_b && j->joint_b != g_ground)
                                      ? reinterpret_cast<Rigidbody2D*>(j->joint_b->GetUserData().pointer)
                                      : nullptr;
             const Transform* tb = other ? transform_of(other) : nullptr;
@@ -1904,14 +1999,13 @@ void sync_joints(bool check_anchors) {
             g_joint_sync_calls_for_test++;
             j->synced_ver_a = wva;
             j->synced_ver_b = wvb;
-            auto* dj = static_cast<b2DistanceJoint*>(j->joint);
             b2Vec2 la, lb;
             joint_anchors(j, other, la, lb);
             // Beyond rounding: a turning body's anchors come back a few ulps apart.
             const auto differs = [](float u, float v) { return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u)); };
             if (differs(la.x, j->built_anchor_a.x) || differs(la.y, j->built_anchor_a.y) ||
                 differs(lb.x, j->built_anchor_b.x) || differs(lb.y, j->built_anchor_b.y)) {
-                dj->SetLocalAnchors(la, lb);
+                update_joint_anchors(j, la, lb);
                 j->built_anchor_a = {la.x, la.y};
                 j->built_anchor_b = {lb.x, lb.y};
                 j->joint_a->SetAwake(true);
@@ -1938,7 +2032,7 @@ void sync_joints(bool check_anchors) {
             rb = body_on(j->game_object);
             want = rb && rb->body;
         }
-        if (want && j->connected_body_id) {
+        if (want && j->class_id != ClassID::TargetJoint2D && j->connected_body_id) {
             other = connected_body(j);
             want = other && other->body && other != rb;
         }
@@ -1960,27 +2054,30 @@ void sync_joints(bool check_anchors) {
                 if (!other->has_synced_joint_basis) record_joint_basis(other);
             }
             // In place: what a script set (params_changed), or anchors a Transform's scale changed.
+            const bool has_anchors = j->class_id != ClassID::RelativeJoint2D;
             const bool need_anchor_check =
-                transforms_moved && (!cache_on || wva != j->synced_ver_a || wvb != j->synced_ver_b);
+                has_anchors && transforms_moved && (!cache_on || wva != j->synced_ver_a || wvb != j->synced_ver_b);
             if (!j->reconfigure && j->built_params == j->params_version && !need_anchor_check) continue;
             const bool by_script = j->built_params != j->params_version;
             if (j->reconfigure) {
                 configure_joint(j, true, true);
                 j->reconfigure = false;
             }
-            auto* dj = static_cast<b2DistanceJoint*>(j->joint);
-            b2Vec2 la, lb;
-            joint_anchors(j, other, la, lb);
-            // Beyond rounding: a turning body's anchors come back a few ulps apart.
-            const auto differs = [](float u, float v) { return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u)); };
-            const bool anchors_moved = differs(la.x, j->built_anchor_a.x) || differs(la.y, j->built_anchor_a.y) ||
-                                       differs(lb.x, j->built_anchor_b.x) || differs(lb.y, j->built_anchor_b.y);
-            if (anchors_moved) {
-                dj->SetLocalAnchors(la, lb);
-                j->built_anchor_a = {la.x, la.y};
-                j->built_anchor_b = {lb.x, lb.y};
+            bool anchors_moved = false;
+            if (has_anchors) {
+                b2Vec2 la, lb;
+                joint_anchors(j, other, la, lb);
+                // Beyond rounding: a turning body's anchors come back a few ulps apart.
+                const auto differs = [](float u, float v) { return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u)); };
+                anchors_moved = differs(la.x, j->built_anchor_a.x) || differs(la.y, j->built_anchor_a.y) ||
+                                differs(lb.x, j->built_anchor_b.x) || differs(lb.y, j->built_anchor_b.y);
+                if (anchors_moved) {
+                    update_joint_anchors(j, la, lb);
+                    j->built_anchor_a = {la.x, la.y};
+                    j->built_anchor_b = {lb.x, lb.y};
+                }
             }
-            if (by_script) apply_joint_params(j, dj);
+            if (by_script) apply_joint_params(j);
             if (by_script || anchors_moved) {
                 a->SetAwake(true);
                 b->SetAwake(true);
@@ -1993,19 +2090,75 @@ void sync_joints(bool check_anchors) {
         }
         configure_joint(j, true, true);  // Unity configures a joint when it makes it
         j->reconfigure = false;
-        b2DistanceJointDef def;
-        def.bodyA = a;
-        def.bodyB = b;
-        joint_anchors(j, other, def.localAnchorA, def.localAnchorB);
-        def.collideConnected = j->enable_collision;
-        def.length = std::max(j->distance, b2_linearSlop);
-        def.minLength = def.maxLength = def.length;
-        def.userData.pointer = reinterpret_cast<uintptr_t>(j);
-        j->joint = g_world->CreateJoint(&def);
+        b2Vec2 la{0, 0}, lb{0, 0};
+        if (j->class_id != ClassID::RelativeJoint2D) joint_anchors(j, other, la, lb);
+        switch (j->class_id) {
+            case ClassID::SpringJoint2D: {
+                b2DistanceJointDef def;
+                def.bodyA = a;
+                def.bodyB = b;
+                def.localAnchorA = la;
+                def.localAnchorB = lb;
+                def.collideConnected = j->enable_collision;
+                def.length = std::max(j->distance, b2_linearSlop);
+                def.minLength = def.maxLength = def.length;
+                def.userData.pointer = reinterpret_cast<uintptr_t>(j);
+                j->joint = g_world->CreateJoint(&def);
+                break;
+            }
+            case ClassID::HingeJoint2D: {
+                b2RevoluteJointDef def;
+                def.bodyA = a;
+                def.bodyB = b;
+                def.localAnchorA = la;
+                def.localAnchorB = lb;
+                def.referenceAngle = finite_or(b->GetAngle() - a->GetAngle());
+                def.collideConnected = j->enable_collision;
+                def.enableLimit = j->use_limits;
+                const float lmin = finite_or(j->limits_min);
+                const float lmax = finite_or(j->limits_max);
+                def.lowerAngle = std::min(lmin, lmax) * kDeg;
+                def.upperAngle = std::max(lmin, lmax) * kDeg;
+                def.enableMotor = j->use_motor;
+                def.motorSpeed = finite_or(j->motor_speed) * kDeg;
+                def.maxMotorTorque = finite_nonneg(j->motor_max_torque);
+                def.userData.pointer = reinterpret_cast<uintptr_t>(j);
+                j->joint = g_world->CreateJoint(&def);
+                break;
+            }
+            case ClassID::TargetJoint2D: {
+                b2MouseJointDef def;
+                def.bodyA = b;  // ground body
+                def.bodyB = a;  // attached body
+                def.collideConnected = true;
+                def.target = finite_vec2(j->target);
+                def.maxForce = finite_nonneg(j->max_force);
+                def.userData.pointer = reinterpret_cast<uintptr_t>(j);
+                j->joint = g_world->CreateJoint(&def);
+                if (j->joint) static_cast<b2MouseJoint*>(j->joint)->SetLocalAnchorB(la);
+                break;
+            }
+            case ClassID::RelativeJoint2D: {
+                b2MotorJointDef def;
+                def.bodyA = b;  // connected body (or ground)
+                def.bodyB = a;  // attached body
+                def.collideConnected = j->enable_collision;
+                def.linearOffset = finite_vec2(j->linear_offset);
+                def.angularOffset = finite_or(j->angular_offset) * kDeg;
+                def.maxForce = finite_nonneg(j->max_force);
+                def.maxTorque = finite_nonneg(j->max_torque);
+                def.correctionFactor = std::clamp(finite_nonneg(j->correction_scale, 1.0f), 0.0f, 1.0f);
+                def.userData.pointer = reinterpret_cast<uintptr_t>(j);
+                j->joint = g_world->CreateJoint(&def);
+                break;
+            }
+            default:
+                continue;
+        }
         j->joint_a = a;
         j->joint_b = b;
-        j->built_anchor_a = {def.localAnchorA.x, def.localAnchorA.y};
-        j->built_anchor_b = {def.localAnchorB.x, def.localAnchorB.y};
+        j->built_anchor_a = {la.x, la.y};
+        j->built_anchor_b = {lb.x, lb.y};
         j->built_version = j->config_version;
         if (cache_on) {
             j->synced_ver_a = wva;
@@ -2018,8 +2171,8 @@ void sync_joints(bool check_anchors) {
             other->has_live_joint = true;
             record_joint_basis(other);
         }
-        apply_joint_params(j, static_cast<b2DistanceJoint*>(j->joint));
-        if (!j->enable_collision) {
+        apply_joint_params(j);
+        if (j->joint && !j->joint->GetCollideConnected()) {
             // Box2D drops the two bodies' contacts itself; the ground's are colliders without a body (joint_separates).
             g_separating_joints++;
             if (b == g_ground) refilter(a);
@@ -2060,7 +2213,7 @@ void dispatch_joint_breaks() {
     JointBreakSink sink = g_break_sink ? g_break_sink : g_default_break_sink;
     for (const BrokenJoint& bj : broken) {
         Object* o = find_object(bj.id);
-        if (!o || o->class_id != ClassID::SpringJoint2D || !alive(o)) continue;
+        if (!o || !class_is_joint2d_base(o->class_id) || !alive(o)) continue;
         auto* j = static_cast<Joint2D*>(o);
         if (sink) sink(j);
         o = find_object(bj.id);  // a handler may have destroyed it
@@ -5324,7 +5477,7 @@ void mark_dirty(GameObject* root) {
 
 void behaviour_enabled_changed(Behaviour* b) {
     if (!b) return;
-    if (b->class_id == ClassID::SpringJoint2D) {
+    if (class_is_joint2d_base(b->class_id)) {
         g_joints_dirty = true;
         return;
     }
@@ -5617,23 +5770,95 @@ void set_event_sink(EventSink sink) { g_sink = sink; }
 void set_joint_break_sink(JointBreakSink sink) { g_break_sink = sink; }
 void set_default_joint_break_sink(JointBreakSink sink) { g_default_break_sink = sink; }
 
-// Unity's auto configuration (tests/conformance's joint-autoconfig probe): the connected anchor at the anchor's world
-// point (in the connected body's Transform's space, or the world's), then the distance between the two anchors' world
-// points, at least 0.005; now, from the Transforms as they are.
+// Unity's auto configuration:
+// - SpringJoint2D / HingeJoint2D: connectedAnchor at anchor's world point (in connected body's Transform space, or
+//   world space); for SpringJoint2D also distance between world anchors (at least b2_linearSlop).
+// - TargetJoint2D: target at anchor's world point.
+// - RelativeJoint2D: linearOffset and angularOffset from attached body relative to connected body (or world origin).
 void configure_joint(Joint2D* j, bool anchor, bool distance) {
     if (!j) return;
     Transform* ta = transform_of(j);
     if (!ta) return;
+    if (j->class_id == ClassID::TargetJoint2D) {
+        if (anchor && j->auto_configure_target) j->target = world_affine(ta).apply(j->anchor);
+        return;
+    }
     Rigidbody2D* other = connected_body(j);
     Transform* tb = other ? transform_of(other) : nullptr;
+    if (j->class_id == ClassID::RelativeJoint2D) {
+        if (anchor && j->auto_configure_offset) {
+            const Pose pa = transform_pose(ta);
+            const Pose pb = tb ? transform_pose(tb) : Pose{0, 0, 0};
+            const Vector2 d = {pa.x - pb.x, pa.y - pb.y};
+            const detmath::SinCos sc = detmath::sincos(pb.angle);
+            j->linear_offset = {sc.c * d.x + sc.s * d.y, -sc.s * d.x + sc.c * d.y};
+            j->angular_offset = (pa.angle - pb.angle) * unity_math::kRad2Deg;
+        }
+        return;
+    }
     const Vector2 world_a = world_affine(ta).apply(j->anchor);
     if (anchor && j->auto_configure_connected_anchor)
         j->connected_anchor = tb ? inverse_apply(world_affine(tb), world_a) : world_a;
-    if (distance && j->auto_configure_distance) {
+    if (j->class_id == ClassID::SpringJoint2D && distance && j->auto_configure_distance) {
         const Vector2 world_b = tb ? world_affine(tb).apply(j->connected_anchor) : j->connected_anchor;
         const Vector2 d = sub(world_a, world_b);
         j->distance = std::max(std::sqrt(d.x * d.x + d.y * d.y), b2_linearSlop);  // Unity's least, 0.005
     }
+}
+
+int32_t hinge_limit_state(const Joint2D* j) {
+    if (!j || j->class_id != ClassID::HingeJoint2D || !j->joint) return 0;
+    const auto* rj = static_cast<const b2RevoluteJoint*>(j->joint);
+    if (!rj->IsLimitEnabled()) return 0;
+    const float lo = rj->GetLowerLimit();
+    const float hi = rj->GetUpperLimit();
+    if (std::fabs(hi - lo) < 2.0f * b2_angularSlop) return 3;  // EqualLimits
+    const float angle = rj->GetJointAngle();
+    if (angle <= lo) return 1;  // LowerLimit
+    if (angle >= hi) return 2;  // UpperLimit
+    return 0;                   // Inactive
+}
+
+float hinge_reference_angle(const Joint2D* j) {
+    if (!j || j->class_id != ClassID::HingeJoint2D) return 0.0f;
+    if (j->joint) return static_cast<const b2RevoluteJoint*>(j->joint)->GetReferenceAngle() * unity_math::kRad2Deg;
+    const Transform* ta = transform_of(j);
+    const Rigidbody2D* other = connected_body(j);
+    const Transform* tb = other ? transform_of(other) : nullptr;
+    const float ang_a = ta ? transform_pose(ta).angle : 0.0f;
+    const float ang_b = tb ? transform_pose(tb).angle : 0.0f;
+    return (ang_b - ang_a) * unity_math::kRad2Deg;
+}
+
+float hinge_joint_angle(const Joint2D* j) {
+    if (!j || j->class_id != ClassID::HingeJoint2D || !j->joint) return 0.0f;
+    return static_cast<const b2RevoluteJoint*>(j->joint)->GetJointAngle() * unity_math::kRad2Deg;
+}
+
+float hinge_joint_speed(const Joint2D* j) {
+    if (!j || j->class_id != ClassID::HingeJoint2D || !j->joint) return 0.0f;
+    return static_cast<const b2RevoluteJoint*>(j->joint)->GetJointSpeed() * unity_math::kRad2Deg;
+}
+
+float hinge_motor_torque(const Joint2D* j, float time_step) {
+    if (!j || j->class_id != ClassID::HingeJoint2D || !j->joint || !(time_step > 0.0f)) return 0.0f;
+    return static_cast<const b2RevoluteJoint*>(j->joint)->GetMotorTorque(1.0f / time_step);
+}
+
+Vector2 relative_target(const Joint2D* j) {
+    if (!j || j->class_id != ClassID::RelativeJoint2D) return {0, 0};
+    if (j->joint && j->joint_b) {
+        const auto* mj = static_cast<const b2MotorJoint*>(j->joint);
+        const b2Vec2 t = j->joint_b->GetWorldPoint(mj->GetLinearOffset());
+        return {t.x, t.y};
+    }
+    const Rigidbody2D* other = connected_body(j);
+    const Transform* tb = other ? transform_of(other) : nullptr;
+    if (!tb) return j->linear_offset;
+    const Pose pb = transform_pose(tb);
+    const detmath::SinCos sc = detmath::sincos(pb.angle);
+    return {pb.x + sc.c * j->linear_offset.x - sc.s * j->linear_offset.y,
+            pb.y + sc.s * j->linear_offset.x + sc.c * j->linear_offset.y};
 }
 void set_default_event_sink(EventSink sink) { g_default_sink = sink; }
 

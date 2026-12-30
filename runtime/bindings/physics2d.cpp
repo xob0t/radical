@@ -2511,15 +2511,27 @@ MATERIAL_PROP(int32_t, "UnityEngine.PhysicsMaterialCombine2D", bounceCombine, bo
 
 namespace radical {
 
-// --- Joint2D, AnchoredJoint2D, SpringJoint2D --------------------------------------------------------------------------
-// physics2d::Joint2D. A write that changes nothing does nothing (a script setting the same distance every FixedUpdate
-// neither wakes the bodies nor resets the joint). Its bodies and enableCollision remake the Box2D joint at the next sync;
-// the rest changes it in place there.
+// --- Joint2D, AnchoredJoint2D, SpringJoint2D, HingeJoint2D, TargetJoint2D, RelativeJoint2D ----------------------
+// physics2d::Joint2D. A write that changes nothing does nothing (a script setting the same distance or target every
+// FixedUpdate neither wakes the bodies nor resets the joint). Its bodies and enableCollision remake the Box2D joint at
+// the next sync; the rest changes it in place there.
 
 namespace {
 using namespace physics2d;
 using JointT = physics2d::Joint2D;
 JointT* joint(intptr_t p) { return object_cast<JointT>(p); }
+
+struct JointAngleLimits2D {
+    float lower_angle;
+    float upper_angle;
+};
+static_assert(sizeof(JointAngleLimits2D) == 8, "JointAngleLimits2D layout mismatch");
+
+struct JointMotor2D {
+    float motor_speed;
+    float max_motor_torque;
+};
+static_assert(sizeof(JointMotor2D) == 8, "JointMotor2D layout mismatch");
 
 // What a write changes: nothing at the next sync (break settings: read after each step), the joint in place, the
 // joint remade, and which auto configuration it asks for again.
@@ -2540,9 +2552,24 @@ void joint_written(JointT* j, JointEffect effect, bool anchor, bool distance) {
     if (effect == kRemake) j->changed();
     else if (effect != kNone || anchor || distance) j->params_changed();
 }
+
+Rigidbody2D* joint2d_attached_body_obj(intptr_t self) {
+    JointT* j = joint(self);
+    if (!j || !j->game_object) return nullptr;
+    for (Component* c : j->game_object->components)
+        if (c && c->class_id == ClassID::Rigidbody2D && !c->destroyed && !c->destroying)
+            return static_cast<Rigidbody2D*>(c);
+    return nullptr;
+}
+
+Rigidbody2D* joint2d_connected_body_obj(intptr_t self) {
+    JointT* j = joint(self);
+    Object* o = j && j->connected_body_id ? find_object(j->connected_body_id) : nullptr;
+    return o && o->class_id == ClassID::Rigidbody2D && !o->destroyed ? static_cast<Rigidbody2D*>(o) : nullptr;
+}
 }  // namespace
 
-#define JOINT_PROP(cls, type, cstype, name, member, effect, re_anchor, re_distance)                                         \
+#define JOINT_PROP(cls, type, cstype, name, member, effect, re_anchor, re_distance)                                  \
     RADICAL_ICALL("UnityEngine." #cls "::get_" #name "_Injected(System.IntPtr)", type, cls##_get_##name,            \
                   (intptr_t self)) {                                                                                 \
         JointT* j = joint(self);                                                                                    \
@@ -2556,7 +2583,9 @@ void joint_written(JointT* j, JointEffect effect, bool anchor, bool distance) {
         if (same(j->member, value)) return;                                                                         \
         j->member = value;                                                                                           \
         joint_written(j, effect, re_anchor, re_distance);                                                            \
-    }
+    }                                                                                                                \
+    RADICAL_DIRECT_PROP("UnityEngine." #cls, name, type, cstype, cls##_get_##name, cls##_set_##name)
+
 JOINT_PROP(Joint2D, bool, "System.Boolean", enableCollision, enable_collision, kRemake, false, false)
 JOINT_PROP(Joint2D, float, "System.Single", breakForce, break_force, kNone, false, false)
 JOINT_PROP(Joint2D, float, "System.Single", breakTorque, break_torque, kNone, false, false)
@@ -2570,23 +2599,33 @@ JOINT_PROP(SpringJoint2D, bool, "System.Boolean", autoConfigureDistance, auto_co
 JOINT_PROP(SpringJoint2D, float, "System.Single", distance, distance, kInPlace, false, false)
 JOINT_PROP(SpringJoint2D, float, "System.Single", dampingRatio, damping_ratio, kInPlace, false, false)
 JOINT_PROP(SpringJoint2D, float, "System.Single", frequency, frequency, kInPlace, false, false)
+JOINT_PROP(HingeJoint2D, bool, "System.Boolean", useMotor, use_motor, kInPlace, false, false)
+JOINT_PROP(HingeJoint2D, bool, "System.Boolean", useLimits, use_limits, kInPlace, false, false)
+JOINT_PROP(HingeJoint2D, bool, "System.Boolean", useConnectedAnchor, use_connected_anchor, kInPlace, false, false)
+JOINT_PROP(TargetJoint2D, bool, "System.Boolean", autoConfigureTarget, auto_configure_target, kInPlace, v, false)
+JOINT_PROP(TargetJoint2D, float, "System.Single", maxForce, max_force, kInPlace, false, false)
+JOINT_PROP(TargetJoint2D, float, "System.Single", dampingRatio, damping_ratio, kInPlace, false, false)
+JOINT_PROP(TargetJoint2D, float, "System.Single", frequency, frequency, kInPlace, false, false)
+JOINT_PROP(RelativeJoint2D, float, "System.Single", maxForce, max_force, kInPlace, false, false)
+JOINT_PROP(RelativeJoint2D, float, "System.Single", maxTorque, max_torque, kInPlace, false, false)
+JOINT_PROP(RelativeJoint2D, float, "System.Single", correctionScale, correction_scale, kInPlace, false, false)
+JOINT_PROP(RelativeJoint2D, bool, "System.Boolean", autoConfigureOffset, auto_configure_offset, kInPlace, v, false)
+JOINT_PROP(RelativeJoint2D, float, "System.Single", angularOffset, angular_offset, kInPlace, false, false)
 #undef JOINT_PROP
 
 RADICAL_ICALL("UnityEngine.Joint2D::get_attachedRigidbody_Injected(System.IntPtr)", intptr_t, joint2d_attached_body,
               (intptr_t self)) {
-    JointT* j = joint(self);
-    if (!j || !j->game_object) return 0;
-    for (Component* c : j->game_object->components)
-        if (c && c->class_id == ClassID::Rigidbody2D && !c->destroyed && !c->destroying) return managed::return_object(c);
-    return 0;
+    return managed::return_object(joint2d_attached_body_obj(self));
 }
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Joint2D::get_attachedRigidbody()", joint2d_attached_body_direct,
+                       joint2d_attached_body_obj)
 
 RADICAL_ICALL("UnityEngine.Joint2D::get_connectedBody_Injected(System.IntPtr)", intptr_t, joint2d_get_connected_body,
               (intptr_t self)) {
-    JointT* j = joint(self);
-    Object* o = j && j->connected_body_id ? find_object(j->connected_body_id) : nullptr;
-    return o && o->class_id == ClassID::Rigidbody2D && !o->destroyed ? managed::return_object(o) : 0;
+    return managed::return_object(joint2d_connected_body_obj(self));
 }
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Joint2D::get_connectedBody()", joint2d_get_connected_body_direct,
+                       joint2d_connected_body_obj)
 
 // Another body: the joint is made again, and auto configured for it.
 RADICAL_ICALL("UnityEngine.Joint2D::set_connectedBody_Injected(System.IntPtr,System.IntPtr)", void,
@@ -2596,15 +2635,20 @@ RADICAL_ICALL("UnityEngine.Joint2D::set_connectedBody_Injected(System.IntPtr,Sys
         const int32_t id = rb ? rb->instance_id : 0;
         if (id == j->connected_body_id) return;
         j->connected_body_id = id;
-        joint_written(j, kRemake, true, true);
+        const bool reconfig = j->class_id != ClassID::TargetJoint2D;
+        joint_written(j, kRemake, reconfig, reconfig);
     }
 }
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Joint2D::set_connectedBody(UnityEngine.Rigidbody2D)",
+                       joint2d_set_connected_body_direct, joint2d_set_connected_body)
 
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               anchored_joint2d_get_anchor, (intptr_t self, Vector2* ret)) {
     JointT* j = joint(self);
     if (ret) *ret = j ? j->anchor : Vector2{0, 0};
 }
+RADICAL_DIRECT_VOID1("UnityEngine.AnchoredJoint2D::get_anchor_Injected(UnityEngine.Vector2&)",
+                     anchored_joint2d_get_anchor_direct, anchored_joint2d_get_anchor, Vector2*)
 // The anchor moved: an auto-configured connected anchor and distance follow it.
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               anchored_joint2d_set_anchor, (intptr_t self, const Vector2* v)) {
@@ -2614,11 +2658,15 @@ RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_anchor_Injected(System.IntPtr,Un
         joint_written(j, kInPlace, true, true);
     }
 }
+RADICAL_DIRECT_VOID1("UnityEngine.AnchoredJoint2D::set_anchor_Injected(UnityEngine.Vector2&)",
+                     anchored_joint2d_set_anchor_direct, anchored_joint2d_set_anchor, const Vector2*)
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               anchored_joint2d_get_connected_anchor, (intptr_t self, Vector2* ret)) {
     JointT* j = joint(self);
     if (ret) *ret = j ? j->connected_anchor : Vector2{0, 0};
 }
+RADICAL_DIRECT_VOID1("UnityEngine.AnchoredJoint2D::get_connectedAnchor_Injected(UnityEngine.Vector2&)",
+                     anchored_joint2d_get_connected_anchor_direct, anchored_joint2d_get_connected_anchor, Vector2*)
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               anchored_joint2d_set_connected_anchor, (intptr_t self, const Vector2* v)) {
     if (JointT* j = joint(self); j && v) {
@@ -2627,6 +2675,146 @@ RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_connectedAnchor_Injected(System.
         joint_written(j, kInPlace, false, true);
     }
 }
+RADICAL_DIRECT_VOID1("UnityEngine.AnchoredJoint2D::set_connectedAnchor_Injected(UnityEngine.Vector2&)",
+                     anchored_joint2d_set_connected_anchor_direct, anchored_joint2d_set_connected_anchor,
+                     const Vector2*)
+
+// HingeJoint2D struct properties and queries.
+RADICAL_ICALL("UnityEngine.HingeJoint2D::get_motor_Injected(System.IntPtr,UnityEngine.JointMotor2D&)", void,
+              hinge_joint2d_get_motor, (intptr_t self, JointMotor2D* ret)) {
+    JointT* j = joint(self);
+    if (ret) *ret = j ? JointMotor2D{j->motor_speed, j->motor_max_torque} : JointMotor2D{0, 0};
+}
+RADICAL_DIRECT_VOID1("UnityEngine.HingeJoint2D::get_motor_Injected(UnityEngine.JointMotor2D&)",
+                     hinge_joint2d_get_motor_direct, hinge_joint2d_get_motor, JointMotor2D*)
+RADICAL_ICALL("UnityEngine.HingeJoint2D::set_motor_Injected(System.IntPtr,UnityEngine.JointMotor2D&)", void,
+              hinge_joint2d_set_motor, (intptr_t self, const JointMotor2D* v)) {
+    if (JointT* j = joint(self); j && v) {
+        if (same(j->motor_speed, v->motor_speed) && same(j->motor_max_torque, v->max_motor_torque)) return;
+        j->motor_speed = v->motor_speed;
+        j->motor_max_torque = v->max_motor_torque;
+        joint_written(j, kInPlace, false, false);
+    }
+}
+RADICAL_DIRECT_VOID1("UnityEngine.HingeJoint2D::set_motor_Injected(UnityEngine.JointMotor2D&)",
+                     hinge_joint2d_set_motor_direct, hinge_joint2d_set_motor, const JointMotor2D*)
+
+RADICAL_ICALL("UnityEngine.HingeJoint2D::get_limits_Injected(System.IntPtr,UnityEngine.JointAngleLimits2D&)", void,
+              hinge_joint2d_get_limits, (intptr_t self, JointAngleLimits2D* ret)) {
+    JointT* j = joint(self);
+    if (ret) *ret = j ? JointAngleLimits2D{j->limits_min, j->limits_max} : JointAngleLimits2D{0, 0};
+}
+RADICAL_DIRECT_VOID1("UnityEngine.HingeJoint2D::get_limits_Injected(UnityEngine.JointAngleLimits2D&)",
+                     hinge_joint2d_get_limits_direct, hinge_joint2d_get_limits, JointAngleLimits2D*)
+RADICAL_ICALL("UnityEngine.HingeJoint2D::set_limits_Injected(System.IntPtr,UnityEngine.JointAngleLimits2D&)", void,
+              hinge_joint2d_set_limits, (intptr_t self, const JointAngleLimits2D* v)) {
+    if (JointT* j = joint(self); j && v) {
+        if (same(j->limits_min, v->lower_angle) && same(j->limits_max, v->upper_angle)) return;
+        j->limits_min = v->lower_angle;
+        j->limits_max = v->upper_angle;
+        joint_written(j, kInPlace, false, false);
+    }
+}
+RADICAL_DIRECT_VOID1("UnityEngine.HingeJoint2D::set_limits_Injected(UnityEngine.JointAngleLimits2D&)",
+                     hinge_joint2d_set_limits_direct, hinge_joint2d_set_limits, const JointAngleLimits2D*)
+
+RADICAL_ICALL("UnityEngine.HingeJoint2D::get_limitState_Injected(System.IntPtr)", int32_t,
+              hinge_joint2d_get_limit_state, (intptr_t self)) {
+    return physics2d::hinge_limit_state(joint(self));
+}
+RADICAL_DIRECT_GET("UnityEngine.HingeJoint2D::get_limitState()", int32_t, hinge_joint2d_get_limit_state_direct,
+                   hinge_joint2d_get_limit_state)
+
+RADICAL_ICALL("UnityEngine.HingeJoint2D::get_referenceAngle_Injected(System.IntPtr)", float,
+              hinge_joint2d_get_reference_angle, (intptr_t self)) {
+    return physics2d::hinge_reference_angle(joint(self));
+}
+RADICAL_DIRECT_GET("UnityEngine.HingeJoint2D::get_referenceAngle()", float, hinge_joint2d_get_reference_angle_direct,
+                   hinge_joint2d_get_reference_angle)
+
+RADICAL_ICALL("UnityEngine.HingeJoint2D::get_jointAngle_Injected(System.IntPtr)", float,
+              hinge_joint2d_get_joint_angle, (intptr_t self)) {
+    return physics2d::hinge_joint_angle(joint(self));
+}
+RADICAL_DIRECT_GET("UnityEngine.HingeJoint2D::get_jointAngle()", float, hinge_joint2d_get_joint_angle_direct,
+                   hinge_joint2d_get_joint_angle)
+
+RADICAL_ICALL("UnityEngine.HingeJoint2D::get_jointSpeed_Injected(System.IntPtr)", float,
+              hinge_joint2d_get_joint_speed, (intptr_t self)) {
+    return physics2d::hinge_joint_speed(joint(self));
+}
+RADICAL_DIRECT_GET("UnityEngine.HingeJoint2D::get_jointSpeed()", float, hinge_joint2d_get_joint_speed_direct,
+                   hinge_joint2d_get_joint_speed)
+
+RADICAL_ICALL("UnityEngine.HingeJoint2D::GetMotorTorque_Injected(System.IntPtr,System.Single)", float,
+              hinge_joint2d_get_motor_torque, (intptr_t self, float time_step)) {
+    return physics2d::hinge_motor_torque(joint(self), time_step);
+}
+RADICAL_DIRECT_CALL1("UnityEngine.HingeJoint2D::GetMotorTorque(System.Single)", float,
+                     hinge_joint2d_get_motor_torque_direct, hinge_joint2d_get_motor_torque, float)
+
+// TargetJoint2D Vector2 properties.
+RADICAL_ICALL("UnityEngine.TargetJoint2D::get_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              target_joint2d_get_anchor, (intptr_t self, Vector2* ret)) {
+    JointT* j = joint(self);
+    if (ret) *ret = j ? j->anchor : Vector2{0, 0};
+}
+RADICAL_DIRECT_VOID1("UnityEngine.TargetJoint2D::get_anchor_Injected(UnityEngine.Vector2&)",
+                     target_joint2d_get_anchor_direct, target_joint2d_get_anchor, Vector2*)
+RADICAL_ICALL("UnityEngine.TargetJoint2D::set_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              target_joint2d_set_anchor, (intptr_t self, const Vector2* v)) {
+    if (JointT* j = joint(self); j && v) {
+        if (same(j->anchor.x, v->x) && same(j->anchor.y, v->y)) return;
+        j->anchor = *v;
+        joint_written(j, kInPlace, true, false);
+    }
+}
+RADICAL_DIRECT_VOID1("UnityEngine.TargetJoint2D::set_anchor_Injected(UnityEngine.Vector2&)",
+                     target_joint2d_set_anchor_direct, target_joint2d_set_anchor, const Vector2*)
+
+RADICAL_ICALL("UnityEngine.TargetJoint2D::get_target_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              target_joint2d_get_target, (intptr_t self, Vector2* ret)) {
+    JointT* j = joint(self);
+    if (ret) *ret = j ? j->target : Vector2{0, 0};
+}
+RADICAL_DIRECT_VOID1("UnityEngine.TargetJoint2D::get_target_Injected(UnityEngine.Vector2&)",
+                     target_joint2d_get_target_direct, target_joint2d_get_target, Vector2*)
+RADICAL_ICALL("UnityEngine.TargetJoint2D::set_target_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              target_joint2d_set_target, (intptr_t self, const Vector2* v)) {
+    if (JointT* j = joint(self); j && v) {
+        if (same(j->target.x, v->x) && same(j->target.y, v->y)) return;
+        j->target = *v;
+        joint_written(j, kInPlace, false, false);
+    }
+}
+RADICAL_DIRECT_VOID1("UnityEngine.TargetJoint2D::set_target_Injected(UnityEngine.Vector2&)",
+                     target_joint2d_set_target_direct, target_joint2d_set_target, const Vector2*)
+
+// RelativeJoint2D Vector2 properties.
+RADICAL_ICALL("UnityEngine.RelativeJoint2D::get_linearOffset_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              relative_joint2d_get_linear_offset, (intptr_t self, Vector2* ret)) {
+    JointT* j = joint(self);
+    if (ret) *ret = j ? j->linear_offset : Vector2{0, 0};
+}
+RADICAL_DIRECT_VOID1("UnityEngine.RelativeJoint2D::get_linearOffset_Injected(UnityEngine.Vector2&)",
+                     relative_joint2d_get_linear_offset_direct, relative_joint2d_get_linear_offset, Vector2*)
+RADICAL_ICALL("UnityEngine.RelativeJoint2D::set_linearOffset_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              relative_joint2d_set_linear_offset, (intptr_t self, const Vector2* v)) {
+    if (JointT* j = joint(self); j && v) {
+        if (same(j->linear_offset.x, v->x) && same(j->linear_offset.y, v->y)) return;
+        j->linear_offset = *v;
+        joint_written(j, kInPlace, false, false);
+    }
+}
+RADICAL_DIRECT_VOID1("UnityEngine.RelativeJoint2D::set_linearOffset_Injected(UnityEngine.Vector2&)",
+                     relative_joint2d_set_linear_offset_direct, relative_joint2d_set_linear_offset, const Vector2*)
+
+RADICAL_ICALL("UnityEngine.RelativeJoint2D::get_target_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              relative_joint2d_get_target, (intptr_t self, Vector2* ret)) {
+    if (ret) *ret = physics2d::relative_target(joint(self));
+}
+RADICAL_DIRECT_VOID1("UnityEngine.RelativeJoint2D::get_target_Injected(UnityEngine.Vector2&)",
+                     relative_joint2d_get_target_direct, relative_joint2d_get_target, Vector2*)
 
 // OnJointBreak2D(Joint2D) to the joint's GameObject's scripts (as SendMessage, no receiver needed).
 static void send_joint_break(JointT* j) {
@@ -2642,18 +2830,26 @@ RADICAL_ICALL("UnityEngine.Joint2D::GetReactionForce_Injected(System.IntPtr,Syst
     b2Vec2 f = j && j->joint && time_step > 0 ? j->joint->GetReactionForce(1.0f / time_step) : b2Vec2{0, 0};
     if (ret) *ret = {f.x, f.y};
 }
+RADICAL_DIRECT_VOID2("UnityEngine.Joint2D::GetReactionForce_Injected(System.Single,UnityEngine.Vector2&)",
+                     joint2d_get_reaction_force_dt_direct, joint2d_get_reaction_force_dt, float, Vector2*)
 RADICAL_ICALL("UnityEngine.Joint2D::GetReactionTorque_Injected(System.IntPtr,System.Single)", float,
               joint2d_get_reaction_torque_dt, (intptr_t self, float time_step)) {
     JointT* j = joint(self);
     return j && j->joint && time_step > 0 ? j->joint->GetReactionTorque(1.0f / time_step) : 0.0f;
 }
+RADICAL_DIRECT_CALL1("UnityEngine.Joint2D::GetReactionTorque(System.Single)", float,
+                     joint2d_get_reaction_torque_dt_direct, joint2d_get_reaction_torque_dt, float)
 RADICAL_ICALL("UnityEngine.Joint2D::get_reactionForce_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               joint2d_get_reaction_force, (intptr_t self, Vector2* ret)) {
     joint2d_get_reaction_force_dt(self, player::state.fixed_delta_time, ret);
 }
+RADICAL_DIRECT_VOID1("UnityEngine.Joint2D::get_reactionForce_Injected(UnityEngine.Vector2&)",
+                     joint2d_get_reaction_force_direct, joint2d_get_reaction_force, Vector2*)
 RADICAL_ICALL("UnityEngine.Joint2D::get_reactionTorque_Injected(System.IntPtr)", float, joint2d_get_reaction_torque,
               (intptr_t self)) {
     return joint2d_get_reaction_torque_dt(self, player::state.fixed_delta_time);
 }
+RADICAL_DIRECT_GET("UnityEngine.Joint2D::get_reactionTorque()", float, joint2d_get_reaction_torque_direct,
+                   joint2d_get_reaction_torque)
 
 }  // namespace radical
