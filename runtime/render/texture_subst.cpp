@@ -25,6 +25,7 @@
 #include "render/renderer.h"
 #include "render/texture_pack_file.h"
 #include "render/texture_subst_manifest.h"
+#include "serialize/asset_db.h"
 #include "serialize/pooled_fs.h"
 #include "serialize/prefetch.h"
 #include "core/mutex.h"
@@ -156,7 +157,8 @@ std::string mismatch(const Texture& t, const std::string& stream_name, const ser
     const bool streamed = !a.stream_data.empty();
     if (streamed != (t.data_kind == kStream)) return streamed ? "streamed, the pack's inline" : "inline, the pack's streamed";
     if (streamed) {
-        if (a.stream_data.path != stream_name) return "stream " + a.stream_data.path + ", the pack's " + stream_name;
+        const std::string asset_stream = serialize::AssetDatabase::external_name(a.stream_data.path);
+        if (asset_stream != stream_name) return "stream " + a.stream_data.path + ", the pack's " + stream_name;
         if (a.stream_data.offset != t.data_offset || a.stream_data.size != t.data_size)
             return "stream range " + std::to_string((unsigned long long)a.stream_data.offset) + "+" +
                    std::to_string((unsigned long long)a.stream_data.size);

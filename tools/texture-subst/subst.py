@@ -6,7 +6,8 @@ Radical reads it.
     python -I -B tools/texture-subst/subst.py <manifest> summary
     python -I -B tools/texture-subst/subst.py <manifest> verify
     python -I -B tools/texture-subst/subst.py <manifest> sha256
-    python -I -B tools/texture-subst/subst.py inventory <Game_Data> [--json out.json]
+    python -I -B tools/texture-subst/subst.py inventory <Game_Data> [--json out.json] [--include-bundles] [--bundles PATH_OR_GLOB ...] [--bundles-only]
+    python -I -B tools/texture-subst/subst.py pack <Game_Data> <dst_dir> [--build <name>] [--format <fmt>] [--max-side <n>] [--preswizzle-dxt] [--no-lz4] [--no-mips] [--include-bundles] [--bundles PATH_OR_GLOB ...] [--bundles-only] [--write-required <data_dir>]
     python -I -B tools/texture-subst/subst.py repack <src_manifest> <dst_dir> [--preswizzle-dxt] [--no-lz4] [--write-required <data_dir>]
     python -I -B tools/texture-subst/subst.py merge <dst_dir> <manifest>... [--build <name>] [--write-required <data_dir>]
 
@@ -31,6 +32,7 @@ Library (a port's builder imports it, as T2D's imports tools/texture-pack/manife
 
 import argparse
 import gc
+import glob
 import hashlib
 import json
 import os
@@ -559,12 +561,18 @@ class Writer:
         folder.mkdir(parents=True, exist_ok=True)
         names = []
         index = {}
+        lower_names = {}
 
         def name_index(n):
             if not _data_name(n):
                 raise SubstError(f'name {n!r}: not a data-relative name')
+            low = n.lower()
+            prev = lower_names.get(low)
+            if prev is not None and prev != n:
+                raise SubstError(f'name {n!r} collides case-insensitively with {prev!r}')
             if n not in index:
                 index[n] = len(names)
+                lower_names[low] = n
                 names.append(n)
             return index[n]
 
@@ -585,9 +593,12 @@ class Writer:
                 if it[2].data_kind == STREAM:
                     name_index(it[2].stream_path)
             items = sorted(unpacked, key=lambda it: (index[it[0]], it[1]))
-        for a, b in zip(items, items[1:]):
-            if (a[0], a[1]) == (b[0], b[1]):
-                raise SubstError(f'{a[0]} {a[1]} added twice')
+        seen_keys = set()
+        for it in items:
+            key = (it[0].lower(), it[1])
+            if key in seen_keys:
+                raise SubstError(f'{it[0]} {it[1]} added twice')
+            seen_keys.add(key)
         if not items:
             raise SubstError('no textures')
         tmp = folder / (CONTAINER + '.tmp')
@@ -737,6 +748,13 @@ def verify_pack(manifest_path):
     manifest_path = Path(manifest_path)
     data = manifest_path.read_bytes()
     m = read_manifest(data)
+    seen_names = {}
+    for n in m.names:
+        low = n.lower()
+        prev = seen_names.get(low)
+        if prev is not None:
+            raise SubstError(f'name {n!r} collides case-insensitively with {prev!r}')
+        seen_names[low] = n
     folder = manifest_path.parent
     digests = {manifest_path.name: hashlib.sha256(data).hexdigest()}
     try:
@@ -1079,6 +1097,32 @@ def mip_chain(rgba, fmt, mips, premultiply_alpha=True):
 # ---- the game's streamed data ----
 
 STREAMING_CLASSES = ('Texture2D', 'AudioClip', 'VideoClip', 'Mesh', 'Texture2DArray', 'Texture3D', 'Cubemap', 'Font')
+BUNDLE_SUFFIXES = ('.bundle', '.unity3d', '.ab')
+_FORMAT_BY_NAME = {name.upper(): code for code, name in FORMAT_NAMES.items()}
+
+
+def normalize_stream_path(path):
+    """Normalizes a Unity stream path the same way runtime AssetDatabase::external_name() does:
+    replaces backslashes with '/', maps Library/ and Resources/ prefixes to Resources/, and strips
+    archive:/.../<base> bundle stream prefixes to the plain member basename <base>."""
+    if not path:
+        return path
+    norm = str(path).replace('\\', '/')
+    low = norm.lower()
+    if low.startswith('library/'):
+        return 'Resources/' + norm[8:]
+    if low.startswith('resources/'):
+        return 'Resources/' + norm[10:]
+    if low.startswith('archive:/'):
+        return norm.rsplit('/', 1)[-1]
+    return norm
+
+
+def _serialized_file_name(name):
+    """Normalizes a UnityPy SerializedFile name to match Radical's AssetDatabase::file() / SerializedFile::name()."""
+    if not name:
+        return ''
+    return normalize_stream_path(name).lstrip('/')
 
 
 def serialized_files(data_dir):
@@ -1089,6 +1133,87 @@ def serialized_files(data_dir):
         if p.is_file() and not p.name.endswith(skip) and (p.name.startswith(('level', 'sharedassets', 'resources.assets'))
                                                           or p.name in ('globalgamemanagers', 'globalgamemanagers.assets')):
             out.append(p.name)
+    return out
+
+
+def _find_streaming_assets_dir(data_dir):
+    data_dir = Path(data_dir)
+    direct = data_dir / 'StreamingAssets'
+    if direct.is_dir():
+        return direct
+    if not data_dir.is_dir():
+        return None
+    for child in sorted(data_dir.iterdir()):
+        if child.is_dir() and child.name.lower() == 'streamingassets':
+            return child
+    return None
+
+
+def _walk_bundles(root):
+    out = []
+    for dirpath, dirs, files in os.walk(root):
+        dirs.sort(key=str.lower)
+        for fname in sorted(files, key=str.lower):
+            if fname.lower().endswith(BUNDLE_SUFFIXES):
+                out.append(Path(dirpath) / fname)
+    return out
+
+
+def _bundle_label(data_dir, bundle_path):
+    try:
+        return Path(bundle_path).resolve().relative_to(Path(data_dir).resolve()).as_posix()
+    except ValueError:
+        return Path(bundle_path).as_posix()
+
+
+def bundle_files(data_dir, bundles=None):
+    """Deterministic sorted list of UnityFS bundle Paths to scan.
+    When `bundles` is None, discovers `.bundle`/`.unity3d`/`.ab` files under `<data_dir>/StreamingAssets/`
+    (plus `<data_dir>/data.unity3d` if present). When `bundles` is provided (a path/glob string, Path, or
+    iterable of them), resolves each file, directory (walked recursively for BUNDLE_SUFFIXES), or glob
+    relative to `data_dir` when not absolute."""
+    data_dir = Path(data_dir)
+    raw = []
+    if bundles is None:
+        sa = _find_streaming_assets_dir(data_dir)
+        if sa is not None:
+            raw.extend(_walk_bundles(sa))
+        if data_dir.is_dir():
+            for child in sorted(data_dir.iterdir()):
+                if child.is_file() and child.name.lower() == 'data.unity3d':
+                    raw.append(child)
+                    break
+    else:
+        specs = [bundles] if isinstance(bundles, (str, os.PathLike)) else list(bundles)
+        for spec in specs:
+            s = os.fspath(spec)
+            if glob.has_magic(s):
+                matches = [Path(m) for m in glob.glob(s, recursive=True)] if Path(s).is_absolute() \
+                    else list(data_dir.glob(s))
+                for m in sorted(matches, key=lambda p: p.as_posix().lower()):
+                    if m.is_dir():
+                        raw.extend(_walk_bundles(m))
+                    elif m.is_file():
+                        raw.append(m)
+            else:
+                p = Path(s)
+                if not p.is_absolute():
+                    cand = data_dir / p
+                    p = cand if cand.exists() else p
+                if p.is_dir():
+                    raw.extend(_walk_bundles(p))
+                elif p.is_file():
+                    raw.append(p)
+                else:
+                    raise SubstError(f'bundle path not found: {s}')
+    seen = set()
+    out = []
+    for p in raw:
+        key = os.path.normcase(str(p.resolve()))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    out.sort(key=lambda p: _bundle_label(data_dir, p).lower())
     return out
 
 
@@ -1187,16 +1312,67 @@ def _can_skip_stream_parse(obj, plan_cache):
 
 
 def asset_info(tex, sha=None):
-    """AssetInfo of a UnityPy Texture2D."""
+    """AssetInfo of a UnityPy Texture2D (with archive:/... stream paths normalized to match the runtime)."""
     sd = tex.m_StreamData
     streamed = bool(sd and sd.size and sd.path)
     return AssetInfo(
         name=tex.m_Name, width=tex.m_Width, height=tex.m_Height, texture_format=int(tex.m_TextureFormat),
         mip_count=max(1, tex.m_MipCount), complete_image_size=tex.m_CompleteImageSize,
-        data_kind=STREAM if streamed else INLINE, stream_path=sd.path if streamed else None,
+        data_kind=STREAM if streamed else INLINE,
+        stream_path=normalize_stream_path(sd.path) if streamed else None,
         data_offset=sd.offset if streamed else 0,
         data_size=sd.size if streamed else len(tex.image_data or b''), source_sha256=sha or b'\0' * 32,
         readable=bool(tex.m_IsReadable))
+
+
+def texture_source_bytes(tex, data_dir=None):
+    """Returns a UnityPy Texture2D's raw serialized/streamed texel bytes (supporting both loose .resS files and
+    paired CAB-*.resS streams inside an open UnityFS bundle) for computing source_sha256."""
+    sd = getattr(tex, 'm_StreamData', None)
+    streamed = bool(sd and getattr(sd, 'size', 0) and getattr(sd, 'path', None))
+    need = int(sd.size) if streamed else 0
+    tex_name = getattr(tex, 'm_Name', '<unnamed>')
+    get_data = getattr(tex, 'get_image_data', None)
+    fnf_err = None
+    if callable(get_data):
+        try:
+            data = get_data()
+            if streamed:
+                if data is None or len(data) < need:
+                    got = 0 if data is None else len(data)
+                    raise SubstError(
+                        f'{tex_name}: streamed data {sd.path!r} truncated ({got} < {need} bytes)'
+                    )
+                return bytes(data)
+            if data:
+                return bytes(data)
+        except ValueError:
+            if not streamed and not getattr(tex, 'image_data', None):
+                return b''
+            raise
+        except FileNotFoundError as exc:
+            if not streamed or data_dir is None:
+                raise
+            fnf_err = exc
+    if streamed:
+        rel = normalize_stream_path(sd.path)
+        if data_dir is None:
+            raise SubstError(f'{tex_name}: missing streamed data {rel!r}')
+        p = Path(data_dir) / rel
+        if not p.is_file():
+            if fnf_err is not None:
+                raise SubstError(f'{tex_name}: missing streamed data {rel!r} ({fnf_err})') from fnf_err
+            raise SubstError(f'{tex_name}: missing streamed data {rel!r}')
+        with open(p, 'rb') as f:
+            f.seek(int(sd.offset))
+            buf = f.read(need)
+        if len(buf) < need:
+            raise SubstError(
+                f'{tex_name}: streamed data {rel!r} truncated ({len(buf)} < {need} bytes at offset {int(sd.offset)})'
+            )
+        return buf
+    raw = getattr(tex, 'image_data', None)
+    return bytes(raw) if raw else b''
 
 
 def _close_unitypy_env(env):
@@ -1230,6 +1406,85 @@ def _close_unitypy_env(env):
                     close()
                 except Exception:  # noqa: BLE001 - best-effort cleanup
                     pass
+    for attr in ('files', 'cabs'):
+        mapping = getattr(env, attr, None)
+        if isinstance(mapping, dict):
+            mapping.clear()
+
+
+def _bundle_own_files(env, unitypy_mod=None):
+    """Returns the set of id(SerializedFile) owned by BundleFile(s) in `env`, or None if `env` has no BundleFile."""
+    files = getattr(env, 'files', None)
+    if not isinstance(files, dict):
+        return None
+    bundle_cls = getattr(getattr(unitypy_mod, 'files', None), 'BundleFile', None) if unitypy_mod is not None else None
+    own = set()
+    saw_container = False
+    for item in files.values():
+        if isinstance(bundle_cls, type):
+            if not isinstance(item, bundle_cls):
+                continue
+        elif not isinstance(getattr(item, 'files', None), dict) or hasattr(item, 'objects'):
+            continue
+        sub = getattr(item, 'files', None)
+        if isinstance(sub, dict):
+            saw_container = True
+            for child in sub.values():
+                if hasattr(child, 'objects'):
+                    own.add(id(child))
+    return own if saw_container else None
+
+
+def _check_unityfs_size(bundle_path, label):
+    """Rejects truncated uncompressed UnityFS bundles that UnityPy loads without raising."""
+    p = Path(bundle_path)
+    try:
+        actual = p.stat().st_size
+        with open(p, 'rb') as f:
+            head = f.read(256)
+    except OSError:
+        return
+    if not head.startswith(b'UnityFS\x00'):
+        return
+    pos = 8 + 4  # magic + format version
+    for _ in range(2):  # version_player, version_engine C-strings
+        nul = head.find(b'\x00', pos)
+        if nul < 0:
+            return
+        pos = nul + 1
+    if pos + 8 > len(head):
+        return
+    declared = struct.unpack('>Q', head[pos:pos + 8])[0]
+    if declared > actual:
+        raise SubstError(f'{label}: not a valid UnityFS bundle (truncated: {actual} < {declared} bytes)')
+
+
+def _inventory_object(obj, name, textures, streams, plan_cache, bundle_label=None):
+    if obj.type.name not in STREAMING_CLASSES:
+        return
+    extra = {'bundle': bundle_label} if bundle_label is not None else {}
+    if obj.type.name == 'Texture2D':
+        t = obj.read()
+        info = asset_info(t)
+        textures.append({'file': name, 'path_id': obj.path_id, **extra,
+                         'info': info.__dict__ | {'source_sha256': None}})
+        if info.data_kind == STREAM:
+            streams.append({'file': name, 'path_id': obj.path_id, **extra, 'class': 'Texture2D',
+                            'path': info.stream_path, 'offset': info.data_offset, 'size': info.data_size})
+        return
+    if _can_skip_stream_parse(obj, plan_cache):
+        return
+    try:
+        d = obj.parse_as_dict()
+    except Exception as e:  # noqa: BLE001
+        raise SubstError(f'{name} {obj.path_id} ({obj.type.name}): unreadable ({e}); its streams are unknown')
+    for sd in _find_streams(d):
+        p = sd.get('path') or sd.get('m_Source')
+        off = sd.get('offset', sd.get('m_Offset', 0))
+        size = sd.get('size', sd.get('m_Size', 0))
+        if p and size:
+            streams.append({'file': name, 'path_id': obj.path_id, **extra, 'class': obj.type.name,
+                            'path': normalize_stream_path(p), 'offset': int(off), 'size': int(size)})
 
 
 def _inventory_file(data_dir, name, textures, streams):
@@ -1239,52 +1494,240 @@ def _inventory_file(data_dir, name, textures, streams):
     plan_cache = {}
     try:
         for obj in env.objects:
-            if obj.assets_file.name != name or obj.type.name not in STREAMING_CLASSES:
+            if obj.assets_file.name != name:
                 continue
-            if obj.type.name == 'Texture2D':
-                t = obj.read()
-                info = asset_info(t)
-                textures.append({'file': name, 'path_id': obj.path_id, 'info': info.__dict__ | {'source_sha256': None}})
-                if info.data_kind == STREAM:
-                    streams.append({'file': name, 'path_id': obj.path_id, 'class': 'Texture2D', 'path': info.stream_path,
-                                    'offset': info.data_offset, 'size': info.data_size})
-                continue
-            if _can_skip_stream_parse(obj, plan_cache):
-                continue
-            try:
-                d = obj.parse_as_dict()
-            except Exception as e:  # noqa: BLE001
-                raise SubstError(f'{name} {obj.path_id} ({obj.type.name}): unreadable ({e}); its streams are unknown')
-            for sd in _find_streams(d):
-                p, off, size = sd.get('path') or sd.get('m_Source'), sd.get('offset', sd.get('m_Offset', 0)), sd.get('size', sd.get('m_Size', 0))
-                if p and size:
-                    streams.append({'file': name, 'path_id': obj.path_id, 'class': obj.type.name, 'path': p,
-                                    'offset': int(off), 'size': int(size)})
+            _inventory_object(obj, name, textures, streams, plan_cache)
     finally:
         plan_cache.clear()
         _close_unitypy_env(env)
 
 
-def inventory(data_dir, files=None):
-    """{'textures': [{file, path_id, info: AssetInfo fields}], 'streams': [{file, path_id, class, path, offset, size}]}:
+def _inventory_bundle(data_dir, bundle_path, textures, streams):
+    import UnityPy
+
+    label = _bundle_label(data_dir, bundle_path)
+    try:
+        env = UnityPy.load(str(bundle_path))
+    except Exception as e:  # noqa: BLE001
+        raise SubstError(f'{label}: not a valid UnityFS bundle ({e})') from e
+    plan_cache = {}
+    try:
+        own_files = _bundle_own_files(env, unitypy_mod=UnityPy)
+        if own_files is None:
+            raise SubstError(f'{label}: not a valid UnityFS bundle')
+        _check_unityfs_size(bundle_path, label)
+        for obj in env.objects:
+            af = getattr(obj, 'assets_file', None)
+            if af is None or id(af) not in own_files:
+                continue
+            fname = _serialized_file_name(getattr(af, 'name', ''))
+            if not fname:
+                continue
+            _inventory_object(obj, fname, textures, streams, plan_cache, bundle_label=label)
+    finally:
+        plan_cache.clear()
+        _close_unitypy_env(env)
+
+
+def inventory(data_dir, files=None, include_bundles=False, bundles=None):
+    """{'textures': [{file, path_id, [bundle,] info: AssetInfo fields}],
+        'streams': [{file, path_id, [bundle,] class, path, offset, size}]}:
     every Texture2D and every streamed range of the classes that stream (UnityPy). When `files` is provided, only
-    those serialized filenames under `data_dir` are scanned."""
+    those loose serialized filenames under `data_dir` are scanned. Pass `include_bundles=True` or `bundles=[...]`
+    to also stream UnityFS bundle files (e.g. under `StreamingAssets/` or explicit paths/dirs/globs)."""
     data_dir = Path(data_dir)
     textures, streams = [], []
-    names = serialized_files(data_dir) if files is None else files
+    names = serialized_files(data_dir) if files is None else list(files)
     for i, name in enumerate(names):
         _inventory_file(data_dir, name, textures, streams)
         if (i + 1) % 8 == 0:
             gc.collect()
+    if include_bundles or bundles is not None:
+        bpaths = bundle_files(data_dir, bundles=bundles)
+        for i, bpath in enumerate(bpaths):
+            _inventory_bundle(data_dir, bpath, textures, streams)
+            if (i + 1) % 8 == 0:
+                gc.collect()
     gc.collect()
     return {'textures': textures, 'streams': streams}
+
+
+@dataclass
+class LoadedTexture:
+    """One Texture2D yielded by iter_textures() while its UnityPy environment is open."""
+    file: str
+    path_id: int
+    asset: AssetInfo
+    texture: object
+    bundle: str | None = None
+
+    def rgba(self, width=None, height=None):
+        """Decoded RGBA8 (h, w, 4) uint8 numpy array, rows bottom-first (Unity's order, as encode() expects)."""
+        np = _np()
+        img = self.texture.image
+        if img.mode != 'RGBA':
+            img = img.convert('RGBA')
+        if width is not None and height is not None and img.size != (width, height):
+            from PIL import Image
+
+            resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
+            img = img.resize((width, height), resample)
+        return np.ascontiguousarray(np.asarray(img, dtype=np.uint8)[::-1])
+
+
+def iter_textures(data_dir, files=None, include_bundles=False, bundles=None):
+    """Streams Texture2D assets across loose serialized files and/or UnityFS bundles one file/bundle at a time so
+    memory stays bounded. Each yielded LoadedTexture has a normalized AssetInfo (including source_sha256 hashed
+    from inline image_data, loose .resS, or paired bundle CAB-*.resS) and a live `texture` / `rgba()` helper."""
+    import UnityPy
+
+    data_dir = Path(data_dir)
+    names = serialized_files(data_dir) if files is None else list(files)
+    try:
+        for i, name in enumerate(names):
+            env = UnityPy.load(str(data_dir / name))
+            try:
+                for obj in env.objects:
+                    if obj.assets_file.name != name or obj.type.name != 'Texture2D':
+                        continue
+                    tex = obj.read()
+                    raw = texture_source_bytes(tex, data_dir=data_dir)
+                    sha = hashlib.sha256(raw).digest() if raw else b'\0' * 32
+                    yield LoadedTexture(file=name, path_id=obj.path_id, asset=asset_info(tex, sha=sha),
+                                        texture=tex, bundle=None)
+            finally:
+                _close_unitypy_env(env)
+            if (i + 1) % 8 == 0:
+                gc.collect()
+        if include_bundles or bundles is not None:
+            bpaths = bundle_files(data_dir, bundles=bundles)
+            for i, bpath in enumerate(bpaths):
+                label = _bundle_label(data_dir, bpath)
+                try:
+                    env = UnityPy.load(str(bpath))
+                except Exception as e:  # noqa: BLE001
+                    raise SubstError(f'{label}: not a valid UnityFS bundle ({e})') from e
+                try:
+                    own_files = _bundle_own_files(env, unitypy_mod=UnityPy)
+                    if own_files is None:
+                        raise SubstError(f'{label}: not a valid UnityFS bundle')
+                    _check_unityfs_size(bpath, label)
+                    for obj in env.objects:
+                        af = getattr(obj, 'assets_file', None)
+                        if af is None or id(af) not in own_files:
+                            continue
+                        if obj.type.name != 'Texture2D':
+                            continue
+                        fname = _serialized_file_name(getattr(af, 'name', ''))
+                        if not fname:
+                            continue
+                        tex = obj.read()
+                        raw = texture_source_bytes(tex, data_dir=data_dir)
+                        sha = hashlib.sha256(raw).digest() if raw else b'\0' * 32
+                        yield LoadedTexture(file=fname, path_id=obj.path_id, asset=asset_info(tex, sha=sha),
+                                            texture=tex, bundle=label)
+                finally:
+                    _close_unitypy_env(env)
+                if (i + 1) % 8 == 0:
+                    gc.collect()
+    finally:
+        gc.collect()
+
+
+def _round_pow2_down(v, lo, hi):
+    v = max(lo, min(hi, int(v)))
+    return 1 << (v.bit_length() - 1)
+
+
+def _default_pack_rule(item: LoadedTexture, fmt=None, max_side=MAX_SIDE, mips=True):
+    if item.asset.readable:
+        return None
+    if item.asset.source_sha256 == bytes(32) or item.asset.width <= 0 or item.asset.height <= 0:
+        return None
+    if fmt is None:
+        if item.asset.texture_format == TF_ALPHA8:
+            target_fmt = A8
+        elif item.asset.texture_format == TF_R8:
+            target_fmt = R8
+        else:
+            target_fmt = DXT5
+    else:
+        target_fmt = fmt
+        if (target_fmt == A8 and item.asset.texture_format != TF_ALPHA8) or \
+                (target_fmt == R8 and item.asset.texture_format != TF_R8):
+            return None
+    if target_fmt in BLOCK:
+        if max_side < 4:
+            raise SubstError(f'max_side {max_side} is too small for block format {FORMAT_NAMES[target_fmt]} (minimum 4)')
+        sw = _round_pow2_down(item.asset.width, 4, max_side)
+        sh = _round_pow2_down(item.asset.height, 4, max_side)
+    else:
+        sw = max(1, min(max_side, int(item.asset.width)))
+        sh = max(1, min(max_side, int(item.asset.height)))
+    use_mips = bool(mips and item.asset.mip_count > 1 and target_fmt not in PALETTED and is_pow2(sw) and is_pow2(sh))
+    n_mips = min(item.asset.mip_count, max_mips(sw, sh)) if use_mips else 1
+    return target_fmt, sw, sh, n_mips, False
+
+
+def pack_textures(data_dir, dst_folder, build='pack', *, files=None, include_bundles=False, bundles=None,
+                  fmt=None, max_side=MAX_SIDE, mips=True, lz4=True, preswizzle_dxt=False,
+                  required_dir=None, rule=None):
+    """Builds and verifies a texture substitution pack from Texture2D assets in `data_dir` (loose files and/or
+    UnityFS bundles). Streams one serialized file or bundle at a time so memory stays bounded.
+    Optional `rule(item: LoadedTexture)` returns `(fmt, width, height, mips, approved_readable)` or `None` to skip."""
+    if not 1 <= max_side <= MAX_SIDE:
+        raise SubstError(f'max_side must be 1 to {MAX_SIDE}, not {max_side}')
+    w = Writer(build, lz4=lz4, preswizzle_dxt=preswizzle_dxt)
+    seen_names = {}  # lower -> (exact_name, source_label)
+    seen_keys = {}   # (file.lower(), path_id) -> (exact_file, source_label)
+    for item in iter_textures(data_dir, files=files, include_bundles=include_bundles, bundles=bundles):
+        decision = rule(item) if rule is not None else _default_pack_rule(item, fmt=fmt, max_side=max_side, mips=mips)
+        if decision is None:
+            continue
+        source = item.bundle if item.bundle is not None else item.file
+        names_to_check = [item.file]
+        if item.asset.data_kind == STREAM and item.asset.stream_path:
+            names_to_check.append(item.asset.stream_path)
+        for n in names_to_check:
+            low = n.lower()
+            prev = seen_names.get(low)
+            if prev is not None and prev[0] != n:
+                raise SubstError(
+                    f'name {n!r} from {source} collides case-insensitively with {prev[0]!r} from {prev[1]}'
+                )
+        if len(names_to_check) == 2 and names_to_check[0].lower() == names_to_check[1].lower() \
+                and names_to_check[0] != names_to_check[1]:
+            raise SubstError(
+                f'name {names_to_check[1]!r} from {source} collides case-insensitively with '
+                f'{names_to_check[0]!r} from {source}'
+            )
+        key = (item.file.lower(), item.path_id)
+        prev_key = seen_keys.get(key)
+        if prev_key is not None:
+            raise SubstError(
+                f'duplicate texture ({item.file!r}, {item.path_id}) from {source} '
+                f'(already seen as {prev_key[0]!r} from {prev_key[1]})'
+            )
+        for n in names_to_check:
+            seen_names.setdefault(n.lower(), (n, source))
+        seen_keys[key] = (item.file, source)
+        target_fmt, sw, sh, n_mips, approved_readable = decision
+        rgba = item.rgba(sw, sh)
+        texels = mip_chain(rgba, target_fmt, n_mips) if n_mips > 1 else encode(rgba, target_fmt)
+        w.add(item.file, item.path_id, item.asset, target_fmt, sw, sh, n_mips, texels,
+              approved_readable=approved_readable)
+    out = w.write(dst_folder)
+    verify_pack(out)
+    if required_dir is not None:
+        write_required(required_dir, out)
+    return out
 
 
 def skippable_streams(m: Manifest, inv):
     """Stream files (their names in the data folder, lower case) whose every reference is a Texture2D the pack lists
     with that very stream path and range: the engine never opens them, so a stager may leave them out. References are
     grouped by file name without case, as the engine opens them: an AudioClip naming a file in other letter case still
-    keeps it."""
+    keeps it. Handles both loose stream paths and normalized/raw archive:/ bundle CAB-*.resS stream paths."""
     listed = {(r.file.lower(), r.path_id): r for r in m.textures}
     refs = {}
     for s in inv['streams']:
@@ -1295,7 +1738,7 @@ def skippable_streams(m: Manifest, inv):
         for s in lst:
             r = listed.get((s['file'].lower(), s['path_id']))
             if s['class'] != 'Texture2D' or r is None or r.asset.data_kind != STREAM \
-                    or r.asset.stream_path != s['path'] \
+                    or r.asset.stream_path != normalize_stream_path(s['path']) \
                     or r.asset.data_offset != s['offset'] or r.asset.data_size != s['size']:
                 ok = False
                 break
@@ -1313,6 +1756,76 @@ def stream_key(path):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == 'inventory':
+        ap = argparse.ArgumentParser(prog='subst.py inventory',
+                                     description='Inventory Texture2D assets and streamed data ranges.')
+        ap.add_argument('data_dir')
+        ap.add_argument('--json', help='Write inventory JSON to this path')
+        ap.add_argument('--include-bundles', action='store_true', default=False,
+                        help='Also scan UnityFS bundles (StreamingAssets/*.bundle/.unity3d/.ab, data.unity3d)')
+        ap.add_argument('--bundles', action='append', default=None, metavar='PATH_OR_GLOB',
+                        help='Scan specific UnityFS bundle file, directory, or glob (repeatable; implies bundle scanning)')
+        ap.add_argument('--bundles-only', action='store_true', default=False,
+                        help='Skip loose top-level serialized files and scan only UnityFS bundles')
+        a = ap.parse_args(args[1:])
+        try:
+            inv = inventory(
+                a.data_dir,
+                files=[] if a.bundles_only else None,
+                include_bundles=a.include_bundles or (a.bundles_only and a.bundles is None),
+                bundles=a.bundles,
+            )
+            if a.json:
+                Path(a.json).write_text(json.dumps(inv))
+            print(f"{len(inv['textures'])} textures, {len(inv['streams'])} streamed ranges")
+        except (SubstError, OSError) as e:
+            print(f'inventory: {e}', file=sys.stderr)
+            return 1
+        return 0
+    if args and args[0] == 'pack':
+        ap = argparse.ArgumentParser(prog='subst.py pack',
+                                     description='Build a texture substitution pack from loose files and/or UnityFS bundles.')
+        ap.add_argument('data_dir')
+        ap.add_argument('dst_dir')
+        ap.add_argument('--build', default='pack', help='Build name recorded in the manifest')
+        ap.add_argument('--format', default=None, type=str.upper, choices=sorted(_FORMAT_BY_NAME),
+                        help='Override stored format for all packed textures (default: A8/R8 preserved, else DXT5)')
+        ap.add_argument('--max-side', type=int, default=MAX_SIDE, help='Maximum stored width/height (default: 4096)')
+        ap.add_argument('--preswizzle-dxt', action='store_true', default=False,
+                        help='Pre-swizzle DXT1/DXT1A/DXT5 records into GXM Morton layout before LZ4 (opt-in)')
+        ap.add_argument('--no-lz4', action='store_true', default=False, help='Store uncompressed texel bytes')
+        ap.add_argument('--no-mips', action='store_true', default=False, help='Store only mip 0')
+        ap.add_argument('--include-bundles', action='store_true', default=False,
+                        help='Also scan UnityFS bundles (StreamingAssets/*.bundle/.unity3d/.ab, data.unity3d)')
+        ap.add_argument('--bundles', action='append', default=None, metavar='PATH_OR_GLOB',
+                        help='Scan specific UnityFS bundle file, directory, or glob (repeatable; implies bundle scanning)')
+        ap.add_argument('--bundles-only', action='store_true', default=False,
+                        help='Skip loose top-level serialized files and scan only UnityFS bundles')
+        ap.add_argument('--write-required', metavar='DATA_DIR',
+                        help='Write <DATA_DIR>/radical-textures.required with the new manifest SHA-256')
+        a = ap.parse_args(args[1:])
+        try:
+            out = pack_textures(
+                a.data_dir,
+                a.dst_dir,
+                build=a.build,
+                files=[] if a.bundles_only else None,
+                include_bundles=a.include_bundles or (a.bundles_only and a.bundles is None),
+                bundles=a.bundles,
+                fmt=_FORMAT_BY_NAME[a.format] if a.format else None,
+                max_side=a.max_side,
+                mips=not a.no_mips,
+                lz4=not a.no_lz4,
+                preswizzle_dxt=a.preswizzle_dxt,
+                required_dir=a.write_required,
+            )
+            m = read_manifest(out.read_bytes())
+            swiz = sum(1 for r in m.textures if r.layout == LAYOUT_GXM_SWIZZLED)
+            print(f'{out} ({manifest_sha256(out)}): {len(m.textures)} textures ({swiz} GXM-swizzled)')
+        except (SubstError, OSError) as e:
+            print(f'pack: {e}', file=sys.stderr)
+            return 1
+        return 0
     if args and args[0] == 'repack':
         ap = argparse.ArgumentParser(prog='subst.py repack', description='Repack a texture substitution pack.')
         ap.add_argument('src_manifest')
@@ -1356,14 +1869,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('target')
     ap.add_argument('command', nargs='?', default='summary')
-    ap.add_argument('--json')
     a = ap.parse_args(args)
-    if a.target == 'inventory':
-        inv = inventory(a.command)
-        if a.json:
-            Path(a.json).write_text(json.dumps(inv))
-        print(f"{len(inv['textures'])} textures, {len(inv['streams'])} streamed ranges")
-        return 0
     path = Path(a.target)
     try:
         if a.command == 'sha256':
