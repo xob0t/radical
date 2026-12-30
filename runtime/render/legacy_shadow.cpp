@@ -477,7 +477,6 @@ void draw_caster_fast(Caster& caster, std::vector<std::unique_ptr<gfx::Buffer>>&
         target.casting = r->shadow_casting_mode;
         const gfx::VertexStream* preskinned = nullptr;
         if (r->class_id == ClassID::SkinnedMeshRenderer) {
-            visibility_note_skin_shadow(r);
             const auto* skin = static_cast<const SkinnedMeshRenderer*>(r);
             const Mesh* smesh = skin->active_mesh();
             const bool rigid_single = smesh && !skin->bone_ids.empty() && smesh->is_rigid_single_bone();

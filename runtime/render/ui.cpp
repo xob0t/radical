@@ -5723,24 +5723,6 @@ void forget_assets_in_ui(const std::vector<const Texture*>& textures, const std:
     }
 }
 
-void forget_camera_in_ui(const Camera* c) {
-    if (!c) return;
-    bool touched = false;
-    for (Object* o : objects_of_class_raw(ClassID::Canvas)) {
-        auto* cv = static_cast<Canvas*>(o);
-        if (cv->world_camera == c) {
-            cv->world_camera = nullptr;
-            touched = true;
-        }
-        if (cv->driven_cam == c) {
-            cv->driven_cam = nullptr;
-            cv->driven_valid = false;
-            touched = true;
-        }
-    }
-    if (touched) bump_canvas_drive_generation();
-}
-
 void set_canvas_cache_for_test(int mode) { g_canvas_cache_override = mode; }
 CanvasCacheStats canvas_cache_stats_for_test() { return g_canvas_cache_stats; }
 void reset_canvas_cache_stats_for_test() { g_canvas_cache_stats = CanvasCacheStats{}; }

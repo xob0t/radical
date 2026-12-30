@@ -345,13 +345,12 @@ enum class DimensionMessage : uint8_t { Self, Child };
 using DimensionsChangeObserver = void (*)(int32_t behaviour_id, DimensionMessage message);
 void set_dimensions_change_observer_for_test(DimensionsChangeObserver observer);
 
-// Reference cleanup hooks called when a Texture, Material, Mesh, or Camera is retired.
+// Reference cleanup hooks called when a Texture, Material, or Mesh is retired.
 void forget_texture_in_ui(const Texture* t);
 void forget_material_in_ui(const Material* m);
 void forget_mesh_in_ui(const Mesh* m);
 void forget_assets_in_ui(const std::vector<const Texture*>& textures, const std::vector<const Material*>& materials,
                          const std::vector<const Mesh*>& meshes);
-void forget_camera_in_ui(const Camera* c);
 
 // TEST-ONLY: override RADICAL_CANVAS_CACHE (-1: env default, 0: off, 1: on) and inspect dirty-skip counters.
 struct CanvasCacheStats {

@@ -462,7 +462,6 @@ struct TransformWorldCache {
     bool invalidated_in_pass = false;
     uint32_t pass_stamp = 1;
     uint32_t passes_since_sweep = 0;
-    uint32_t next_world_ver = 1;
     // Only inline caches publish cross-pass validity. Unique tokens also isolate test
     // caches and reconstructed caches at the same address. Reset never visits retired keys.
     static uint32_t new_inline_epoch() {
@@ -658,7 +657,6 @@ struct TransformWorldCache {
         static uint32_t g_next_world_ver = 1;
         uint32_t v = ++g_next_world_ver;
         if (v == 0) v = ++g_next_world_ver;
-        next_world_ver = v;
         return v;
     }
 

@@ -625,7 +625,6 @@ bool FontFace::cff_read_private(uint32_t dict_start, uint32_t dict_end, PrivateD
     for (const detail::CffDictEntry& e : d) {
         if (e.op == 21 && e.nargs >= 1) {
             if (!std::isfinite(e.args[0]) || std::fabs(e.args[0]) > 1e7) return false;
-            out.nominal_width = float(e.args[0]);
         } else if (e.op == 19) {
             const uint32_t max_rel = cff_end - dict_start;
             uint32_t subr_off = 0;

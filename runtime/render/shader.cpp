@@ -496,11 +496,6 @@ struct ShaderBlob {
         return got == long(want);
     }
 
-    bool decompress_segment(size_t seg, std::vector<uint8_t>& out) const {
-        if (seg >= compressed.size()) return false;
-        return decompress_segment_prefix(seg, compressed[seg].decompressed_len, out);
-    }
-
     bool ensure_entries() const {
         if (entries_loaded) return entries_ok;
         entries_loaded = true;

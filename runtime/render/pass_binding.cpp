@@ -7863,12 +7863,6 @@ bool detail::material_needs_legacy_prepass_targets_mask(const Material* material
     return fe.valid && (fe.reads_normals || (fe.reads_light_buffer && has_lights));
 }
 
-bool detail::material_needs_legacy_prepass_targets(const Material* material, const Renderer* renderer, bool want_hdr,
-                                                   bool has_lights) {
-    const uint8_t lm_mask = lightmaps().empty() ? 0u : baked_lightmap_mask(renderer);
-    return material_needs_legacy_prepass_targets_mask(material, lm_mask, want_hdr, has_lights);
-}
-
 // Resolve both authored programs before committing depth. A missing final must not create an occluder.
 static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
                                 const std::vector<std::string>& keywords, const DrawEnv& env,
@@ -9550,19 +9544,6 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material, OnePassLight
     pc.dyn_batch3d_flags = flags;
     if (out_onepass) *out_onepass = static_cast<OnePassLightMode>(pc.dyn_batch3d_onepass);
     return flags;
-}
-
-OnePassLightMode detail::material_lit_onepass_mode(Material* material) {
-    if (!sprite_onepass_lights_enabled() || !material || material->is_destroyed() || !material->shader ||
-        material->shader->is_destroyed() || !material->shader->data)
-        return OnePassLightMode::Off;
-    const ShaderData& sd = *material->shader->data;
-    const SubShader* sub = sd.active();
-    if (!sub) return OnePassLightMode::Off;
-    Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
-    if (!pc || !pc->valid_single_pass || !pc->lit_base) return OnePassLightMode::Off;
-    Material::LitPasses& lp = lit_passes(material, sd, sub, pc->single_pass_index);
-    return resolve_lit_onepass(lp, material, sd, sub);
 }
 
 void detail::submit_mesh_draw_call(const gfx::DrawCall& call, const Matrix4& world, Material* material) {

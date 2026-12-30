@@ -589,7 +589,6 @@ public:
     float time = 0;             // seconds into the current cycle
     float total_time = 0;   // seconds since Play
     float delay_left = 0;   // start delay still to wait
-    float delay_random = 0;
     double rate_accum = 0, distance_accum = 0;
     std::vector<int32_t> burst_cycles_done;  // per burst, cycles emitted in this loop
     Rand rng;
@@ -602,7 +601,6 @@ public:
     bool was_active = false;     // activeInHierarchy the last time it was reconciled
     bool reconciled = false;     // seen at least once (Play On Awake handled)
     uint8_t deactivation_depth = 0;  // the activity transition owns reconciliation during synchronous callbacks
-    bool stop_pending = false;   // stopAction to run when the last particle dies
     uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
     int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty

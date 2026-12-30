@@ -351,7 +351,6 @@ bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, se
         return false;
     }
 
-    file_path_ = source_path;
     canonical_path_ = canonical_path;
     file_offset_ = source_offset;
     bundle_ = std::move(bundle);
