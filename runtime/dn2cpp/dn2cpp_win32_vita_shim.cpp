@@ -28,6 +28,7 @@
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/rng.h>
+#include <psp2/kernel/threadmgr.h>
 
 // The engine's descriptor budget (serialize/io_vita.cpp), when the engine is linked: a console process has few
 // descriptors and the loader's pool keeps some, so the game's own files open through it. Weak, for a link without it.
@@ -2244,6 +2245,34 @@ void* GetCommandLineW() {
     static const uint16_t kDefaultCmdLine[] = {'r', 'a', 'd', 'i', 'c', 'a', 'l', 0};
     return const_cast<uint16_t*>(kDefaultCmdLine);
 }
+
+uint32_t GetCurrentProcessId() {
+#ifdef __vita__
+    const SceUID pid = sceKernelGetProcessId();
+    return pid > 0 ? static_cast<uint32_t>(pid) : 1u;
+#else
+    return 1u;
+#endif
+}
+
+uint32_t GetCurrentThreadId() {
+#ifdef __vita__
+    const SceUID tid = sceKernelGetThreadId();
+    return tid > 0 ? static_cast<uint32_t>(tid) : 1u;
+#else
+    return 1u;
+#endif
+}
+
+intptr_t GetCurrentProcess() { return static_cast<intptr_t>(-1); }
+
+intptr_t GetCurrentThread() { return static_cast<intptr_t>(-2); }
+
+int32_t IsDebuggerPresent() { return 0; }
+
+void OutputDebugStringW(void* lpOutputString) { (void)lpOutputString; }
+
+void OutputDebugStringA(void* lpOutputString) { (void)lpOutputString; }
 
 // Non-waitable mutex stub: returns a distinct handle accepted by ReleaseMutex/CloseHandle, without
 // cross-process or WaitFor* synchronization.

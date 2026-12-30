@@ -1,5 +1,6 @@
 // Host unit tests for the PS Vita Win32 shim (runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp compiled with
 // RADICAL_WIN32_SHIM_HOST_TEST) and Windows command-line quoting (format_windows_command_line).
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,13 @@
 namespace radical_vita_shim_host_test {
 int32_t GetLastError();
 void SetLastError(int32_t err);
+uint32_t GetCurrentProcessId();
+uint32_t GetCurrentThreadId();
+intptr_t GetCurrentProcess();
+intptr_t GetCurrentThread();
+int32_t IsDebuggerPresent();
+void OutputDebugStringW(void* lpOutputString);
+void OutputDebugStringA(void* lpOutputString);
 void CoTaskMemFree(intptr_t mem);
 uint32_t GetSystemDirectoryW(void* buffer, uint32_t size);
 uint32_t GetFullPathNameW(void* file_name, uint32_t buffer_len, void* buffer, intptr_t file_part);
@@ -578,6 +586,49 @@ void test_bcrypt_hashing() {
     expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusSuccess, "close SHA1");
 }
 
+void test_process_and_debug_shims() {
+    constexpr int32_t kSentinelErr = 12345;
+    shim::SetLastError(kSentinelErr);
+
+    expect_eq(shim::GetCurrentProcessId(), 1u, "GetCurrentProcessId");
+    expect_eq(shim::GetLastError(), kSentinelErr, "GetCurrentProcessId preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "GetCurrentProcessId preserves errno");
+
+    expect_eq(shim::GetCurrentThreadId(), 1u, "GetCurrentThreadId");
+    expect_eq(shim::GetLastError(), kSentinelErr, "GetCurrentThreadId preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "GetCurrentThreadId preserves errno");
+
+    expect_eq(shim::GetCurrentProcess(), static_cast<intptr_t>(-1), "GetCurrentProcess pseudo-handle");
+    expect_eq(shim::GetLastError(), kSentinelErr, "GetCurrentProcess preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "GetCurrentProcess preserves errno");
+
+    expect_eq(shim::GetCurrentThread(), static_cast<intptr_t>(-2), "GetCurrentThread pseudo-handle");
+    expect_eq(shim::GetLastError(), kSentinelErr, "GetCurrentThread preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "GetCurrentThread preserves errno");
+
+    expect_eq(shim::IsDebuggerPresent(), 0, "IsDebuggerPresent");
+    expect_eq(shim::GetLastError(), kSentinelErr, "IsDebuggerPresent preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "IsDebuggerPresent preserves errno");
+
+    shim::OutputDebugStringW(nullptr);
+    expect_eq(shim::GetLastError(), kSentinelErr, "OutputDebugStringW(nullptr) preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "OutputDebugStringW(nullptr) preserves errno");
+
+    const uint16_t utf16_msg[] = {'h', 'e', 'l', 'l', 'o', 0};
+    shim::OutputDebugStringW(const_cast<uint16_t*>(utf16_msg));
+    expect_eq(shim::GetLastError(), kSentinelErr, "OutputDebugStringW(utf16) preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "OutputDebugStringW(utf16) preserves errno");
+
+    shim::OutputDebugStringA(nullptr);
+    expect_eq(shim::GetLastError(), kSentinelErr, "OutputDebugStringA(nullptr) preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "OutputDebugStringA(nullptr) preserves errno");
+
+    const char ascii_msg[] = "hello";
+    shim::OutputDebugStringA(const_cast<char*>(ascii_msg));
+    expect_eq(shim::GetLastError(), kSentinelErr, "OutputDebugStringA(ascii) preserves GetLastError");
+    expect_eq(errno, kSentinelErr, "OutputDebugStringA(ascii) preserves errno");
+}
+
 }  // namespace
 
 int main() {
@@ -588,6 +639,7 @@ int main() {
     test_system_directory();
     test_aligned_and_system_shims();
     test_bcrypt_hashing();
+    test_process_and_debug_shims();
     if (failed) {
         std::fprintf(stderr, "%d win32_vita_shim test(s) failed\n", failed);
         return 1;
