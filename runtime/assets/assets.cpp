@@ -436,7 +436,10 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 243: return {"UnityEngine.Audio", "AudioMixerGroup"};
         case 245: return {"UnityEngine.Audio", "AudioMixerSnapshot"};
         case 231: return {"UnityEngine", "SpringJoint2D"};
+        case 233: return {"UnityEngine", "HingeJoint2D"};
         case 251: return {"UnityEngine", "PlatformEffector2D"};
+        case 254: return {"UnityEngine", "RelativeJoint2D"};
+        case 257: return {"UnityEngine", "TargetJoint2D"};
         case 320: return {"UnityEngine.Playables", "PlayableDirector"};
         case 328: return {"UnityEngine.Video", "VideoPlayer"};
         case 329: return {"UnityEngine.Video", "VideoClip"};

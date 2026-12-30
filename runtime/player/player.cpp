@@ -2798,21 +2798,24 @@ enum ComponentBucket : uint8_t {
     kBucketCompositeCollider2D = 20,
     kBucketPlatformEffector2D = 21,
     kBucketSpringJoint2D = 22,
-    kBucketLight = 23,
-    kBucketParticleSystem = 24,
-    kBucketParticleSystemRenderer = 25,
-    kBucketSpriteMask = 26,
-    kBucketGrid = 27,
-    kBucketTilemap = 28,
-    kBucketTilemapRenderer = 29,
-    kBucketSpriteShapeRenderer = 30,
-    kBucketLineRenderer = 31,
-    kBucketTrailRenderer = 32,
-    kBucketPlayableDirector = 33,
-    kBucketBoxCollider = 34,
-    kBucketSkinnedMeshRenderer = 35,
-    kBucketSortingGroup = 36,
-    kBucketFallback = 37,
+    kBucketHingeJoint2D = 23,
+    kBucketRelativeJoint2D = 24,
+    kBucketTargetJoint2D = 25,
+    kBucketLight = 26,
+    kBucketParticleSystem = 27,
+    kBucketParticleSystemRenderer = 28,
+    kBucketSpriteMask = 29,
+    kBucketGrid = 30,
+    kBucketTilemap = 31,
+    kBucketTilemapRenderer = 32,
+    kBucketSpriteShapeRenderer = 33,
+    kBucketLineRenderer = 34,
+    kBucketTrailRenderer = 35,
+    kBucketPlayableDirector = 36,
+    kBucketBoxCollider = 37,
+    kBucketSkinnedMeshRenderer = 38,
+    kBucketSortingGroup = 39,
+    kBucketFallback = 40,
 };
 static_assert(kBucketFallback < 64, "ComponentBucket must fit in uint64_t");
 
@@ -2844,6 +2847,9 @@ constexpr NativeBucketEntry kNativeComponentBuckets[] = {
     {ClassID::CompositeCollider2D, kBucketCompositeCollider2D},
     {ClassID::PlatformEffector2D, kBucketPlatformEffector2D},
     {ClassID::SpringJoint2D, kBucketSpringJoint2D},
+    {ClassID::HingeJoint2D, kBucketHingeJoint2D},
+    {ClassID::RelativeJoint2D, kBucketRelativeJoint2D},
+    {ClassID::TargetJoint2D, kBucketTargetJoint2D},
     {ClassID::Light, kBucketLight},
     {ClassID::ParticleSystem, kBucketParticleSystem},
     {ClassID::ParticleSystemRenderer, kBucketParticleSystemRenderer},
@@ -3240,7 +3246,7 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
 #endif
             } else if (cid == ClassID::PlayableDirector) {
                 has_directors = true;
-            } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
+            } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || class_is_joint2d_base(cid)) {
                 has_physics2d = true;
             }
         }
@@ -3548,7 +3554,7 @@ void set_active(GameObject* go, bool active, bool from_animator) {
             ) {
                 has_audio_or_nav = true;
             } else if (cid == ClassID::ParticleSystem || cid == ClassID::PlayableDirector ||
-                       cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
+                       cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || class_is_joint2d_base(cid)) {
                 use_general = true;
                 break;
             }
@@ -4140,7 +4146,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 continue;
             }
 #endif
-            if (c->class_id == ClassID::SpringJoint2D) {
+            if (class_is_joint2d_base(c->class_id)) {
                 auto* j = static_cast<physics2d::Joint2D*>(c);
                 j->connected_body_id = remap_instance_id(j->connected_body_id, &clone_map);
                 j->changed();
@@ -4638,6 +4644,12 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::EdgeCollider2D:
         case ClassID::CapsuleCollider2D:
             by_id(static_cast<physics2d::Collider2D*>(o)->material_id);
+            break;
+        case ClassID::SpringJoint2D:
+        case ClassID::HingeJoint2D:
+        case ClassID::RelativeJoint2D:
+        case ClassID::TargetJoint2D:
+            by_id(static_cast<physics2d::Joint2D*>(o)->connected_body_id);
             break;
         default:
             break;
@@ -5280,6 +5292,11 @@ constexpr uint32_t source_ref_mask(ClassID id, bool component) {
         case ClassID::EdgeCollider2D:
         case ClassID::CapsuleCollider2D:
             return mask | kRefPhysMat2D;
+        case ClassID::SpringJoint2D:
+        case ClassID::HingeJoint2D:
+        case ClassID::RelativeJoint2D:
+        case ClassID::TargetJoint2D:
+            return mask | kRefComponent | kRefOther;
         case ClassID::Tilemap:
         case ClassID::Animation:
         case ClassID::Animator:
@@ -5347,6 +5364,10 @@ std::vector<ClassID> native_ref_source_classes_for_test() {
         ClassID::CompositeCollider2D,
         ClassID::EdgeCollider2D,
         ClassID::CapsuleCollider2D,
+        ClassID::SpringJoint2D,
+        ClassID::HingeJoint2D,
+        ClassID::RelativeJoint2D,
+        ClassID::TargetJoint2D,
     };
 }
 

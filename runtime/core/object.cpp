@@ -727,6 +727,9 @@ const char* class_id_name(ClassID id) {
         case ClassID::CapsuleCollider2D: return "CapsuleCollider2D";
         case ClassID::PlatformEffector2D: return "PlatformEffector2D";
         case ClassID::SpringJoint2D: return "SpringJoint2D";
+        case ClassID::HingeJoint2D: return "HingeJoint2D";
+        case ClassID::RelativeJoint2D: return "RelativeJoint2D";
+        case ClassID::TargetJoint2D: return "TargetJoint2D";
         case ClassID::Light: return "Light";
         case ClassID::RenderSettings: return "RenderSettings";
         case ClassID::LightmapSettings: return "LightmapSettings";
@@ -1161,6 +1164,9 @@ bool Object::is_component() const {
         case ClassID::CapsuleCollider2D:
         case ClassID::PlatformEffector2D:
         case ClassID::SpringJoint2D:
+        case ClassID::HingeJoint2D:
+        case ClassID::RelativeJoint2D:
+        case ClassID::TargetJoint2D:
         case ClassID::Light:
         case ClassID::ParticleSystem:
         case ClassID::ParticleSystemRenderer:

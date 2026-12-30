@@ -283,22 +283,18 @@ public:
     float side_arc = 1;  // degrees
 };
 
-// SpringJoint2D: a Box2D distance joint between its GameObject's Rigidbody2D and the connected one (or a point of the
-// world), soft at `frequency` (Hz) and `damping_ratio`, rigid at frequency 0. It joins the world when it is enabled,
-// active and both bodies are in it, and leaves before either body does.
-// - A change of its bodies or of enableCollision remakes the Box2D joint at the next sync; anchors, distance and the
-//   spring are changed in place (a new distance clears the accumulated impulse, as Box2D's SetLength does), and the
-//   setters skip writes that change nothing.
-// - With enableCollision off, its two bodies make no contacts, solid or trigger; with no connected body (Unity's
-//   static ground body) that is every collider with no Rigidbody2D.
-// - Auto-configured connected anchor and distance, when Unity configures them (tests/conformance's joint-autoconfig
-//   probe records Unity's): at once, from the Transforms as they are, when the joint is added (AddComponent), when an
-//   anchor or the connected body is set and when autoConfigureConnectedAnchor is turned on; and again, from where the
-//   bodies are then, when the Box2D joint is next made or after one of those (`reconfigure`). Not continuously, and
-//   not when autoConfigureDistance alone is turned on.
-// - Anchors are in the space of their body's Transform, scale and mirroring included.
-// - Breaking: after a step whose reaction force or torque exceeds breakForce or breakTorque, breakAction is applied
-//   (OnJointBreak2D, then disabled or destroyed).
+// 2D joints (SpringJoint2D, HingeJoint2D, TargetJoint2D, RelativeJoint2D):
+// - SpringJoint2D: b2DistanceJoint between its GameObject's Rigidbody2D and the connected one (or static ground),
+//   soft at `frequency` (Hz) and `damping_ratio`, rigid at frequency 0.
+// - HingeJoint2D: b2RevoluteJoint constraining two bodies at anchor/connectedAnchor with optional motor and angle limits
+//   (degrees, using Unity's bodyA=attached / bodyB=connected convention).
+// - TargetJoint2D: b2MouseJoint pulling a local anchor on its GameObject's Rigidbody2D toward a world-space `target`
+//   with a damped spring (`frequency`, `damping_ratio`, `max_force`).
+// - RelativeJoint2D: b2MotorJoint driving a body to maintain `linear_offset` and `angular_offset` relative to its
+//   connected body (or world origin), bounded by `max_force`, `max_torque`, and `correction_scale`.
+// A joint joins the world when it is enabled, active and its required bodies are in it, and leaves before either body
+// does. A change of its bodies or of enableCollision remakes the Box2D joint at the next sync; anchors and per-joint
+// parameters change in place. Breaking checks reaction force/torque against breakForce/breakTorque after each step.
 // Marks joint structural/parameter state dirty so the next sync_joints() re-evaluates g_joints.
 void mark_joints_dirty();
 
@@ -316,19 +312,46 @@ public:
         mark_joints_dirty();
     }  // changed in place at the next sync
 
-    // Joint2D, AnchoredJoint2D and SpringJoint2D's serialized fields, Unity's defaults.
+    // Joint2D base serialized fields, Unity's defaults.
     bool enable_collision = false;
     int32_t connected_body_id = 0;  // Rigidbody2D by instance id; 0: the joint holds to a point of the world
     float break_force = std::numeric_limits<float>::infinity();
     float break_torque = std::numeric_limits<float>::infinity();
     int32_t break_action = 3;  // JointBreakAction2D: Ignore, CallbackOnly, Disable, Destroy
+
+    // AnchoredJoint2D (SpringJoint2D, HingeJoint2D) and TargetJoint2D (`anchor`).
     bool auto_configure_connected_anchor = false;  // Unity's for a joint made at run time (AddComponent)
     Vector2 anchor{0, 0};            // in the joint's body's Transform's space
     Vector2 connected_anchor{0, 0};  // in the connected body's Transform's space, or the world's
+
+    // SpringJoint2D and TargetJoint2D (`damping_ratio`, `frequency`).
     bool auto_configure_distance = true;
     float distance = 1;
-    float damping_ratio = 0;
+    float damping_ratio = 0;  // 1.0f for TargetJoint2D (set in ctor)
     float frequency = 1;
+
+    // HingeJoint2D.
+    bool use_connected_anchor = true;
+    bool use_motor = false;
+    float motor_speed = 0;          // degrees / second
+    float motor_max_torque = 10000;
+    bool use_limits = false;
+    float limits_min = 0;           // degrees
+    float limits_max = 359;         // degrees
+
+    // TargetJoint2D.
+    Vector2 target{0, 0};
+    bool auto_configure_target = true;
+
+    // TargetJoint2D and RelativeJoint2D (`max_force`).
+    float max_force = 10000;
+
+    // RelativeJoint2D.
+    float max_torque = 10000;
+    float correction_scale = 0.3f;
+    bool auto_configure_offset = true;
+    Vector2 linear_offset{0, 0};
+    float angular_offset = 0;       // degrees
 
     // Run time.
     b2Joint* joint = nullptr;
@@ -351,9 +374,15 @@ public:
     size_t registry_index = SIZE_MAX;
 };
 
-// Unity's auto configuration, now: the connected anchor (with `anchor`, when autoConfigureConnectedAnchor is on), then
-// the distance (with `distance`, when autoConfigureDistance is on).
+// Unity's auto configuration, now: primary (connectedAnchor / target / offset), then secondary (SpringJoint2D distance).
 void configure_joint(Joint2D* j, bool anchor, bool distance);
+// Live Box2D joint queries for HingeJoint2D and RelativeJoint2D.
+int32_t hinge_limit_state(const Joint2D* j);  // JointLimitState2D: 0 Inactive, 1 LowerLimit, 2 UpperLimit, 3 EqualLimits
+float hinge_reference_angle(const Joint2D* j);
+float hinge_joint_angle(const Joint2D* j);
+float hinge_joint_speed(const Joint2D* j);
+float hinge_motor_torque(const Joint2D* j, float time_step);
+Vector2 relative_target(const Joint2D* j);
 // What a joint's breaking does beyond Box2D: OnJointBreak2D (bindings/physics2d.cpp sets it); a test replaces it.
 using JointBreakSink = void (*)(Joint2D* j);
 void set_joint_break_sink(JointBreakSink sink);
@@ -707,5 +736,9 @@ inline bool class_is_collider2d_base(ClassID id) {
 }
 RADICAL_OBJECT_CAST_PRED(physics2d::Collider2D, class_is_collider2d_base);
 RADICAL_OBJECT_CAST_CLASS_ID(physics2d::PlatformEffector2D, ClassID::PlatformEffector2D);
-RADICAL_OBJECT_CAST_CLASS_ID(physics2d::Joint2D, ClassID::SpringJoint2D);
+inline bool class_is_joint2d_base(ClassID id) noexcept {
+    return id == ClassID::SpringJoint2D || id == ClassID::HingeJoint2D ||
+           id == ClassID::RelativeJoint2D || id == ClassID::TargetJoint2D;
+}
+RADICAL_OBJECT_CAST_PRED(physics2d::Joint2D, class_is_joint2d_base);
 }  // namespace radical
