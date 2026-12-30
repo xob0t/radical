@@ -9,7 +9,7 @@ For builds without native texture extensions, stage `tools/texture-subst/texture
 ## Pack format & layouts
 
 A pack folder holds `manifest.bin` and tightly partitioned sibling container files opened once via `PackFolder` (`render/texture_pack_file.h`). Records key by `(asset file name, path ID)` and store:
-- **Asset check fields:** `m_Name`, logical width/height, `TextureFormat`, mip count, complete image size, `kApprovedReadable` flag, stream/inline location, and original texel SHA-256.
+- **Asset check fields:** `m_Name`, logical width/height, `TextureFormat`, mip count, complete image size, `kApprovedReadable` flag, stream/inline location (with `archive:/.../<base>` bundle stream paths normalized to `<base>` matching `AssetDatabase::external_name()`), and original texel SHA-256.
 - **Stored texels:** Formats `DXT1`, `DXT1A`, `DXT5`, `RGBA4444`, `RGBA8`, `A8`, `R8`, `P4_ABGR` (`8`), `P8_ABGR` (`9`), sides `1..4096` (POT >= 4 for DXT; NPOT & paletted have 1 mip), optional single-block LZ4 codec, layout (`kLayoutLinear = 0` or opt-in `kLayoutGxmSwizzled = 1`), container offset/length, and stored-byte SHA-256.
 - **Pre-swizzled DXT (`kLayoutGxmSwizzled = 1`):** `Writer(..., preswizzle_dxt=True)` / `subst.py repack --preswizzle-dxt` Morton-swizzles 4×4 DXT blocks per mip within GXM's mip limit (`gxm::chain_levels`) before LZ4-HC compression, preserving trailing PC levels verbatim. Vita copies straight into device memory without CPU swizzling; PC unswizzles (`gxm::unswizzled_chain`) on load.
 - **Paletted (`kP4_ABGR`, `kP8_ABGR`):** Uncompressed layout is `[RGBA8 palette (64B or 1024B) | bottom-first row-major indices]` (`P4`: low nibble even `x`, high nibble odd `x`). GXM binds via `sceGxmTextureSetPalette` with forced `Point` filter (POT `P8 >= 8×8` swizzled + `Repeat`; NPOT `P8` and all `P4` linear-strided 8B aligned + `Clamp`). D3D11 expands to `RGBA8` at load.
@@ -27,9 +27,10 @@ A pack folder holds `manifest.bin` and tightly partitioned sibling container fil
 
 ```sh
 python -I -B tools/texture-subst/subst.py <manifest> summary|verify|sha256
-python -I -B tools/texture-subst/subst.py inventory <Game_Data> [--json out.json]
+python -I -B tools/texture-subst/subst.py inventory <Game_Data> [--json out.json] [--include-bundles] [--bundles PATH_OR_GLOB ...] [--bundles-only]
+python -I -B tools/texture-subst/subst.py pack <Game_Data> <dst_dir> [--build <name>] [--format <fmt>] [--max-side <n>] [--preswizzle-dxt] [--no-lz4] [--no-mips] [--include-bundles] [--bundles PATH_OR_GLOB ...] [--bundles-only] [--write-required <data_dir>]
 python -I -B tools/texture-subst/subst.py repack <src_manifest> <dst_dir> [--preswizzle-dxt] [--no-lz4] [--write-required <data_dir>]
 python -I -B tools/texture-subst/subst.py merge <dst_dir> <manifest>... [--build <name>] [--write-required <data_dir>]
 ```
 
-Library helpers for ports: `Writer` (`add`, `add_stored`, `write(file_order=...)`), `merge_packs`, `repack`, `verify_pack`, `read_manifest`, `manifest_sha256`, `write_required`, `inventory`, `skippable_streams`, `encode`, `encode_paletted`, `decode_paletted`, `mip_chain`, `swizzle_dxt_chain`, `unswizzle_dxt_chain`, `read_linear_payload`, `payload_to_linear`, `payload_from_linear`.
+Library helpers for ports: `Writer` (`add`, `add_stored`, `write(file_order=...)`), `merge_packs`, `repack`, `pack_textures`, `verify_pack`, `read_manifest`, `manifest_sha256`, `write_required`, `normalize_stream_path`, `bundle_files`, `inventory`, `iter_textures`, `texture_source_bytes`, `skippable_streams`, `encode`, `encode_paletted`, `decode_paletted`, `mip_chain`, `swizzle_dxt_chain`, `unswizzle_dxt_chain`, `read_linear_payload`, `payload_to_linear`, `payload_from_linear`.

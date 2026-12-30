@@ -996,5 +996,395 @@ class InventoryFastPathTest(unittest.TestCase):
         self.assertEqual(open_now, set())
 
 
+def _align4(b: bytes) -> bytes:
+    rem = len(b) & 3
+    return b + (b'\x00' * (4 - rem) if rem else b'')
+
+
+def _unity_str(s: str) -> bytes:
+    e = s.encode('utf-8')
+    return _align4(struct.pack('<I', len(e)) + e)
+
+
+def _make_tex2d_payload(name, w, h, *, stream_path='', stream_off=0, stream_size=0, inline_data=b'', readable=False):
+    """Minimal Unity 2020.3.36f1 RGBA32 Texture2D object bytes parseable by UnityPy."""
+    b = bytearray()
+    b += _unity_str(name)
+    b += struct.pack('<iBB', 4, 0, 0)
+    b = bytearray(_align4(b))
+    b += struct.pack('<iiIiii', w, h, w * h * 4, 0, 4, 1)  # RGBA32 = 4, mips = 1
+    b += struct.pack('<BBBB', int(readable), 0, 0, 0)
+    b += struct.pack('<iii', 0, 1, 2)  # priority, imageCount=1, dim=2D
+    b += struct.pack('<iifiii', 1, 1, 0.0, 0, 0, 0)
+    b += struct.pack('<ii', 0, 1)
+    b += struct.pack('<I', 0)  # m_PlatformBlob
+    b += _align4(struct.pack('<I', len(inline_data)) + inline_data)
+    b += struct.pack('<QI', stream_off, stream_size) + _unity_str(stream_path)
+    return bytes(b)
+
+
+def _make_serialized_file(objects, version='2020.3.36f1'):
+    """Minimal format-17 SerializedFile from [(path_id, class_id, payload_bytes), ...]."""
+    class_ids = []
+    for _, cid, _ in objects:
+        if cid not in class_ids:
+            class_ids.append(cid)
+    type_idx = {cid: i for i, cid in enumerate(class_ids)}
+
+    meta = bytearray(version.encode('ascii') + b'\x00')
+    meta += struct.pack('<IB', 5, 0)  # target_platform=5, enable_type_tree=False
+    meta += struct.pack('<I', len(class_ids))
+    for cid in class_ids:
+        meta += struct.pack('<iBh', cid, 0, -1) + b'\x00' * 16
+    meta += struct.pack('<I', len(objects))
+    meta = bytearray(_align4(meta))
+
+    data = bytearray()
+    for pid, cid, payload in objects:
+        off = len(data)
+        data += payload
+        data = bytearray(_align4(data))
+        meta += struct.pack('<qIII', pid, off, len(payload), type_idx[cid])
+    meta += struct.pack('<II', 0, 0) + b'\x00'
+
+    data_off = max(128, (20 + len(meta) + 15) & ~15)
+    file_size = data_off + len(data)
+    head = struct.pack('>IIII', len(meta), file_size, 17, data_off) + b'\x00' * 4
+    return head + bytes(meta) + b'\x00' * (data_off - 20 - len(meta)) + bytes(data)
+
+
+def _make_unityfs_bundle(entries, *, compress_lz4=False, revision='2020.3.36f1'):
+    """Minimal UnityFS format-7 bundle from [(entry_path, bytes, flags), ...]."""
+    stream = bytearray()
+    dir_entries = []
+    for path, payload, flags in entries:
+        dir_entries.append((len(stream), len(payload), flags, path))
+        stream += payload
+    raw_stream = bytes(stream)
+    if compress_lz4:
+        import lz4.block
+
+        comp_stream = lz4.block.compress(raw_stream, store_size=False)
+        bflags = 2  # LZ4
+    else:
+        comp_stream = raw_stream
+        bflags = 0
+
+    info = bytearray(16)  # 16-byte hash
+    info += struct.pack('>i', 1)
+    info += struct.pack('>IIH', len(raw_stream), len(comp_stream), bflags)
+    info += struct.pack('>i', len(dir_entries))
+    for off, size, flags, path in dir_entries:
+        info += struct.pack('>QQI', off, size, flags) + path.encode('utf-8') + b'\x00'
+    info_bytes = bytes(info)
+
+    prefix = b'UnityFS\x00' + struct.pack('>I', 7) + b'5.x.x\x00' + revision.encode('ascii') + b'\x00'
+    hdr_len = len(prefix) + 20
+    pad = (-hdr_len) & 15
+    total = hdr_len + pad + len(info_bytes) + len(comp_stream)
+    return prefix + struct.pack('>QIII', total, len(info_bytes), len(info_bytes), 0) + b'\x00' * pad + info_bytes + comp_stream
+
+
+class BundleSubstTest(unittest.TestCase):
+    def test_normalize_stream_path_and_asset_info(self):
+        import types
+
+        self.assertEqual(subst.normalize_stream_path('sharedassets0.assets.resS'), 'sharedassets0.assets.resS')
+        self.assertEqual(subst.normalize_stream_path('archive:/CAB-deadbeef/CAB-deadbeef.resS'), 'CAB-deadbeef.resS')
+        self.assertEqual(subst.normalize_stream_path('ARCHIVE:/CAB-deadbeef/CAB-deadbeef.resS'), 'CAB-deadbeef.resS')
+        self.assertEqual(subst.normalize_stream_path('archive:\\CAB-deadbeef\\CAB-deadbeef.resS'), 'CAB-deadbeef.resS')
+        self.assertEqual(subst.normalize_stream_path('archive:/CAB-deadbeef/nested/CAB-deadbeef.resS'), 'CAB-deadbeef.resS')
+        self.assertEqual(subst.normalize_stream_path('library/unity default resources'), 'Resources/unity default resources')
+        self.assertEqual(subst.normalize_stream_path('resources/unity_builtin_extra'), 'Resources/unity_builtin_extra')
+        self.assertIsNone(subst.normalize_stream_path(None))
+        self.assertEqual(subst.normalize_stream_path(''), '')
+
+        # asset_info normalizes archive:/... so Writer writes a valid v1 manifest without colons.
+        fake_tex = types.SimpleNamespace(
+            m_Name='bundled_albedo',
+            m_Width=4,
+            m_Height=4,
+            m_TextureFormat=4,
+            m_MipCount=1,
+            m_CompleteImageSize=64,
+            m_StreamData=types.SimpleNamespace(
+                path='archive:/CAB-deadbeef/CAB-deadbeef.resS', offset=128, size=64,
+            ),
+            image_data=b'',
+            m_IsReadable=False,
+        )
+        info = subst.asset_info(fake_tex, sha=b'\x02' * 32)
+        self.assertEqual(info.data_kind, subst.STREAM)
+        self.assertEqual(info.stream_path, 'CAB-deadbeef.resS')
+        self.assertEqual((info.data_offset, info.data_size), (128, 64))
+
+        with tempfile.TemporaryDirectory() as d:
+            w = subst.Writer('bundle-build', lz4=False)
+            w.add('CAB-deadbeef', 42, info, subst.RGBA8, 4, 4, 1, b'\x7f' * 64)
+            man = w.write(d)
+            m, _ = subst.verify_pack(man)
+            self.assertEqual(m.names, ['CAB-deadbeef', 'CAB-deadbeef.resS'])
+            rec = m.find('cab-deadbeef', 42)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.asset.stream_path, 'CAB-deadbeef.resS')
+
+    def test_skippable_streams_with_bundle_cab_streams(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = subst.Writer('b', lz4=False)
+            w.add('CAB-deadbeef', 10, asset('t0', path='CAB-deadbeef.resS', off=0, size=64),
+                  subst.DXT1, 4, 4, 1, b'\0' * 8)
+            w.add('CAB-deadbeef', 11, asset('t1', path='CAB-deadbeef.resS', off=64, size=64),
+                  subst.DXT1, 4, 4, 1, b'\0' * 8)
+            m = subst.read_manifest(w.write(d).read_bytes())
+
+        # Both normalized CAB-*.resS and raw archive:/CAB-.../CAB-*.resS inventory records match cleanly.
+        inv = {'streams': [
+            {'file': 'CAB-deadbeef', 'path_id': 10, 'class': 'Texture2D',
+             'path': 'CAB-deadbeef.resS', 'offset': 0, 'size': 64},
+            {'file': 'CAB-deadbeef', 'path_id': 11, 'class': 'Texture2D',
+             'path': 'archive:/CAB-deadbeef/CAB-deadbeef.resS', 'offset': 64, 'size': 64},
+        ]}
+        self.assertEqual(subst.skippable_streams(m, inv), ['cab-deadbeef.ress'])
+
+        # A Mesh or AudioClip sharing CAB-deadbeef.resS (even via archive:/ and other letter case) keeps it.
+        inv['streams'].append({
+            'file': 'CAB-deadbeef', 'path_id': 99, 'class': 'Mesh',
+            'path': 'archive:/CAB-DEADBEEF/CAB-DEADBEEF.resS', 'offset': 128, 'size': 32,
+        })
+        self.assertEqual(subst.skippable_streams(m, inv), [])
+        inv['streams'].pop()
+
+        # Range mismatch keeps it.
+        inv['streams'][1]['offset'] = 65
+        self.assertEqual(subst.skippable_streams(m, inv), [])
+
+    def test_bundle_files_discovery_and_globs(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'Game_Data'
+            aa = data / 'StreamingAssets' / 'aa' / 'Standalone'
+            aa.mkdir(parents=True)
+            (aa / 'b_second.bundle').write_bytes(b'x')
+            (aa / 'a_first.ab').write_bytes(b'x')
+            (aa / 'ignored.json').write_bytes(b'{}')
+            (data / 'StreamingAssets' / 'extra.unity3d').write_bytes(b'x')
+            (data / 'data.unity3d').write_bytes(b'x')
+
+            auto = subst.bundle_files(data)
+            rels = [p.relative_to(data).as_posix() for p in auto]
+            self.assertEqual(rels, [
+                'data.unity3d',
+                'StreamingAssets/aa/Standalone/a_first.ab',
+                'StreamingAssets/aa/Standalone/b_second.bundle',
+                'StreamingAssets/extra.unity3d',
+            ])
+
+            # Explicit dir + glob + duplicate file are deduplicated and sorted deterministically.
+            explicit = subst.bundle_files(data, bundles=[
+                'StreamingAssets/aa',
+                'StreamingAssets/aa/Standalone/*.bundle',
+                str(aa / 'b_second.bundle'),
+            ])
+            self.assertEqual([p.relative_to(data).as_posix() for p in explicit], [
+                'StreamingAssets/aa/Standalone/a_first.ab',
+                'StreamingAssets/aa/Standalone/b_second.bundle',
+            ])
+
+            with self.assertRaisesRegex(subst.SubstError, 'not found'):
+                subst.bundle_files(data, bundles=['StreamingAssets/missing.bundle'])
+
+    def test_synthetic_unityfs_bundle_inventory_iter_and_pack_end_to_end(self):
+        import hashlib
+        import json
+
+        # Build a 4x4 RGBA32 texture with distinct bottom (y=0) and top (y=3) rows so vertical flip is verified!
+        bottom_first = np.zeros((4, 4, 4), dtype=np.uint8)
+        bottom_first[0, :] = [255, 0, 0, 255]    # Unity bottom row (y=0): red
+        bottom_first[1, :] = [0, 255, 0, 255]    # y=1: green
+        bottom_first[2, :] = [0, 0, 255, 255]    # y=2: blue
+        bottom_first[3, :] = [255, 255, 0, 255]  # Unity top row (y=3): yellow
+        stream_tex_bytes = bottom_first.tobytes()
+
+        # Prefix 32 padding bytes in CAB-deadbeef.resS so offset != 0 is exercised too.
+        pad_prefix = b'\xee' * 32
+        ress_bytes = pad_prefix + stream_tex_bytes
+
+        # Second texture: readable (must be skipped by default pack rule, still listed in inventory).
+        readable_inline = bytes([12, 34, 56, 255] * 16)
+
+        sf_bytes = _make_serialized_file([
+            (42, 28, _make_tex2d_payload(
+                'bundle_hero', 4, 4,
+                stream_path='archive:/CAB-deadbeef/CAB-deadbeef.resS',
+                stream_off=len(pad_prefix),
+                stream_size=len(stream_tex_bytes),
+                readable=False,
+            )),
+            (43, 28, _make_tex2d_payload(
+                'bundle_cpu_readable', 4, 4,
+                inline_data=readable_inline,
+                readable=True,
+            )),
+        ])
+        bundle_bytes = _make_unityfs_bundle([
+            ('CAB-deadbeef', sf_bytes, 4),
+            ('CAB-deadbeef.resS', ress_bytes, 0),
+        ], compress_lz4=True)
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            data = tmp / 'Game_Data'
+            aa = data / 'StreamingAssets' / 'aa'
+            aa.mkdir(parents=True)
+            bpath = aa / 'textures_01.bundle'
+            bpath.write_bytes(bundle_bytes)
+
+            # Default inventory(data) scans loose files only -> unchanged behavior, sees 0 bundled textures.
+            inv_default = subst.inventory(data)
+            self.assertEqual(inv_default, {'textures': [], 'streams': []})
+
+            # Opt-in include_bundles=True scans StreamingAssets/*.bundle and normalizes archive:/... paths.
+            inv = subst.inventory(data, include_bundles=True)
+            self.assertEqual(len(inv['textures']), 2)
+            by_pid = {t['path_id']: t for t in inv['textures']}
+            self.assertEqual(by_pid[42]['file'], 'CAB-deadbeef')
+            self.assertEqual(by_pid[42]['bundle'], 'StreamingAssets/aa/textures_01.bundle')
+            self.assertEqual(by_pid[42]['info']['name'], 'bundle_hero')
+            self.assertEqual(by_pid[42]['info']['stream_path'], 'CAB-deadbeef.resS')
+            self.assertEqual(by_pid[42]['info']['data_offset'], 32)
+            self.assertEqual(by_pid[42]['info']['data_size'], 64)
+            self.assertEqual(by_pid[43]['info']['readable'], True)
+            self.assertEqual(inv['streams'], [{
+                'file': 'CAB-deadbeef',
+                'path_id': 42,
+                'bundle': 'StreamingAssets/aa/textures_01.bundle',
+                'class': 'Texture2D',
+                'path': 'CAB-deadbeef.resS',
+                'offset': 32,
+                'size': 64,
+            }])
+
+            # CLI inventory --bundles + --bundles-only + --json.
+            inv_json = tmp / 'inv.json'
+            self.assertEqual(subst.main([
+                'inventory', str(data), '--bundles', 'StreamingAssets/aa/*.bundle',
+                '--bundles-only', '--json', str(inv_json),
+            ]), 0)
+            self.assertEqual(json.loads(inv_json.read_text()), inv)
+
+            # iter_textures streams bundled Texture2D with exact source_sha256 from CAB-deadbeef.resS and
+            # bottom-first RGBA pixels matching Unity's row order!
+            items = []
+            for item in subst.iter_textures(data, files=[], include_bundles=True):
+                items.append((item.file, item.path_id, item.bundle, item.asset, item.rgba()))
+            self.assertEqual(len(items), 2)
+            f0, pid0, b0, a0, rgba0 = items[0]
+            self.assertEqual((f0, pid0, b0), ('CAB-deadbeef', 42, 'StreamingAssets/aa/textures_01.bundle'))
+            self.assertEqual(a0.stream_path, 'CAB-deadbeef.resS')
+            self.assertEqual(a0.source_sha256, hashlib.sha256(stream_tex_bytes).digest())
+            self.assertTrue(np.array_equal(rgba0, bottom_first))
+
+            # CLI pack --bundles --bundles-only --format RGBA8 --write-required produces a verified v1 pack.
+            pack_dir = tmp / 'packed'
+            req_dir = tmp / 'req_out'
+            self.assertEqual(subst.main([
+                'pack', str(data), str(pack_dir),
+                '--build', 'bundle-test',
+                '--format', 'rgba8',
+                '--no-lz4',
+                '--bundles', 'StreamingAssets/aa',
+                '--bundles-only',
+                '--write-required', str(req_dir),
+            ]), 0)
+            man_path = pack_dir / 'manifest.bin'
+            m, _ = subst.verify_pack(man_path)
+            self.assertEqual(m.build, 'bundle-test')
+            self.assertEqual(m.names, ['CAB-deadbeef', 'CAB-deadbeef.resS'])
+            self.assertEqual(len(m.textures), 1)  # readable texture 43 skipped by default
+            rec = m.find('CAB-deadbeef', 42)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.asset.stream_path, 'CAB-deadbeef.resS')
+            self.assertEqual(rec.asset.data_offset, 32)
+            self.assertEqual(rec.asset.data_size, 64)
+            self.assertEqual(rec.asset.source_sha256, hashlib.sha256(stream_tex_bytes).digest())
+            self.assertEqual(subst.read_linear_payload(man_path, rec, manifest=m), stream_tex_bytes)
+            self.assertEqual(subst.skippable_streams(m, inv), ['cab-deadbeef.ress'])
+            self.assertEqual((req_dir / subst.REQUIRED_NAME).read_text().strip(), subst.manifest_sha256(man_path))
+
+    def test_bundle_inventory_streams_one_bundle_at_a_time_and_disposes_readers(self):
+        import types
+        from unittest import mock
+
+        open_now = set()
+        peak_open = 0
+
+        def _make_bundle_env(bundle_name, fail=False):
+            open_now.add(bundle_name)
+            nonlocal peak_open
+            peak_open = max(peak_open, len(open_now))
+            cab_name = f'CAB-{bundle_name.split(".")[0]}'
+            sf = types.SimpleNamespace(
+                name=cab_name,
+                objects=[],
+                reader=types.SimpleNamespace(dispose=lambda n=bundle_name: open_now.discard(n)),
+            )
+            external_sf = types.SimpleNamespace(name='sharedassets0.assets', objects=[])
+            if fail:
+                obj = types.SimpleNamespace(
+                    assets_file=sf, path_id=2, type=types.SimpleNamespace(name='AudioClip'),
+                    _get_typetree_node=lambda: (_ for _ in ()).throw(RuntimeError('no tree')),
+                    parse_as_dict=lambda: (_ for _ in ()).throw(RuntimeError('corrupt')),
+                )
+                ext_obj = None
+            else:
+                tex = types.SimpleNamespace(
+                    m_Name=f'tex_{bundle_name}', m_Width=4, m_Height=4, m_TextureFormat=4, m_MipCount=1,
+                    m_CompleteImageSize=64,
+                    m_StreamData=types.SimpleNamespace(
+                        path=f'archive:/{cab_name}/{cab_name}.resS', offset=0, size=64,
+                    ),
+                    image_data=b'', m_IsReadable=False,
+                )
+                obj = types.SimpleNamespace(
+                    assets_file=sf, path_id=1, type=types.SimpleNamespace(name='Texture2D'),
+                    read=lambda t=tex: t,
+                )
+                # External dependency object NOT owned by BundleFile.files must be ignored!
+                ext_obj = types.SimpleNamespace(
+                    assets_file=external_sf, path_id=999, type=types.SimpleNamespace(name='Texture2D'),
+                    read=lambda: (_ for _ in ()).throw(AssertionError('external file must not be scanned')),
+                )
+            bf = types.SimpleNamespace(
+                files={cab_name: sf},
+                reader=types.SimpleNamespace(dispose=lambda n=bundle_name: open_now.discard(n)),
+            )
+            objs = [obj] + ([ext_obj] if ext_obj is not None else [])
+            return types.SimpleNamespace(objects=objs, files={bundle_name: bf}, cabs={cab_name.lower(): sf})
+
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'Game_Data'
+            sa = data / 'StreamingAssets'
+            sa.mkdir(parents=True)
+            for name in ('one.bundle', 'two.bundle', 'three.bundle'):
+                (sa / name).write_bytes(b'dummy')
+
+            with mock.patch.dict(sys.modules, {'UnityPy': types.SimpleNamespace(load=lambda p: _make_bundle_env(Path(p).name))}):
+                inv = subst.inventory(data, files=[], include_bundles=True)
+            self.assertEqual(len(inv['textures']), 3)
+            self.assertEqual([t['file'] for t in inv['textures']], ['CAB-one', 'CAB-three', 'CAB-two'])
+            self.assertEqual([t['info']['stream_path'] for t in inv['textures']],
+                             ['CAB-one.resS', 'CAB-three.resS', 'CAB-two.resS'])
+            self.assertEqual(peak_open, 1)
+            self.assertEqual(open_now, set())
+
+            def load_fail_second(p):
+                name = Path(p).name
+                return _make_bundle_env(name, fail=(name == 'three.bundle'))
+
+            with mock.patch.dict(sys.modules, {'UnityPy': types.SimpleNamespace(load=load_fail_second)}):
+                with self.assertRaisesRegex(subst.SubstError, 'unreadable'):
+                    subst.inventory(data, files=[], include_bundles=True)
+            self.assertEqual(open_now, set())
+
+
 if __name__ == '__main__':
     unittest.main()

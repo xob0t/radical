@@ -1342,6 +1342,228 @@ int main() {
         }
     }
 
+    // UnityFS / Addressables bundled Texture2D: source.file->name() is "CAB-deadbeef" and m_StreamData.path is
+    // "archive:/CAB-deadbeef/CAB-deadbeef.resS", while manifest.bin stores normalized "CAB-deadbeef.resS".
+    {
+        const fs::path bdata = root / "Bundle_Data";
+        const fs::path bpack = bdata / "radical-textures";
+        fs::create_directories(bpack);
+
+        const std::vector<uint8_t> stored_a(2 * 2 * 4, 0x55);
+        const std::vector<uint8_t> stored_r(2 * 2 * 4, 0xAA);
+        std::vector<uint8_t> container;
+        container.insert(container.end(), stored_a.begin(), stored_a.end());
+        container.insert(container.end(), stored_r.begin(), stored_r.end());
+
+        uint8_t own[32];
+        sha256(kOwn.data(), kOwn.size(), own);
+
+        W bw;
+        bw.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
+        bw.le(1, 4);
+        bw.le(0, 4);
+        bw.str("bundle build");
+        bw.le(1, 4);  // 1 container
+        bw.le(2, 4);  // 2 names: CAB-deadbeef, CAB-deadbeef.resS
+        bw.le(2, 4);  // 2 textures
+        bw.str("textures.bin");
+        bw.le(container.size(), 8);
+        bw.str("CAB-deadbeef");
+        bw.str("CAB-deadbeef.resS");
+        struct BT {
+            int64_t id;
+            const char* name;
+            uint8_t flags;
+            uint64_t stream_off;
+            uint64_t cont_off;
+            size_t cont_size;
+        };
+        const BT bts[] = {
+            {42, "bundle_tex", 0, 128, 0, stored_a.size()},
+            {43, "bundle_readable", texture_subst::kApprovedReadable, 256, stored_a.size(), stored_r.size()},
+        };
+        for (const BT& bt : bts) {
+            bw.le(0, 4);  // file = CAB-deadbeef
+            bw.le(uint64_t(bt.id), 8);
+            bw.str(bt.name);
+            bw.le(4, 4);
+            bw.le(2, 4);
+            bw.le(4, 4);  // RGBA32
+            bw.le(1, 4);
+            bw.le(32, 4);
+            bw.le(texture_subst::kStream, 1);
+            bw.le(bt.flags, 1);
+            bw.le(0, 2);
+            bw.le(1, 4);  // stream_file = CAB-deadbeef.resS
+            bw.le(bt.stream_off, 8);
+            bw.le(kOwn.size(), 8);
+            bw.raw(own, 32);
+            bw.le(texture_subst::kRGBA8, 1);
+            bw.le(texture_subst::kCodecNone, 1);
+            bw.le(1, 1);
+            bw.le(0, 1);
+            bw.le(2, 2);
+            bw.le(2, 2);
+            bw.le(0, 4);
+            bw.le(bt.cont_off, 8);
+            bw.le(bt.cont_size, 8);
+            uint8_t d[32];
+            sha256(container.data() + bt.cont_off, bt.cont_size, d);
+            bw.raw(d, 32);
+        }
+        std::ofstream(bpack / "textures.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(container.data()), std::streamsize(container.size()));
+        std::ofstream(bpack / "manifest.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(bw.b.data()), std::streamsize(bw.b.size()));
+        uint8_t bmd[32];
+        sha256(bw.b.data(), bw.b.size(), bmd);
+        const std::string bdigest = hex(bmd, 32);
+
+        auto make_bundle_asset = [](const std::string& name, const std::string& stream_path, uint64_t stream_off,
+                                    uint64_t stream_size, bool readable = false) {
+            serialize::unity::Texture2D a;
+            a.name = name;
+            a.width = 4;
+            a.height = 2;
+            a.texture_format = 4;
+            a.mip_count = 1;
+            a.complete_image_size = 32;
+            a.is_readable = readable;
+            a.stream_data.path = stream_path;
+            a.stream_data.offset = stream_off;
+            a.stream_data.size = stream_size;
+            return a;
+        };
+
+        auto bundle_load = [](const std::string& file, int64_t id, const serialize::unity::Texture2D& a,
+                              std::vector<uint8_t> own_bytes, std::vector<uint8_t>* pixels_out = nullptr) {
+            Texture2D tex;
+            tex.readable = a.is_readable;
+            const Load r = texture_subst::load(tex, file, id, a, [&](uint8_t out_sha256[32]) {
+                if (own_bytes.empty()) return false;
+                sha256(own_bytes.data(), own_bytes.size(), out_sha256);
+                return true;
+            });
+            if (pixels_out) *pixels_out = tex.pixels;
+            return r;
+        };
+
+        // 1. Unbound pack: lookup by CAB-* name (case-insensitive) and archive:/ stream normalization.
+        expect(texture_subst::open_for_data(bdata.generic_string(), ""), "bundle pack opens unbound");
+        int bw_out = 0, bh_out = 0, bm_out = 0;
+        gfx::Format bf_out = gfx::Format::Unknown;
+        uint32_t bc_out = 99;
+        uint64_t bo_out = 99, bs_out = 99;
+        expect(texture_subst::find_listed("CAB-deadbeef", 42, nullptr) >= 0 &&
+                   texture_subst::find_listed("cab-DEADBEEF", 42, nullptr) >= 0,
+               "bundle CAB-* find_listed matches case-insensitively");
+        expect(texture_subst::stored_size("CAB-deadbeef", 42, bw_out, bh_out) && bw_out == 2 && bh_out == 2,
+               "bundle CAB-* stored_size");
+        expect(texture_subst::stored_desc("CAB-deadbeef", 42, bw_out, bh_out, bf_out, bm_out) &&
+                   bf_out == gfx::Format::RGBA8 && bm_out == 1,
+               "bundle CAB-* stored_desc");
+        expect(texture_subst::stored_location("CAB-deadbeef", 42, bc_out, bo_out, &bs_out) && bc_out == 0 &&
+                   bo_out == 0 && bs_out == stored_a.size(),
+               "bundle CAB-* stored_location");
+
+        std::vector<uint8_t> got_px;
+        const auto ba = make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 128, kOwn.size());
+        expect(bundle_load("CAB-deadbeef", 42, ba, kOwn, &got_px) == Load::Loaded && got_px == stored_a,
+               "bundle archive:/ stream matches normalized manifest stream_name");
+        expect(bundle_load("cab-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "ARCHIVE:/CAB-deadbeef/CAB-deadbeef.resS", 128,
+                                             kOwn.size()),
+                           kOwn) == Load::Loaded,
+               "bundle ARCHIVE:/ uppercase scheme matches");
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "archive:\\CAB-deadbeef\\CAB-deadbeef.resS", 128,
+                                             kOwn.size()),
+                           kOwn) == Load::Loaded,
+               "bundle archive:\\ backslash path matches");
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/nested/CAB-deadbeef.resS", 128,
+                                             kOwn.size()),
+                           kOwn) == Load::Loaded,
+               "bundle nested archive:/ path matches basename");
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "CAB-deadbeef.resS", 128, kOwn.size()), kOwn) ==
+                   Load::Loaded,
+               "bundle already-normalized stream_name matches");
+
+        // Approved readable bundled Texture2D also normalizes archive:/ stream paths.
+        const auto br =
+            make_bundle_asset("bundle_readable", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 256, kOwn.size(), true);
+        expect(texture_subst::approved_readable("CAB-deadbeef", 43, br),
+               "bundle approved_readable matches archive:/ stream path");
+        expect(bundle_load("CAB-deadbeef", 43, br, kOwn, &got_px) == Load::Loaded && got_px == stored_r,
+               "bundle approved readable loads from pack");
+
+        // Real mismatches on bundled Texture2Ds must still be refused.
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-other.resS", 128,
+                                             kOwn.size()),
+                           kOwn) == Load::Failed,
+               "bundle mismatch: wrong archive:/ stream basename refused");
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/", 128, kOwn.size()), kOwn) ==
+                   Load::Failed,
+               "bundle mismatch: degenerate trailing-slash archive:/ refused");
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 129,
+                                             kOwn.size()),
+                           kOwn) == Load::Failed,
+               "bundle mismatch: wrong stream offset refused");
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 128,
+                                             kOwn.size() + 1),
+                           kOwn) == Load::Failed,
+               "bundle mismatch: wrong stream size refused");
+        expect(bundle_load("CAB-deadbeef", 42,
+                           make_bundle_asset("wrong_name", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 128,
+                                             kOwn.size()),
+                           kOwn) == Load::Failed,
+               "bundle mismatch: wrong asset name refused");
+        expect(bundle_load("CAB-deadbeef", 42, ba, {9, 9, 9}) == Load::Failed,
+               "bundle mismatch: wrong source SHA-256 refused");
+        expect(!texture_subst::approved_readable(
+                   "CAB-deadbeef", 43,
+                   make_bundle_asset("bundle_readable", "archive:/CAB-deadbeef/CAB-other.resS", 256, kOwn.size(),
+                                     true)),
+               "bundle approved_readable refuses mismatched archive:/ stream");
+
+        // 2. Bound pack + remember_bound_header / load_bound_header with a CAB-deadbeef SerializedFile.
+        write_text(bdata / texture_subst::kRequiredName, bdigest + "\n");
+        expect(texture_subst::open_for_data(bdata.generic_string(), ""), "bundle pack opens bound");
+        std::vector<uint8_t> cab_bytes(64);
+        cab_bytes[3] = 44;
+        cab_bytes[7] = 64;
+        cab_bytes[11] = 17;
+        cab_bytes[15] = 64;
+        auto cab_sf = serialize::SerializedFile::open(std::make_unique<serialize::MemoryFile>(std::move(cab_bytes)),
+                                                      "CAB-deadbeef", nullptr);
+        expect(cab_sf != nullptr, "synthetic CAB-deadbeef SerializedFile opens");
+        if (cab_sf) {
+            Texture2D btex;
+            btex.source = {cab_sf.get(), 42};
+            btex.name = "bundle_tex";
+            btex.width = 4;
+            btex.height = 2;
+            btex.texture_format = 4;
+            btex.mip_count = 1;
+            btex.readable = false;
+            texture_subst::remember_bound_header(btex, ba);
+            expect(texture_subst::load_bound_header(btex) == Load::Loaded && btex.pixels == stored_a,
+                   "bundle bound header reuse matches archive:/ stream and loads stored bytes");
+
+            // Mismatched archive:/ stream name invalidates bound header cache.
+            texture_subst::remember_bound_header(
+                btex, make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-other.resS", 128, kOwn.size()));
+            expect(texture_subst::load_bound_header(btex) == Load::NotListed,
+                   "bundle bound header reuse rejects mismatched archive:/ stream");
+        }
+        texture_subst::close();
+    }
+
     if (g_failed) return 1;
     std::printf("texture_subst: all passed\n");
     return 0;
