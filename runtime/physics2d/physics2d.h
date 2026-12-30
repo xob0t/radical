@@ -630,6 +630,32 @@ struct Distance {
 };
 Distance collider_distance(const Collider2D* a, const Collider2D* b);
 
+// Contact point returned by Physics2D/Collider2D/Rigidbody2D.GetContacts (matches Unity 6 ContactPoint2D, 64 bytes).
+struct ContactResult {
+    Vector2 point{0, 0};
+    Vector2 normal{0, 0};             // from collider (other) toward other_collider (self)
+    Vector2 relative_velocity{0, 0};  // velocity of collider (other) minus velocity of other_collider (self)
+    float friction = 0.0f;
+    float bounciness = 0.0f;
+    float separation = 0.0f;
+    float normal_impulse = 0.0f;
+    float tangent_impulse = 0.0f;
+    int32_t collider = 0;             // incoming / other collider instance id
+    int32_t other_collider = 0;       // queried / self collider instance id
+    int32_t rigidbody = 0;            // incoming / other rigidbody instance id (0 if none)
+    int32_t other_rigidbody = 0;      // queried / self rigidbody instance id (0 if none)
+    int32_t enabled = 0;              // 1 if contact response is enabled, 0 if disabled
+};
+static_assert(sizeof(ContactResult) == 64, "UnityEngine.ContactPoint2D layout");
+
+// Active contact points (solid non-trigger contacts) and contacting colliders (solid + trigger when permitted).
+void collider_contacts(const Collider2D* c, const ContactFilter& f, SmallBuf<ContactResult, 32>& out);
+void collider_pair_contacts(const Collider2D* a, const Collider2D* b, const ContactFilter& f,
+                            SmallBuf<ContactResult, 32>& out);
+void rigidbody_contacts(const Rigidbody2D* rb, const ContactFilter& f, SmallBuf<ContactResult, 32>& out);
+void collider_contact_colliders(const Collider2D* c, const ContactFilter& f, SmallBuf<Collider2D*, 32>& out);
+void rigidbody_contact_colliders(const Rigidbody2D* rb, const ContactFilter& f, SmallBuf<Collider2D*, 32>& out);
+
 // --- Helpers for the bindings and the loader --------------------------------------------------------------------
 
 // The 2D affine of a Transform (its world matrix's XY part) and its pose (position, z-rotation).
