@@ -1063,6 +1063,11 @@ bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding
             s.kind = Kind::AnimatorFloat;
             s.index = uint32_t(i);
         } else if (auto it = properties().find(prop_key(cid, b.attribute)); it != properties().end()) {
+            // Registered properties are keyed solely by (class_id, attribute), never by custom_type
+            // (e.g. Light uses both customType=0 and kCustomLight=25, RectTransform uses 0 and 28,
+            // ParticleSystem uses 0 and 27). Collapse key_custom so clips with different custom_types
+            // share one Slot instead of creating competing WriteDefaults slots for the same field.
+            key_custom = 0;
             if (it->second.is_field) {
                 s.kind = Kind::FloatField;
                 s.offset = it->second.field_offset;
@@ -1073,6 +1078,7 @@ bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding
         } else if (is_renderer(comp)) {
             auto& props = properties();
             if (auto it2 = props.find(prop_key(25, b.attribute)); it2 != props.end()) {
+                key_custom = 0;
                 if (it2->second.is_field) {
                     s.kind = Kind::FloatField;
                     s.offset = it2->second.field_offset;

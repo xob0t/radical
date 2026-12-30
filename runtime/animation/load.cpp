@@ -1752,10 +1752,16 @@ void ClipData::ensure_meta() const {
                 (b.type_id == 4 && (b.attribute == kTransformRotation || b.attribute == kTransformEuler))
                     ? uint32_t(kTransformRotation)
                     : b.attribute;
-            // Match resolve_binding_slot: rotation order affects sampling, not slot identity.
+            // Match resolve_binding_slot: Transform TRS bindings collapse custom_type (rotation order affects
+            // sampling, not slot identity), and registered component properties are keyed by (class_id, attribute)
+            // regardless of custom_type (Light=25, RendererShadows=26, ParticleSystem=27, RectTransform=28).
             const bool trs = b.type_id == 4 && b.custom_type != kCustomRectTransform &&
                              b.attribute >= kTransformPosition && b.attribute <= kTransformEuler;
-            keys.push_back({b.path, cattr, b.type_id, trs ? uint8_t(0) : b.custom_type});
+            const bool collapse_custom =
+                trs || (!b.is_pptr && (b.custom_type == kCustomLight || b.custom_type == kCustomRendererShadows ||
+                                       b.custom_type == kCustomParticleSystem ||
+                                       b.custom_type == kCustomRectTransform));
+            keys.push_back({b.path, cattr, b.type_id, collapse_custom ? uint8_t(0) : b.custom_type});
         }
         std::sort(keys.begin(), keys.end());
         for (size_t i = 1; i < keys.size(); ++i) {

@@ -527,6 +527,190 @@ void test_audiosource_light_and_playback_time() {
         flush_graveyard();
     }
 
+    // 2b. Cross-clip Light customType=25 (kCustomLight) vs customType=0 slot sharing under WriteDefaults,
+    //     same-clip duplicate-slot detection, and Unity 6.3 m_CookieSize2D.x alias.
+    {
+        GameObject* go = make_go("light-cross-custom", nullptr);
+        auto* l = new render::Light();
+        l->type = render::Light::Point;
+        l->intensity = 1.0f;
+        l->cookie_size = 10.0f;
+        go->add_component(l);
+
+        auto make_const_light_clip = [&](const char* name,
+                                         std::initializer_list<std::tuple<const char*, float, uint8_t>> entries) {
+            auto d = std::make_shared<anim::ClipData>();
+            uint32_t idx = 0;
+            for (const auto& [prop, val, custom] : entries) {
+                d->constants.push_back(val);
+                anim::Binding b{};
+                b.attribute = h(prop);
+                b.type_id = int(ClassID::Light);
+                b.custom_type = custom;
+                b.curves = 1;
+                b.first_curve = idx++;
+                d->bindings.push_back(b);
+            }
+            return make_clip(name, 1.0f, false, d);
+        };
+
+        auto* clip_a = make_const_light_clip(
+            "LightCustom25", {{"m_Intensity", 3.0f, anim::kCustomLight}, {"m_CookieSize2D.x", 24.0f, 0}});
+        auto* clip_b = make_const_light_clip("LightCustom0", {{"m_Intensity", 5.0f, 0}});
+        auto* clip_rest = make_clip("LightCrossRest", 1.0f, false, std::make_shared<anim::ClipData>());
+        auto* clip_dup = make_const_light_clip(
+            "LightDupSameClip", {{"m_Intensity", 2.0f, anim::kCustomLight}, {"m_Intensity", 4.0f, 0}});
+        clip_dup->data->ensure_meta();
+        expect(clip_dup->data->has_duplicate_slot_keys,
+               "ClipData::ensure_meta marks same-clip Light customType=25 and customType=0 as duplicate slot keys");
+
+        anim::StateMachine sm;
+        sm.states.push_back(state("A", 0));
+        sm.states.push_back(state("B", 1));
+        sm.states.push_back(state("Rest", 2));
+        sm.default_state = 0;
+
+        auto* c = make_ctrl({clip_a, clip_b, clip_rest}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(c);
+        auto* an = new Animator();
+        go->add_component(an);
+        an->controller = c;
+        an->ensure_initialized();
+
+        // State A (customType=25): must not be clobbered to bind default (1.0) by State B's customType=0 binding.
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(an->runtime && an->runtime->slots.size() == 2,
+               "Light customType=25 and customType=0 bindings collapse into one shared slot (2 total with m_CookieSize2D.x)");
+        expect(near(l->intensity, 3.0f) && near(l->cookie_size, 24.0f),
+               "Light customType=25 clip drives m_Intensity without WriteDefaults clobber from customType=0 clip and drives m_CookieSize2D.x");
+
+        // State B (customType=0): must drive m_Intensity to 5.0 without clobber from State A's customType=25 binding,
+        // while WriteDefaults restores m_CookieSize2D.x to bind default (10.0).
+        anim::play(an, h("B"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->intensity, 5.0f) && near(l->cookie_size, 10.0f),
+               "Light customType=0 clip shares slot with customType=25 under WriteDefaults and restores unkeyed cookie size");
+
+        // Switch back to State A and then to empty Rest state to verify WriteDefaults restores bind default (1.0).
+        anim::play(an, h("A"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->intensity, 3.0f), "Light switches back to customType=25 state cleanly");
+
+        anim::play(an, h("Rest"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->intensity, 1.0f) && near(l->cookie_size, 10.0f),
+               "Light empty WriteDefaults state restores shared m_Intensity slot to bind-time default");
+
+        player::destroy_immediate(go);
+        retire_object(c);
+        retire_object(clip_a);
+        retire_object(clip_b);
+        retire_object(clip_rest);
+        retire_object(clip_dup);
+        flush_graveyard();
+    }
+
+    // 2c. Light setter guards: NaN/+Inf/-Inf rejection on float/intensity/enum setters and enum range clamping.
+    {
+        GameObject* go = make_go("light-guards", nullptr);
+        auto* l = new render::Light();
+        l->type = render::Light::Point;  // 2
+        l->color = {0.4f, 0.5f, 0.6f, 0.8f};
+        l->intensity = 2.0f;
+        l->range = 15.0f;
+        l->shadows = 1;
+        l->render_mode = render::Light::ForcePixel;  // 1
+        go->add_component(l);
+
+        auto make_guard_clip = [&](const char* name, float intensity, float range, float color_r, float shadows,
+                                   float type_v, float render_mode) {
+            auto d = std::make_shared<anim::ClipData>();
+            const std::pair<const char*, float> items[] = {
+                {"m_Intensity", intensity}, {"m_Range", range}, {"m_Color.r", color_r},
+                {"m_Shadows.m_Type", shadows}, {"m_Type", type_v}, {"m_RenderMode", render_mode},
+            };
+            uint32_t idx = 0;
+            for (const auto& [prop, val] : items) {
+                d->constants.push_back(val);
+                anim::Binding b{};
+                b.attribute = h(prop);
+                b.type_id = int(ClassID::Light);
+                b.curves = 1;
+                b.first_curve = idx++;
+                d->bindings.push_back(b);
+            }
+            return make_clip(name, 1.0f, false, d);
+        };
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        auto* clip_nan = make_guard_clip("LightNaN", qnan, qnan, qnan, qnan, qnan, qnan);
+        auto* clip_pinf = make_guard_clip("LightPosInf", pinf, pinf, pinf, pinf, pinf, pinf);
+        auto* clip_ninf = make_guard_clip("LightNegInf", ninf, ninf, ninf, ninf, ninf, ninf);
+        auto* clip_hi = make_guard_clip("LightEnumHigh", 2.5f, 20.0f, 0.7f, 1e20f, 1e20f, 1e20f);
+        auto* clip_lo = make_guard_clip("LightEnumLow", 2.5f, 20.0f, 0.7f, -1e20f, -1e20f, -1e20f);
+        auto* clip_mid = make_guard_clip("LightEnumMid", 2.5f, 20.0f, 0.7f, 1.0f, 3.0f, 1.0f);
+
+        anim::StateMachine sm;
+        sm.states.push_back(state("NaN", 0));
+        sm.states.push_back(state("PosInf", 1));
+        sm.states.push_back(state("NegInf", 2));
+        sm.states.push_back(state("EnumHigh", 3));
+        sm.states.push_back(state("EnumLow", 4));
+        sm.states.push_back(state("EnumMid", 5));
+        sm.default_state = 0;
+
+        auto* c = make_ctrl({clip_nan, clip_pinf, clip_ninf, clip_hi, clip_lo, clip_mid}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(c);
+        auto* an = new Animator();
+        go->add_component(an);
+        an->controller = c;
+        an->ensure_initialized();
+
+        auto expect_unchanged = [&](const char* label) {
+            expect(near(l->intensity, 2.0f) && near(l->range, 15.0f) && near(l->color.r, 0.4f) && l->shadows == 1 &&
+                       l->type == render::Light::Point && l->render_mode == render::Light::ForcePixel,
+                   label);
+        };
+
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect_unchanged("Light setters ignore NaN across intensity, floats, and enums");
+
+        anim::play(an, h("PosInf"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect_unchanged("Light setters ignore +Inf across intensity, floats, and enums");
+
+        anim::play(an, h("NegInf"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect_unchanged("Light setters ignore -Inf across intensity, floats, and enums");
+
+        anim::play(an, h("EnumHigh"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(l->shadows == 2 && l->type == render::Light::Disc && l->render_mode == render::Light::ForceVertex,
+               "Light enum setters clamp large positive out-of-range floats to upper bounds");
+
+        anim::play(an, h("EnumLow"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(l->shadows == 0 && l->type == render::Light::Spot && l->render_mode == render::Light::Auto,
+               "Light enum setters clamp large negative out-of-range floats to 0");
+
+        anim::play(an, h("EnumMid"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(l->shadows == 1 && l->type == render::Light::Rectangle && l->render_mode == render::Light::ForcePixel,
+               "Light enum setters apply valid in-range values");
+
+        player::destroy_immediate(go);
+        retire_object(c);
+        retire_object(clip_nan);
+        retire_object(clip_pinf);
+        retire_object(clip_ninf);
+        retire_object(clip_hi);
+        retire_object(clip_lo);
+        retire_object(clip_mid);
+        flush_graveyard();
+    }
+
     // 3. Animator.playbackTime getter/setter and icall registrations (injected & direct).
     {
         using GetPlaybackInjected = float (*)(intptr_t);

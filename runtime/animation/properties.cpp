@@ -236,6 +236,7 @@ void register_light_properties() {
     register_float_property(                                                                   \
         kLight, name, [](Component* c) -> float { return LT(c)->field; },                      \
         [](Component* c, float v) {                                                            \
+            if (!std::isfinite(v)) return;                                                     \
             auto* l = LT(c);                                                                   \
             if (l->field == v) return;                                                         \
             l->field = v;                                                                      \
@@ -249,8 +250,9 @@ void register_light_properties() {
     register_float_property(
         kLight, "m_Intensity", [](Component* c) -> float { return LT(c)->intensity; },
         [](Component* c, float v) {
+            if (!std::isfinite(v)) return;
             auto* l = LT(c);
-            const float nv = std::isnan(v) ? 0.0f : (v < 0.0f ? 0.0f : v);
+            const float nv = v < 0.0f ? 0.0f : v;
             if (l->intensity == nv) return;
             l->intensity = nv;
             render::note_light_changed(l);
@@ -260,6 +262,7 @@ void register_light_properties() {
     LIGHT_FLOAT("m_SpotAngle", spot_angle);
     LIGHT_FLOAT("m_InnerSpotAngle", inner_spot_angle);
     LIGHT_FLOAT("m_CookieSize", cookie_size);
+    LIGHT_FLOAT("m_CookieSize2D.x", cookie_size);
     LIGHT_FLOAT("m_BounceIntensity", bounce_intensity);
     LIGHT_FLOAT("m_ColorTemperature", color_temperature);
     register_float_property(
@@ -280,9 +283,9 @@ void register_light_properties() {
     register_float_property(
         kLight, "m_Shadows.m_Type", [](Component* c) -> float { return float(LT(c)->shadows); },
         [](Component* c, float v) {
-            auto* l = LT(c);
             if (!std::isfinite(v)) return;
-            const int32_t nv = int32_t(v < 0 ? v - 0.5f : v + 0.5f);
+            auto* l = LT(c);
+            const int32_t nv = int32_t(std::clamp(v, 0.0f, 2.0f) + 0.5f);
             if (l->shadows == nv) return;
             l->shadows = nv;
             render::note_light_changed(l);
@@ -291,9 +294,9 @@ void register_light_properties() {
     register_float_property(
         kLight, "m_Type", [](Component* c) -> float { return float(LT(c)->type); },
         [](Component* c, float v) {
-            auto* l = LT(c);
             if (!std::isfinite(v)) return;
-            const int32_t nv = int32_t(v < 0 ? v - 0.5f : v + 0.5f);
+            auto* l = LT(c);
+            const int32_t nv = int32_t(std::clamp(v, 0.0f, 4.0f) + 0.5f);
             if (l->type == nv) return;
             l->type = nv;
             render::note_light_changed(l);
@@ -302,9 +305,9 @@ void register_light_properties() {
     register_float_property(
         kLight, "m_RenderMode", [](Component* c) -> float { return float(LT(c)->render_mode); },
         [](Component* c, float v) {
-            auto* l = LT(c);
             if (!std::isfinite(v)) return;
-            const int32_t nv = int32_t(v < 0 ? v - 0.5f : v + 0.5f);
+            auto* l = LT(c);
+            const int32_t nv = int32_t(std::clamp(v, 0.0f, 2.0f) + 0.5f);
             if (l->render_mode == nv) return;
             l->render_mode = nv;
             render::note_light_changed(l);
