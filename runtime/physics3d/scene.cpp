@@ -281,20 +281,37 @@ struct ControllerFilter final : PxQueryFilterCallback, PxControllerFilterCallbac
     PxFilterData self;
     uint32_t self_collider;
     const IgnoredPairs* ignored;
-    ControllerFilter(const PxController& c, const IgnoredPairs& ignored)
-        : self(proxy(c).getSimulationFilterData()), self_collider(collider_id(proxy(c))), ignored(&ignored) {}
+    const uint32_t* extra_ignored;
+    size_t extra_ignored_count;
+    ControllerFilter(const PxController& c, const IgnoredPairs& ignored,
+                     const uint32_t* extra_ignored = nullptr, size_t extra_ignored_count = 0)
+        : self(proxy(c).getSimulationFilterData()),
+          self_collider(collider_id(proxy(c))),
+          ignored(&ignored),
+          extra_ignored(extra_ignored),
+          extra_ignored_count(extra_ignored_count) {}
+
+    bool is_extra_ignored(uint32_t cid) const {
+        if (!cid) return false;
+        for (size_t i = 0; i < extra_ignored_count; ++i)
+            if (extra_ignored[i] == cid) return true;
+        return false;
+    }
 
     PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor*,
                                    PxHitFlags&) override {
         if (shape->getQueryFilterData().word1) return PxQueryHitType::eNONE;
-        return shapes_collide(self, self_collider, shape->getSimulationFilterData(), collider_id(*shape), *ignored)
+        const uint32_t other = collider_id(*shape);
+        if (other && extra_ignored_count && is_extra_ignored(other)) return PxQueryHitType::eNONE;
+        return shapes_collide(self, self_collider, shape->getSimulationFilterData(), other, *ignored)
                    ? PxQueryHitType::eBLOCK
                    : PxQueryHitType::eNONE;
     }
     PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit&) override {
         return PxQueryHitType::eBLOCK;  // only pre-filtering is enabled
     }
-    // PhysX tests controller pairs separately from its scene queries.
+    // PhysX tests controller pairs separately from its scene queries; Unity still collides
+    // a CharacterController with descendant CharacterControllers unless explicitly ignored.
     bool filter(const PxController& a, const PxController& b) override {
         const auto& sa = proxy(a);
         const auto& sb = proxy(b);
@@ -976,6 +993,10 @@ struct Scene::Impl {
         mutable uint64_t last_st_bulk_epoch = 0;
         mutable bool st_cache_valid = false;
         mutable std::vector<DynTriggerPair> st_trig_pairs;
+        // Last non-zero extra-ignored collider list passed to move_controller(); changing it
+        // invalidates PhysX's internal static-geometry cache so reparented static colliders
+        // take effect immediately even when their world pose did not change.
+        std::vector<uint32_t> last_extra_ignored;
     };
     std::unordered_map<ControllerId, ControllerEntry> controllers;
     uint32_t next_controller = 1;
@@ -5289,14 +5310,40 @@ std::optional<Vector3> Scene::controller_position(ControllerId id) const {
 }
 
 std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 displacement, float seconds,
-                                                     float min_distance) {
+                                                     float min_distance, const uint32_t* ignored_colliders,
+                                                     size_t ignored_collider_count) {
     auto it = impl_->controllers.find(id);
     if (it == impl_->controllers.end() || !px(displacement).isFinite() ||
         !(seconds > 0) || !std::isfinite(seconds) || min_distance < 0 || !std::isfinite(min_distance))
         return {};
 
-    auto& c = *it->second.controller;
-    ControllerFilter filter(c, impl_->ignored);
+    auto& centry = it->second;
+    auto& c = *centry.controller;
+    size_t nz_count = 0;
+    for (size_t i = 0; i < ignored_collider_count; ++i)
+        if (ignored_colliders && ignored_colliders[i] != 0) ++nz_count;
+    bool extra_changed = (nz_count != centry.last_extra_ignored.size());
+    if (!extra_changed && nz_count != 0) {
+        size_t k = 0;
+        for (size_t i = 0; i < ignored_collider_count; ++i) {
+            const uint32_t cid = ignored_colliders[i];
+            if (!cid) continue;
+            if (centry.last_extra_ignored[k++] != cid) {
+                extra_changed = true;
+                break;
+            }
+        }
+    }
+    if (extra_changed) {
+        c.invalidateCache();
+        centry.last_extra_ignored.clear();
+        for (size_t i = 0; i < ignored_collider_count; ++i) {
+            const uint32_t cid = ignored_colliders ? ignored_colliders[i] : 0;
+            if (cid) centry.last_extra_ignored.push_back(cid);
+        }
+    }
+    ControllerFilter filter(c, impl_->ignored, centry.last_extra_ignored.data(),
+                            centry.last_extra_ignored.size());
     const uint32_t solid_mask = filter.self.word1;
     impl_->ensure_pruners_built((impl_->static_solid_mask & solid_mask) != 0,
                                 (impl_->dynamic_solid_mask & solid_mask) != 0);

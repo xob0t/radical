@@ -1,0 +1,14 @@
+BEGIN physics3d-controller-hierarchy default
+same 0 p:5000 p:0 p:0
+child_static 0 p:5000 p:0 p:0
+child_kin0 0 p:5000 p:0 p:0
+child_dyn_overlap 0 p:5000 p:0 p:0
+child_dyn_ahead 0 p:10000 p:0 p:0
+child_cc_ahead 1 p:4200 p:0 p:0
+parent_static 4 p:0 p:15800 p:0
+reparent_before 1 p:2700 p:0 p:0
+child_kin1 0 p:10000 p:0 p:0
+reparent_child 0 p:7700 p:0 p:0
+reparent_detached 1 p:7700 p:0 p:0
+child_trig enter-ChildTrigRoot enter-ExtStaticBox stay-ChildTrigRoot stay-ChildTrigRoot stay-ChildTrigRoot stay-ChildTrigRoot stay-ChildTrigRoot stay-ExtStaticBox stay-ExtStaticBox stay-ExtStaticBox
+END

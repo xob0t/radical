@@ -1192,6 +1192,61 @@ void controller_lifetime() {
     CHECK(b->add_controller({{}, 0.5f, 2, 0.1f, 0, 90, 32}) == no_controller);
 }
 
+void controller_extra_ignored_colliders() {
+    auto s = Scene::create({0, 0, 0});
+    CHECK(s);
+    // Static floor at y = -3 (top at -2.5, cleanly below the capsule bottom at -1.6) and wall at x = 4.
+    CHECK(s->add({Box{{20, 1, 20}}, {{0, -3.0f, 0}}, Motion::Static, 1, 0, ~0u, 201}) != no_body);
+    CHECK(s->add({Box{{1, 6, 10}}, {{4.5f, 1, 0}}, Motion::Static, 1, 0, ~0u, 202}) != no_body);
+    // Kinematic box overlapping the controller at origin (simulating an attached child collider).
+    const BodyId kin = s->add({Box{{1, 1, 1}}, {{0, 0, 0}}, Motion::Kinematic, 1, 0, ~0u, 203});
+    CHECK(kin != no_body);
+    const ControllerId cc = s->add_controller({{0, 0, 0}, 1.0f, 3.0f, 0.1f, 0.3f, 45, 0, ~0u, 204});
+    CHECK(cc != no_controller);
+
+    // Without extra ignored colliders, PhysX overlap recovery ejects the controller out of the kinematic box
+    // (along whichever axis has minimum penetration depth — X, Y, or Z).
+    const auto ejected = s->move_controller(cc, {0.1f, 0, 0}, dt);
+    CHECK(ejected);
+    const float ex = ejected->position.x - 0.1f, ey = ejected->position.y, ez = ejected->position.z;
+    CHECK(std::sqrt(ex * ex + ey * ey + ez * ez) > 0.5f || ejected->flags != 0);
+
+    // Reset controller to origin and pass collider 203 in ignored_colliders: travels cleanly and still hits the wall.
+    CHECK(s->remove_controller(cc));
+    const ControllerId cc2 = s->add_controller({{0, 0, 0}, 1.0f, 3.0f, 0.1f, 0.3f, 45, 0, ~0u, 205});
+    CHECK(cc2 != no_controller);
+    const uint32_t ignored[] = {203};
+    const auto clean = s->move_controller(cc2, {0.5f, 0, 0}, dt, 0.0001f, ignored, 1);
+    CHECK(clean && clean->flags == 0 && near(clean->position.x, 0.5f, 1e-3f) && near(clean->position.y, 0.f, 1e-3f));
+    const auto wall_hit = s->move_controller(cc2, {10.0f, 0, 0}, dt, 0.0001f, ignored, 1);
+    CHECK(wall_hit && (wall_hit->flags & ControllerMove::Sides) != 0 && wall_hit->position.x < 3.5f);
+
+    // Same unbroken controller toggling extra-ignored static wall ON then OFF must invalidate PhysX's
+    // static-geometry cache even when the static wall's world pose never changes.
+    const uint32_t ignore_wall[] = {202, 203};
+    const auto pass_wall = s->move_controller(cc2, {4.0f, 0, 0}, dt, 0.0001f, ignore_wall, 2);
+    CHECK(pass_wall && pass_wall->flags == 0 && pass_wall->position.x > 6.0f);
+    // Walk back through the wall while still ignored, then drop 202 from ignored and confirm wall blocks again.
+    const auto back = s->move_controller(cc2, {-5.0f, 0, 0}, dt, 0.0001f, ignore_wall, 2);
+    CHECK(back && back->flags == 0 && back->position.x < 2.0f);
+    const auto blocked_again = s->move_controller(cc2, {5.0f, 0, 0}, dt, 0.0001f, ignored, 1);
+    CHECK(blocked_again && (blocked_again->flags & ControllerMove::Sides) != 0 && blocked_again->position.x < 3.5f);
+
+    // Zero IDs in ignored_colliders must never suppress anonymous (collider_id == 0) shapes.
+    CHECK(s->add({Box{{1, 6, 10}}, {{-4.5f, 1, 0}}, Motion::Static, 1, 0, ~0u, 0}) != no_body);
+    const uint32_t ignore_zero[] = {0, 203};
+    const auto anon_hit = s->move_controller(cc2, {-10.0f, 0, 0}, dt, 0.0001f, ignore_zero, 2);
+    CHECK(anon_hit && (anon_hit->flags & ControllerMove::Sides) != 0 && anon_hit->position.x > -3.5f);
+
+    // Controller-vs-controller pairs are NOT suppressed by extra_ignored (matching Unity).
+    const ControllerId cc3 = s->add_controller({{0, 0, 10}, 0.5f, 2.0f, 0.08f, 0.3f, 45, 0, ~0u, 206});
+    const ControllerId cc4 = s->add_controller({{1.5f, 0, 10}, 0.5f, 2.0f, 0.08f, 0.3f, 45, 0, ~0u, 207});
+    CHECK(cc3 != no_controller && cc4 != no_controller);
+    const uint32_t ignore_cc4[] = {207};
+    const auto cc_hit = s->move_controller(cc3, {1.0f, 0, 0}, dt, 0.0001f, ignore_cc4, 1);
+    CHECK(cc_hit && (cc_hit->flags & ControllerMove::Sides) != 0 && cc_hit->position.x < 0.6f);
+}
+
 void ignore_collision() {
     auto s = Scene::create({0, 0, 0});
     CHECK(s);
@@ -2406,6 +2461,7 @@ int main(int argc, char** argv) {
     controller_proxy_masks();
     controller_climbing();
     controller_lifetime();
+    controller_extra_ignored_colliders();
     ignore_collision();
     trigger_listen_and_fast_overlap();
     worker_pool_fanout_and_nested();
