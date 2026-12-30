@@ -30,6 +30,7 @@ Library (a port's builder imports it, as T2D's imports tools/texture-pack/manife
 """
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -1198,18 +1199,45 @@ def asset_info(tex, sha=None):
         readable=bool(tex.m_IsReadable))
 
 
-def inventory(data_dir, files=None):
-    """{'textures': [{file, path_id, info: AssetInfo fields}], 'streams': [{file, path_id, class, path, offset, size}]}:
-    every Texture2D and every streamed range of the classes that stream (UnityPy). When `files` is provided, only
-    those serialized filenames under `data_dir` are scanned."""
+def _close_unitypy_env(env):
+    """Closes any underlying file readers held by a loaded UnityPy environment."""
+    seen = set()
+    stack = []
+    for attr in ('files', 'cabs'):
+        mapping = getattr(env, attr, None)
+        if isinstance(mapping, dict):
+            stack.extend(mapping.values())
+    while stack:
+        item = stack.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        sub = getattr(item, 'files', None)
+        if isinstance(sub, dict):
+            stack.extend(sub.values())
+        reader = getattr(item, 'reader', item)
+        dispose = getattr(reader, 'dispose', None)
+        if callable(dispose):
+            try:
+                dispose()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+        else:
+            stream = getattr(reader, 'stream', None)
+            close = getattr(stream, 'close', None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+
+
+def _inventory_file(data_dir, name, textures, streams):
     import UnityPy
 
-    data_dir = Path(data_dir)
-    textures, streams = [], []
-    names = serialized_files(data_dir) if files is None else files
-    for name in names:
-        env = UnityPy.load(str(data_dir / name))
-        plan_cache = {}
+    env = UnityPy.load(str(data_dir / name))
+    plan_cache = {}
+    try:
         for obj in env.objects:
             if obj.assets_file.name != name or obj.type.name not in STREAMING_CLASSES:
                 continue
@@ -1232,6 +1260,23 @@ def inventory(data_dir, files=None):
                 if p and size:
                     streams.append({'file': name, 'path_id': obj.path_id, 'class': obj.type.name, 'path': p,
                                     'offset': int(off), 'size': int(size)})
+    finally:
+        plan_cache.clear()
+        _close_unitypy_env(env)
+
+
+def inventory(data_dir, files=None):
+    """{'textures': [{file, path_id, info: AssetInfo fields}], 'streams': [{file, path_id, class, path, offset, size}]}:
+    every Texture2D and every streamed range of the classes that stream (UnityPy). When `files` is provided, only
+    those serialized filenames under `data_dir` are scanned."""
+    data_dir = Path(data_dir)
+    textures, streams = [], []
+    names = serialized_files(data_dir) if files is None else files
+    for i, name in enumerate(names):
+        _inventory_file(data_dir, name, textures, streams)
+        if (i + 1) % 8 == 0:
+            gc.collect()
+    gc.collect()
     return {'textures': textures, 'streams': streams}
 
 
