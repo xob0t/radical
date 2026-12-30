@@ -577,6 +577,92 @@ const ser::Field kTrailModuleFields[] = {
 };
 SER_TABLE(kTrailModuleTable, "TrailModule", kTrailModuleFields);
 
+struct CollisionModuleData {
+    bool enabled = false;
+    int32_t type = 0;
+    int32_t mode = 0;
+    float collider_force = 0.0f;
+    bool multiply_collider_force_by_particle_size = false;
+    bool multiply_collider_force_by_particle_speed = false;
+    bool multiply_collider_force_by_collision_angle = false;
+    std::vector<u::PPtr> planes;
+    u::PPtr plane0, plane1, plane2, plane3, plane4, plane5;
+    MinMaxCurveData dampen{0.0f};
+    MinMaxCurveData bounce{1.0f};
+    MinMaxCurveData lifetime_loss{0.0f};
+    float min_kill_speed = 0.0f;
+    float max_kill_speed = 10000.0f;
+    float radius_scale = 1.0f;
+    uint32_t collides_with = 0xffffffffu;
+    int32_t max_collision_shapes = 256;
+    int32_t quality = 0;
+    float voxel_size = 0.5f;
+    bool send_collision_messages = false;
+    bool enable_dynamic_colliders = true;
+    bool interior_collisions = false;
+};
+const ser::Field kCollisionModuleFields[] = {
+    SER_FLD(CollisionModuleData, "enabled", Bool, enabled),
+    SER_FLD(CollisionModuleData, "type", I32, type),
+    SER_FLD(CollisionModuleData, "collisionMode", I32, mode),
+    SER_FLD(CollisionModuleData, "colliderForce", F32, collider_force),
+    SER_FLD(CollisionModuleData, "multiplyColliderForceByParticleSize", Bool, multiply_collider_force_by_particle_size),
+    SER_FLD(CollisionModuleData, "multiplyColliderForceByParticleSpeed", Bool,
+            multiply_collider_force_by_particle_speed),
+    SER_FLD(CollisionModuleData, "multiplyColliderForceByCollisionAngle", Bool,
+            multiply_collider_force_by_collision_angle),
+    SER_ARRAY(CollisionModuleData, "m_Planes", planes, &kPPtrVecOps),
+    SER_STRUCT(CollisionModuleData, "plane0", plane0, &u::PPtr::kFields),
+    SER_STRUCT(CollisionModuleData, "plane1", plane1, &u::PPtr::kFields),
+    SER_STRUCT(CollisionModuleData, "plane2", plane2, &u::PPtr::kFields),
+    SER_STRUCT(CollisionModuleData, "plane3", plane3, &u::PPtr::kFields),
+    SER_STRUCT(CollisionModuleData, "plane4", plane4, &u::PPtr::kFields),
+    SER_STRUCT(CollisionModuleData, "plane5", plane5, &u::PPtr::kFields),
+    SER_STRUCT(CollisionModuleData, "m_Dampen", dampen, &kMinMaxCurveTable),
+    SER_STRUCT(CollisionModuleData, "m_Bounce", bounce, &kMinMaxCurveTable),
+    SER_STRUCT(CollisionModuleData, "m_EnergyLossOnCollision", lifetime_loss, &kMinMaxCurveTable),
+    SER_FLD(CollisionModuleData, "minKillSpeed", F32, min_kill_speed),
+    SER_FLD(CollisionModuleData, "maxKillSpeed", F32, max_kill_speed),
+    SER_FLD(CollisionModuleData, "radiusScale", F32, radius_scale),
+    SER_FLD(CollisionModuleData, "collidesWith.m_Bits", U32, collides_with),
+    SER_FLD(CollisionModuleData, "maxCollisionShapes", I32, max_collision_shapes),
+    SER_FLD(CollisionModuleData, "quality", I32, quality),
+    SER_FLD(CollisionModuleData, "voxelSize", F32, voxel_size),
+    SER_FLD(CollisionModuleData, "collisionMessages", Bool, send_collision_messages),
+    SER_FLD(CollisionModuleData, "collidesWithDynamic", Bool, enable_dynamic_colliders),
+    SER_FLD(CollisionModuleData, "interiorCollisions", Bool, interior_collisions),
+};
+SER_TABLE(kCollisionModuleTable, "CollisionModule", kCollisionModuleFields);
+
+struct TriggerModuleData {
+    bool enabled = false;
+    int32_t inside = 0;
+    int32_t outside = 0;
+    int32_t enter = 0;
+    int32_t exit = 0;
+    int32_t collider_query_mode = 0;
+    float radius_scale = 1.0f;
+    std::vector<u::PPtr> primitives;
+    u::PPtr shape0, shape1, shape2, shape3, shape4, shape5;
+};
+const ser::Field kTriggerModuleFields[] = {
+    SER_FLD(TriggerModuleData, "enabled", Bool, enabled),
+    SER_FLD(TriggerModuleData, "inside", I32, inside),
+    SER_FLD(TriggerModuleData, "outside", I32, outside),
+    SER_FLD(TriggerModuleData, "enter", I32, enter),
+    SER_FLD(TriggerModuleData, "exit", I32, exit),
+    SER_FLD(TriggerModuleData, "colliderQueryMode", I32, collider_query_mode),
+    SER_FLD(TriggerModuleData, "radiusScale", F32, radius_scale),
+    SER_ARRAY(TriggerModuleData, "primitives", primitives, &kPPtrVecOps),
+    SER_STRUCT(TriggerModuleData, "collisionShape0", shape0, &u::PPtr::kFields),
+    SER_STRUCT(TriggerModuleData, "collisionShape1", shape1, &u::PPtr::kFields),
+    SER_STRUCT(TriggerModuleData, "collisionShape2", shape2, &u::PPtr::kFields),
+    SER_STRUCT(TriggerModuleData, "collisionShape3", shape3, &u::PPtr::kFields),
+    SER_STRUCT(TriggerModuleData, "collisionShape4", shape4, &u::PPtr::kFields),
+    SER_STRUCT(TriggerModuleData, "collisionShape5", shape5, &u::PPtr::kFields),
+};
+SER_TABLE(kTriggerModuleTable, "TriggerModule", kTriggerModuleFields);
+
 struct ParticleSystemData {
     u::PPtr game_object;
     float duration = 5;
@@ -610,6 +696,8 @@ struct ParticleSystemData {
     NoiseModuleData noise;
     UVModuleData uv;
     SubModuleData sub;
+    CollisionModuleData collision;
+    TriggerModuleData trigger;
     TrailModuleData trail;
 };
 const ser::Field kParticleSystemFields[] = {
@@ -645,6 +733,8 @@ const ser::Field kParticleSystemFields[] = {
     SER_STRUCT(ParticleSystemData, "NoiseModule", noise, &kNoiseModuleTable),
     SER_STRUCT(ParticleSystemData, "UVModule", uv, &kUVModuleTable),
     SER_STRUCT(ParticleSystemData, "SubModule", sub, &kSubModuleTable),
+    SER_STRUCT(ParticleSystemData, "CollisionModule", collision, &kCollisionModuleTable),
+    SER_STRUCT(ParticleSystemData, "TriggerModule", trigger, &kTriggerModuleTable),
     SER_STRUCT(ParticleSystemData, "TrailModule", trail, &kTrailModuleTable),
 };
 SER_TABLE(kParticleSystemTable, "ParticleSystem", kParticleSystemFields);
@@ -1021,7 +1111,7 @@ void apply_config(ser::ObjectHandle h, const ParticleSystemData& d, SystemConfig
         ts.tiles_y = d.uv.tiles_y;
         ts.animation_type = d.uv.animation_type;
         ts.row_index = d.uv.row_index;
-        ts.cycles = d.uv.cycles;
+        ts.cycles = d.uv.cycles > 0.0f ? d.uv.cycles : 1.0f;
         ts.row_mode = d.uv.row_mode >= 0 ? d.uv.row_mode : (d.uv.random_row ? 1 : 0);
         ts.flip_u = d.uv.flip_u;
         ts.flip_v = d.uv.flip_v;
@@ -1045,6 +1135,85 @@ void apply_config(ser::ObjectHandle h, const ParticleSystemData& d, SystemConfig
             if (se.system_id) sm.emitters.push_back(se);
         }
     }
+
+    auto curve_non_default = [](const MinMaxCurveData& cv, float def_val) {
+        return cv.mode != kConstant || cv.scalar != def_val;
+    };
+
+    const CollisionModuleData& col = d.collision;
+    const u::PPtr legacy_planes[6] = {col.plane0, col.plane1, col.plane2, col.plane3, col.plane4, col.plane5};
+    int last_legacy_plane = -1;
+    if (col.planes.empty()) {
+        for (int i = 0; i < 6; ++i) {
+            if (!legacy_planes[i].null()) last_legacy_plane = i;
+        }
+    }
+    if (col.enabled || col.type != 0 || col.mode != 0 || col.collider_force != 0.0f ||
+        col.multiply_collider_force_by_particle_size || col.multiply_collider_force_by_particle_speed ||
+        col.multiply_collider_force_by_collision_angle || curve_non_default(col.dampen, 0.0f) ||
+        curve_non_default(col.bounce, 1.0f) || curve_non_default(col.lifetime_loss, 0.0f) ||
+        col.min_kill_speed != 0.0f || col.max_kill_speed != 10000.0f || col.radius_scale != 1.0f ||
+        col.collides_with != 0xffffffffu || col.max_collision_shapes != 256 || col.quality != 0 ||
+        col.voxel_size != 0.5f || col.send_collision_messages || !col.enable_dynamic_colliders ||
+        col.interior_collisions || !col.planes.empty() || last_legacy_plane >= 0) {
+        CollisionModule& cm = c.collision.ensure();
+        cm.enabled = col.enabled;
+        cm.type = col.type;
+        cm.mode = col.mode;
+        cm.collider_force = col.collider_force;
+        cm.multiply_collider_force_by_particle_size = col.multiply_collider_force_by_particle_size;
+        cm.multiply_collider_force_by_particle_speed = col.multiply_collider_force_by_particle_speed;
+        cm.multiply_collider_force_by_collision_angle = col.multiply_collider_force_by_collision_angle;
+        apply_min_max(col.dampen, cm.dampen);
+        apply_min_max(col.bounce, cm.bounce);
+        apply_min_max(col.lifetime_loss, cm.lifetime_loss);
+        cm.min_kill_speed = col.min_kill_speed;
+        cm.max_kill_speed = col.max_kill_speed;
+        cm.radius_scale = col.radius_scale;
+        cm.collides_with = col.collides_with;
+        cm.max_collision_shapes = col.max_collision_shapes;
+        cm.quality = col.quality;
+        cm.voxel_size = col.voxel_size;
+        cm.send_collision_messages = col.send_collision_messages;
+        cm.enable_dynamic_colliders = col.enable_dynamic_colliders;
+        cm.interior_collisions = col.interior_collisions;
+        if (!col.planes.empty()) {
+            cm.plane_ids.reserve(col.planes.size());
+            for (const u::PPtr& p : col.planes) cm.plane_ids.push_back(load_object_id(h, p));
+        } else if (last_legacy_plane >= 0) {
+            cm.plane_ids.reserve(size_t(last_legacy_plane + 1));
+            for (int i = 0; i <= last_legacy_plane; ++i) cm.plane_ids.push_back(load_object_id(h, legacy_planes[i]));
+        }
+    }
+
+    const TriggerModuleData& trig = d.trigger;
+    const u::PPtr legacy_shapes[6] = {trig.shape0, trig.shape1, trig.shape2, trig.shape3, trig.shape4, trig.shape5};
+    int last_legacy_shape = -1;
+    if (trig.primitives.empty()) {
+        for (int i = 0; i < 6; ++i) {
+            if (!legacy_shapes[i].null()) last_legacy_shape = i;
+        }
+    }
+    if (trig.enabled || trig.inside != 0 || trig.outside != 0 || trig.enter != 0 || trig.exit != 0 ||
+        trig.collider_query_mode != 0 || trig.radius_scale != 1.0f || !trig.primitives.empty() ||
+        last_legacy_shape >= 0) {
+        TriggerModule& tm = c.trigger.ensure();
+        tm.enabled = trig.enabled;
+        tm.inside = trig.inside;
+        tm.outside = trig.outside;
+        tm.enter = trig.enter;
+        tm.exit = trig.exit;
+        tm.collider_query_mode = trig.collider_query_mode;
+        tm.radius_scale = trig.radius_scale;
+        if (!trig.primitives.empty()) {
+            tm.collider_ids.reserve(trig.primitives.size());
+            for (const u::PPtr& p : trig.primitives) tm.collider_ids.push_back(load_object_id(h, p));
+        } else if (last_legacy_shape >= 0) {
+            tm.collider_ids.reserve(size_t(last_legacy_shape + 1));
+            for (int i = 0; i <= last_legacy_shape; ++i) tm.collider_ids.push_back(load_object_id(h, legacy_shapes[i]));
+        }
+    }
+
     c.trails_enabled = d.trail.enabled;
 }
 
@@ -1172,6 +1341,10 @@ void remap_references(ParticleSystem* ps, int32_t (*remap)(int32_t, void*), void
                    mapped(c.shape.skinned_mesh_renderer_id) != c.shape.skinned_mesh_renderer_id;
     if (c.sub_emitters)
         for (const SubEmitter& e : c.sub_emitters.raw()->emitters) changed = changed || mapped(e.system_id) != e.system_id;
+    if (c.collision)
+        for (int32_t id : c.collision.raw()->plane_ids) changed = changed || mapped(id) != id;
+    if (c.trigger)
+        for (int32_t id : c.trigger.raw()->collider_ids) changed = changed || mapped(id) != id;
     if (!changed) return;
     SystemConfig& w = ps->edit();
     w.main.custom_space_id = mapped(w.main.custom_space_id);
@@ -1180,6 +1353,10 @@ void remap_references(ParticleSystem* ps, int32_t (*remap)(int32_t, void*), void
     w.shape.skinned_mesh_renderer_id = mapped(w.shape.skinned_mesh_renderer_id);
     if (w.sub_emitters)
         for (SubEmitter& e : w.sub_emitters.ensure().emitters) e.system_id = mapped(e.system_id);
+    if (w.collision)
+        for (int32_t& id : w.collision.ensure().plane_ids) id = mapped(id);
+    if (w.trigger)
+        for (int32_t& id : w.trigger.ensure().collider_ids) id = mapped(id);
 }
 
 void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids) {

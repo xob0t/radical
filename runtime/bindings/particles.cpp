@@ -11,6 +11,7 @@
 // - Particle[] arrays arrive as a BlittableArrayWrapper over the array, written and read in place.
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 
@@ -246,6 +247,9 @@ enum CurveSlotBase : uint32_t {
     kSlotRotSpeedX = 82,
     kSlotRotSpeedY = 84,
     kSlotRotSpeedZ = 86,
+    kSlotColDampen = 88,
+    kSlotColBounce = 90,
+    kSlotColLifetimeLoss = 92,
     kSlotBurstBase = 128,
 };
 
@@ -340,7 +344,24 @@ Particle particle_from_managed(const ManagedParticle& m) {
     p.start_color = m.start_color;
     p.seed = m.random_seed;
     p.fresh = false;
+    p.trigger_inside = false;
     return p;
+}
+
+void particle_to_managed(const Particle& p, ManagedParticle& m) {
+    std::memset(&m, 0, sizeof m);
+    m.position = p.position;
+    m.velocity = p.velocity;
+    m.animated_velocity = p.animated_velocity;
+    m.initial_velocity = p.velocity;
+    m.axis_of_rotation = {0, 0, 1};
+    m.rotation = p.rotation;
+    m.angular_velocity = p.angular_velocity;
+    m.start_size = p.start_size;
+    m.start_color = p.start_color;
+    m.random_seed = p.seed;
+    m.lifetime = p.lifetime;
+    m.start_lifetime = p.start_lifetime;
 }
 
 void to_blittable(const ParticleSystem& ps, uint32_t slot_base, const MinMaxCurve& c, MinMaxCurveBlittable* out) {
@@ -752,23 +773,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,U
     int32_t n = size < 0 ? w->size : std::min(size, w->size);
     n = std::min(n, live - offset);
     auto* out = static_cast<ManagedParticle*>(w->data);
-    for (int32_t i = 0; i < n; i++) {
-        const Particle& p = ps->particles[size_t(offset + i)];
-        ManagedParticle& m = out[i];
-        std::memset(&m, 0, sizeof m);
-        m.position = p.position;
-        m.velocity = p.velocity;
-        m.animated_velocity = p.animated_velocity;
-        m.initial_velocity = p.velocity;
-        m.axis_of_rotation = {0, 0, 1};
-        m.rotation = p.rotation;
-        m.angular_velocity = p.angular_velocity;
-        m.start_size = p.start_size;
-        m.start_color = p.start_color;
-        m.random_seed = p.seed;
-        m.lifetime = p.lifetime;
-        m.start_lifetime = p.start_lifetime;
-    }
+    for (int32_t i = 0; i < n; i++) particle_to_managed(ps->particles[size_t(offset + i)], out[i]);
     return std::max(0, n);
 }
 
@@ -783,6 +788,13 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
     n = std::clamp(n, 0, std::max(0, max - offset));
     // Unity keeps the particles before `offset` and replaces the rest with the array's.
     ps->particles.resize(size_t(offset));
+    if (ps->physics_state) {
+        for (auto& list : ps->physics_state->trigger_events) {
+            for (TriggerParticleEntry& e : list) {
+                if (e.live_index >= uint32_t(offset)) e.live_index = ParticlePhysicsState::kInvalidTriggerLiveIndex;
+            }
+        }
+    }
     if (ps->particles.capacity() < size_t(offset + n)) ps->particles.reserve(size_t(offset + n));
     const auto* in = static_cast<const ManagedParticle*>(w->data);
     for (int32_t i = 0; i < n; i++) {
@@ -1660,8 +1672,117 @@ PS_OPT_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, enabled, bool, "S
                    v.enabled = x, false)
 PS_OPT_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, mode, int32_t,
                    "UnityEngine.ParticleSystemAnimationMode", v.mode, v.mode = x, 0)
+PS_OPT_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, cycleCount, int32_t, "System.Int32",
+                   std::max(1, int32_t(std::lround(v.cycles))), v.cycles = float(std::max(1, x)), 1)
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TextureSheetAnimationModule::get_cycleCount_Injected(UnityEngine.ParticleSystem/"
+    "TextureSheetAnimationModule&)",
+    int32_t, sheet_get_cycle_count_injected, (ModuleRef* m)) {
+    return TextureSheetAnimationModule_get_cycleCount(m);
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TextureSheetAnimationModule::set_cycleCount_Injected(UnityEngine.ParticleSystem/"
+    "TextureSheetAnimationModule&,System.Int32)",
+    void, sheet_set_cycle_count_injected, (ModuleRef* m, int32_t x)) {
+    TextureSheetAnimationModule_set_cycleCount(m, x);
+}
 PS_OPT_MODULE_PROP(SubEmittersModule, sub_emitters, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
 
+// Helper macro registering both Unity 6 direct and Unity 2020 *_Injected scalar accessors for optional modules.
+#define PS_OPT_MODULE_PROP_BOTH(module, member, prop, getter_type, arg, expr_get, stmt_set, def)                 \
+    PS_OPT_MODULE_PROP(module, member, prop, getter_type, arg, expr_get, stmt_set, def)                           \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::get_" #prop "_Injected(UnityEngine.ParticleSystem/"    \
+                  #module "&)",                                                                                   \
+                  getter_type, module##_get_##prop##_injected, (ModuleRef* m)) {                                  \
+        return module##_get_##prop(m);                                                                            \
+    }                                                                                                             \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop "_Injected(UnityEngine.ParticleSystem/"    \
+                  #module "&," arg ")",                                                                           \
+                  void, module##_set_##prop##_injected, (ModuleRef* m, getter_type x)) {                          \
+        module##_set_##prop(m, x);                                                                                \
+    }
+
+#define PS_OPT_CURVE_2020(module, member, prop, field, slot_base)                                                 \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::get_" #prop                                            \
+                  "_Injected(UnityEngine.ParticleSystem/" #module "&,UnityEngine.ParticleSystem/MinMaxCurve&)",   \
+                  void, module##_get_##prop##_curve_2020, (ModuleRef* m, ManagedMinMaxCurve* out)) {              \
+        if (!out) return;                                                                                         \
+        if (ParticleSystem* ps = sys(m)) to_managed_curve(ps->cfg().member.get().field, out);                     \
+        else std::memset(out, 0, sizeof *out);                                                                    \
+    }                                                                                                             \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop                                            \
+                  "_Injected(UnityEngine.ParticleSystem/" #module "&,UnityEngine.ParticleSystem/MinMaxCurve&)",   \
+                  void, module##_set_##prop##_curve_2020, (ModuleRef* m, ManagedMinMaxCurve* in)) {               \
+        if (ParticleSystem* ps = for_write(m))                                                                    \
+            from_managed_curve(ps, slot_base, in, ps->edit().member.ensure().field);                              \
+    }
+
+// CollisionModule (2D World collisions simulated in runtime/particles/simulate.cpp).
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, type, int32_t, "UnityEngine.ParticleSystemCollisionType", v.type,
+                        v.type = x, 0)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, mode, int32_t, "UnityEngine.ParticleSystemCollisionMode", v.mode,
+                        v.mode = x, 0)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, quality, int32_t, "UnityEngine.ParticleSystemCollisionQuality",
+                        v.quality, v.quality = x, 0)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, voxelSize, float, "System.Single", v.voxel_size, v.voxel_size = x,
+                        0.5f)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, radiusScale, float, "System.Single", v.radius_scale,
+                        v.radius_scale = x, 1.0f)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, sendCollisionMessages, bool, "System.Boolean",
+                        v.send_collision_messages, v.send_collision_messages = x, false)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, enableDynamicColliders, bool, "System.Boolean",
+                        v.enable_dynamic_colliders, v.enable_dynamic_colliders = x, true)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, enableInteriorCollisions, bool, "System.Boolean",
+                        v.interior_collisions, v.interior_collisions = x, false)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, maxCollisionShapes, int32_t, "System.Int32",
+                        v.max_collision_shapes, v.max_collision_shapes = std::max(0, x), 256)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, minKillSpeed, float, "System.Single", v.min_kill_speed,
+                        v.min_kill_speed = x, 0.0f)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, maxKillSpeed, float, "System.Single", v.max_kill_speed,
+                        v.max_kill_speed = x, 10000.0f)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, colliderForce, float, "System.Single", v.collider_force,
+                        v.collider_force = x, 0.0f)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, multiplyColliderForceByParticleSize, bool, "System.Boolean",
+                        v.multiply_collider_force_by_particle_size, v.multiply_collider_force_by_particle_size = x,
+                        false)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, multiplyColliderForceByParticleSpeed, bool, "System.Boolean",
+                        v.multiply_collider_force_by_particle_speed, v.multiply_collider_force_by_particle_speed = x,
+                        false)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, multiplyColliderForceByCollisionAngle, bool, "System.Boolean",
+                        v.multiply_collider_force_by_collision_angle, v.multiply_collider_force_by_collision_angle = x,
+                        false)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, dampenMultiplier, float, "System.Single", multiplier(v.dampen),
+                        set_multiplier(v.dampen, x), 0.0f)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, bounceMultiplier, float, "System.Single", multiplier(v.bounce),
+                        set_multiplier(v.bounce, x), 1.0f)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, lifetimeLossMultiplier, float, "System.Single",
+                        multiplier(v.lifetime_loss), set_multiplier(v.lifetime_loss, x), 0.0f)
+PS_OPT_CURVE(CollisionModule, collision, dampen, dampen, kSlotColDampen)
+PS_OPT_CURVE(CollisionModule, collision, bounce, bounce, kSlotColBounce)
+PS_OPT_CURVE(CollisionModule, collision, lifetimeLoss, lifetime_loss, kSlotColLifetimeLoss)
+PS_OPT_CURVE_2020(CollisionModule, collision, dampen, dampen, kSlotColDampen)
+PS_OPT_CURVE_2020(CollisionModule, collision, bounce, bounce, kSlotColBounce)
+PS_OPT_CURVE_2020(CollisionModule, collision, lifetimeLoss, lifetime_loss, kSlotColLifetimeLoss)
+
+// TriggerModule (2D trigger overlap & callbacks simulated in runtime/particles/simulate.cpp).
+PS_OPT_MODULE_PROP_BOTH(TriggerModule, trigger, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP_BOTH(TriggerModule, trigger, inside, int32_t, "UnityEngine.ParticleSystemOverlapAction", v.inside,
+                        v.inside = x, 0)
+PS_OPT_MODULE_PROP_BOTH(TriggerModule, trigger, outside, int32_t, "UnityEngine.ParticleSystemOverlapAction", v.outside,
+                        v.outside = x, 0)
+PS_OPT_MODULE_PROP_BOTH(TriggerModule, trigger, enter, int32_t, "UnityEngine.ParticleSystemOverlapAction", v.enter,
+                        v.enter = x, 0)
+PS_OPT_MODULE_PROP_BOTH(TriggerModule, trigger, exit, int32_t, "UnityEngine.ParticleSystemOverlapAction", v.exit,
+                        v.exit = x, 0)
+PS_OPT_MODULE_PROP_BOTH(TriggerModule, trigger, radiusScale, float, "System.Single", v.radius_scale,
+                        v.radius_scale = x, 1.0f)
+PS_OPT_MODULE_PROP_BOTH(TriggerModule, trigger, colliderQueryMode, int32_t,
+                        "UnityEngine.ParticleSystemColliderQueryMode", v.collider_query_mode,
+                        v.collider_query_mode = x, 0)
+
+#undef PS_OPT_CURVE_2020
+#undef PS_OPT_MODULE_PROP_BOTH
 #undef PS_OPT_VEC2
 #undef PS_OPT_GRADIENT
 #undef PS_OPT_CURVE
@@ -1714,43 +1835,493 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/TrailModule::get_worldSpace()", bool, 
     return false;
 }
 
-// CollisionModule: particle collisions are not simulated; state is stored per-system config.
-RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_enabled_Injected(UnityEngine.ParticleSystem/CollisionModule&)",
-              bool, collision_get_enabled_injected, (ModuleRef* m)) {
+// CollisionModule LayerMask & Planes.
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::get_collidesWith_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,UnityEngine.LayerMask&)",
+    void, collision_get_collides_with, (ModuleRef* m, int32_t* out)) {
+    if (!out) return;
     ParticleSystem* ps = sys(m);
-    return ps && ps->cfg().collision_enabled;
+    *out = ps ? int32_t(ps->cfg().collision.get().collides_with) : -1;
 }
-RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::set_enabled_Injected(UnityEngine.ParticleSystem/CollisionModule&,System.Boolean)",
-              void, collision_set_enabled_injected, (ModuleRef* m, bool v)) {
-    if (ParticleSystem* ps = for_write(m)) ps->edit().collision_enabled = v;
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::set_collidesWith_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,UnityEngine.LayerMask&)",
+    void, collision_set_collides_with, (ModuleRef* m, const int32_t* in)) {
+    if (ParticleSystem* ps = for_write(m); ps && in) ps->edit().collision.ensure().collides_with = uint32_t(*in);
 }
-RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_enabled()", bool, collision_get_enabled_direct,
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_planeCount()", int32_t, collision_get_plane_count,
               (ModuleRef* m)) {
-    return collision_get_enabled_injected(m);
-}
-RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::set_enabled(System.Boolean)", void,
-              collision_set_enabled_direct, (ModuleRef* m, bool v)) {
-    collision_set_enabled_injected(m, v);
-}
-RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_sendCollisionMessages_Injected(UnityEngine.ParticleSystem/CollisionModule&)",
-              bool, collision_get_send_messages_injected, (ModuleRef* m)) {
     ParticleSystem* ps = sys(m);
-    return ps && ps->cfg().collision_send_messages;
+    return ps && ps->cfg().collision ? int32_t(ps->cfg().collision.raw()->plane_ids.size()) : 0;
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::get_planeCount_Injected(UnityEngine.ParticleSystem/CollisionModule&)",
+    int32_t, collision_get_plane_count_injected, (ModuleRef* m)) {
+    return collision_get_plane_count(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_maxPlaneCount()", int32_t, collision_get_max_plane_count,
+              (ModuleRef* m)) {
+    return std::max<int32_t>(6, collision_get_plane_count(m));
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::get_maxPlaneCount_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&)",
+    int32_t, collision_get_max_plane_count_injected, (ModuleRef* m)) {
+    return collision_get_max_plane_count(m);
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::AddPlane_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,System.IntPtr)",
+    void, collision_add_plane, (ModuleRef* m, intptr_t tr)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        Object* o = object_from_ptr(tr);
+        const bool ok = o && !o->is_destroyed() &&
+                        (o->class_id == ClassID::Transform || o->class_id == ClassID::RectTransform);
+        ps->edit().collision.ensure().plane_ids.push_back(ok ? o->instance_id : 0);
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::AddPlane_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,UnityEngine.Transform)",
+    void, collision_add_plane_2020, (ModuleRef* m, Il2CppObject* tr)) {
+    collision_add_plane(m, managed::cached_ptr(tr));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::AddPlane(UnityEngine.Transform)", void,
+              collision_add_plane_direct, (ModuleRef* m, Il2CppObject* tr)) {
+    collision_add_plane(m, managed::cached_ptr(tr));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::RemovePlane(System.Int32)", void, collision_remove_plane,
+              (ModuleRef* m, int32_t index)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        auto& ids = ps->edit().collision.ensure().plane_ids;
+        if (index >= 0 && size_t(index) < ids.size()) ids.erase(ids.begin() + index);
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::RemovePlane_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,System.Int32)",
+    void, collision_remove_plane_injected, (ModuleRef* m, int32_t index)) {
+    collision_remove_plane(m, index);
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::RemovePlaneObject_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,System.IntPtr)",
+    void, collision_remove_plane_object, (ModuleRef* m, intptr_t tr)) {
+    if (ParticleSystem* ps = for_write(m); ps && ps->cfg().collision) {
+        Object* o = object_from_ptr(tr);
+        if (!o) return;
+        auto& ids = ps->edit().collision.ensure().plane_ids;
+        ids.erase(std::remove(ids.begin(), ids.end(), o->instance_id), ids.end());
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::RemovePlaneObject_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,UnityEngine.Transform)",
+    void, collision_remove_plane_object_2020, (ModuleRef* m, Il2CppObject* tr)) {
+    collision_remove_plane_object(m, managed::cached_ptr(tr));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::RemovePlane(UnityEngine.Transform)", void,
+              collision_remove_plane_object_direct, (ModuleRef* m, Il2CppObject* tr)) {
+    collision_remove_plane_object(m, managed::cached_ptr(tr));
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::SetPlane_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,System.Int32,System.IntPtr)",
+    void, collision_set_plane, (ModuleRef* m, int32_t index, intptr_t tr)) {
+    constexpr int32_t kMaxPlaneIndex = 1024;
+    if (ParticleSystem* ps = for_write(m); ps && index >= 0 && index <= kMaxPlaneIndex) {
+        auto& ids = ps->edit().collision.ensure().plane_ids;
+        if (size_t(index) >= ids.size()) ids.resize(size_t(index) + 1, 0);
+        Object* o = object_from_ptr(tr);
+        const bool ok = o && !o->is_destroyed() &&
+                        (o->class_id == ClassID::Transform || o->class_id == ClassID::RectTransform);
+        ids[size_t(index)] = ok ? o->instance_id : 0;
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::SetPlane_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,System.Int32,UnityEngine.Transform)",
+    void, collision_set_plane_2020, (ModuleRef* m, int32_t index, Il2CppObject* tr)) {
+    collision_set_plane(m, index, managed::cached_ptr(tr));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::SetPlane(System.Int32,UnityEngine.Transform)", void,
+              collision_set_plane_direct, (ModuleRef* m, int32_t index, Il2CppObject* tr)) {
+    collision_set_plane(m, index, managed::cached_ptr(tr));
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::GetPlane_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,System.Int32)",
+    intptr_t, collision_get_plane, (ModuleRef* m, int32_t index)) {
+    static const bool direct = module_getter_returns_wrapper("CollisionModule", "GetPlane_Injected", 2);
+    ParticleSystem* ps = sys(m);
+    if (!ps || !ps->cfg().collision) return 0;
+    const auto& ids = ps->cfg().collision.raw()->plane_ids;
+    if (index < 0 || size_t(index) >= ids.size()) return 0;
+    return return_module_object(find_object(ids[size_t(index)]), direct);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::GetPlane(System.Int32)", Il2CppObject*,
+              collision_get_plane_direct, (ModuleRef* m, int32_t index)) {
+    ParticleSystem* ps = sys(m);
+    if (!ps || !ps->cfg().collision) return nullptr;
+    const auto& ids = ps->cfg().collision.raw()->plane_ids;
+    if (index < 0 || size_t(index) >= ids.size()) return nullptr;
+    return managed::wrapper_of(find_object(ids[size_t(index)]));
 }
 
-RADICAL_ICALL("UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents(UnityEngine.ParticleSystem,UnityEngine.GameObject,System.Collections.Generic.List_UnityEngine_ParticleCollisionEvent)",
-              int32_t, ps_ext_get_collision_events, (Il2CppObject*, Il2CppObject*, Il2CppObject* list)) {
-    if (list)
-        bindings::resize_list<ManagedParticleCollisionEvent>(list, 0, "ParticlePhysicsExtensions.GetCollisionEvents");
-    return 0;
+// TriggerModule collider list.
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::get_colliderCount()", int32_t, trigger_get_collider_count,
+              (ModuleRef* m)) {
+    ParticleSystem* ps = sys(m);
+    return ps && ps->cfg().trigger ? int32_t(ps->cfg().trigger.raw()->collider_ids.size()) : 0;
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::get_colliderCount_Injected(UnityEngine.ParticleSystem/TriggerModule&)",
+    int32_t, trigger_get_collider_count_injected, (ModuleRef* m)) {
+    return trigger_get_collider_count(m);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::get_maxColliderCount()", int32_t,
+              trigger_get_max_collider_count, (ModuleRef* m)) {
+    return std::max<int32_t>(6, trigger_get_collider_count(m));
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::get_maxColliderCount_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&)",
+    int32_t, trigger_get_max_collider_count_injected, (ModuleRef* m)) {
+    return trigger_get_max_collider_count(m);
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::AddCollider_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,System.IntPtr)",
+    void, trigger_add_collider, (ModuleRef* m, intptr_t col)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        Object* o = object_from_ptr(col);
+        ps->edit().trigger.ensure().collider_ids.push_back((o && !o->is_destroyed()) ? o->instance_id : 0);
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::AddCollider_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,UnityEngine.Component)",
+    void, trigger_add_collider_2020, (ModuleRef* m, Il2CppObject* col)) {
+    trigger_add_collider(m, managed::cached_ptr(col));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::AddCollider(UnityEngine.Component)", void,
+              trigger_add_collider_direct, (ModuleRef* m, Il2CppObject* col)) {
+    trigger_add_collider(m, managed::cached_ptr(col));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::RemoveCollider(System.Int32)", void, trigger_remove_collider,
+              (ModuleRef* m, int32_t index)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        auto& ids = ps->edit().trigger.ensure().collider_ids;
+        if (index >= 0 && size_t(index) < ids.size()) ids.erase(ids.begin() + index);
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::RemoveCollider_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,System.Int32)",
+    void, trigger_remove_collider_injected, (ModuleRef* m, int32_t index)) {
+    trigger_remove_collider(m, index);
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::RemoveColliderObject_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,System.IntPtr)",
+    void, trigger_remove_collider_object, (ModuleRef* m, intptr_t col)) {
+    if (ParticleSystem* ps = for_write(m); ps && ps->cfg().trigger) {
+        Object* o = object_from_ptr(col);
+        if (!o) return;
+        auto& ids = ps->edit().trigger.ensure().collider_ids;
+        ids.erase(std::remove(ids.begin(), ids.end(), o->instance_id), ids.end());
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::RemoveColliderObject_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,UnityEngine.Component)",
+    void, trigger_remove_collider_object_2020, (ModuleRef* m, Il2CppObject* col)) {
+    trigger_remove_collider_object(m, managed::cached_ptr(col));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::RemoveCollider(UnityEngine.Component)", void,
+              trigger_remove_collider_object_direct, (ModuleRef* m, Il2CppObject* col)) {
+    trigger_remove_collider_object(m, managed::cached_ptr(col));
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::SetCollider_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,System.Int32,System.IntPtr)",
+    void, trigger_set_collider, (ModuleRef* m, int32_t index, intptr_t col)) {
+    constexpr int32_t kMaxColliderIndex = 1024;
+    if (ParticleSystem* ps = for_write(m); ps && index >= 0 && index <= kMaxColliderIndex) {
+        auto& ids = ps->edit().trigger.ensure().collider_ids;
+        if (size_t(index) >= ids.size()) ids.resize(size_t(index) + 1, 0);
+        Object* o = object_from_ptr(col);
+        ids[size_t(index)] = (o && !o->is_destroyed()) ? o->instance_id : 0;
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::SetCollider_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,System.Int32,UnityEngine.Component)",
+    void, trigger_set_collider_2020, (ModuleRef* m, int32_t index, Il2CppObject* col)) {
+    trigger_set_collider(m, index, managed::cached_ptr(col));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::SetCollider(System.Int32,UnityEngine.Component)", void,
+              trigger_set_collider_direct, (ModuleRef* m, int32_t index, Il2CppObject* col)) {
+    trigger_set_collider(m, index, managed::cached_ptr(col));
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::GetCollider_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,System.Int32)",
+    intptr_t, trigger_get_collider, (ModuleRef* m, int32_t index)) {
+    static const bool direct = module_getter_returns_wrapper("TriggerModule", "GetCollider_Injected", 2);
+    ParticleSystem* ps = sys(m);
+    if (!ps || !ps->cfg().trigger) return 0;
+    const auto& ids = ps->cfg().trigger.raw()->collider_ids;
+    if (index < 0 || size_t(index) >= ids.size()) return 0;
+    return return_module_object(find_object(ids[size_t(index)]), direct);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::GetCollider(System.Int32)", Il2CppObject*,
+              trigger_get_collider_direct, (ModuleRef* m, int32_t index)) {
+    ParticleSystem* ps = sys(m);
+    if (!ps || !ps->cfg().trigger) return nullptr;
+    const auto& ids = ps->cfg().trigger.raw()->collider_ids;
+    if (index < 0 || size_t(index) >= ids.size()) return nullptr;
+    return managed::wrapper_of(find_object(ids[size_t(index)]));
+}
+
+// ParticleSystemExtensionsImpl: Collision events and Trigger particles.
+namespace {
+
+void collect_collision_events(const ParticleSystem* ps, const GameObject* go,
+                              std::vector<ManagedParticleCollisionEvent>& out) {
+    out.clear();
+    if (!ps || !go || !ps->physics_state) return;
+    const int32_t go_id = go->instance_id;
+    for (const ParticleCollisionEvent& ev : ps->physics_state->collision_events) {
+        if (ev.target_go_id != go_id && ev.collider_go_id != go_id) continue;
+        ManagedParticleCollisionEvent m{};
+        m.intersection = ev.intersection;
+        m.normal = ev.normal;
+        m.velocity = ev.velocity;
+        m.collider_instance_id = ev.collider_instance_id;
+        out.push_back(m);
+    }
+}
+
+void collect_trigger_particles(const ParticleSystem* ps, int32_t type, std::vector<ManagedParticle>& out) {
+    out.clear();
+    if (!ps || !ps->physics_state || type < 0 || type >= 4) return;
+    const auto& entries = ps->physics_state->trigger_events[type];
+    out.reserve(entries.size());
+    for (const TriggerParticleEntry& e : entries) {
+        ManagedParticle m{};
+        particle_to_managed(e.particle, m);
+        out.push_back(m);
+    }
+}
+
+void apply_trigger_particles(ParticleSystem* ps, int32_t type, const ManagedParticle* data, size_t data_count,
+                             int32_t offset, int32_t count) {
+    if (!ps || !ps->physics_state || !data || type < 0 || type >= 4 || offset < 0 || count <= 0) return;
+    auto& entries = ps->physics_state->trigger_events[type];
+    const size_t avail = std::min(entries.size(), data_count);
+    if (size_t(offset) >= avail) return;
+    const size_t n = std::min(size_t(count), avail - size_t(offset));
+    bool any_dead = false;
+    bool any_changed = false;
+    for (size_t k = 0; k < n; ++k) {
+        const size_t slot = size_t(offset) + k;
+        TriggerParticleEntry& entry = entries[slot];
+        if (entry.live_index == ParticlePhysicsState::kInvalidTriggerLiveIndex) continue;
+        Particle updated = particle_from_managed(data[slot]);
+        size_t live = ps->particles.size();
+        if (entry.live_index < ps->particles.size() && ps->particles[entry.live_index].seed == entry.particle.seed) {
+            live = entry.live_index;
+        } else if (entry.particle.seed != 0) {
+            for (size_t j = 0; j < ps->particles.size(); ++j) {
+                if (ps->particles[j].seed == entry.particle.seed) {
+                    live = j;
+                    break;
+                }
+            }
+        }
+        if (live < ps->particles.size()) {
+            updated.trigger_inside = ps->particles[live].trigger_inside;
+            ps->particles[live] = updated;
+            entry.particle = updated;
+            entry.live_index = uint32_t(live);
+            any_changed = true;
+            if (!(updated.lifetime > 0.0f)) any_dead = true;
+        }
+    }
+    if (any_dead) {
+        auto& v = ps->particles;
+        for (size_t i = 0; i < v.size();) {
+            if (!(v[i].lifetime > 0.0f)) {
+                ps->physics_state->on_particle_swap_remove(uint32_t(i), uint32_t(v.size() - 1));
+                v[i] = v.back();
+                v.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+    if (any_changed) particles::sync_nonempty(ps);
+}
+
+}  // namespace
+
+// ParticleCollisionEvent.colliderComponent (Unity 6000.3 EntityId&, Unity 6000.0 Int32, Unity 2020 direct).
+RADICAL_ICALL("UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent_Injected(UnityEngine.EntityId&)",
+              intptr_t, particle_collision_event_to_collider_6000_3, (int32_t* entity_id)) {
+    if (!entity_id || *entity_id == 0) return 0;
+    return managed::return_object(find_object(*entity_id));
+}
+RADICAL_ICALL("UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent_Injected(System.Int32)", intptr_t,
+              particle_collision_event_to_collider_6000_0, (int32_t instance_id)) {
+    return instance_id ? managed::return_object(find_object(instance_id)) : 0;
+}
+RADICAL_ICALL("UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent(System.Int32)", Il2CppObject*,
+              particle_collision_event_to_collider_2020, (int32_t instance_id)) {
+    return instance_id ? managed::wrapper_of(find_object(instance_id)) : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystemExtensionsImpl::GetSafeCollisionEventSize_Injected(System.IntPtr)", int32_t,
+              ps_ext_get_safe_collision_event_size_injected, (intptr_t ps_ptr)) {
+    ParticleSystem* ps = sys(ps_ptr);
+    return (ps && ps->physics_state) ? int32_t(ps->physics_state->collision_events.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystemExtensionsImpl::GetSafeCollisionEventSize(UnityEngine.ParticleSystem)",
+              int32_t, ps_ext_get_safe_collision_event_size, (Il2CppObject* ps_obj)) {
+    return ps_ext_get_safe_collision_event_size_injected(managed::cached_ptr(ps_obj));
 }
 
 RADICAL_ICALL(
-    "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents_Injected(System.IntPtr,System.IntPtr,UnityEngine.Bindings.BlittableListWrapper&)",
+    "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents(UnityEngine.ParticleSystem,UnityEngine.GameObject,"
+    "System.Collections.Generic.List_UnityEngine_ParticleCollisionEvent)",
+    int32_t, ps_ext_get_collision_events, (Il2CppObject* ps_obj, Il2CppObject* go_obj, Il2CppObject* list)) {
+    if (!list) return 0;
+    std::vector<ManagedParticleCollisionEvent> out;
+    collect_collision_events(sys(managed::cached_ptr(ps_obj)), object_cast<GameObject>(managed::cached_ptr(go_obj)),
+                             out);
+    bindings::fill_list<ManagedParticleCollisionEvent>(list, out.data(), out.size(),
+                                                       "ParticlePhysicsExtensions.GetCollisionEvents");
+    return int32_t(out.size());
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents_Injected(System.IntPtr,System.IntPtr,"
+    "UnityEngine.Bindings.BlittableListWrapper&)",
     int32_t, ps_ext_get_collision_events_injected,
-    (intptr_t /*ps*/, intptr_t /*go*/, bindings::BlittableListWrapper* list)) {
-    static const std::vector<ManagedParticleCollisionEvent> kEmpty;
-    return bindings::fill_blittable_list(list, kEmpty);
+    (intptr_t ps_ptr, intptr_t go_ptr, bindings::BlittableListWrapper* list)) {
+    std::vector<ManagedParticleCollisionEvent> out;
+    collect_collision_events(sys(ps_ptr), object_cast<GameObject>(go_ptr), out);
+    return bindings::fill_blittable_list(list, out);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEventsDeprecated_Injected(System.IntPtr,System.IntPtr,"
+    "UnityEngine.Bindings.BlittableArrayWrapper&)",
+    int32_t, ps_ext_get_collision_events_deprecated_injected,
+    (intptr_t ps_ptr, intptr_t go_ptr, BlittableArrayWrapper* arr)) {
+    if (!arr || !arr->data || arr->size <= 0) return 0;
+    std::vector<ManagedParticleCollisionEvent> out;
+    collect_collision_events(sys(ps_ptr), object_cast<GameObject>(go_ptr), out);
+    const int32_t n = std::min<int32_t>(arr->size, int32_t(out.size()));
+    if (n > 0) std::memcpy(arr->data, out.data(), size_t(n) * sizeof(ManagedParticleCollisionEvent));
+    return n;
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEventsDeprecated(UnityEngine.ParticleSystem,"
+    "UnityEngine.GameObject,UnityEngine.ParticleCollisionEvent[])",
+    int32_t, ps_ext_get_collision_events_deprecated,
+    (Il2CppObject* ps_obj, Il2CppObject* go_obj, Il2CppArray* arr)) {
+    auto view = particle_array(arr);
+    return ps_ext_get_collision_events_deprecated_injected(managed::cached_ptr(ps_obj), managed::cached_ptr(go_obj),
+                                                           &view);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetSafeTriggerParticlesSize_Injected(System.IntPtr,System.Int32)",
+    int32_t, ps_ext_get_safe_trigger_particles_size_injected, (intptr_t ps_ptr, int32_t type)) {
+    ParticleSystem* ps = sys(ps_ptr);
+    if (!ps || !ps->physics_state || type < 0 || type >= 4) return 0;
+    return int32_t(ps->physics_state->trigger_events[type].size());
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetSafeTriggerParticlesSize(UnityEngine.ParticleSystem,System.Int32)",
+    int32_t, ps_ext_get_safe_trigger_particles_size, (Il2CppObject* ps_obj, int32_t type)) {
+    return ps_ext_get_safe_trigger_particles_size_injected(managed::cached_ptr(ps_obj), type);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetTriggerParticles_Injected(System.IntPtr,System.Int32,System.Object)",
+    int32_t, ps_ext_get_trigger_particles_obj_injected, (intptr_t ps_ptr, int32_t type, Il2CppObject* list)) {
+    if (!list) return 0;
+    std::vector<ManagedParticle> out;
+    collect_trigger_particles(sys(ps_ptr), type, out);
+    bindings::fill_list<ManagedParticle>(list, out.data(), out.size(), "ParticlePhysicsExtensions.GetTriggerParticles");
+    return int32_t(out.size());
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetTriggerParticles_Injected(System.IntPtr,System.Int32,"
+    "UnityEngine.Bindings.BlittableListWrapper&)",
+    int32_t, ps_ext_get_trigger_particles_blittable_injected,
+    (intptr_t ps_ptr, int32_t type, bindings::BlittableListWrapper* list)) {
+    std::vector<ManagedParticle> out;
+    collect_trigger_particles(sys(ps_ptr), type, out);
+    return bindings::fill_blittable_list(list, out);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetTriggerParticles(UnityEngine.ParticleSystem,System.Int32,"
+    "System.Object)",
+    int32_t, ps_ext_get_trigger_particles_obj, (Il2CppObject* ps_obj, int32_t type, Il2CppObject* list)) {
+    return ps_ext_get_trigger_particles_obj_injected(managed::cached_ptr(ps_obj), type, list);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::GetTriggerParticles(UnityEngine.ParticleSystem,System.Int32,"
+    "System.Collections.Generic.List_UnityEngine_ParticleSystem_Particle)",
+    int32_t, ps_ext_get_trigger_particles_list, (Il2CppObject* ps_obj, int32_t type, Il2CppObject* list)) {
+    return ps_ext_get_trigger_particles_obj_injected(managed::cached_ptr(ps_obj), type, list);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles_Injected(System.IntPtr,System.Int32,System.Object,"
+    "System.Int32,System.Int32)",
+    void, ps_ext_set_trigger_particles_obj_injected,
+    (intptr_t ps_ptr, int32_t type, Il2CppObject* list, int32_t offset, int32_t count)) {
+    size_t n = 0;
+    const ManagedParticle* data =
+        bindings::read_list<ManagedParticle>(list, n, "ParticlePhysicsExtensions.SetTriggerParticles");
+    apply_trigger_particles(for_write(ps_ptr), type, data, n, offset, count);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles_Injected(System.IntPtr,System.Int32,"
+    "UnityEngine.Bindings.BlittableListWrapper&,System.Int32,System.Int32)",
+    void, ps_ext_set_trigger_particles_blittable_injected,
+    (intptr_t ps_ptr, int32_t type, bindings::BlittableListWrapper* list, int32_t offset, int32_t count)) {
+    if (!list || !list->array.data || list->list_size <= 0) return;
+    apply_trigger_particles(for_write(ps_ptr), type, static_cast<const ManagedParticle*>(list->array.data),
+                            size_t(list->list_size), offset, count);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles(UnityEngine.ParticleSystem,System.Int32,"
+    "System.Object,System.Int32,System.Int32)",
+    void, ps_ext_set_trigger_particles_obj,
+    (Il2CppObject* ps_obj, int32_t type, Il2CppObject* list, int32_t offset, int32_t count)) {
+    ps_ext_set_trigger_particles_obj_injected(managed::cached_ptr(ps_obj), type, list, offset, count);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles(UnityEngine.ParticleSystem,System.Int32,"
+    "System.Collections.Generic.List_UnityEngine_ParticleSystem_Particle,System.Int32,System.Int32)",
+    void, ps_ext_set_trigger_particles_list,
+    (Il2CppObject* ps_obj, int32_t type, Il2CppObject* list, int32_t offset, int32_t count)) {
+    ps_ext_set_trigger_particles_obj_injected(managed::cached_ptr(ps_obj), type, list, offset, count);
 }
 
 // --- ParticleSystemRenderer -----------------------------------------------------------------------------------------

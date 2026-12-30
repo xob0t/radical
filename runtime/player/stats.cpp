@@ -365,6 +365,17 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
         h.add(sizeof(particles::SubEmittersModule));
         h.add(sub->emitters.capacity() * sizeof(particles::SubEmitter));
     }
+    if (const auto* col = c.collision.raw()) {
+        h.add(sizeof(particles::CollisionModule));
+        add_minmax_curve_bytes(col->dampen, h);
+        add_minmax_curve_bytes(col->bounce, h);
+        add_minmax_curve_bytes(col->lifetime_loss, h);
+        h.add(col->plane_ids.capacity() * sizeof(int32_t));
+    }
+    if (const auto* trig = c.trigger.raw()) {
+        h.add(sizeof(particles::TriggerModule));
+        h.add(trig->collider_ids.capacity() * sizeof(int32_t));
+    }
 }
 
 HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {
@@ -616,6 +627,13 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
             h.add(ps->particles.capacity() * sizeof(particles::Particle));
             h.add(ps->burst_cycles_done.capacity() * sizeof(int32_t));
             h.add(ps->sub_instances.capacity() * sizeof(particles::SubInstance));
+            if (ps->physics_state) {
+                const auto& st = *ps->physics_state;
+                h.add(sizeof(particles::ParticlePhysicsState));
+                h.add(st.collision_events.capacity() * sizeof(particles::ParticleCollisionEvent));
+                h.add(st.collision_notify_gos.capacity() * sizeof(int32_t));
+                for (const auto& tv : st.trigger_events) h.add(tv.capacity() * sizeof(particles::TriggerParticleEntry));
+            }
             if (ps->config && seen_shared.insert(ps->config.get()).second)
                 add_particle_config_bytes(*ps->config, h);
             break;

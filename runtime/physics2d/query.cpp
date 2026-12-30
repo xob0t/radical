@@ -338,12 +338,14 @@ inline bool contains_collider(const Buf& buf, const Collider2D* c) {
 // sub-shape's normal when its primary hit is rejected by `ContactFilter2D.useNormalAngle`.
 template <class OutVec>
 void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t count, b2Vec2 dir, float dist,
-                 const ContactFilter& f, uint32_t skip_mark, float poly_radius_override, OutVec& out) {
+                 const ContactFilter& f, uint32_t skip_mark, float poly_radius_override, OutVec& out,
+                 int start_in_override = -1) {
     if (count == 0) return;
     const uint32_t mark = next_mark();
     const b2Vec2 translation = dist * dir;
     const bool has_sweep = translation.LengthSquared() > 0.0f;
-    const bool start_in = settings().queries_start_in_colliders;
+    const bool start_in =
+        start_in_override >= 0 ? (start_in_override != 0) : settings().queries_start_in_colliders;
     if (!has_sweep && !start_in) return;
 
     b2AABB start_box{};
@@ -525,14 +527,16 @@ inline bool aabb_contains_point_slop(const b2AABB& aabb, const b2Vec2& p) {
 // b2_aabbExtension = 0.1) and inside segmentAABB, so b2DynamicTree::RayCast visits all start-in candidates in the same
 // tree walk as the ray itself (eliminating the redundant point_box QueryAABB walk when dist > 0).
 template <class OutVec>
-void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, OutVec& out) {
+void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, OutVec& out,
+                  int start_in_override = -1) {
     const uint32_t mark = next_mark();
     const b2Vec2 p1 = to_b2(origin);
     const b2Vec2 p2 = p1 + dist * d;
     const bool zero_seg = dist <= 0.0f || (p2 - p1).LengthSquared() <= 0.0f;
     const Vector2 start_in_normal =
         zero_seg ? Vector2{0.0f, 0.0f} : Vector2{d.x == 0.0f ? 0.0f : -d.x, d.y == 0.0f ? 0.0f : -d.y};
-    const bool start_in_ok = settings().queries_start_in_colliders;
+    const bool start_in_ok =
+        start_in_override >= 0 ? (start_in_override != 0) : settings().queries_start_in_colliders;
     const QueryLayers layers = layers_of(f);
 
     if (zero_seg) {
@@ -627,13 +631,15 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
 
 // Single-walk BVH raycast for the nearest hit only: tracks `best` directly on stack (no vector or query_mark), and
 // clips maxFraction with a small tie-preserving margin so identical-fraction ties still resolve by instance_id.
-bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance, const ContactFilter& f, Hit& hit) {
+bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance, const ContactFilter& f, Hit& hit,
+                       int start_in_override = -1) {
     const b2Vec2 p1 = to_b2(origin);
     const b2Vec2 p2 = p1 + dist * d;
     const bool zero_seg = dist <= 0.0f || (p2 - p1).LengthSquared() <= 0.0f;
     const Vector2 start_in_normal =
         zero_seg ? Vector2{0.0f, 0.0f} : Vector2{d.x == 0.0f ? 0.0f : -d.x, d.y == 0.0f ? 0.0f : -d.y};
-    const bool start_in_ok = settings().queries_start_in_colliders;
+    const bool start_in_ok =
+        start_in_override >= 0 ? (start_in_override != 0) : settings().queries_start_in_colliders;
     const QueryLayers layers = layers_of(f);
     bool found = false;
     Hit best{};
@@ -809,20 +815,21 @@ bool prepare_ray_motion(Vector2 origin, Vector2 dir, float distance, b2Vec2& out
 }
 
 template <class OutVec>
-void raycast_impl(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, OutVec& out) {
+void raycast_impl(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, OutVec& out,
+                  int start_in_override = -1) {
     out.clear();
     prepare_query();
     b2Vec2 d;
     float dist = 0.0f, abs_distance = 0.0f;
     if (!detail::world() || !prepare_ray_motion(origin, dir, distance, d, dist, abs_distance)) return;
-    raycast_hits(origin, d, dist, f, out);
+    raycast_hits(origin, d, dist, f, out, start_in_override);
     sort_hits(out);
     rescale_fractions(out, abs_distance);
 }
 
 template <class OutVec>
 void shape_cast_impl(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
-                     float distance, const ContactFilter& f, OutVec& out) {
+                     float distance, const ContactFilter& f, OutVec& out, int start_in_override = -1) {
     out.clear();
     prepare_query();
     if (!detail::world()) return;
@@ -839,7 +846,7 @@ void shape_cast_impl(int kind, Vector2 origin, Vector2 size, float angle, int ca
     // BoxCast's query polygon carries m_radius=0 for sweep/overlap parity, while Unity's overlap manifold uses the
     // standard polygon radius (matching BoxCollider2D).
     const float radius_override = kind == 1 ? b2_polygonRadius : -1.0f;
-    cast_shapes(shapes.list, starts, size_t(shapes.count), d, dist, f, 0, radius_override, out);
+    cast_shapes(shapes.list, starts, size_t(shapes.count), d, dist, f, 0, radius_override, out, start_in_override);
     sort_hits(out);
     for (Hit& h : out) h.centroid = {origin.x + d.x * h.distance, origin.y + d.y * h.distance};
     rescale_fractions(out, abs_distance);
@@ -1031,26 +1038,30 @@ void overlap_collider_impl(const Collider2D* self, const ContactFilter& f, OutVe
 
 }  // namespace
 
-void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, std::vector<Hit>& out) {
-    raycast_impl(origin, dir, distance, f, out);
+void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, std::vector<Hit>& out,
+             int start_in_colliders_override) {
+    raycast_impl(origin, dir, distance, f, out, start_in_colliders_override);
 }
 
-void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out) {
-    raycast_impl(origin, dir, distance, f, out);
+void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out,
+             int start_in_colliders_override) {
+    raycast_impl(origin, dir, distance, f, out, start_in_colliders_override);
 }
 
-std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f) {
+std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f,
+                         int start_in_colliders_override) {
     std::vector<Hit> out;
-    raycast_impl(origin, dir, distance, f, out);
+    raycast_impl(origin, dir, distance, f, out, start_in_colliders_override);
     return out;
 }
 
-bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit) {
+bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit,
+                   int start_in_colliders_override) {
     prepare_query();
     b2Vec2 d;
     float dist = 0.0f, abs_distance = 0.0f;
     if (!detail::world() || !prepare_ray_motion(origin, dir, distance, d, dist, abs_distance)) return false;
-    return raycast_first_dir(origin, d, dist, abs_distance, f, hit);
+    return raycast_first_dir(origin, d, dist, abs_distance, f, hit, start_in_colliders_override);
 }
 
 void linecast(Vector2 a, Vector2 b, const ContactFilter& f, SmallBuf<Hit, 32>& out) {
@@ -1083,19 +1094,19 @@ bool linecast_first(Vector2 a, Vector2 b, const ContactFilter& f, Hit& hit) {
 }
 
 void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
-                float distance, const ContactFilter& f, std::vector<Hit>& out) {
-    shape_cast_impl(kind, origin, size, angle, capsule_direction, dir, distance, f, out);
+                float distance, const ContactFilter& f, std::vector<Hit>& out, int start_in_colliders_override) {
+    shape_cast_impl(kind, origin, size, angle, capsule_direction, dir, distance, f, out, start_in_colliders_override);
 }
 
 void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
-                float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out) {
-    shape_cast_impl(kind, origin, size, angle, capsule_direction, dir, distance, f, out);
+                float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out, int start_in_colliders_override) {
+    shape_cast_impl(kind, origin, size, angle, capsule_direction, dir, distance, f, out, start_in_colliders_override);
 }
 
 std::vector<Hit> shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
-                            float distance, const ContactFilter& f) {
+                            float distance, const ContactFilter& f, int start_in_colliders_override) {
     std::vector<Hit> out;
-    shape_cast_impl(kind, origin, size, angle, capsule_direction, dir, distance, f, out);
+    shape_cast_impl(kind, origin, size, angle, capsule_direction, dir, distance, f, out, start_in_colliders_override);
     return out;
 }
 

@@ -1013,9 +1013,10 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
             break;
         case 2: fr = std::fmod((p.start_lifetime - p.lifetime) * ts.fps / float(frames), 1.0f); break;
         default: {
-            float tt = t * std::max(ts.cycles, 0.0f);
+            const float cycles = ts.cycles > 0.0f ? ts.cycles : 1.0f;
+            float tt = t * cycles;
             tt -= std::floor(tt);
-            if (t >= 1 && ts.cycles > 0) tt = 1;
+            if (t >= 1.0f) tt = 1.0f;
             fr = ts.frame_over_time.eval(tt, ts.frame_over_time.needs_random() ? rand01(s, kSaltFrameCurve) : 0.0f);
             break;
         }
@@ -1680,7 +1681,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     const float single_ax = single_sprite_sheet ? sheet_frames[0].aspect_x : 1.0f;
     const float single_ay = single_sprite_sheet ? sheet_frames[0].aspect_y : 1.0f;
     const float f_frames = float(frames);
-    const float ts_cycles = std::max(ts.cycles, 0.0f);
+    const float ts_cycles = ts.cycles > 0.0f ? ts.cycles : 1.0f;
     const bool ts_frame_rand = sheet && frames > 1 && ts.frame_over_time.needs_random();
     const bool ts_start_zero = !sheet || (ts.start_frame.mode == kConstant && ts.start_frame.scalar == 0.0f);
     const bool ts_start_const = sheet && !ts_start_zero && ts.start_frame.mode == kConstant;

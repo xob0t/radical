@@ -579,21 +579,25 @@ bool filter_collider(const Collider2D* c, const ContactFilter& f);
 bool filter_normal(Vector2 n, const ContactFilter& f);
 
 // Each query also comes as one that fills `out` (cleared first), either a std::vector or a stack SmallBuf<..., 32>.
-std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f);
-void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, std::vector<Hit>& out);
-void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out);
+std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f,
+                         int start_in_colliders_override = -1);
+void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, std::vector<Hit>& out,
+             int start_in_colliders_override = -1);
+void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out,
+             int start_in_colliders_override = -1);
 // The first hit of raycast() (false: none), the ray clipped at the nearest hit so far.
-bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit);
+bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit,
+                   int start_in_colliders_override = -1);
 // Linecast from `a` to `b` (computes segment length once, single BVH walk).
 void linecast(Vector2 a, Vector2 b, const ContactFilter& f, SmallBuf<Hit, 32>& out);
 bool linecast_first(Vector2 a, Vector2 b, const ContactFilter& f, Hit& hit);
 // Shapes cast along dir: kind 0 circle (size.x radius), 1 box (size, angle degrees), 2 capsule (size, direction).
 std::vector<Hit> shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
-                            float distance, const ContactFilter& f);
+                            float distance, const ContactFilter& f, int start_in_colliders_override = -1);
 void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir, float distance,
-                const ContactFilter& f, std::vector<Hit>& out);
+                const ContactFilter& f, std::vector<Hit>& out, int start_in_colliders_override = -1);
 void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir, float distance,
-                const ContactFilter& f, SmallBuf<Hit, 32>& out);
+                const ContactFilter& f, SmallBuf<Hit, 32>& out, int start_in_colliders_override = -1);
 // A collider's (or a body's colliders') shapes cast from where they are; `ignore_siblings` skips the colliders on
 // the same body.
 std::vector<Hit> collider_cast(const std::vector<Collider2D*>& casters, Vector2 dir, float distance,
