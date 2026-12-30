@@ -344,16 +344,34 @@ private:
         return l;
     }
 
-    float block_height(size_t count) const {
-        float h = 0;
-        for (size_t i = 0; i < count; i++) h += i == 0 ? lines_[i].height : lines_[i].advance * s_.line_spacing;
-        return h;
+    struct YBounds {
+        float min_y = 0;  // lowest line bottom relative to line 0's top (<= 0)
+        float max_y = 0;  // highest line top relative to line 0's top (>= 0)
+        float height() const { return max_y - min_y; }
+    };
+
+    // Vertical span [min_y, max_y] of the first `count` lines relative to line 0's top (y up).
+    // Every kept line (including an empty trailing line after '\n') contributes [line_top - height, line_top].
+    // With negative lineSpacing, subsequent lines step upward (line_top > 0) and raise max_y above 0.
+    YBounds block_y_bounds(size_t count) const {
+        if (count == 0) return {};
+        float line_top = 0;
+        float min_y = -lines_[0].height;
+        float max_y = 0;
+        for (size_t i = 1; i < count; i++) {
+            line_top += (lines_[i].ascent - lines_[i - 1].ascent) - lines_[i].advance * s_.line_spacing;
+            min_y = std::min(min_y, line_top - lines_[i].height);
+            max_y = std::max(max_y, line_top);
+        }
+        return {min_y, max_y};
     }
 
     size_t fitting_lines() const {
         if (s_.vertical_overflow != 0) return lines_.size();
+        // Unity's VerticalWrapMode.Truncate checks only downward extent from line 0's top (-min_y <= height_),
+        // so upward-stepping negative lineSpacing lines fit as long as line 0's box fits.
         size_t k = 0;
-        while (k < lines_.size() && block_height(k + 1) <= height_ + kFitEpsilon) k++;
+        while (k < lines_.size() && -block_y_bounds(k + 1).min_y <= height_ + kFitEpsilon) k++;
         return k;
     }
 
@@ -361,7 +379,7 @@ private:
         int lo = to_px(float(std::max(0, s_.min_size))), hi = to_px(float(std::max(s_.min_size, s_.max_size)));
         auto fits = [&](int size) {
             measure(size);
-            if (block_height(lines_.size()) > height_ + kFitEpsilon) return false;
+            if (-block_y_bounds(lines_.size()).min_y > height_ + kFitEpsilon) return false;
             for (const Line& l : lines_)
                 if (l.width > width_ + kFitEpsilon) return false;
             return true;
@@ -378,17 +396,14 @@ private:
     void emit(TextLayout& out) {
         out = TextLayout{};
         const size_t kept = fitting_lines();
-        // An empty line after a final '\n' takes no room in the block: "00\n" centres as one line.
-        size_t content = kept;
-        while (content > 1 && lines_[content - 1].first >= lines_[content - 1].end) content--;
-        const float total = block_height(content);
+        const YBounds bounds = block_y_bounds(kept);
         const float rect_left = -s_.pivot_x * width_;
         const float rect_bottom = -s_.pivot_y * height_;
         const float rect_top = rect_bottom + height_;
         const int halign = s_.anchor % 3, valign = s_.anchor / 3;
-        float top = rect_top;
-        if (valign == 1) top = rect_bottom + height_ * 0.5f + total * 0.5f;
-        else if (valign == 2) top = rect_bottom + total;
+        float top = rect_top - bounds.max_y;
+        if (valign == 1) top = rect_bottom + height_ * 0.5f - (bounds.min_y + bounds.max_y) * 0.5f;
+        else if (valign == 2) top = rect_bottom - bounds.min_y;
 
         // Every glyph to draw is made ready first; their texture coordinates are read after, once none can move.
         for (size_t li = 0; li < lines_.size() && li < kept; li++)
@@ -468,9 +483,9 @@ private:
         out.chars.back() = UICharInfo{pen_end_x, pen_end_y, 0};
         if (any_line) {
             out.extents[0] = block_left;
-            out.extents[1] = top - total;
+            out.extents[1] = top + bounds.min_y;
             out.extents[2] = block_width;
-            out.extents[3] = total;
+            out.extents[3] = bounds.height();
         }
     }
 

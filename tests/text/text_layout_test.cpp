@@ -108,10 +108,21 @@ int main() {
         s.anchor = 4;  // MiddleCenter: x -50 + (100 - 16) / 2 = -8; top 0 + 8; baseline -4
         TextLayout l = run(u"AB", s);
         check(at(l, 0, -7, 6), "middle center");
+        // In Overflow mode, a trailing '\n' creates a second line that expands the block height (matching Unity).
         TextLayout one = run(u"AB", s), trailing = run(u"AB\n", s);
         check(trailing.lines.size() == 2 && trailing.verts.size() == one.verts.size() &&
-                  trailing.verts[0].position[1] == one.verts[0].position[1],
-              "a final newline's empty line doesn't move a centred block");
+                  trailing.verts[0].position[1] == one.verts[0].position[1] + 8.0f &&
+                  trailing.extents[3] == 32.0f,
+              "Overflow trailing newline shifts Middle block up by half a line (%g vs %g, h=%g)",
+              trailing.verts[0].position[1], one.verts[0].position[1], trailing.extents[3]);
+        // In Truncate mode inside a 1-line rect, the trailing empty line is truncated so the block centres as 1 line.
+        TextSettings trunc = s;
+        trunc.vertical_overflow = 0;
+        trunc.extents_y = 20;
+        TextLayout trunc_trailing = run(u"AB\n", trunc);
+        check(trunc_trailing.lines.size() == 1 && trunc_trailing.verts.size() == one.verts.size() &&
+                  trunc_trailing.verts[0].position[1] == one.verts[0].position[1],
+              "Truncate in 1-line rect drops trailing empty line so block centres as one line");
         s.anchor = 8;  // LowerRight: x 34; top -20 + 16; baseline -16
         l = run(u"AB", s);
         check(at(l, 0, 35, -6), "lower right");
@@ -360,6 +371,251 @@ int main() {
             l = run(u"A\nB", s, &gap_font);
             check(l.lines.empty() && l.verts.empty(),
                   "line_spacing==0 Truncate drops all lines when rect height < line_height");
+        }
+    }
+
+    // Negative lineSpacing and trailing empty lines: vertical [min_y, max_y] bounds, alignment, extents, Truncate, BestFit.
+    {
+        auto near = [](float a, float b) { return std::fabs(a - b) < 1e-2f; };
+        auto snap = [](float v) { return std::floor(v + 1e-4f); };
+
+        // 1. Exhaustive matrix: lineGap (0 and >0) x text (single, trailing '\n', double '\n', multi-line)
+        //    x lineSpacing (-2, -1, -0.33, 0, 0.5, 1, 2) x valign (Upper, Middle, Lower).
+        struct Case {
+            const char16_t* text;
+            const char* label;
+            size_t expected_lines;
+            size_t expected_glyphs;
+        };
+        const Case cases[] = {
+            {u"A", "A", 1, 1},
+            {u"A\n", "A\\n", 2, 1},
+            {u"A\n\n", "A\\n\\n", 3, 1},
+            {u"A\nB", "A\\nB", 2, 2},
+            {u"A\nB\n", "A\\nB\\n", 3, 2},
+            {u"\n", "\\n", 2, 0},
+        };
+        const float spacings[] = {-2.0f, -1.0f, -0.33f, 0.0f, 0.5f, 1.0f, 2.0f};
+        const float gap_ratios[] = {0.0f, 0.2f};
+        for (float gap_ratio : gap_ratios) {
+            FakeFont f;
+            f.line_gap_ratio = gap_ratio;
+            const int sz = 40;
+            const float asc = sz * 0.75f;
+            const float h = float(sz);
+            const float adv = h + sz * gap_ratio;
+            for (const Case& c : cases) {
+                for (float ls : spacings) {
+                    const float step = adv * ls;
+                    float min_y = -h;
+                    float max_y = 0.0f;
+                    float rel_top = 0.0f;
+                    for (size_t i = 1; i < c.expected_lines; i++) {
+                        rel_top -= step;
+                        min_y = std::min(min_y, rel_top - h);
+                        max_y = std::max(max_y, rel_top);
+                    }
+                    const float expected_h = max_y - min_y;
+                    for (int valign = 0; valign < 3; valign++) {
+                        TextSettings s = base();
+                        s.font_size = sz;
+                        s.line_spacing = ls;
+                        s.extents_x = 500;
+                        s.extents_y = 200;  // rect_bottom = -100, rect_top = +100
+                        s.vertical_overflow = 1;
+                        s.anchor = valign * 3;  // UpperLeft, MiddleLeft, LowerLeft
+                        TextLayout l = run(c.text, s, &f);
+
+                        float expected_top = 100.0f - max_y;
+                        if (valign == 1) expected_top = -(min_y + max_y) * 0.5f;
+                        else if (valign == 2) expected_top = -100.0f - min_y;
+
+                        check(l.lines.size() == c.expected_lines && l.verts.size() == c.expected_glyphs * 4,
+                              "y-bounds matrix (%s gap=%g ls=%g v=%d): lines=%d verts=%d",
+                              c.label, gap_ratio, ls, valign, int(l.lines.size()), int(l.verts.size()));
+                        check(near(l.extents[1], expected_top + min_y) && near(l.extents[3], expected_h),
+                              "y-bounds extents (%s gap=%g ls=%g v=%d): y=%g (exp %g), h=%g (exp %g)",
+                              c.label, gap_ratio, ls, valign, l.extents[1], expected_top + min_y,
+                              l.extents[3], expected_h);
+
+                        // Alignment invariants on rectExtents:
+                        if (valign == 0)
+                            check(near(l.extents[1] + l.extents[3], 100.0f),
+                                  "Upper aligns block max_y to rect_top (%s ls=%g)", c.label, ls);
+                        else if (valign == 1)
+                            check(near(l.extents[1] + l.extents[3] * 0.5f, 0.0f),
+                                  "Middle centers block in rect (%s ls=%g)", c.label, ls);
+                        else
+                            check(near(l.extents[1], -100.0f),
+                                  "Lower aligns block min_y to rect_bottom (%s ls=%g)", c.label, ls);
+
+                        // Line 0 baseline & top_y match expected_top.
+                        const float exp_base0 = snap(expected_top - asc);
+                        check(near(l.lines[0].top_y, exp_base0 + asc),
+                              "line 0 top_y (%s gap=%g ls=%g v=%d): %g vs %g",
+                              c.label, gap_ratio, ls, valign, l.lines[0].top_y, exp_base0 + asc);
+                        if (c.expected_glyphs >= 1)
+                            check(l.verts[3].position[1] == exp_base0,
+                                  "glyph 0 baseline (%s gap=%g ls=%g v=%d): %g vs %g",
+                                  c.label, gap_ratio, ls, valign, l.verts[3].position[1], exp_base0);
+                        if (c.expected_glyphs >= 2) {
+                            const float exp_base1 = snap(expected_top - asc - step);
+                            check(l.verts[7].position[1] == exp_base1,
+                                  "glyph 1 baseline (%s gap=%g ls=%g v=%d): %g vs %g",
+                                  c.label, gap_ratio, ls, valign, l.verts[7].position[1], exp_base1);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Explicit negative lineSpacing (-0.33) trailing-newline alignment spot checks with lineGap > 0.
+        {
+            FakeFont gap_font;
+            gap_font.line_gap_ratio = 0.2f;
+
+            // h=50, adv=60, ls=-0.33 -> [min_y, max_y] = [-50, +19.8], height = 69.8.
+            // Middle: top shifts by -0.5 * 19.8 = -9.9 px (from +25.0 to +15.1; snapped baseline -13 -> -23).
+            TextSettings s = base();
+            s.font_size = 50;
+            s.line_spacing = -0.33f;
+            s.extents_x = 500;
+            s.extents_y = 200;
+            s.vertical_overflow = 1;
+            s.anchor = 4;  // MiddleCenter
+            TextLayout plain = run(u"A", s, &gap_font);
+            TextLayout nl = run(u"A\n", s, &gap_font);
+            check(near(nl.extents[3], 69.8f) && near(nl.extents[1], -34.9f) &&
+                      plain.verts[3].position[1] == -13.0f && nl.verts[3].position[1] == -23.0f,
+                  "h=50 adv=60 ls=-0.33 Middle shifts down by 10 snapped px (-13 -> -23, h=%g)", nl.extents[3]);
+
+            // Upper: max_y = +19.8 sits at rect_top (+100), so line 0 shifts down by -19.8 px (top=80.2).
+            s.anchor = 0;  // UpperLeft
+            nl = run(u"A\n", s, &gap_font);
+            check(near(nl.extents[1] + nl.extents[3], 100.0f) && nl.verts[3].position[1] == 42.0f &&
+                      near(nl.lines[1].top_y, 99.5f),
+                  "h=50 adv=60 ls=-0.33 Upper shifts line 0 down by -max_y (base=%g, line1.top=%g)",
+                  nl.verts[3].position[1], nl.lines[1].top_y);
+
+            // Lower: h=51, adv=61.2, ls=-0.33 -> min_y = -51, 0.0 px shift relative to single-line "A".
+            s.font_size = 51;
+            s.anchor = 6;  // LowerLeft
+            plain = run(u"A", s, &gap_font);
+            nl = run(u"A\n", s, &gap_font);
+            check(nl.verts[3].position[1] == plain.verts[3].position[1] && near(nl.extents[1], -100.0f) &&
+                      near(nl.extents[3], 51.0f + 61.2f * 0.33f),
+                  "h=51 adv=61.2 ls=-0.33 Lower has 0 px shift (%g vs %g, h=%g)",
+                  nl.verts[3].position[1], plain.verts[3].position[1], nl.extents[3]);
+        }
+
+        // 3. Truncate with negative, zero, and positive lineSpacing (downward extent -min_y <= height_).
+        for (float gap_ratio : gap_ratios) {
+            FakeFont f;
+            f.line_gap_ratio = gap_ratio;
+            const float adv = 40.0f * (1.0f + gap_ratio);
+
+            // Negative lineSpacing: upward-stepping lines fit whenever line 0 fits (extents_y >= 40),
+            // even when extents_y < bounds.height() (e.g. 50 < 55.84 or 50 < 88).
+            for (float ls : {-1.0f, -0.33f}) {
+                for (const char16_t* txt : {u"A\n", u"A\nB"}) {
+                    TextSettings s = base();
+                    s.font_size = 40;
+                    s.line_spacing = ls;
+                    s.extents_x = 500;
+                    s.extents_y = 39.0f;
+                    s.vertical_overflow = 0;  // Truncate
+                    s.anchor = 3;             // MiddleLeft
+                    check(run(txt, s, &f).lines.empty(),
+                          "Truncate negative ls=%g gap=%g drops all lines when rect < h_0", ls, gap_ratio);
+
+                    s.extents_y = 40.0f;
+                    TextLayout l = run(txt, s, &f);
+                    check(l.lines.size() == 2 && near(l.extents[3], 40.0f + adv * (-ls)),
+                          "Truncate negative ls=%g gap=%g keeps both lines at rect == h_0 (%d lines, h=%g)",
+                          ls, gap_ratio, int(l.lines.size()), l.extents[3]);
+                }
+            }
+
+            // Positive lineSpacing (+1.0): "A\n" truncates to 1 line when rect < h_0 + adv, keeps 2 when >= h_0 + adv.
+            TextSettings s = base();
+            s.font_size = 40;
+            s.line_spacing = 1.0f;
+            s.extents_x = 500;
+            s.vertical_overflow = 0;
+            s.anchor = 3;  // MiddleLeft
+            s.extents_y = 40.0f + adv - 1.0f;
+            TextLayout tr1 = run(u"A\n", s, &f);
+            TextLayout single = run(u"A", s, &f);
+            check(tr1.lines.size() == 1 && tr1.verts[3].position[1] == single.verts[3].position[1] &&
+                      near(tr1.extents[3], 40.0f),
+                  "Truncate ls=+1 gap=%g drops trailing empty line in tight rect (1 line, centered)", gap_ratio);
+
+            s.extents_y = 40.0f + adv;
+            TextLayout tr2 = run(u"A\n", s, &f);
+            check(tr2.lines.size() == 2 && near(tr2.extents[3], 40.0f + adv) &&
+                      tr2.verts[3].position[1] > single.verts[3].position[1],
+                  "Truncate ls=+1 gap=%g keeps trailing empty line when 2 lines fit (%d lines, h=%g)",
+                  gap_ratio, int(tr2.lines.size()), tr2.extents[3]);
+        }
+
+        // 4. BestFit with negative, zero, and positive lineSpacing + trailing newlines.
+        {
+            FakeFont gap_font;
+            gap_font.line_gap_ratio = 0.2f;
+            TextSettings s = base();
+            s.best_fit = true;
+            s.min_size = 10;
+            s.max_size = 60;
+            s.extents_x = 500;
+            s.extents_y = 60;
+            s.vertical_overflow = 0;
+
+            for (float ls : {-1.0f, -0.33f, 0.0f}) {
+                s.line_spacing = ls;
+                for (const char16_t* txt : {u"A", u"A\n", u"A\n\n", u"A\nB", u"A\nB\n"}) {
+                    TextLayout l = run(txt, s, &gap_font);
+                    check(l.font_size_used == 60,
+                          "BestFit ls=%g picks 60 in 60px rect (got %d)", ls, l.font_size_used);
+                }
+            }
+
+            s.line_spacing = 1.0f;
+            check(run(u"A", s, &gap_font).font_size_used == 60, "BestFit ls=+1 'A' picks 60");
+            check(run(u"A\n", s, &gap_font).font_size_used == 27,
+                  "BestFit ls=+1 'A\\n' picks 27 (27 + 32.4 = 59.4 <= 60)");
+            check(run(u"A\nB", s, &gap_font).font_size_used == 27, "BestFit ls=+1 'A\\nB' picks 27");
+            check(run(u"A\n\n", s, &gap_font).font_size_used == 17,
+                  "BestFit ls=+1 'A\\n\\n' picks 17 (17 + 2*20.4 = 57.8 <= 60)");
+            check(run(u"A\nB\n", s, &gap_font).font_size_used == 17, "BestFit ls=+1 'A\\nB\\n' picks 17");
+        }
+
+        // 5. Mixed <size=N> rich-text lines with negative and positive lineSpacing.
+        {
+            FakeFont gap_font;
+            gap_font.line_gap_ratio = 0.2f;
+            TextSettings s = base();
+            s.font_size = 40;
+            s.extents_x = 500;
+            s.extents_y = 200;  // rect [-100, +100]
+            s.vertical_overflow = 1;
+            s.rich_text = true;
+
+            // Line 0: <size=20>A</size> (asc=15, h=20); Line 1: <size=60>B</size> (asc=45, h=60, adv=72).
+            // With ls = -1.0: line 1 baseline = base0 + 72 -> line_top_1 = (45 - 15) + 72 = +102, bot_1 = +42.
+            // Bounds: min_y = -20, max_y = +102, height = 122.
+            s.line_spacing = -1.0f;
+            s.anchor = 0;  // UpperLeft
+            TextLayout l = run(u"<size=20>A</size>\n<size=60>B</size>", s, &gap_font);
+            check(near(l.extents[3], 122.0f) && near(l.extents[1] + l.extents[3], 100.0f) &&
+                      near(l.lines[1].top_y, 100.0f),
+                  "mixed <size=N> ls=-1 Upper: h=122, line1.top_y=100 (h=%g, top1=%g)",
+                  l.extents[3], l.lines.size() >= 2 ? l.lines[1].top_y : -999.0f);
+
+            s.anchor = 6;  // LowerLeft: min_y = -20 at rect_bottom = -100 -> top_0 = -80.
+            l = run(u"<size=20>A</size>\n<size=60>B</size>", s, &gap_font);
+            check(near(l.extents[1], -100.0f) && near(l.extents[3], 122.0f) && near(l.lines[0].top_y, -80.0f),
+                  "mixed <size=N> ls=-1 Lower: extents.y=-100, line0.top_y=-80 (%g, %g)",
+                  l.extents[1], l.lines.empty() ? -999.0f : l.lines[0].top_y);
         }
     }
 
