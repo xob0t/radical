@@ -954,10 +954,7 @@ void test_audio_textmesh_sorting_group() {
     child_go.add_component(&child_tr);
     child_tr.set_parent(&parent_tr, false);
 
-    Placeholder sg;
-    sg.serialized_class_id = 210;
-    sg.component = true;
-    sg.enabled = 1;
+    SortingGroup sg;
     parent_go.add_component(&sg);
     Il2CppObject* sg_wrap = make_wrapper(&sg);
 
@@ -978,6 +975,13 @@ void test_audio_textmesh_sorting_group() {
     const int32_t sr_sg_id = rend_sg_id(reinterpret_cast<intptr_t>(&sr));
     expect(sr_sg_id != sg_invalid() && sr_sg_id == idx + 1, "Renderer inherits enclosing SortingGroup ID");
     expect_eq(rend_sg_order(reinterpret_cast<intptr_t>(&sr)), 17, "Renderer sortingGroupOrder returns sorting_order");
+
+    sg.enabled = false;
+    expect_eq(rend_sg_id(reinterpret_cast<intptr_t>(&sr)), sg_invalid(),
+              "Disabled SortingGroup returns invalidSortingGroupID for child Renderer");
+    sg.enabled = true;
+    expect_eq(rend_sg_id(reinterpret_cast<intptr_t>(&sr)), idx + 1,
+              "Re-enabled SortingGroup restores child Renderer sortingGroupID");
 }
 
 void test_command_buffer_state_and_rt_resolution() {

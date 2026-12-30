@@ -1183,10 +1183,7 @@ int main(int argc, char** argv) {
         auto make_group = [&](SceneScope& sc) {
             auto* go = new GameObject();
             go->add_component(new Transform());
-            auto* sg = new Placeholder();
-            sg->component = true;
-            sg->serialized_class_id = 210;  // Unity ClassID::SortingGroup
-            go->add_component(sg);
+            go->add_component(new render::SortingGroup());
             go->set_active_self(true);
             return sc.track(go);
         };
@@ -2120,10 +2117,7 @@ int main(int argc, char** argv) {
         auto make_group = [&](SceneScope& sc) {
             auto* go = new GameObject();
             go->add_component(new Transform());
-            auto* sg = new Placeholder();
-            sg->component = true;
-            sg->serialized_class_id = 210;  // Unity ClassID::SortingGroup
-            go->add_component(sg);
+            go->add_component(new render::SortingGroup());
             go->set_active_self(true);
             return sc.track(go);
         };
@@ -2573,6 +2567,219 @@ int main(int argc, char** argv) {
         }
         retire_object(mesh1);
         flush_graveyard();
+    }
+
+    // 7. SortingGroup atomic sorting (single groups, internal child order, mixed renderers, group world-distance
+    //    tie-breaking, nested SortingGroups with sortAtRoot false vs true, disabled SortingGroup, runtime reorder).
+    {
+        auto make_sg_go = [&](SceneScope& sc, int32_t layer_id, int32_t order, bool sort_at_root = false,
+                              Transform* parent = nullptr, float z = 5.0f, render::SortingGroup** out_sg = nullptr) {
+            auto* go = new GameObject();
+            auto* tr = new Transform();
+            go->add_component(tr);
+            if (parent) tr->set_parent(parent, false);
+            tr->local_position = {0.0f, 0.0f, z};
+            auto* sg = new render::SortingGroup();
+            sg->sorting_layer_id = layer_id;
+            sg->sorting_order = order;
+            sg->sort_at_root = sort_at_root;
+            go->add_component(sg);
+            go->set_active_self(true);
+            if (out_sg) *out_sg = sg;
+            return sc.track(go);
+        };
+
+        // 7a. Two overlapping SortingGroups with interleaved child sortingOrders render atomically:
+        //     GroupA (order=1) has child A_lo (order=0, red) and A_hi (order=100, blue).
+        //     GroupB (order=2) has child B_lo (order=5, green) and B_hi (order=10, yellow).
+        //     Without SortingGroup, A_hi (100) would draw last (blue on top).
+        //     With SortingGroup, all of GroupA draws before all of GroupB, and inside GroupB B_hi (10) draws over B_lo (5)!
+        {
+            SceneScope sc;
+            GameObject* grp_a = make_sg_go(sc, kLayerDefault, 1);
+            GameObject* grp_b = make_sg_go(sc, kLayerDefault, 2);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, grp_a->transform());
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 5.0f, kLayerDefault, 100, 0, grp_a->transform());
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 5, 0, grp_b->transform());
+            make_sprite_go(sc, full_sp, Color{1.0f, 1.0f, 0.0f, 1.0f}, mat_trans, 5.0f, kLayerDefault, 10, 0,
+                           grp_b->transform());
+            uint8_t px[4] = {};
+            expect(render_and_sample(cam, rt, px) && is_rgb(px, 255, 255, 0),
+                   "SortingGroup: overlapping groups render atomically (GroupB child 10 over GroupA child 100)");
+
+            // Verify internal order inside GroupB: raise B_lo to order 20 so green draws on top of yellow, still over GroupA.
+            for (Transform* ch : grp_b->transform()->children) {
+                for (Component* c : ch->game_object->components) {
+                    if (c->class_id == ClassID::SpriteRenderer) {
+                        auto* sr = static_cast<render::SpriteRenderer*>(c);
+                        if (sr->sorting_order == 5) sr->sorting_order = 20;
+                    }
+                }
+            }
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "SortingGroup: children sort internally inside their group (B child 20 over B child 10)");
+        }
+
+        // 7b. Group sortingLayerID beats ungrouped renderer and lower-layer group even with lower child sortingOrder.
+        {
+            SceneScope sc;
+            GameObject* grp_fg = make_sg_go(sc, kLayerFg, 0);
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerBg, -50, 0, grp_fg->transform());
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerMid, 999, 0);  // ungrouped on Mid:999
+            uint8_t px[4] = {};
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "SortingGroup: Fg:0 group with Bg:-50 child draws over ungrouped Mid:999 sprite");
+        }
+
+        // 7c. Two SortingGroups tying on (sortingLayer, sortingOrder) tie-break by group world-position distance
+        //     back-to-front, even when their children have inverted world Z positions.
+        {
+            SceneScope sc;
+            // GroupFar at z=8 (farther from cam at z=-10), child at world z=1 (closer!).
+            // GroupNear at z=2 (closer to cam), child at world z=9 (farther!).
+            // GroupNear must draw AFTER GroupFar (green on top of red).
+            GameObject* grp_far = make_sg_go(sc, kLayerDefault, 5, false, nullptr, 8.0f);
+            GameObject* grp_near = make_sg_go(sc, kLayerDefault, 5, false, nullptr, 2.0f);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, -7.0f, kLayerDefault, 0, 0, grp_far->transform());   // world z=1
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 7.0f, kLayerDefault, 0, 0, grp_near->transform()); // world z=9
+            uint8_t px[4] = {};
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "SortingGroup: tied groups break ties by group world distance back-to-front");
+        }
+
+        // 7d. Nested SortingGroup: sortAtRoot=false stays atomic inside parent group; sortAtRoot=true detaches to root.
+        {
+            SceneScope sc;
+            render::SortingGroup* inner_sg = nullptr;
+            GameObject* outer = make_sg_go(sc, kLayerDefault, 1);
+            GameObject* inner = make_sg_go(sc, kLayerDefault, 50, false, outer->transform(), 0.0f, &inner_sg);
+            GameObject* other = make_sg_go(sc, kLayerDefault, 10);
+            // Outer(order=1) contains Inner(order=50, sortAtRoot=false) -> green sprite.
+            // Other(order=10) contains red sprite.
+            // While inner.sortAtRoot == false, Outer(1) < Other(10), so Other's red draws on top!
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 0, 0, inner->transform());
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, other->transform());
+            uint8_t px[4] = {};
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "SortingGroup nested (sortAtRoot=false): inner(50) stays inside outer(1) behind other(10)");
+
+            // Flip inner.sortAtRoot = true: inner detaches to root at order=50 > other(10), so green draws on top!
+            inner_sg->sort_at_root = true;
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "SortingGroup nested (sortAtRoot=true): inner(50) detaches to root in front of other(10)");
+
+            // Grandchild group (sortAtRoot=false, order=1) under inner(sortAtRoot=true, order=50) stays inside inner(50),
+            // so it still draws in front of other(10) (blue on top).
+            GameObject* grandchild = make_sg_go(sc, kLayerDefault, 1, false, inner->transform());
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 5.0f, kLayerDefault, 0, 0, grandchild->transform());
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "SortingGroup grandchild (sortAtRoot=false) under sortAtRoot=true group sorts inside it");
+        }
+
+        // 7e. Disabled SortingGroup stops grouping its children AND stops scoping SpriteMasks.
+        {
+            SceneScope sc;
+            render::SortingGroup* sg_a = nullptr;
+            GameObject* grp_a = make_sg_go(sc, kLayerDefault, 1, false, nullptr, 5.0f, &sg_a);
+            GameObject* grp_b = make_sg_go(sc, kLayerDefault, 2);
+            // GroupA(1) holds child at order=100 (blue). GroupB(2) holds child at order=5 (red).
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 5.0f, kLayerDefault, 100, 0, grp_a->transform());
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 5, 0, grp_b->transform());
+            uint8_t px[4] = {};
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "SortingGroup enabled: GroupA(1) child(100) stays behind GroupB(2)");
+
+            // Disable GroupA: its child (order=100) is now ungrouped at root, so 100 > GroupB(2) -> blue on top!
+            sg_a->enabled = false;
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "SortingGroup disabled: child(100) ungroups to root and draws over GroupB(2)");
+        }
+        {
+            // Disabled SortingGroup also stops isolating SpriteMask: mask inside disabled GroupA masks ungrouped sprite.
+            SceneScope sc;
+            render::SortingGroup* sg_a = nullptr;
+            GameObject* grp_a = make_sg_go(sc, kLayerDefault, 0, false, nullptr, 5.0f, &sg_a);
+            make_left_mask_go(sc, half_sp, mat_mask, false, 0, 0, 0, 0, grp_a->transform());
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1);  // ungrouped VisibleInsideMask
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+                   "SortingGroup enabled: mask inside GroupA isolates from ungrouped VisibleInsideMask sprite");
+            sg_a->enabled = false;
+            expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+                   "SortingGroup disabled: mask falls through to root and masks ungrouped VisibleInsideMask sprite");
+        }
+
+        // 7f. Runtime SortingGroup.sortingOrder mutation via icall dynamically reorders on the next pass (warm cache).
+        {
+            auto sg_set_order = reinterpret_cast<void (*)(intptr_t, int32_t)>(
+                icalls::registered_for_test("UnityEngine.Rendering.SortingGroup::set_sortingOrder_Injected(System.IntPtr,System.Int32)"));
+            expect(sg_set_order != nullptr, "SortingGroup.set_sortingOrder_Injected icall registered");
+            if (sg_set_order) {
+                SceneScope sc;
+                render::SortingGroup *sg_a = nullptr, *sg_b = nullptr;
+                GameObject* grp_a = make_sg_go(sc, kLayerDefault, 1, false, nullptr, 5.0f, &sg_a);
+                GameObject* grp_b = make_sg_go(sc, kLayerDefault, 10, false, nullptr, 5.0f, &sg_b);
+                make_sprite_go(sc, full_sp, kBlue, mat_trans, 5.0f, kLayerDefault, 50, 0, grp_a->transform());
+                make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, grp_b->transform());
+                uint8_t px[4] = {};
+                expect(render_and_sample(cam, rt, px) && is_red(px),
+                       "SortingGroup runtime reorder (before): GroupB(10) draws over GroupA(1)");
+                sg_set_order(reinterpret_cast<intptr_t>(sg_a), 20);
+                expect(render_and_sample(cam, rt, px) && is_blue(px),
+                       "SortingGroup runtime reorder (after set_sortingOrder=20): GroupA(20) draws over GroupB(10)");
+            }
+        }
+
+        // 7g. Mixed renderer types (SpriteRenderer + transparent MeshRenderer) inside a SortingGroup sort atomically.
+        {
+            SceneScope sc;
+            auto* quad_mesh = new render::Mesh();
+            const Vector3 pos[4] = {{-5, -5, 0}, {-5, 5, 0}, {5, 5, 0}, {5, -5, 0}};
+            const Vector2 uv[4] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+            const uint8_t col_green[16] = {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255};
+            const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+            quad_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4);
+            quad_mesh->set_channel(3, gfx::AttribFormat::UNorm8, 4, col_green, 4);
+            quad_mesh->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4);
+            quad_mesh->set_submesh_count(1);
+            quad_mesh->set_indices(0, 0, idx, 6, true, 0);
+            quad_mesh->center = {0, 0, 0};
+            quad_mesh->extents = {5, 5, 0.1f};
+
+            // GroupA(order=1) has transparent MeshRenderer (order=100, green).
+            // GroupB(order=2) has SpriteRenderer (order=0, red).
+            // GroupB(2) draws AFTER GroupA(1) -> red on top, despite MeshRenderer having sortingOrder=100.
+            GameObject* grp_a = make_sg_go(sc, kLayerDefault, 1);
+            GameObject* grp_b = make_sg_go(sc, kLayerDefault, 2);
+            auto* mgo = new GameObject();
+            auto* mtr = new Transform();
+            mgo->add_component(mtr);
+            mtr->set_parent(grp_a->transform(), false);
+            mtr->local_position = {0, 0, 0};
+            auto* mf = new render::MeshFilter();
+            mf->shared_mesh = quad_mesh;
+            mgo->add_component(mf);
+            auto* mr = new render::MeshRenderer();
+            mr->set_shared_material(0, mat_trans);
+            mr->sorting_layer_id = kLayerDefault;
+            mr->sorting_order = 100;
+            mgo->add_component(mr);
+            mgo->set_active_self(true);
+            sc.track(mgo);
+
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, grp_b->transform());
+            uint8_t px[4] = {};
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "SortingGroup mixed renderers: transparent MeshRenderer(100) in GroupA(1) stays behind SpriteRenderer(0) in GroupB(2)");
+
+            // Raise GroupA above GroupB: now MeshRenderer(100, green) in GroupA draws over GroupB(red).
+            for (Component* c : grp_a->components)
+                if (c->class_id == ClassID::SortingGroup) static_cast<render::SortingGroup*>(c)->sorting_order = 5;
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "SortingGroup mixed renderers: raising GroupA(5) moves transparent MeshRenderer over GroupB(2)");
+
+            retire_object(quad_mesh);
+            flush_graveyard();
+        }
     }
 
     // Clean up persistent test objects.

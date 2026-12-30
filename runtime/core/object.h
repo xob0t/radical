@@ -1179,7 +1179,7 @@ constexpr ClassIdBitset kBehaviourSmallBits = []() constexpr {
         ClassID::Behaviour, ClassID::Camera, ClassID::AudioListener, ClassID::AudioSource,
         ClassID::AudioHighPassFilter, ClassID::AudioLowPassFilter, ClassID::AudioReverbZone,
         ClassID::AudioDistortionFilter, ClassID::Animation, ClassID::Animator, ClassID::MonoBehaviour,
-        ClassID::PlayableDirector, ClassID::Canvas, ClassID::CanvasGroup, ClassID::CircleCollider2D,
+        ClassID::PlayableDirector, ClassID::SortingGroup, ClassID::Canvas, ClassID::CanvasGroup, ClassID::CircleCollider2D,
         ClassID::PolygonCollider2D, ClassID::BoxCollider2D, ClassID::CompositeCollider2D,
         ClassID::EdgeCollider2D, ClassID::CapsuleCollider2D, ClassID::PlatformEffector2D,
         ClassID::SpringJoint2D, ClassID::Light, ClassID::MeshCollider, ClassID::BoxCollider,

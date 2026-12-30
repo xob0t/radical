@@ -93,6 +93,17 @@ inline bool sort_key_less(const SortKey& a, const SortKey& b) {
     return a.idx < b.idx;
 }
 
+// Per-camera resolved SortingGroup hierarchy node (populated only when active scene SortingGroups exist).
+struct SortGroupNode {
+    int32_t parent_idx = -1;  // enclosing active SortingGroup index, or -1 for root / sort_at_root
+    int32_t root_idx = -1;    // top-level root SortingGroup index (self when parent_idx == -1)
+    uint16_t depth = 0;       // 0 for root-level group, parent.depth + 1 for nested groups
+    int32_t sorting_layer_order = 0;
+    int32_t sorting_order = 0;
+    float dist = 0.0f;
+    uint32_t tie = 0;         // SortingGroup::creation
+};
+
 struct FullSortItem {
     uint32_t idx = 0;
     int32_t sorting_layer_order = 0;
@@ -103,6 +114,7 @@ struct FullSortItem {
     uint32_t mesh_id = 0;
     float dist = 0.0f;
     uint32_t tie = 0;
+    int32_t group_idx = -1;   // index into camera's SortGroupNode table, or -1 when ungrouped
     bool transparent = true;
 };
 
@@ -123,6 +135,81 @@ inline bool full_sort_item_less(const FullSortItem& a, const FullSortItem& b) {
     if (a.dist != b.dist) return a.dist > b.dist;
     if (a.tie != b.tie) return a.tie < b.tie;
     return a.idx < b.idx;
+}
+
+inline bool sort_transparent_node_less(int32_t a_sl, int32_t a_so, int32_t a_q, float a_dist, uint32_t a_tie,
+                                       bool a_is_leaf, uint32_t a_idx, int32_t b_sl, int32_t b_so, int32_t b_q,
+                                       float b_dist, uint32_t b_tie, bool b_is_leaf, uint32_t b_idx) {
+    if (a_sl != b_sl) return a_sl < b_sl;
+    if (a_so != b_so) return a_so < b_so;
+    if (a_q != b_q) return a_q < b_q;
+    if (a_dist != b_dist) return a_dist > b_dist;
+    if (a_tie != b_tie) return a_tie < b_tie;
+    if (a_is_leaf != b_is_leaf) return !a_is_leaf;
+    return a_idx < b_idx;
+}
+
+// Strict total order over transparent drawables honoring atomic SortingGroup hierarchies (including nested
+// SortingGroups and sortAtRoot). Compares two items at the shallowest tree level where their group paths diverge.
+inline bool full_sort_item_less_grouped(const FullSortItem& a, const FullSortItem& b,
+                                        const std::vector<SortGroupNode>& groups) {
+    if (a.transparent != b.transparent) return !a.transparent;
+    if (!a.transparent || a.group_idx == b.group_idx) return full_sort_item_less(a, b);
+
+    constexpr int32_t kGroupQueue = 3000;
+    auto group_less_group = [&](int32_t ga, int32_t gb) {
+        const SortGroupNode& na = groups[size_t(ga)];
+        const SortGroupNode& nb = groups[size_t(gb)];
+        return sort_transparent_node_less(na.sorting_layer_order, na.sorting_order, kGroupQueue, na.dist, na.tie, false,
+                                          uint32_t(ga), nb.sorting_layer_order, nb.sorting_order, kGroupQueue, nb.dist,
+                                          nb.tie, false, uint32_t(gb));
+    };
+    auto group_less_leaf = [&](int32_t ga, const FullSortItem& leaf) {
+        const SortGroupNode& na = groups[size_t(ga)];
+        return sort_transparent_node_less(na.sorting_layer_order, na.sorting_order, kGroupQueue, na.dist, na.tie, false,
+                                          uint32_t(ga), leaf.sorting_layer_order, leaf.sorting_order, leaf.queue,
+                                          leaf.dist, leaf.tie, true, leaf.idx);
+    };
+    auto leaf_less_group = [&](const FullSortItem& leaf, int32_t gb) {
+        const SortGroupNode& nb = groups[size_t(gb)];
+        return sort_transparent_node_less(leaf.sorting_layer_order, leaf.sorting_order, leaf.queue, leaf.dist, leaf.tie,
+                                          true, leaf.idx, nb.sorting_layer_order, nb.sorting_order, kGroupQueue,
+                                          nb.dist, nb.tie, false, uint32_t(gb));
+    };
+
+    if (a.group_idx < 0) return leaf_less_group(a, groups[size_t(b.group_idx)].root_idx);
+    if (b.group_idx < 0) return group_less_leaf(groups[size_t(a.group_idx)].root_idx, b);
+
+    int32_t ga = a.group_idx;
+    int32_t gb = b.group_idx;
+    const int32_t ra = groups[size_t(ga)].root_idx;
+    const int32_t rb = groups[size_t(gb)].root_idx;
+    if (ra != rb) return group_less_group(ra, rb);
+
+    uint16_t da = groups[size_t(ga)].depth;
+    uint16_t db = groups[size_t(gb)].depth;
+    if (da > db) {
+        while (da > db + 1) {
+            ga = groups[size_t(ga)].parent_idx;
+            --da;
+        }
+        if (groups[size_t(ga)].parent_idx == gb) return group_less_leaf(ga, b);
+        ga = groups[size_t(ga)].parent_idx;
+        --da;
+    } else if (db > da) {
+        while (db > da + 1) {
+            gb = groups[size_t(gb)].parent_idx;
+            --db;
+        }
+        if (groups[size_t(gb)].parent_idx == ga) return leaf_less_group(a, gb);
+        gb = groups[size_t(gb)].parent_idx;
+        --db;
+    }
+    while (ga != gb && groups[size_t(ga)].parent_idx != groups[size_t(gb)].parent_idx) {
+        ga = groups[size_t(ga)].parent_idx;
+        gb = groups[size_t(gb)].parent_idx;
+    }
+    return group_less_group(ga, gb);
 }
 
 inline FullSortItem unpack_sort_key(const SortKey& sk) {
