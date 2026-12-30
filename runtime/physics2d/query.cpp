@@ -1315,4 +1315,204 @@ Distance collider_distance(const Collider2D* a, const Collider2D* b) {
     return d;
 }
 
+namespace {
+
+inline Vector2 clean_normal(b2Vec2 n) {
+    return {n.x == 0.0f ? 0.0f : n.x, n.y == 0.0f ? 0.0f : n.y};
+}
+
+// Resolves a Box2D contact edge into (self_col, other_col, self_is_a) for a single collider, a collider pair,
+// or a Rigidbody2D. Returns false if the contact does not belong to the queried target.
+bool match_contact_edge(const b2Contact* ct, const Collider2D* only_self, const Collider2D* only_other,
+                        const Rigidbody2D* only_rb, Collider2D*& self_col, Collider2D*& other_col, bool& self_is_a) {
+    if (!ct || !ct->IsTouching()) return false;
+    const b2Fixture* fa = ct->GetFixtureA();
+    const b2Fixture* fb = ct->GetFixtureB();
+    Collider2D* ca = collider_of(fa);
+    Collider2D* cb = collider_of(fb);
+    if (!ca || !cb || ca == cb) return false;
+
+    if (only_self) {
+        if (only_other) {
+            if (ca == only_self && cb == only_other) {
+                self_is_a = true;
+                self_col = ca;
+                other_col = cb;
+            } else if (cb == only_self && ca == only_other) {
+                self_is_a = false;
+                self_col = cb;
+                other_col = ca;
+            } else {
+                return false;
+            }
+        } else {
+            if (ca == only_self) {
+                self_is_a = true;
+                self_col = ca;
+                other_col = cb;
+            } else if (cb == only_self) {
+                self_is_a = false;
+                self_col = cb;
+                other_col = ca;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (only_rb) {
+        const bool a_mine = (fa->GetBody() == only_rb->body);
+        const bool b_mine = (fb->GetBody() == only_rb->body);
+        if (a_mine == b_mine) return false;
+        self_is_a = a_mine;
+        self_col = self_is_a ? ca : cb;
+        other_col = self_is_a ? cb : ca;
+        return detail::in_world(self_col) && self_col->attached_id == only_rb->instance_id;
+    }
+    return false;
+}
+
+void collect_contact_points(const b2Body* host_body, const Collider2D* only_self, const Collider2D* only_other,
+                            const Rigidbody2D* only_rb, const ContactFilter& f, SmallBuf<ContactResult, 32>& out) {
+    if (!host_body) return;
+    for (const b2ContactEdge* edge = host_body->GetContactList(); edge; edge = edge->next) {
+        const b2Contact* ct = edge->contact;
+        Collider2D* self_col = nullptr;
+        Collider2D* other_col = nullptr;
+        bool self_is_a = false;
+        if (!match_contact_edge(ct, only_self, only_other, only_rb, self_col, other_col, self_is_a)) continue;
+        // Triggers never generate physical contact points (even when ContactFilter2D.useTriggers is true).
+        if (self_col->is_trigger || other_col->is_trigger) continue;
+        if (!filter_collider(other_col, f)) continue;
+
+        const b2Manifold* m = ct->GetManifold();
+        if (!m || m->pointCount <= 0) continue;
+        b2WorldManifold wm{};
+        ct->GetWorldManifold(&wm);
+        // Box2D's normal points from fixture A to fixture B; Unity's points from other toward self.
+        const Vector2 normal = clean_normal(self_is_a ? -wm.normal : wm.normal);
+        if (!filter_normal(normal, f)) continue;
+
+        const b2Body* self_body = self_is_a ? ct->GetFixtureA()->GetBody() : ct->GetFixtureB()->GetBody();
+        const b2Body* other_body = self_is_a ? ct->GetFixtureB()->GetBody() : ct->GetFixtureA()->GetBody();
+        const float friction = ct->GetFriction();
+        const float bounciness = ct->GetRestitution();
+        const int32_t enabled = ct->IsEnabled() ? 1 : 0;
+
+        for (int32 i = 0; i < m->pointCount; i++) {
+            const b2Vec2 pt = wm.points[i];
+            const b2Vec2 v_other = other_body->GetLinearVelocityFromWorldPoint(pt);
+            const b2Vec2 v_self = self_body->GetLinearVelocityFromWorldPoint(pt);
+            ContactResult cp;
+            cp.point = {pt.x, pt.y};
+            cp.normal = normal;
+            cp.relative_velocity = {v_other.x - v_self.x, v_other.y - v_self.y};
+            cp.friction = friction;
+            cp.bounciness = bounciness;
+            cp.separation = wm.separations[i];
+            cp.normal_impulse = m->points[i].normalImpulse;
+            cp.tangent_impulse = m->points[i].tangentImpulse;
+            cp.collider = other_col->instance_id;
+            cp.other_collider = self_col->instance_id;
+            cp.rigidbody = other_col->attached_id;
+            cp.other_rigidbody = self_col->attached_id;
+            cp.enabled = enabled;
+            out.push_back(cp);
+        }
+    }
+}
+
+void collect_solid_contact_colliders(const b2Body* host_body, const Collider2D* only_self, const Rigidbody2D* only_rb,
+                                     const ContactFilter& f, uint32_t mark, SmallBuf<Collider2D*, 32>& out) {
+    if (!host_body) return;
+    for (const b2ContactEdge* edge = host_body->GetContactList(); edge; edge = edge->next) {
+        const b2Contact* ct = edge->contact;
+        Collider2D* self_col = nullptr;
+        Collider2D* other_col = nullptr;
+        bool self_is_a = false;
+        if (!match_contact_edge(ct, only_self, nullptr, only_rb, self_col, other_col, self_is_a)) continue;
+        if (other_col->query_mark == mark || !filter_collider(other_col, f)) continue;
+        if (f.use_normal_angle) {
+            const b2Manifold* m = ct->GetManifold();
+            if (!m || m->pointCount <= 0) continue;
+            b2WorldManifold wm{};
+            ct->GetWorldManifold(&wm);
+            const Vector2 normal = clean_normal(self_is_a ? -wm.normal : wm.normal);
+            if (!filter_normal(normal, f)) continue;
+        }
+        add_once(out, mark, other_col);
+    }
+}
+
+}  // namespace
+
+void collider_contacts(const Collider2D* c, const ContactFilter& f, SmallBuf<ContactResult, 32>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world() || !detail::in_world(c) || !c->host || c->is_trigger) return;
+    collect_contact_points(c->host, c, nullptr, nullptr, f, out);
+}
+
+void collider_pair_contacts(const Collider2D* a, const Collider2D* b, const ContactFilter& f,
+                            SmallBuf<ContactResult, 32>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world() || !detail::in_world(a) || !detail::in_world(b) || a == b || !a->host || !b->host ||
+        a->is_trigger || b->is_trigger)
+        return;
+    collect_contact_points(a->host, a, b, nullptr, f, out);
+}
+
+void rigidbody_contacts(const Rigidbody2D* rb, const ContactFilter& f, SmallBuf<ContactResult, 32>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world() || !rb || rb->destroyed || rb->destroying || !rb->body || !rb->simulated) return;
+    collect_contact_points(rb->body, nullptr, nullptr, rb, f, out);
+}
+
+void collider_contact_colliders(const Collider2D* c, const ContactFilter& f, SmallBuf<Collider2D*, 32>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world() || !detail::in_world(c) || !c->host) return;
+    const uint32_t mark = next_mark();
+    if (!c->is_trigger) collect_solid_contact_colliders(c->host, c, nullptr, f, mark, out);
+    // Trigger pairs have no contact normal; include them when normal-angle filtering is off and either side is a
+    // trigger (filter_collider still enforces ContactFilter2D.useTriggers on the contacted collider).
+    if (!f.use_normal_angle && (c->is_trigger || f.use_triggers)) {
+        SmallBuf<Collider2D*, 32> trig_others;
+        detail::touching_trigger_colliders(c, trig_others);
+        for (Collider2D* other : trig_others) {
+            if (!other || other->query_mark == mark || !filter_collider(other, f)) continue;
+            add_once(out, mark, other);
+        }
+    }
+}
+
+void rigidbody_contact_colliders(const Rigidbody2D* rb, const ContactFilter& f, SmallBuf<Collider2D*, 32>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world() || !rb || rb->destroyed || rb->destroying || !rb->body || !rb->simulated) return;
+    const uint32_t mark = next_mark();
+    collect_solid_contact_colliders(rb->body, nullptr, rb, f, mark, out);
+    if (!f.use_normal_angle) {
+        const uint32_t skip = next_skip_mark();
+        SmallBuf<Collider2D*, 32> trig_others;
+        for (const b2Fixture* fx = rb->body->GetFixtureList(); fx; fx = fx->GetNext()) {
+            Collider2D* mine = collider_of(fx);
+            if (!mine || mine->skip_mark == skip || !detail::in_world(mine) || mine->attached_id != rb->instance_id)
+                continue;
+            mine->skip_mark = skip;
+            if (!mine->is_trigger && !f.use_triggers) continue;
+            trig_others.clear();
+            detail::touching_trigger_colliders(mine, trig_others);
+            for (Collider2D* other : trig_others) {
+                if (!other || other->host == rb->body || other->query_mark == mark || !filter_collider(other, f))
+                    continue;
+                add_once(out, mark, other);
+            }
+        }
+    }
+}
+
 }  // namespace radical::physics2d

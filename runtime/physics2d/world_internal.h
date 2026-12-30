@@ -23,5 +23,7 @@ float depth_of(const Collider2D* c);  // its Transform's world z
 void sync_fixture_layers();
 // A fixture's collider's layer (kept in its filter's groupIndex), read without touching the collider.
 inline int32_t fixture_layer(const b2Fixture* f) { return f->GetFilterData().groupIndex & 31; }
+// Live colliders currently in a trigger pair with `c` at the last step (appends to `out`).
+void touching_trigger_colliders(const Collider2D* c, SmallBuf<Collider2D*, 32>& out);
 
 }  // namespace radical::physics2d::detail

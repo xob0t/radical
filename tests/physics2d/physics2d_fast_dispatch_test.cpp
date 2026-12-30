@@ -62,6 +62,7 @@ struct FakeMethod {
 struct FakeField {
     const char* name = "";
     size_t offset = 0;
+    const FakeType* type = nullptr;
 };
 struct FakeClass {
     const char* ns = "Game";
@@ -70,6 +71,7 @@ struct FakeClass {
     FakeClass* parent = nullptr;
     int32_t instance_size = 64;
     int32_t array_elem_size = 0;
+    FakeClass* element_class = nullptr;
     std::vector<FakeMethod> methods;
     std::vector<FakeField> fields;
 };
@@ -150,6 +152,7 @@ FakeClass g_ue_behaviour;
 FakeClass g_ue_mono_behaviour;
 FakeClass g_ue_camera;
 FakeClass g_ue_collider2d;
+FakeClass g_ue_rigidbody2d;
 FakeClass g_ue_collision2d;
 FakeClass g_ue_contact_point2d;
 FakeClass g_ue_coroutine;
@@ -180,7 +183,9 @@ void register_class(FakeClass& c, const char* ns, const char* name, const char* 
     g_all_classes.push_back(&c);
 }
 
-void add_field(FakeClass& c, const char* name, size_t offset) { c.fields.push_back({name, offset}); }
+void add_field(FakeClass& c, const char* name, size_t offset, const FakeType* type = nullptr) {
+    c.fields.push_back({name, offset, type});
+}
 
 void add_method(FakeClass& c, const char* name, std::vector<const FakeType*> params, const FakeType* ret,
                 std::function<Il2CppObject*(void*, void**)> impl) {
@@ -220,6 +225,8 @@ void install_fake_il2cpp() {
                    48);
     register_class(g_ue_camera, "UnityEngine", "Camera", "UnityEngine.CoreModule.dll", &g_ue_behaviour, 48);
     register_class(g_ue_collider2d, "UnityEngine", "Collider2D", "UnityEngine.Physics2DModule.dll", &g_ue_behaviour, 48);
+    register_class(g_ue_rigidbody2d, "UnityEngine", "Rigidbody2D", "UnityEngine.Physics2DModule.dll", &g_ue_component,
+                   48);
     register_class(g_ue_coroutine, "UnityEngine", "Coroutine", "UnityEngine.CoreModule.dll", &g_sys_object, 32);
     add_field(g_ue_coroutine, "m_Ptr", 16);
 
@@ -346,7 +353,14 @@ void install_fake_il2cpp() {
         return f ? reinterpret_cast<FakeField*>(f)->offset : 0;
     };
     il2cpp::il2cpp_field_get_flags = [](FieldInfo*) -> int { return 0; };
-    il2cpp::il2cpp_field_get_type = [](FieldInfo*) -> const Il2CppType* { return nullptr; };
+    il2cpp::il2cpp_field_get_type = [](FieldInfo* f) -> const Il2CppType* {
+        return f && reinterpret_cast<FakeField*>(f)->type
+                   ? reinterpret_cast<const Il2CppType*>(reinterpret_cast<FakeField*>(f)->type)
+                   : nullptr;
+    };
+    il2cpp::il2cpp_class_get_element_class = [](Il2CppClass* k) -> Il2CppClass* {
+        return k && as_fake(k)->element_class ? as_il2cpp(as_fake(k)->element_class) : nullptr;
+    };
     il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
         return t ? reinterpret_cast<const FakeType*>(t)->type_enum : IL2CPP_TYPE_CLASS;
     };
@@ -464,6 +478,7 @@ Collider2D* add_circle(GameObject* go, float r, bool trigger = false) {
 Rigidbody2D* add_body(GameObject* go, int32_t type = 0) {
     auto* rb = new Rigidbody2D();
     rb->body_type = type;
+    rb->managed_class = as_il2cpp(&g_ue_rigidbody2d);
     go->add_component(rb);
     mark_dirty();
     return rb;
@@ -1746,6 +1761,455 @@ void test_review_regressions() {
     }
 }
 
+// ============================================================================================================
+// Test 5: Physics2D.GetContacts (Collider2D, Rigidbody2D, collider-pair, ContactFilter2D, Unity 6 & 2020)
+// ============================================================================================================
+void test_get_contacts() {
+    using GetColArrFn = int32_t (*)(intptr_t, ContactFilter*, managed::ManagedSpanWrapper*);
+    using GetPairArrFn = int32_t (*)(intptr_t, intptr_t, ContactFilter*, managed::ManagedSpanWrapper*);
+    using GetRbArrFn = int32_t (*)(intptr_t, ContactFilter*, managed::ManagedSpanWrapper*);
+    using GetColListFn = int32_t (*)(intptr_t, ContactFilter*, bindings::BlittableListWrapper*);
+    using GetPairListFn = int32_t (*)(intptr_t, intptr_t, ContactFilter*, bindings::BlittableListWrapper*);
+    using GetRbListFn = int32_t (*)(intptr_t, ContactFilter*, bindings::BlittableListWrapper*);
+    using GetColColsArrFn = int32_t (*)(intptr_t, ContactFilter*, Il2CppArray*);
+    using GetRbColsArrFn = int32_t (*)(intptr_t, ContactFilter*, Il2CppArray*);
+    using GetColColsListFn = int32_t (*)(intptr_t, ContactFilter*, Il2CppObject*);
+    using GetRbColsListFn = int32_t (*)(intptr_t, ContactFilter*, Il2CppObject*);
+
+    using LegacyColArrFn = int32_t (*)(Il2CppObject*, ContactFilter*, Il2CppArray*);
+    using LegacyPairArrFn = int32_t (*)(Il2CppObject*, Il2CppObject*, ContactFilter*, Il2CppArray*);
+    using LegacyRbArrFn = int32_t (*)(Il2CppObject*, ContactFilter*, Il2CppArray*);
+    using LegacyColListFn = int32_t (*)(Il2CppObject*, ContactFilter*, Il2CppObject*);
+    using LegacyPairListFn = int32_t (*)(Il2CppObject*, Il2CppObject*, ContactFilter*, Il2CppObject*);
+    using LegacyRbListFn = int32_t (*)(Il2CppObject*, ContactFilter*, Il2CppObject*);
+
+    auto get_col_arr = reinterpret_cast<GetColArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)"));
+    auto get_pair_arr = reinterpret_cast<GetPairArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderColliderContactsArray_Injected(System.IntPtr,System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)"));
+    auto get_rb_arr = reinterpret_cast<GetRbArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)"));
+    auto get_col_list = reinterpret_cast<GetColListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)"));
+    auto get_pair_list = reinterpret_cast<GetPairListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderColliderContactsList_Injected(System.IntPtr,System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)"));
+    auto get_rb_list = reinterpret_cast<GetRbListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)"));
+    auto get_col_cols_arr = reinterpret_cast<GetColColsArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsCollidersOnlyArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])"));
+    auto get_rb_cols_arr = reinterpret_cast<GetRbColsArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])"));
+    auto get_col_cols_list = reinterpret_cast<GetColColsListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsCollidersOnlyList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)"));
+    auto get_rb_cols_list = reinterpret_cast<GetRbColsListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)"));
+
+    auto leg_col_arr = reinterpret_cast<LegacyColArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsArray_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,UnityEngine.ContactPoint2D[])"));
+    auto leg_pair_arr = reinterpret_cast<LegacyPairArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderColliderContactsArray_Injected(UnityEngine.Collider2D,UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,UnityEngine.ContactPoint2D[])"));
+    auto leg_rb_arr = reinterpret_cast<LegacyRbArrFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsArray_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,UnityEngine.ContactPoint2D[])"));
+    auto leg_col_list = reinterpret_cast<LegacyColListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsList_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_ContactPoint2D)"));
+    auto leg_pair_list = reinterpret_cast<LegacyPairListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderColliderContactsList_Injected(UnityEngine.Collider2D,UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_ContactPoint2D)"));
+    auto leg_rb_list = reinterpret_cast<LegacyRbListFn>(icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsList_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_ContactPoint2D)"));
+    auto leg_col_cols_arr = icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsCollidersOnlyArray_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])");
+    auto leg_rb_cols_arr = icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyArray_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])");
+    auto leg_col_cols_list = icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetColliderContactsCollidersOnlyList_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)");
+    auto leg_rb_cols_list = icalls::registered_for_test(
+        "UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyList_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)");
+
+    expect(get_col_arr && get_pair_arr && get_rb_arr && get_col_list && get_pair_list && get_rb_list &&
+               get_col_cols_arr && get_rb_cols_arr && get_col_cols_list && get_rb_cols_list &&
+               leg_col_arr && leg_pair_arr && leg_rb_arr && leg_col_list && leg_pair_list && leg_rb_list &&
+               leg_col_cols_arr && leg_rb_cols_arr && leg_col_cols_list && leg_rb_cols_list,
+           "GetContacts: all 20 Unity 6 and Unity 2020 Physics2D Get*Contacts* icalls are registered");
+    if (!get_col_arr || !get_rb_arr) return;
+
+    // Set up fake List<Collider2D> and List<ContactPoint2D> classes for managed list testing.
+    struct FakeListObj {
+        uint8_t header[16] = {};
+        Il2CppArray* _items = nullptr;
+        int32_t _size = 0;
+        int32_t _version = 0;
+    };
+    static FakeClass cls_col_arr, cls_cp_arr, cls_list_col, cls_list_cp;
+    static FakeType type_col_arr{IL2CPP_TYPE_SZARRAY, &cls_col_arr, false};
+    static FakeType type_cp_arr{IL2CPP_TYPE_SZARRAY, &cls_cp_arr, false};
+    if (cls_list_col.fields.empty()) {
+        cls_col_arr.ns = "UnityEngine";
+        cls_col_arr.name = "Collider2D[]";
+        cls_col_arr.element_class = &g_ue_collider2d;
+        cls_cp_arr.ns = "UnityEngine";
+        cls_cp_arr.name = "ContactPoint2D[]";
+        cls_cp_arr.element_class = &g_ue_contact_point2d;
+        register_class(cls_list_col, "System.Collections.Generic", "List_UnityEngine_Collider2D", "mscorlib.dll",
+                       &g_sys_object, int32_t(sizeof(FakeListObj)));
+        add_field(cls_list_col, "_items", offsetof(FakeListObj, _items), &type_col_arr);
+        add_field(cls_list_col, "_size", offsetof(FakeListObj, _size));
+        add_field(cls_list_col, "_version", offsetof(FakeListObj, _version));
+        register_class(cls_list_cp, "System.Collections.Generic", "List_UnityEngine_ContactPoint2D", "mscorlib.dll",
+                       &g_sys_object, int32_t(sizeof(FakeListObj)));
+        add_field(cls_list_cp, "_items", offsetof(FakeListObj, _items), &type_cp_arr);
+        add_field(cls_list_cp, "_size", offsetof(FakeListObj, _size));
+        add_field(cls_list_cp, "_version", offsetof(FakeListObj, _version));
+    }
+
+    auto make_list = [](FakeClass& cls) -> FakeListObj* {
+        return reinterpret_cast<FakeListObj*>(alloc_managed(&cls, sizeof(FakeListObj)));
+    };
+
+    // 5a. Resting box on floor: accurate point, normal sign, collider/otherCollider, rigidbody/otherRigidbody,
+    //     truncation, empty/null span safety, BlittableListWrapper reuse/growth/clear, and separated bodies.
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0.0f, -9.81f};
+
+        GameObject* floor_go = make_go("floor", {0.0f, 0.0f, 0.0f}, 6);
+        Collider2D* floor_col = add_box(floor_go, {20.0f, 1.0f}, false);
+        GameObject* box_go = make_go("box", {0.0f, 2.0f, 0.0f}, 0);
+        Collider2D* box_col = add_box(box_go, {1.0f, 1.0f}, false);
+        Rigidbody2D* box_rb = add_body(box_go, 0);
+        GameObject* far_go = make_go("far", {50.0f, 0.0f, 0.0f}, 6);
+        Collider2D* far_col = add_box(far_go, {1.0f, 1.0f}, false);
+
+        for (int i = 0; i < 120; i++) fixed_update(0.02f);
+
+        ContactFilter no_filter;
+        no_filter.use_triggers = true;
+
+        ContactResult rb_pts[8] = {};
+        managed::ManagedSpanWrapper rb_span{rb_pts, 8};
+        const int32_t rb_n = get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &no_filter, &rb_span);
+
+        ContactResult col_pts[8] = {};
+        managed::ManagedSpanWrapper col_span{col_pts, 8};
+        const int32_t col_n = get_col_arr(reinterpret_cast<intptr_t>(box_col), &no_filter, &col_span);
+
+        expect(rb_n >= 1 && rb_n == col_n,
+               "GetContacts 5a: resting box Rigidbody2D and Collider2D return matching non-zero contacts");
+        bool box_fields_ok = (rb_n >= 1);
+        for (int32_t i = 0; i < rb_n; i++) {
+            const ContactResult& cp = rb_pts[i];
+            if (std::fabs(cp.point.y - 0.5f) > 0.05f || std::fabs(cp.point.x) > 0.55f ||
+                cp.normal.y < 0.99f || std::fabs(cp.normal.x) > 0.02f ||
+                cp.collider != floor_col->instance_id || cp.other_collider != box_col->instance_id ||
+                cp.rigidbody != 0 || cp.other_rigidbody != box_rb->instance_id ||
+                cp.enabled != 1 || !(cp.normal_impulse > 0.0f)) {
+                box_fields_ok = false;
+            }
+        }
+        expect(box_fields_ok,
+               "GetContacts 5a: box contact has point on floor top, normal (0,+1), collider=floor, otherCollider=box, otherRigidbody=box_rb, enabled=1");
+
+        // Floor perspective: normal points DOWN (0,-1), collider=box, otherCollider=floor, rigidbody=box_rb, otherRigidbody=0.
+        ContactResult floor_pts[8] = {};
+        managed::ManagedSpanWrapper floor_span{floor_pts, 8};
+        const int32_t floor_n = get_col_arr(reinterpret_cast<intptr_t>(floor_col), &no_filter, &floor_span);
+        expect(floor_n == rb_n && floor_pts[0].normal.y < -0.99f &&
+                   floor_pts[0].collider == box_col->instance_id &&
+                   floor_pts[0].other_collider == floor_col->instance_id &&
+                   floor_pts[0].rigidbody == box_rb->instance_id && floor_pts[0].other_rigidbody == 0,
+               "GetContacts 5a: floor perspective inverts normal to (0,-1) and swaps collider/otherCollider & rigidbody/otherRigidbody");
+
+        // Collider-pair GetContacts matches box vs floor and returns 0 for box vs far.
+        ContactResult pair_pts[8] = {};
+        managed::ManagedSpanWrapper pair_span{pair_pts, 8};
+        const int32_t pair_n =
+            get_pair_arr(reinterpret_cast<intptr_t>(box_col), reinterpret_cast<intptr_t>(floor_col), &no_filter, &pair_span);
+        const int32_t far_n =
+            get_pair_arr(reinterpret_cast<intptr_t>(box_col), reinterpret_cast<intptr_t>(far_col), &no_filter, &pair_span);
+        expect(pair_n == rb_n && far_n == 0 &&
+                   std::memcmp(&pair_pts[0], &col_pts[0], sizeof(ContactResult)) == 0,
+               "GetContacts 5a: GetColliderColliderContacts matches contacting pair and returns 0 for non-touching pair");
+
+        // Truncation when span length < actual contacts (sentinel at index 1 must stay untouched).
+        ContactResult trunc_buf[2] = {};
+        trunc_buf[1].collider = 0x12345678;
+        trunc_buf[1].enabled = 77;
+        managed::ManagedSpanWrapper trunc_span{trunc_buf, 1};
+        const int32_t trunc_n = get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &no_filter, &trunc_span);
+        expect(rb_n >= 2 && trunc_n == 1 && trunc_buf[0].collider == floor_col->instance_id &&
+                   trunc_buf[1].collider == 0x12345678 && trunc_buf[1].enabled == 77,
+               "GetContacts 5a: ManagedSpanWrapper length=1 truncates cleanly without overflowing slot 1");
+
+        // Empty / null span and null target safety.
+        managed::ManagedSpanWrapper zero_span{trunc_buf, 0};
+        managed::ManagedSpanWrapper null_begin{nullptr, 4};
+        expect(get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &no_filter, &zero_span) == 0 &&
+                   get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &no_filter, &null_begin) == 0 &&
+                   get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &no_filter, nullptr) == 0 &&
+                   get_rb_arr(0, &no_filter, &rb_span) == 0 && get_col_arr(0, &no_filter, &col_span) == 0,
+               "GetContacts 5a: zero-length span, null begin, null span, and null target return 0 safely");
+
+        // BlittableListWrapper: growth (NativeOwnedMemory) and in-place reuse.
+        bindings::BlittableListWrapper grow_list{};
+        const int32_t grow_n = get_rb_list(reinterpret_cast<intptr_t>(box_rb), &no_filter, &grow_list);
+        expect(grow_n == rb_n && grow_list.list_size == rb_n && grow_list.array.size == rb_n &&
+                   grow_list.array.data != nullptr &&
+                   grow_list.array.update_flags == bindings::BlittableUpdateFlags::kDataIsNativeOwnedMemory,
+               "GetContacts 5a: BlittableListWrapper allocates NativeOwnedMemory when empty");
+        if (grow_list.array.data) {
+            auto* owned = reinterpret_cast<bindings::NativeOwnedMemory*>(grow_list.array.data);
+            expect(std::memcmp(owned->data, rb_pts, size_t(rb_n) * sizeof(ContactResult)) == 0,
+                   "GetContacts 5a: BlittableListWrapper payload matches ManagedSpanWrapper bit-for-bit");
+            managed::bindings_free(grow_list.array.data);
+        }
+
+        ContactResult inplace_backing[8] = {};
+        bindings::BlittableListWrapper inplace_list{};
+        inplace_list.array.data = inplace_backing;
+        inplace_list.array.size = 8;
+        const int32_t inplace_n = get_col_list(reinterpret_cast<intptr_t>(box_col), &no_filter, &inplace_list);
+        expect(inplace_n == col_n && inplace_list.list_size == col_n &&
+                   inplace_list.array.update_flags == bindings::BlittableUpdateFlags::kSizeChanged &&
+                   std::memcmp(inplace_backing, col_pts, size_t(col_n) * sizeof(ContactResult)) == 0,
+               "GetContacts 5a: BlittableListWrapper writes in-place when caller capacity suffices");
+
+        // Legacy Unity 2020/2021/2022 ContactPoint2D[] and List<ContactPoint2D> overloads.
+        Il2CppObject* box_col_wrap = managed::wrapper_of(box_col);
+        Il2CppObject* floor_col_wrap = managed::wrapper_of(floor_col);
+        Il2CppObject* box_rb_wrap = managed::wrapper_of(box_rb);
+        Il2CppArray* leg_arr = il2cpp::il2cpp_array_new(as_il2cpp(&g_ue_contact_point2d), 8);
+        const int32_t leg_n = leg_col_arr(box_col_wrap, &no_filter, leg_arr);
+        const auto* leg_data = static_cast<const FakeContactPoint2D*>(managed::array_data(leg_arr));
+        expect(leg_n == col_n && leg_data[0].m_Collider == floor_col->instance_id &&
+                   leg_data[0].m_OtherCollider == box_col->instance_id && leg_data[0].m_Normal.y > 0.99f &&
+                   leg_data[0].m_Enabled == 1,
+               "GetContacts 5a: legacy ContactPoint2D[] overload writes ContactPoint2D fields via layout");
+
+        FakeListObj* leg_list = make_list(cls_list_cp);
+        const int32_t leg_ln = leg_rb_list(box_rb_wrap, &no_filter, reinterpret_cast<Il2CppObject*>(leg_list));
+        const int32_t leg_pn =
+            leg_pair_list(box_col_wrap, floor_col_wrap, &no_filter, reinterpret_cast<Il2CppObject*>(leg_list));
+        expect(leg_ln == rb_n && leg_pn == rb_n && leg_list->_size == rb_n && leg_list->_items != nullptr &&
+                   static_cast<const FakeContactPoint2D*>(managed::array_data(leg_list->_items))[0].m_Collider ==
+                       floor_col->instance_id,
+               "GetContacts 5a: legacy List<ContactPoint2D> overloads populate and resize managed list");
+
+        // Separated / non-touching bodies return 0 contacts and clear reused BlittableListWrapper.
+        box_go->transform()->set_position({0.0f, 10.0f, 0.0f});
+        fixed_update(0.02f);
+        expect(get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &no_filter, &rb_span) == 0 &&
+                   get_col_arr(reinterpret_cast<intptr_t>(box_col), &no_filter, &col_span) == 0 &&
+                   get_col_list(reinterpret_cast<intptr_t>(box_col), &no_filter, &inplace_list) == 0 &&
+                   inplace_list.list_size == 0,
+               "GetContacts 5a: separated bodies return 0 contacts and clear reused list");
+
+        destroy_go(far_go);
+        destroy_go(box_go);
+        destroy_go(floor_go);
+    }
+
+    // 5b. ContactFilter2D filtering: layer mask, depth, normal angle (floor vs right wall vs ceiling),
+    //     and triggers (useTriggers false vs true for ContactPoint2D vs CollidersOnly).
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0.0f, 0.0f};
+
+        // Central dynamic 1x1 box at (0, 0) surrounded tightly by:
+        // - floor on layer 6 at z = 0 (y = -1.0 -> top edge at y = -0.5, normal (0, +1) = 90 deg)
+        // - right wall on layer 7 at z = 5 (x = +1.0 -> left edge at x = +0.5, normal (-1, 0) = 180 deg)
+        // - ceiling on layer 8 at z = -4 (y = +1.0 -> bottom edge at y = +0.5, normal (0, -1) = 270 deg)
+        // - overlapping trigger on layer 9 at (0, 0, 0)
+        GameObject* floor_go = make_go("f_floor", {0.0f, -0.99f, 0.0f}, 6);
+        Collider2D* floor_col = add_box(floor_go, {4.0f, 1.0f}, false);
+        GameObject* wall_go = make_go("f_wall", {0.99f, 0.0f, 5.0f}, 7);
+        Collider2D* wall_col = add_box(wall_go, {1.0f, 4.0f}, false);
+        GameObject* ceil_go = make_go("f_ceil", {0.0f, 0.99f, -4.0f}, 8);
+        Collider2D* ceil_col = add_box(ceil_go, {4.0f, 1.0f}, false);
+        GameObject* trig_go = make_go("f_trig", {0.0f, 0.0f, 0.0f}, 9);
+        Collider2D* trig_col = add_box(trig_go, {2.0f, 2.0f}, true);
+
+        GameObject* box_go = make_go("f_box", {0.0f, 0.0f, 0.0f}, 0);
+        Collider2D* box_col = add_box(box_go, {1.0f, 1.0f}, false);
+        Rigidbody2D* box_rb = add_body(box_go, 0);
+        box_rb->constraints = 4;  // FreezeRotation
+
+        for (int i = 0; i < 4; i++) fixed_update(0.02f);
+
+        ContactResult pts[16] = {};
+        managed::ManagedSpanWrapper span{pts, 16};
+
+        // Layer mask filtering.
+        ContactFilter f_floor_layer;
+        f_floor_layer.use_layer_mask = true;
+        f_floor_layer.layer_mask = 1 << 6;
+        const int32_t n_l6 = get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &f_floor_layer, &span);
+        expect(n_l6 >= 1 && pts[0].collider == floor_col->instance_id,
+               "GetContacts 5b: layerMask=layer6 returns only floor contacts");
+
+        ContactFilter f_unused_layer;
+        f_unused_layer.use_layer_mask = true;
+        f_unused_layer.layer_mask = 1 << 11;
+        expect(get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &f_unused_layer, &span) == 0,
+               "GetContacts 5b: layerMask with no matching layer returns 0");
+
+        // Normal angle filtering: floor (90 deg), right wall (180 deg), ceiling (270 deg), outside-angle.
+        ContactFilter f_floor_ang;
+        f_floor_ang.use_normal_angle = true;
+        f_floor_ang.min_normal_angle = 45.0f;
+        f_floor_ang.max_normal_angle = 135.0f;
+        const int32_t n_ang_floor = get_col_arr(reinterpret_cast<intptr_t>(box_col), &f_floor_ang, &span);
+        bool only_floor = (n_ang_floor >= 1);
+        for (int32_t i = 0; i < n_ang_floor; i++)
+            if (pts[i].collider != floor_col->instance_id || pts[i].normal.y < 0.9f) only_floor = false;
+        expect(only_floor, "GetContacts 5b: normal angle [45,135] returns only floor contacts");
+
+        ContactFilter f_wall_ang;
+        f_wall_ang.use_normal_angle = true;
+        f_wall_ang.min_normal_angle = 135.0f;
+        f_wall_ang.max_normal_angle = 225.0f;
+        const int32_t n_ang_wall = get_col_arr(reinterpret_cast<intptr_t>(box_col), &f_wall_ang, &span);
+        bool only_wall = (n_ang_wall >= 1);
+        for (int32_t i = 0; i < n_ang_wall; i++)
+            if (pts[i].collider != wall_col->instance_id || pts[i].normal.x > -0.9f) only_wall = false;
+        expect(only_wall, "GetContacts 5b: normal angle [135,225] returns only right-wall contacts");
+
+        ContactFilter f_ceil_ang;
+        f_ceil_ang.use_normal_angle = true;
+        f_ceil_ang.min_normal_angle = 225.0f;
+        f_ceil_ang.max_normal_angle = 315.0f;
+        const int32_t n_ang_ceil = get_col_arr(reinterpret_cast<intptr_t>(box_col), &f_ceil_ang, &span);
+        bool only_ceil = (n_ang_ceil >= 1);
+        for (int32_t i = 0; i < n_ang_ceil; i++)
+            if (pts[i].collider != ceil_col->instance_id || pts[i].normal.y > -0.9f) only_ceil = false;
+        expect(only_ceil, "GetContacts 5b: normal angle [225,315] returns only ceiling contacts");
+
+        ContactFilter f_out_floor = f_floor_ang;
+        f_out_floor.use_outside_normal_angle = true;
+        const int32_t n_out_floor = get_col_arr(reinterpret_cast<intptr_t>(box_col), &f_out_floor, &span);
+        bool has_wall_out = false, has_ceil_out = false, has_floor_out = false;
+        for (int32_t i = 0; i < n_out_floor; i++) {
+            if (pts[i].collider == floor_col->instance_id) has_floor_out = true;
+            if (pts[i].collider == wall_col->instance_id) has_wall_out = true;
+            if (pts[i].collider == ceil_col->instance_id) has_ceil_out = true;
+        }
+        expect(!has_floor_out && has_wall_out && has_ceil_out,
+               "GetContacts 5b: useOutsideNormalAngle excludes floor and keeps wall & ceiling");
+
+        // Depth filtering (wall at z=5 vs floor at z=0 vs ceiling at z=-4).
+        ContactFilter f_depth;
+        f_depth.use_depth = true;
+        f_depth.min_depth = 2.0f;
+        f_depth.max_depth = 10.0f;
+        const int32_t n_depth = get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &f_depth, &span);
+        bool depth_only_wall = (n_depth >= 1);
+        for (int32_t i = 0; i < n_depth; i++)
+            if (pts[i].collider != wall_col->instance_id) depth_only_wall = false;
+        expect(depth_only_wall, "GetContacts 5b: useDepth [2,10] returns only z=5 wall");
+
+        f_depth.use_outside_depth = true;
+        const int32_t n_out_depth = get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &f_depth, &span);
+        bool out_depth_ok = (n_out_depth >= 2);
+        for (int32_t i = 0; i < n_out_depth; i++)
+            if (pts[i].collider == wall_col->instance_id) out_depth_ok = false;
+        expect(out_depth_ok, "GetContacts 5b: useOutsideDepth excludes z=5 wall");
+
+        // Trigger filtering:
+        // - ContactPoint2D queries NEVER return triggers even when useTriggers == true (Unity rule).
+        ContactFilter f_trig_only;
+        f_trig_only.use_layer_mask = true;
+        f_trig_only.layer_mask = 1 << 9;
+        f_trig_only.use_triggers = false;
+        expect(get_col_arr(reinterpret_cast<intptr_t>(box_col), &f_trig_only, &span) == 0,
+               "GetContacts 5b: ContactPoint2D returns 0 for trigger with useTriggers=false");
+        f_trig_only.use_triggers = true;
+        expect(get_col_arr(reinterpret_cast<intptr_t>(box_col), &f_trig_only, &span) == 0 &&
+                   get_rb_arr(reinterpret_cast<intptr_t>(box_rb), &f_trig_only, &span) == 0,
+               "GetContacts 5b: ContactPoint2D returns 0 for trigger even with useTriggers=true");
+
+        // - CollidersOnly queries respect ContactFilter2D.useTriggers (false excludes trigger, true includes it).
+        Il2CppArray* col_arr = il2cpp::il2cpp_array_new(as_il2cpp(&g_ue_collider2d), 8);
+        ContactFilter f_all_no_trig;
+        f_all_no_trig.use_triggers = false;
+        const int32_t nc_no_trig = get_rb_cols_arr(reinterpret_cast<intptr_t>(box_rb), &f_all_no_trig, col_arr);
+        expect(nc_no_trig == 3, "GetContacts 5b: CollidersOnly with useTriggers=false returns 3 solid colliders");
+
+        ContactFilter f_all_with_trig;
+        f_all_with_trig.use_triggers = true;
+        const int32_t nc_with_trig = get_rb_cols_arr(reinterpret_cast<intptr_t>(box_rb), &f_all_with_trig, col_arr);
+        expect(nc_with_trig == 4,
+               "GetContacts 5b: CollidersOnly with useTriggers=true returns 3 solid colliders + 1 trigger");
+
+        FakeListObj* col_list = make_list(cls_list_col);
+        const int32_t nl_no_trig =
+            get_col_cols_list(reinterpret_cast<intptr_t>(box_col), &f_all_no_trig, reinterpret_cast<Il2CppObject*>(col_list));
+        expect(nl_no_trig == 3 && col_list->_size == 3,
+               "GetContacts 5b: CollidersOnlyList with useTriggers=false populates 3 solid colliders");
+        const int32_t nl_with_trig =
+            get_col_cols_list(reinterpret_cast<intptr_t>(box_col), &f_all_with_trig, reinterpret_cast<Il2CppObject*>(col_list));
+        expect(nl_with_trig == 4 && col_list->_size == 4,
+               "GetContacts 5b: CollidersOnlyList with useTriggers=true populates 4 colliders (solid + trigger)");
+
+        // Querying FROM a trigger with useTriggers=false still returns the solid box touching it!
+        const int32_t n_from_trig = get_col_cols_arr(reinterpret_cast<intptr_t>(trig_col), &f_all_no_trig, col_arr);
+        auto** col_slots = static_cast<Il2CppObject**>(managed::array_data(col_arr));
+        expect(n_from_trig == 1 && managed::cached_ptr(col_slots[0]) == reinterpret_cast<intptr_t>(box_col),
+               "GetContacts 5b: trigger CollidersOnly query with useTriggers=false returns touching solid box");
+
+        destroy_go(box_go);
+        destroy_go(trig_go);
+        destroy_go(ceil_go);
+        destroy_go(wall_go);
+        destroy_go(floor_go);
+    }
+
+    // 5c. Multi-collider Rigidbody2D aggregates contacts across attached colliders, while Collider2D isolates its own.
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0.0f, -9.81f};
+
+        GameObject* left_floor = make_go("left_floor", {-2.0f, 0.0f, 0.0f}, 0);
+        Collider2D* lf_col = add_box(left_floor, {2.0f, 1.0f}, false);
+        GameObject* right_floor = make_go("right_floor", {2.0f, 0.0f, 0.0f}, 0);
+        Collider2D* rf_col = add_box(right_floor, {2.0f, 1.0f}, false);
+
+        GameObject* rig = make_go("rig", {0.0f, 1.5f, 0.0f}, 0);
+        Rigidbody2D* rb = add_body(rig, 0);
+        rb->constraints = 4;  // FreezeRotation
+        Collider2D* c_left = add_box(rig, {1.0f, 1.0f}, false);
+        c_left->offset = {-2.0f, 0.0f};
+        collider_changed(c_left);
+        Collider2D* c_right = add_box(rig, {1.0f, 1.0f}, false);
+        c_right->offset = {2.0f, 0.0f};
+        collider_changed(c_right);
+
+        for (int i = 0; i < 100; i++) fixed_update(0.02f);
+
+        ContactFilter f;
+        ContactResult pts[16] = {};
+        managed::ManagedSpanWrapper span{pts, 16};
+        const int32_t rb_n = get_rb_arr(reinterpret_cast<intptr_t>(rb), &f, &span);
+        bool saw_left = false, saw_right = false;
+        for (int32_t i = 0; i < rb_n; i++) {
+            if (pts[i].collider == lf_col->instance_id && pts[i].other_collider == c_left->instance_id) saw_left = true;
+            if (pts[i].collider == rf_col->instance_id && pts[i].other_collider == c_right->instance_id) saw_right = true;
+        }
+        expect(saw_left && saw_right,
+               "GetContacts 5c: multi-collider Rigidbody2D aggregates contacts from both attached colliders");
+
+        const int32_t cl_n = get_col_arr(reinterpret_cast<intptr_t>(c_left), &f, &span);
+        bool left_only = (cl_n >= 1);
+        for (int32_t i = 0; i < cl_n; i++)
+            if (pts[i].collider != lf_col->instance_id || pts[i].other_collider != c_left->instance_id) left_only = false;
+        expect(left_only, "GetContacts 5c: Collider2D.GetContacts isolates contacts for that collider only");
+
+        destroy_go(rig);
+        destroy_go(right_floor);
+        destroy_go(left_floor);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1755,6 +2219,7 @@ int main() {
     test_send_physics_message_and_reuse_callbacks();
     test_single_walk_and_zero_alloc_queries();
     test_review_regressions();
+    test_get_contacts();
     std::printf("\n%d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -5653,6 +5653,21 @@ void touching_colliders(const Collider2D* c, std::vector<int32_t>& out) {
     }
 }
 
+namespace detail {
+void touching_trigger_colliders(const Collider2D* c, SmallBuf<Collider2D*, 32>& out) {
+    if (!in_world(c)) return;
+    const bool ptrs_safe = (g_pairs_retire_gen == g_collider_retire_gen);
+    for (const Pair& p : g_pairs) {
+        if (!p.trigger) continue;
+        Collider2D* other = nullptr;
+        if (p.a == c->instance_id) other = ptrs_safe ? p.col_b : live_collider(p.b);
+        else if (p.b == c->instance_id) other = ptrs_safe ? p.col_a : live_collider(p.a);
+        else continue;
+        if (other && alive(other)) out.push_back(other);
+    }
+}
+}  // namespace detail
+
 bool event_hash_enabled() { return event_hash_mode() != 0; }
 
 void note_delivered_callback(EventKind kind, int32_t self_col_id, int32_t other_col_id, int32_t target_go_id) {

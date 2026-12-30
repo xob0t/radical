@@ -314,16 +314,17 @@ const Collision2DLayout& collision_layout() {
     l.ready = true;
     l.collision = managed::find_class("UnityEngine", "Collision2D");
     l.contact = managed::find_class("UnityEngine", "ContactPoint2D");
-    if (!l.collision) return l;
-    l.collider = field_offset(l.collision, "m_Collider");
-    l.other_collider = field_offset(l.collision, "m_OtherCollider");
-    l.rigidbody = field_offset(l.collision, "m_Rigidbody");
-    l.other_rigidbody = field_offset(l.collision, "m_OtherRigidbody");
-    l.relative_velocity = field_offset(l.collision, "m_RelativeVelocity");
-    l.enabled = field_offset(l.collision, "m_Enabled");
-    l.contact_count = field_offset(l.collision, "m_ContactCount");
-    l.reused_contacts = field_offset(l.collision, "m_ReusedContacts");
-    l.legacy_contacts = field_offset(l.collision, "m_LegacyContacts");
+    if (l.collision) {
+        l.collider = field_offset(l.collision, "m_Collider");
+        l.other_collider = field_offset(l.collision, "m_OtherCollider");
+        l.rigidbody = field_offset(l.collision, "m_Rigidbody");
+        l.other_rigidbody = field_offset(l.collision, "m_OtherRigidbody");
+        l.relative_velocity = field_offset(l.collision, "m_RelativeVelocity");
+        l.enabled = field_offset(l.collision, "m_Enabled");
+        l.contact_count = field_offset(l.collision, "m_ContactCount");
+        l.reused_contacts = field_offset(l.collision, "m_ReusedContacts");
+        l.legacy_contacts = field_offset(l.collision, "m_LegacyContacts");
+    }
     if (l.contact) {
         struct F {
             int32_t* dst;
@@ -349,14 +350,102 @@ const Collision2DLayout& collision_layout() {
         }
         l.cp_size = size_t(il2cpp::il2cpp_class_array_element_size(l.contact));
     }
-    l.ok = l.collider >= 0 && l.other_collider >= 0;
-    if (!l.ok) RWARN("physics2d", "UnityEngine.Collision2D's fields not found: collision messages get null");
+    l.ok = l.collision && l.collider >= 0 && l.other_collider >= 0;
+    if (l.collision && !l.ok) RWARN("physics2d", "UnityEngine.Collision2D's fields not found: collision messages get null");
     return l;
 }
 
 template <class T>
 void put(uint8_t* base, int32_t off, const T& v) {
     if (off >= 0) std::memcpy(base + off, &v, sizeof v);
+}
+
+void write_contact_point_dynamic(uint8_t* dst, const ContactResult& cp, const Collision2DLayout& l) {
+    std::memset(dst, 0, l.cp_size);
+    put(dst, l.cp_point, cp.point);
+    put(dst, l.cp_normal, cp.normal);
+    put(dst, l.cp_rel, cp.relative_velocity);
+    put(dst, l.cp_friction, cp.friction);
+    put(dst, l.cp_bounciness, cp.bounciness);
+    put(dst, l.cp_separation, cp.separation);
+    put(dst, l.cp_normal_impulse, cp.normal_impulse);
+    put(dst, l.cp_tangent_impulse, cp.tangent_impulse);
+    put(dst, l.cp_collider, cp.collider);
+    put(dst, l.cp_other_collider, cp.other_collider);
+    put(dst, l.cp_rigidbody, cp.rigidbody);
+    put(dst, l.cp_other_rigidbody, cp.other_rigidbody);
+    put(dst, l.cp_enabled, cp.enabled);
+}
+
+int32_t fill_contact_span(ManagedSpanWrapper* span, const SmallBuf<ContactResult, 32>& pts) {
+    if (!span || !span->begin || span->length <= 0) return 0;
+    const int32_t n = std::min<int32_t>(span->length, int32_t(pts.size()));
+    if (n > 0) std::memcpy(span->begin, pts.data(), size_t(n) * sizeof(ContactResult));
+    return n;
+}
+
+int32_t fill_contact_list(BlittableListWrapper* w, const SmallBuf<ContactResult, 32>& pts) {
+    if (!w) return 0;
+    const int32_t n = int32_t(pts.size());
+    if (w->array.data && w->array.size >= n) {
+        if (n > 0) std::memcpy(w->array.data, pts.data(), size_t(n) * sizeof(ContactResult));
+        w->list_size = n;
+        w->array.update_flags = bindings::BlittableUpdateFlags::kSizeChanged;
+        return n;
+    }
+    bindings::fill_blittable_array(&w->array, pts.data(), pts.size(), sizeof(ContactResult));
+    w->list_size = n;
+    return n;
+}
+
+// Legacy (Unity 2020/2021/2022) ContactPoint2D[] output: handles both 56-byte (pre-2022) and 64-byte layouts.
+int32_t fill_contact_managed_array(Il2CppArray* arr, const SmallBuf<ContactResult, 32>& pts) {
+    if (!arr) return 0;
+    const size_t len = il2cpp::il2cpp_array_length(arr);
+    const size_t n = std::min(len, pts.size());
+    if (n == 0) return 0;
+    auto* dst = static_cast<uint8_t*>(managed::array_data(arr));
+    if (!dst) return 0;
+    const Collision2DLayout& l = collision_layout();
+    if (l.contact && l.cp_size > 0) {
+        for (size_t i = 0; i < n; i++) write_contact_point_dynamic(dst + i * l.cp_size, pts[i], l);
+    } else {
+        std::memcpy(dst, pts.data(), n * sizeof(ContactResult));
+    }
+    return int32_t(n);
+}
+
+// Legacy (Unity 2020/2021/2022) List<ContactPoint2D> output: handles both 56-byte (pre-2022) and 64-byte layouts.
+int32_t fill_contact_managed_list(Il2CppObject* list, const SmallBuf<ContactResult, 32>& pts) {
+    if (!list) return 0;
+    const bindings::ListLayout* ll = bindings::list_layout(il2cpp::il2cpp_object_get_class(list));
+    if (!ll || !ll->elem || ll->elem_size <= 0) return 0;
+    const size_t n = pts.size();
+    if (n > bindings::detail::kMaxListCount) return 0;
+    auto* base = reinterpret_cast<uint8_t*>(list);
+    Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(base + ll->items);
+    if (n > 0 && (!arr || il2cpp::il2cpp_array_length(arr) < n)) {
+        const size_t have = arr ? il2cpp::il2cpp_array_length(arr) : 0;
+        Il2CppArray* fresh = il2cpp::il2cpp_array_new(ll->elem, bindings::detail::next_list_capacity(have, n));
+        if (!fresh) return 0;
+        arr = fresh;
+        managed::store_ref(list, base + ll->items, reinterpret_cast<Il2CppObject*>(arr));
+    }
+    const int32_t count = int32_t(n);
+    std::memcpy(base + ll->size, &count, sizeof count);
+    bindings::detail::bump_list_version(base, ll);
+    if (n > 0 && arr) {
+        auto* dst = static_cast<uint8_t*>(managed::array_data(arr));
+        if (dst) {
+            const Collision2DLayout& cl = collision_layout();
+            if (cl.contact && cl.cp_size == size_t(ll->elem_size)) {
+                for (size_t i = 0; i < n; i++) write_contact_point_dynamic(dst + i * cl.cp_size, pts[i], cl);
+            } else if (size_t(ll->elem_size) == sizeof(ContactResult)) {
+                std::memcpy(dst, pts.data(), n * sizeof(ContactResult));
+            }
+        }
+    }
+    return count;
 }
 
 // The Collision2D `self` (side 0: the event's collider a, 1: b) receives.
@@ -1161,6 +1250,142 @@ RADICAL_ICALL("UnityEngine.Physics2D::IsTouching_SingleColliderWithFilter_Inject
 RADICAL_ICALL("UnityEngine.Physics2D::IsTouchingLayers_Injected(System.IntPtr,System.Int32)", bool,
               physics2d_is_touching_layers, (intptr_t a, int32_t mask)) {
     return touching_layers(col(a), mask);
+}
+
+// GetContacts: Unity 6 (ManagedSpanWrapper / BlittableListWrapper / IntPtr) and Unity 2020/2021/2022 overloads.
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              int32_t, physics2d_get_collider_contacts_array,
+              (intptr_t c, ContactFilter* f, ManagedSpanWrapper* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_contacts(col(c), legacy_filter(f), pts);
+    return fill_contact_span(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderColliderContactsArray_Injected(System.IntPtr,System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              int32_t, physics2d_get_collider_collider_contacts_array,
+              (intptr_t a, intptr_t b, ContactFilter* f, ManagedSpanWrapper* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_pair_contacts(col(a), col(b), legacy_filter(f), pts);
+    return fill_contact_span(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              int32_t, physics2d_get_rigidbody_contacts_array,
+              (intptr_t rb, ContactFilter* f, ManagedSpanWrapper* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    rigidbody_contacts(body(rb), legacy_filter(f), pts);
+    return fill_contact_span(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
+              int32_t, physics2d_get_collider_contacts_list,
+              (intptr_t c, ContactFilter* f, BlittableListWrapper* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_contacts(col(c), legacy_filter(f), pts);
+    return fill_contact_list(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderColliderContactsList_Injected(System.IntPtr,System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
+              int32_t, physics2d_get_collider_collider_contacts_list,
+              (intptr_t a, intptr_t b, ContactFilter* f, BlittableListWrapper* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_pair_contacts(col(a), col(b), legacy_filter(f), pts);
+    return fill_contact_list(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
+              int32_t, physics2d_get_rigidbody_contacts_list,
+              (intptr_t rb, ContactFilter* f, BlittableListWrapper* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    rigidbody_contacts(body(rb), legacy_filter(f), pts);
+    return fill_contact_list(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsCollidersOnlyArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
+              int32_t, physics2d_get_collider_contacts_colliders_array,
+              (intptr_t c, ContactFilter* f, Il2CppArray* out)) {
+    SmallBuf<Collider2D*, 32> cols;
+    collider_contact_colliders(col(c), legacy_filter(f), cols);
+    return fill_collider_array(out, cols);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyArray_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
+              int32_t, physics2d_get_rigidbody_contacts_colliders_array,
+              (intptr_t rb, ContactFilter* f, Il2CppArray* out)) {
+    SmallBuf<Collider2D*, 32> cols;
+    rigidbody_contact_colliders(body(rb), legacy_filter(f), cols);
+    return fill_collider_array(out, cols);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsCollidersOnlyList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
+              int32_t, physics2d_get_collider_contacts_colliders_list,
+              (intptr_t c, ContactFilter* f, Il2CppObject* out)) {
+    SmallBuf<Collider2D*, 32> cols;
+    collider_contact_colliders(col(c), legacy_filter(f), cols);
+    return fill_collider_list(out, cols);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyList_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
+              int32_t, physics2d_get_rigidbody_contacts_colliders_list,
+              (intptr_t rb, ContactFilter* f, Il2CppObject* out)) {
+    SmallBuf<Collider2D*, 32> cols;
+    rigidbody_contact_colliders(body(rb), legacy_filter(f), cols);
+    return fill_collider_list(out, cols);
+}
+
+// Legacy (Unity 2020/2021/2022) GetContacts overloads taking managed object receivers and arrays/lists directly.
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsArray_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,UnityEngine.ContactPoint2D[])",
+              int32_t, physics2d_get_collider_contacts_array_legacy,
+              (Il2CppObject* c, ContactFilter* f, Il2CppArray* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_contacts(col(managed::cached_ptr(c)), legacy_filter(f), pts);
+    return fill_contact_managed_array(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderColliderContactsArray_Injected(UnityEngine.Collider2D,UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,UnityEngine.ContactPoint2D[])",
+              int32_t, physics2d_get_collider_collider_contacts_array_legacy,
+              (Il2CppObject* a, Il2CppObject* b, ContactFilter* f, Il2CppArray* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_pair_contacts(col(managed::cached_ptr(a)), col(managed::cached_ptr(b)), legacy_filter(f), pts);
+    return fill_contact_managed_array(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsArray_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,UnityEngine.ContactPoint2D[])",
+              int32_t, physics2d_get_rigidbody_contacts_array_legacy,
+              (Il2CppObject* rb, ContactFilter* f, Il2CppArray* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    rigidbody_contacts(body(managed::cached_ptr(rb)), legacy_filter(f), pts);
+    return fill_contact_managed_array(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsList_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_ContactPoint2D)",
+              int32_t, physics2d_get_collider_contacts_list_legacy,
+              (Il2CppObject* c, ContactFilter* f, Il2CppObject* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_contacts(col(managed::cached_ptr(c)), legacy_filter(f), pts);
+    return fill_contact_managed_list(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderColliderContactsList_Injected(UnityEngine.Collider2D,UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_ContactPoint2D)",
+              int32_t, physics2d_get_collider_collider_contacts_list_legacy,
+              (Il2CppObject* a, Il2CppObject* b, ContactFilter* f, Il2CppObject* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    collider_pair_contacts(col(managed::cached_ptr(a)), col(managed::cached_ptr(b)), legacy_filter(f), pts);
+    return fill_contact_managed_list(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsList_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_ContactPoint2D)",
+              int32_t, physics2d_get_rigidbody_contacts_list_legacy,
+              (Il2CppObject* rb, ContactFilter* f, Il2CppObject* out)) {
+    SmallBuf<ContactResult, 32> pts;
+    rigidbody_contacts(body(managed::cached_ptr(rb)), legacy_filter(f), pts);
+    return fill_contact_managed_list(out, pts);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsCollidersOnlyArray_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
+              int32_t, physics2d_get_collider_contacts_colliders_array_legacy,
+              (Il2CppObject* c, ContactFilter* f, Il2CppArray* out)) {
+    return physics2d_get_collider_contacts_colliders_array(managed::cached_ptr(c), f, out);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyArray_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
+              int32_t, physics2d_get_rigidbody_contacts_colliders_array_legacy,
+              (Il2CppObject* rb, ContactFilter* f, Il2CppArray* out)) {
+    return physics2d_get_rigidbody_contacts_colliders_array(managed::cached_ptr(rb), f, out);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetColliderContactsCollidersOnlyList_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
+              int32_t, physics2d_get_collider_contacts_colliders_list_legacy,
+              (Il2CppObject* c, ContactFilter* f, Il2CppObject* out)) {
+    return physics2d_get_collider_contacts_colliders_list(managed::cached_ptr(c), f, out);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRigidbodyContactsCollidersOnlyList_Injected(UnityEngine.Rigidbody2D,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
+              int32_t, physics2d_get_rigidbody_contacts_colliders_list_legacy,
+              (Il2CppObject* rb, ContactFilter* f, Il2CppObject* out)) {
+    return physics2d_get_rigidbody_contacts_colliders_list(managed::cached_ptr(rb), f, out);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::Distance_Internal_Injected(System.IntPtr,System.IntPtr,UnityEngine.ColliderDistance2D&)",
               void, physics2d_distance, (intptr_t a, intptr_t b, ColliderDistance2D* ret)) {
