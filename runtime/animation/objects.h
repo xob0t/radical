@@ -238,6 +238,7 @@ public:
     int32_t culling_mode = 0;  // AnimatorCullingMode: 0 AlwaysAnimate, 1 CullUpdateTransforms, 2 CullCompletely
     int32_t update_mode = 0;   // AnimatorUpdateMode: 0 Normal, 1 Fixed (AnimatePhysics), 2 UnscaledTime
     float speed = 1.0f;
+    float playback_time = -1.0f;  // Animator.playbackTime (-1 when no recorder buffer is active)
     bool apply_root_motion = false;
     bool keep_state_on_disable = false;
     bool write_defaults_on_disable = false;
