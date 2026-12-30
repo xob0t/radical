@@ -206,8 +206,12 @@ const bool g_registered = [] {
     PS_OPT_FLOAT("UVModule.frameOverTime.scalar", texture_sheet, frame_over_time.scalar);
     PS_OPT_FLOAT("UVModule.startFrame.scalar", texture_sheet, start_frame.scalar);
 
-    // SubModule & TrailModule.
+    // SubModule, CollisionModule, TriggerModule & TrailModule.
     PS_OPT_BOOL("SubModule.enabled", sub_emitters, enabled);
+    PS_OPT_BOOL("CollisionModule.enabled", collision, enabled);
+    PS_OPT_FLOAT("CollisionModule.radiusScale", collision, radius_scale);
+    PS_OPT_BOOL("TriggerModule.enabled", trigger, enabled);
+    PS_OPT_FLOAT("TriggerModule.radiusScale", trigger, radius_scale);
     PS_BOOL("TrailModule.enabled", trails_enabled);
 
     return true;

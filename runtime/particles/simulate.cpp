@@ -14,11 +14,13 @@
 #include "core/log.h"
 #include "particles/math.h"
 #include "particles/internal.h"
+#include "physics2d/physics2d.h"
 #include "player/active.h"
 #include "player/player.h"
 #include "render/matrix.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "scripting/managed.h"
 #include "core/mutex.h"
 
 namespace radical::particles {
@@ -260,6 +262,7 @@ enum Salt : uint32_t {
     kSaltVelX = 1, kSaltVelY, kSaltVelZ, kSaltOrbX, kSaltOrbY, kSaltOrbZ, kSaltRadial, kSaltSpeedMod, kSaltLimit,
     kSaltDrag, kSaltForceX, kSaltForceY, kSaltForceZ, kSaltRotX, kSaltRotY, kSaltRot, kSaltRotSpeed, kSaltNoise,
     kSaltNoiseStrength, kSaltGravity, kSaltRotSpeedX, kSaltRotSpeedY, kSaltLimitX, kSaltLimitY, kSaltLimitZ,
+    kSaltColBounce, kSaltColDampen, kSaltColLifeLoss,
 };
 
 // --- Auto random seeds ----------------------------------------------------------------------------------------------
@@ -1544,6 +1547,10 @@ struct PreparedUpdate {
     const NoiseModule* noise = nullptr;
     const RotationModule* rot = nullptr;
     const RotationBySpeedModule* rbs = nullptr;
+    const CollisionModule* col2d = nullptr;
+    const TriggerModule* trig = nullptr;
+    bool record_callbacks = true;
+    int substep_index = 0;
 
     SubTarget* birth = nullptr;
     SubTarget* death = nullptr;
@@ -1672,6 +1679,15 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
     pu.noise = (c.noise && c.noise.raw()->enabled) ? c.noise.raw() : nullptr;
     pu.rot = (c.rotation && c.rotation.raw()->enabled) ? c.rotation.raw() : nullptr;
     pu.rbs = (c.rotation_by_speed && c.rotation_by_speed.raw()->enabled) ? c.rotation_by_speed.raw() : nullptr;
+    pu.col2d = (c.collision && c.collision.raw()->enabled && c.collision.raw()->type == 1 &&
+                c.collision.raw()->mode == 1)
+                   ? c.collision.raw()
+                   : nullptr;
+    pu.trig = (c.trigger && c.trigger.raw()->enabled &&
+               (c.trigger.raw()->inside != 0 || c.trigger.raw()->outside != 0 ||
+                c.trigger.raw()->enter != 0 || c.trigger.raw()->exit != 0))
+                  ? c.trigger.raw()
+                  : nullptr;
 
     pu.birth = birth_buf;
     pu.death = death_buf;
@@ -1863,7 +1879,9 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
                 (pu.vel_has_spd && pu.vel->speed_modifier.varies()) ||
                 (pu.noise_active && (pu.noise->strength.varies() ||
                                      (pu.noise->separate_axes && pu.noise->strength_y.varies()) ||
-                                     pu.noise->position_amount.varies()));
+                                     pu.noise->position_amount.varies())) ||
+                (pu.col2d && (pu.col2d->bounce.varies() || pu.col2d->dampen.varies() ||
+                              pu.col2d->lifetime_loss.varies()));
     pu.fast_ballistic = !pu.gravity_random && !pu.gravity_varies &&
                         (!pu.force || (!pu.force->randomize_per_frame && (pu.force_const || pu.force_two_const))) &&
                         (!pu.vel || (!pu.vel_has_orb && !pu.vel_has_rad &&
@@ -1873,7 +1891,8 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
                         (!pu.rot || pu.rot_const || pu.rot_two_const) &&
                         // Keep randomized force on its general path (different rounding in the X-only shortcut).
                         (!pu.rbs || !pu.force || pu.force_const) &&
-                        pu.n_birth == 0 && pu.n_death == 0;
+                        pu.n_birth == 0 && pu.n_death == 0 &&
+                        !pu.col2d && !pu.trig;
 }
 
 void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdate& pu) {
@@ -2036,6 +2055,51 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
     const float flip_rotation = pu.flip_rotation;
     const int n_birth = pu.n_birth;
     const int n_death = pu.n_death;
+
+    // 2D World Collision and 2D Trigger per-step setup (zero cost when both are disabled).
+    if (pu.col2d || (pu.trig && !pu.trig->collider_ids.empty())) physics2d::prepare_query();
+    const CollisionModule* col2d = (pu.col2d && physics2d::has_world()) ? pu.col2d : nullptr;
+    physics2d::ContactFilter col_filter;
+    bool col_allow_dyn = true;
+    bool col_interior = false;
+    float col_rad_scale = 1.0f;
+    if (col2d) {
+        col_filter.use_triggers = false;
+        col_filter.use_layer_mask = true;
+        col_filter.layer_mask = int32_t(col2d->collides_with);
+        col_allow_dyn = col2d->enable_dynamic_colliders;
+        col_interior = col2d->interior_collisions;
+        col_rad_scale = std::max(0.0f, col2d->radius_scale);
+    }
+
+    struct ResolvedTriggerCol {
+        physics2d::Collider2D* col = nullptr;
+        int32_t id = 0;
+        Vector2 lo{0, 0}, hi{0, 0};
+    };
+    const TriggerModule* trig = pu.trig;
+    std::vector<ResolvedTriggerCol> trig_cols;
+    float trig_rad_scale = 1.0f;
+    if (trig) {
+        trig_rad_scale = std::max(0.0f, trig->radius_scale);
+        if (!trig->collider_ids.empty() && physics2d::has_world()) {
+            trig_cols.reserve(trig->collider_ids.size());
+            for (int32_t cid : trig->collider_ids) {
+                if (!cid) continue;
+                auto* col = fast_object_cast<physics2d::Collider2D>(find_object(cid));
+                if (!col || col->is_destroyed() || col->doomed || !col->enabled || !col->game_object ||
+                    !player::active_in_hierarchy(col->game_object))
+                    continue;
+                Vector2 lo, hi;
+                if (physics2d::collider_bounds(col, lo, hi)) trig_cols.push_back({col, col->instance_id, lo, hi});
+            }
+        }
+        if (trig_cols.empty() && trig->outside == 0 && trig->exit == 0) trig = nullptr;
+    }
+
+    const bool has_size_mod =
+        (col2d || trig) && ((c.size && c.size.raw()->enabled) || (c.size_by_speed && c.size_by_speed.raw()->enabled));
+    const float max_scale_xy = (col2d || trig) ? std::max(std::fabs(f.scale.x), std::fabs(f.scale.y)) : 1.0f;
 
     for (size_t i = 0; i < v.size();) {
         Particle& p = v[i];
@@ -2271,6 +2335,206 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             const float dir = flipped(p, flip_rotation) ? -dt : dt;
             p.rotation = p.rotation + angular * dir;
         }
+        float world_size = 0.0f;
+        if (col2d || trig) {
+            const float base_size = has_size_mod ? current_size(ps, p) : p.start_size.x;
+            world_size = std::max(0.0f, base_size * max_scale_xy);
+        }
+        if (col2d) {
+            const Vector3 w_from = f.to_world(pos_before);
+            const Vector3 w_to = f.to_world(p.position);
+            const Vector2 p0{w_from.x, w_from.y};
+            const Vector2 p1{w_to.x, w_to.y};
+            const Vector2 disp{p1.x - p0.x, p1.y - p0.y};
+            const float move_dist = detmath::hypot(disp.x, disp.y);
+            const float radius = 0.5f * world_size * col_rad_scale;
+
+            physics2d::Hit hit{};
+            bool has_hit = false;
+            auto accept_hit = [&](const physics2d::Hit& h) -> bool {
+                if (!h.collider) return false;
+                if (!col_allow_dyn) {
+                    if (const physics2d::Rigidbody2D* rb = physics2d::rigidbody_of(h.collider);
+                        rb && rb->body_type != 2)
+                        return false;
+                }
+                if (h.fraction == 0.0f && !col_interior && physics2d::collider_overlap_point(h.collider, p0))
+                    return false;
+                return true;
+            };
+            if (radius > 1e-4f) {
+                const Vector2 dir = move_dist > 1e-6f ? Vector2{disp.x / move_dist, disp.y / move_dist}
+                                                      : Vector2{0.0f, 0.0f};
+                physics2d::SmallBuf<physics2d::Hit, 32> hits;
+                physics2d::shape_cast(0, p0, {radius, radius}, 0.0f, 0, dir, move_dist, col_filter, hits);
+                for (const physics2d::Hit& h : hits) {
+                    if (accept_hit(h)) {
+                        hit = h;
+                        has_hit = true;
+                        break;
+                    }
+                }
+            } else if (move_dist > 1e-6f) {
+                const Vector2 dir{disp.x / move_dist, disp.y / move_dist};
+                if (col_allow_dyn) {
+                    if (physics2d::raycast_first(p0, dir, move_dist, col_filter, hit) && accept_hit(hit))
+                        has_hit = true;
+                } else {
+                    physics2d::SmallBuf<physics2d::Hit, 32> hits;
+                    physics2d::raycast(p0, dir, move_dist, col_filter, hits);
+                    for (const physics2d::Hit& h : hits) {
+                        if (accept_hit(h)) {
+                            hit = h;
+                            has_hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (has_hit) {
+                Vector2 n2 = hit.normal;
+                const float nlen = detmath::hypot(n2.x, n2.y);
+                if (nlen > 1e-5f) {
+                    n2 = {n2.x / nlen, n2.y / nlen};
+                } else if (move_dist > 1e-6f) {
+                    n2 = {-disp.x / move_dist, -disp.y / move_dist};
+                } else {
+                    n2 = {0.0f, 1.0f};
+                }
+                const Vector3 w_bv = f.vector_to_world(p.velocity);
+                const Vector3 w_vel = has_av ? f.vector_to_world(p.velocity + p.animated_velocity) : w_bv;
+                const float vn_total = w_vel.x * n2.x + w_vel.y * n2.y;
+                if (hit.fraction == 0.0f && vn_total >= 0.0f && !col_interior) has_hit = false;
+                if (has_hit) {
+                    const Vector3 wn{n2.x, n2.y, 0.0f};
+                    const float bounce = std::clamp(
+                        col2d->bounce.eval(t, col2d->bounce.needs_random() ? rand01(s, kSaltColBounce) : 0.0f),
+                        0.0f, 2.0f);
+                    const float dampen = std::clamp(
+                        col2d->dampen.eval(t, col2d->dampen.needs_random() ? rand01(s, kSaltColDampen) : 0.0f),
+                        0.0f, 1.0f);
+                    const float life_loss = std::clamp(
+                        col2d->lifetime_loss.eval(
+                            t, col2d->lifetime_loss.needs_random() ? rand01(s, kSaltColLifeLoss) : 0.0f),
+                        0.0f, 1.0f);
+
+                    const float vn = w_bv.x * wn.x + w_bv.y * wn.y;
+                    Vector3 w_bv_after;
+                    if (vn < 0.0f) {
+                        const Vector3 v_norm = wn * vn;
+                        const Vector3 v_tan = w_bv - v_norm;
+                        w_bv_after = (v_tan - v_norm * bounce) * (1.0f - dampen);
+                    } else {
+                        w_bv_after = w_bv * (1.0f - dampen);
+                    }
+                    p.velocity = f.space_is_identity ? w_bv_after : (f.world_to_sim * w_bv_after);
+
+                    const Vector3 w_pos_after{hit.centroid.x + n2.x * 1e-3f, hit.centroid.y + n2.y * 1e-3f, w_to.z};
+                    p.position = world_to_sim_point(f, w_pos_after);
+
+                    if (life_loss > 0.0f) p.lifetime -= p.start_lifetime * life_loss;
+                    const float post_speed = length(w_bv_after);
+                    if (post_speed < col2d->min_kill_speed || post_speed > col2d->max_kill_speed) p.lifetime = 0.0f;
+
+                    if (pu.record_callbacks) {
+                        ParticlePhysicsState& st = ps->ensure_physics_state();
+                        constexpr size_t kMaxCollisionEventsPerFrame = 4096;
+                        const int32_t col_go_id =
+                            hit.collider->game_object ? hit.collider->game_object->instance_id : 0;
+                        const physics2d::Rigidbody2D* hit_rb = physics2d::rigidbody_of(hit.collider);
+                        const int32_t target_go_id =
+                            (hit_rb && hit_rb->game_object) ? hit_rb->game_object->instance_id : col_go_id;
+                        if (st.collision_events.size() < kMaxCollisionEventsPerFrame) {
+                            ParticleCollisionEvent ev;
+                            ev.intersection = {hit.point.x, hit.point.y, w_to.z};
+                            ev.normal = wn;
+                            ev.velocity = w_vel;
+                            ev.collider_instance_id = hit.collider->instance_id;
+                            ev.collider_go_id = col_go_id;
+                            ev.target_go_id = target_go_id;
+                            st.collision_events.push_back(ev);
+                        }
+                        if (col2d->send_collision_messages && target_go_id) {
+                            auto& ng = st.collision_notify_gos;
+                            if (std::find(ng.begin(), ng.end(), target_go_id) == ng.end()) ng.push_back(target_go_id);
+                        }
+                    }
+
+                    if (!(p.lifetime > 0.0f)) {
+                        if (n_death) start_death_subs(pu.death, n_death, p, w_pos_after);
+                        p = v.back();
+                        v.pop_back();
+                        continue;
+                    }
+                }
+            }
+        }
+        if (trig) {
+            const Vector3 w_now = f.to_world(p.position);
+            const Vector2 p2{w_now.x, w_now.y};
+            const float tr = 0.5f * world_size * trig_rad_scale;
+            const float tr_sq = tr * tr;
+            const float pad = tr + 0.02f;
+            bool now_inside = false;
+            int32_t hit_col_id = 0;
+            for (const ResolvedTriggerCol& tc : trig_cols) {
+                if (p2.x + pad < tc.lo.x || p2.x - pad > tc.hi.x ||
+                    p2.y + pad < tc.lo.y || p2.y - pad > tc.hi.y)
+                    continue;
+                if (tr <= 1e-4f) {
+                    if (physics2d::collider_overlap_point(tc.col, p2)) {
+                        now_inside = true;
+                        hit_col_id = tc.id;
+                        break;
+                    }
+                } else {
+                    const Vector2 cp = physics2d::closest_point(tc.col, p2);
+                    const float dx = p2.x - cp.x, dy = p2.y - cp.y;
+                    if (dx * dx + dy * dy <= tr_sq) {
+                        now_inside = true;
+                        hit_col_id = tc.id;
+                        break;
+                    }
+                }
+            }
+            const bool was_inside = p.trigger_inside;
+            p.trigger_inside = now_inside;
+            bool killed = false;
+            auto apply_trigger_action = [&](int32_t event_type, int32_t action) {
+                if (action == 1) {  // Kill
+                    killed = true;
+                } else if (action == 2 && pu.record_callbacks) {  // Callback
+                    ParticlePhysicsState& st = ps->ensure_physics_state();
+                    auto& list = st.trigger_events[event_type];
+                    bool dup = false;
+                    if (pu.substep_index > 0) {
+                        for (TriggerParticleEntry& existing : list) {
+                            if (existing.live_index == uint32_t(i) && existing.particle.seed == p.seed) {
+                                existing.particle = p;
+                                existing.collider_id = hit_col_id;
+                                dup = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!dup) list.push_back({p, uint32_t(i), hit_col_id});
+                    st.trigger_callback_pending = true;
+                }
+            };
+            if (now_inside) {
+                if (!was_inside) apply_trigger_action(2, trig->enter);
+                if (!killed) apply_trigger_action(0, trig->inside);
+            } else {
+                if (was_inside) apply_trigger_action(3, trig->exit);
+                if (!killed) apply_trigger_action(1, trig->outside);
+            }
+            if (killed) {
+                if (n_death) start_death_subs(pu.death, n_death, p, w_now);
+                p = v.back();
+                v.pop_back();
+                continue;
+            }
+        }
         if (n_birth) {
             // Birth sub-emitters follow the particle: their schedule over its age, along its path this step.
             const Vector3 from = f.to_world(pos_before), to = f.to_world(p.position);
@@ -2294,6 +2558,53 @@ struct StopAction {
     uint32_t generation;  // the system's Play generation when it stopped
 };
 std::vector<StopAction> g_stop_actions, g_stop_scratch;
+std::vector<int32_t> g_physics_notify_systems, g_physics_notify_scratch;
+
+void dispatch_particle_physics_callbacks(int32_t ps_id) {
+    auto* ps = fast_object_cast<ParticleSystem>(find_object(ps_id));
+    if (!ps || ps->is_destroyed() || !ps->physics_state) return;
+    GameObject* ps_go = ps->game_object;
+    if (!ps_go || ps_go->is_destroyed()) return;
+    const int32_t ps_go_id = ps_go->instance_id;
+
+    std::vector<int32_t> notify_gos = std::move(ps->physics_state->collision_notify_gos);
+    ps->physics_state->collision_notify_gos.clear();
+    const bool do_trigger = ps->physics_state->trigger_callback_pending;
+    ps->physics_state->trigger_callback_pending = false;
+
+    for (int32_t hit_go_id : notify_gos) {
+        auto* cur_ps_go = fast_object_cast<GameObject>(find_object(ps_go_id));
+        auto* hit_go = fast_object_cast<GameObject>(find_object(hit_go_id));
+        if (cur_ps_go && !cur_ps_go->is_destroyed() && player::active_in_hierarchy(cur_ps_go) &&
+            hit_go && !hit_go->is_destroyed() && player::has_physics_message(cur_ps_go, "OnParticleCollision")) {
+            player::send_physics_message(cur_ps_go, "OnParticleCollision", managed::wrapper_of(hit_go));
+        }
+        if (hit_go_id != ps_go_id) {
+            cur_ps_go = fast_object_cast<GameObject>(find_object(ps_go_id));
+            hit_go = fast_object_cast<GameObject>(find_object(hit_go_id));
+            if (cur_ps_go && !cur_ps_go->is_destroyed() &&
+                hit_go && !hit_go->is_destroyed() && player::active_in_hierarchy(hit_go) &&
+                player::has_physics_message(hit_go, "OnParticleCollision")) {
+                player::send_physics_message(hit_go, "OnParticleCollision", managed::wrapper_of(cur_ps_go));
+            }
+        }
+    }
+
+    if (do_trigger) {
+        auto* cur_ps_go = fast_object_cast<GameObject>(find_object(ps_go_id));
+        if (cur_ps_go && !cur_ps_go->is_destroyed() && player::active_in_hierarchy(cur_ps_go) &&
+            player::has_physics_message(cur_ps_go, "OnParticleTrigger")) {
+            player::send_physics_message(cur_ps_go, "OnParticleTrigger", nullptr);
+        }
+    }
+}
+
+void run_particle_physics_callbacks() {
+    if (g_physics_notify_systems.empty()) return;
+    g_physics_notify_scratch.swap(g_physics_notify_systems);
+    for (int32_t ps_id : g_physics_notify_scratch) dispatch_particle_physics_callbacks(ps_id);
+    g_physics_notify_scratch.clear();
+}
 
 void queue_stop_action(ParticleSystem* ps) {
     if (ps->sub_emitter) return;
@@ -2471,7 +2782,8 @@ bool simulated(const ParticleSystem* ps) {
            !ps->game_object->persistent_asset && !ps->game_object->is_destroyed();
 }
 
-void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, const Vector3* step_pos);
+void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, const Vector3* step_pos,
+               bool record_callbacks = true);
 
 void prewarm(ParticleSystem* ps) {
     if (!simulated(ps)) return;
@@ -2492,7 +2804,7 @@ void prewarm(ParticleSystem* ps) {
 
     int start_step = 0;
     if (ps->has_last_pos) {
-        step_impl(ps, d, nullptr, nullptr);
+        step_impl(ps, d, nullptr, nullptr, false);
         start_step = 1;
     }
 
@@ -2521,6 +2833,7 @@ void prewarm(ParticleSystem* ps) {
             if (!ps->particles.empty()) {
                 if (!update_prepared) {
                     prepare_update(ps, f, d, pu, birth_buf.get(), death_buf.get());
+                    pu.record_callbacks = false;
                     update_prepared = true;
                 }
                 update_particles_prepared(ps, f, pu);
@@ -2531,6 +2844,7 @@ void prewarm(ParticleSystem* ps) {
         }
     }
 
+    if (ps->physics_state) ps->physics_state->clear_frame();
     ps->has_last_pos = false;
     ps->has_frame_last_pos = false;
 }
@@ -2567,6 +2881,7 @@ void ParticleSystem::on_retire() {
     forget(this);
     particles.clear();
     particles.shrink_to_fit();
+    physics_state.reset();
     has_nonzero_av = false;
     sub_instances.clear();
     ++geometry_version;
@@ -2812,6 +3127,7 @@ void reconcile(ParticleSystem* ps) {
         ps->cycle_started = false;
         ps->needs_prewarm = false;
         ps->particles.clear();
+        if (ps->physics_state) ps->physics_state->clear_frame();
         ps->has_nonzero_av = false;
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
@@ -2869,6 +3185,7 @@ void stop(ParticleSystem* ps, int32_t behavior) {
     ps->needs_prewarm = false;
     if (behavior == 0) {
         ps->particles.clear();
+        if (ps->physics_state) ps->physics_state->clear_frame();
         ps->has_nonzero_av = false;
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
@@ -2890,6 +3207,7 @@ void pause(ParticleSystem* ps) {
 void clear(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     ps->particles.clear();
+    if (ps->physics_state) ps->physics_state->clear_frame();
     ps->has_nonzero_av = false;
     ++ps->geometry_version;
     set_listed_nonempty(ps, false);
@@ -3039,6 +3357,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
     if (!simulated(ps)) return;
     if (restart) {
         ps->particles.clear();
+        if (ps->physics_state) ps->physics_state->clear_frame();
         ps->has_nonzero_av = false;
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
@@ -3065,7 +3384,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
             int guard = 0;
             while (rem > 1e-6f && guard++ < 10000) {
                 const float d = std::min(rem, step_len);
-                step(ps, d);
+                step_impl(ps, d, nullptr, nullptr, false);
                 rem -= d;
             }
         } else {
@@ -3073,7 +3392,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
             const float steps_f = std::min(std::ceil(sim_t / max_step - 1e-5f), 10000.0f);
             const int n = std::clamp(int(steps_f), 1, 10000);
             const float d = sim_t / float(n);
-            for (int i = 0; i < n; i++) step(ps, d);
+            for (int i = 0; i < n; i++) step_impl(ps, d, nullptr, nullptr, false);
         }
     }
     ps->paused = true;
@@ -3117,7 +3436,9 @@ bool is_simple_no_mods(const SystemConfig& c) {
            (!c.force || !c.force.raw()->enabled) && (!c.noise || !c.noise.raw()->enabled) &&
            (!c.rotation || !c.rotation.raw()->enabled) &&
            (!c.rotation_by_speed || !c.rotation_by_speed.raw()->enabled) &&
-           (!c.sub_emitters || !c.sub_emitters.raw()->enabled);
+           (!c.sub_emitters || !c.sub_emitters.raw()->enabled) &&
+           (!c.collision || !c.collision.raw()->enabled) &&
+           (!c.trigger || !c.trigger.raw()->enabled);
 }
 
 void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_rot) {
@@ -3150,7 +3471,8 @@ void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_ro
 // One step. frame_velocity: the emitter's velocity over the whole frame (update() splits a frame into sub-steps);
 // null to take it from this step's movement. step_pos: the emitter's world position at the end of this sub-step;
 // null to read the Transform's current position.
-void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, const Vector3* step_pos) {
+void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, const Vector3* step_pos,
+               bool record_callbacks) {
     if (!simulated(ps) || !(dt > 0)) return;
     const Transform* t = ps->game_object->transform();
     if (!t) return;
@@ -3225,9 +3547,11 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
         if (c.sub_emitters && c.sub_emitters.raw()->enabled) {
             SubTarget birth_buf[4], death_buf[4];
             prepare_update(ps, f, dt, pu, birth_buf, death_buf);
+            pu.record_callbacks = record_callbacks;
             update_particles_prepared(ps, f, pu);
         } else {
             prepare_update(ps, f, dt, pu, nullptr, nullptr);
+            pu.record_callbacks = record_callbacks;
             update_particles_prepared(ps, f, pu);
         }
     }
@@ -3283,6 +3607,7 @@ void step_substeps_general(ParticleSystem* ps, int n, float sub_dt, const Vector
                         pu.center + Vector3{pu.vel->offset_x.scalar, pu.vel->offset_y.scalar, pu.vel->offset_z.scalar};
                 }
             }
+            pu.substep_index = i;
             update_particles_prepared(ps, f, pu);
         }
         if (!ps->sub_instances.empty()) step_sub_instances(ps, f, sp, sub_dt);
@@ -3381,7 +3706,12 @@ void step(ParticleSystem* ps, float dt) {
         if (ps->playing && ps->emitting && ps->cfg().main.prewarm && ps->cfg().main.looping && !ps->sub_emitter)
             prewarm(ps);
     }
-    step_impl(ps, dt, nullptr, nullptr);
+    if (ps && ps->physics_state) ps->physics_state->clear_frame();
+    step_impl(ps, dt, nullptr, nullptr, true);
+    if (ps && !ps->is_destroyed() && ps->physics_state &&
+        (!ps->physics_state->collision_notify_gos.empty() || ps->physics_state->trigger_callback_pending)) {
+        dispatch_particle_physics_callbacks(ps->instance_id);
+    }
 }
 
 size_t active_system_count() { return g_active.size(); }
@@ -3453,6 +3783,7 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         reconcile(ps);
         if (!ps->was_active || ps->paused) continue;
         if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) {
+            if (ps->physics_state) ps->physics_state->clear_frame();
             ps->has_frame_last_pos = false;
             ps->has_last_pos = false;
             continue;
@@ -3464,6 +3795,7 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
             ps->needs_prewarm = false;
             if (ps->playing && ps->emitting && m.prewarm && m.looping && !ps->sub_emitter) prewarm(ps);
         }
+        if (ps->physics_state) ps->physics_state->clear_frame();
         // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
         // position stepped linearly from last frame's position to this frame's across the sub-steps.
         const Transform* t = ps->game_object->transform();
@@ -3476,12 +3808,17 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         n = std::clamp(n, 1, 8);
         const float sub_dt = d / float(n);
         if (n == 1) {
-            step_impl(ps, sub_dt, &velocity, &pos);
+            step_impl(ps, sub_dt, &velocity, &pos, true);
         } else {
             step_substeps(ps, n, sub_dt, start_pos, pos, velocity);
         }
+        if (ps->physics_state &&
+            (!ps->physics_state->collision_notify_gos.empty() || ps->physics_state->trigger_callback_pending)) {
+            g_physics_notify_systems.push_back(ps->instance_id);
+        }
     }
     g_active_scratch.clear();
+    run_particle_physics_callbacks();
     run_stop_actions();
 }
 

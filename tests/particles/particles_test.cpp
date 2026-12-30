@@ -26,11 +26,13 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "bindings/marshal.h"
 #include "core/gradient.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/internal.h"
 #include "particles/particles.h"
+#include "physics2d/physics2d.h"
 #include "player/active.h"
 #include "player/player.h"
 #include "render/camera.h"
@@ -40,6 +42,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
@@ -7075,6 +7078,617 @@ int main() {
             }
             expect(de_ok, "Edge CDF uses upper_bound so leading degenerate zero-length edges are never sampled");
         }
+    }
+
+    // --- CollisionModule 2D, TriggerModule 2D, and TextureSheetAnimationModule.cycleCount --------------------------
+    {
+        // 1. TextureSheetAnimationModule.cycleCount icalls & UV frame progression.
+        {
+            using GetInt = int32_t (*)(Il2CppObject**);
+            using SetInt = void (*)(Il2CppObject**, int32_t);
+            const auto get_cc = test::test_icall<GetInt>(
+                "UnityEngine.ParticleSystem/TextureSheetAnimationModule::get_cycleCount()");
+            const auto set_cc = test::test_icall<SetInt>(
+                "UnityEngine.ParticleSystem/TextureSheetAnimationModule::set_cycleCount(System.Int32)");
+            const auto get_cc_inj = test::test_icall<GetInt>(
+                "UnityEngine.ParticleSystem/TextureSheetAnimationModule::get_cycleCount_Injected("
+                "UnityEngine.ParticleSystem/TextureSheetAnimationModule&)");
+            const auto set_cc_inj = test::test_icall<SetInt>(
+                "UnityEngine.ParticleSystem/TextureSheetAnimationModule::set_cycleCount_Injected("
+                "UnityEngine.ParticleSystem/TextureSheetAnimationModule&,System.Int32)");
+            expect(get_cc && set_cc && get_cc_inj && set_cc_inj,
+                   "TextureSheetAnimationModule cycleCount direct and _Injected icalls registered");
+            if (get_cc && set_cc && get_cc_inj && set_cc_inj) {
+                ParticleSystem* ps = make_system("cycle-count");
+                intptr_t cached = reinterpret_cast<intptr_t>(ps);
+                auto* self = reinterpret_cast<Il2CppObject*>(&cached);
+                expect(get_cc(&self) == 1 && get_cc_inj(&self) == 1, "cycleCount defaults to 1");
+                set_cc(&self, 3);
+                expect(get_cc(&self) == 3 && get_cc_inj(&self) == 3 && near(ps->cfg().texture_sheet.get().cycles, 3.0f),
+                       "set_cycleCount updates cycles");
+                set_cc_inj(&self, 0);
+                expect(get_cc(&self) == 1, "set_cycleCount clamps 0 to 1");
+                set_cc(&self, -5);
+                expect(get_cc(&self) == 1, "set_cycleCount clamps negative values to 1");
+
+                TextureSheetModule ts;
+                ts.enabled = true;
+                ts.time_mode = 0;  // Lifetime
+                ts.frame_over_time.mode = kCurve;
+                ts.frame_over_time.scalar = 1.0f;
+                ts.frame_over_time.edit_max_curve() = linear01();
+                Particle p{};
+                p.start_lifetime = 1.0f;
+                p.lifetime = 0.5f;
+                p.seed = 42u;
+                ts.cycles = 1.0f;
+                const int32_t f1_a = sheet_frame(ts, p, 0.30f, 0.0f, 4);
+                const int32_t f1_b = sheet_frame(ts, p, 0.60f, 0.0f, 4);
+                ts.cycles = 2.0f;
+                const int32_t f2_a = sheet_frame(ts, p, 0.15f, 0.0f, 4);  // tt = 0.30 -> frame 1
+                const int32_t f2_b = sheet_frame(ts, p, 0.55f, 0.0f, 4);  // tt = 0.10 -> frame 0
+                const int32_t f2_c = sheet_frame(ts, p, 0.80f, 0.0f, 4);  // tt = 0.60 -> frame 2
+                ts.cycles = 0.0f;                                          // unset/0 defaults to 1 cycle
+                const int32_t f0_b = sheet_frame(ts, p, 0.60f, 0.0f, 4);
+                expect(f1_a == 1 && f1_b == 2 && f2_a == 1 && f2_b == 0 && f2_c == 2 && f0_b == 2,
+                       "TextureSheetAnimationModule cycleCount advances UV frames and defaults 0 to 1");
+            }
+        }
+
+        // Minimal scoped fake IL2CPP dispatch table for OnParticleCollision / OnParticleTrigger tests.
+        struct FakeMsgClass;
+        struct FakeMsgType {
+            int type_enum = IL2CPP_TYPE_VOID;
+            FakeMsgClass* klass = nullptr;
+            bool byref = false;
+        };
+        struct FakeMsgMethod {
+            const char* name = "";
+            FakeMsgClass* owner = nullptr;
+            std::vector<const FakeMsgType*> params;
+            const FakeMsgType* ret = nullptr;
+        };
+        struct FakeMsgClass {
+            const char* ns = "Test";
+            const char* name = "";
+            FakeMsgClass* parent = nullptr;
+            std::vector<FakeMsgMethod> methods;
+        };
+        struct FakeWrapper {
+            intptr_t cached_ptr = 0;  // offset 0 matches managed::cached_ptr without managed::init()
+            void* klass = nullptr;
+        };
+        struct ParticleMsgLog {
+            std::vector<std::pair<int32_t, int32_t>> collisions;  // (receiver_go_id, other_go_id)
+            std::vector<int32_t> triggers;                        // receiver_go_id
+        };
+        static ParticleMsgLog* g_msg_log = nullptr;
+
+        FakeMsgClass cls_void{"System", "Void", nullptr, {}};
+        FakeMsgClass cls_go{"UnityEngine", "GameObject", nullptr, {}};
+        FakeMsgType ty_void{IL2CPP_TYPE_VOID, &cls_void, false};
+        FakeMsgType ty_go{IL2CPP_TYPE_CLASS, &cls_go, false};
+        FakeMsgClass cls_listener{"Test", "ParticleListener", nullptr, {}};
+        cls_listener.methods.push_back({"OnParticleCollision", &cls_listener, {&ty_go}, &ty_void});
+        cls_listener.methods.push_back({"OnParticleTrigger", &cls_listener, {}, &ty_void});
+
+        ParticleMsgLog msg_log;
+        std::unordered_map<const Object*, FakeWrapper> wrappers;
+        g_msg_log = &msg_log;
+
+        // Save and install minimal IL2CPP hooks (restored at scope exit).
+        const auto saved_get_methods = il2cpp::il2cpp_class_get_methods;
+        const auto saved_get_parent = il2cpp::il2cpp_class_get_parent;
+        const auto saved_get_decl = il2cpp::il2cpp_class_get_declaring_type;
+        const auto saved_get_name = il2cpp::il2cpp_class_get_name;
+        const auto saved_get_ns = il2cpp::il2cpp_class_get_namespace;
+        const auto saved_m_name = il2cpp::il2cpp_method_get_name;
+        const auto saved_m_inst = il2cpp::il2cpp_method_is_instance;
+        const auto saved_m_pcount = il2cpp::il2cpp_method_get_param_count;
+        const auto saved_m_param = il2cpp::il2cpp_method_get_param;
+        const auto saved_m_ret = il2cpp::il2cpp_method_get_return_type;
+        const auto saved_t_type = il2cpp::il2cpp_type_get_type;
+        const auto saved_t_byref = il2cpp::il2cpp_type_is_byref;
+        const auto saved_c_from_t = il2cpp::il2cpp_class_from_type;
+        const auto saved_invoke = il2cpp::il2cpp_runtime_invoke;
+        const auto saved_obj_cls = il2cpp::il2cpp_object_get_class;
+        const auto saved_gc_alloc = il2cpp::il2cpp_gc_alloc_fixed;
+        const auto saved_gc_new = il2cpp::il2cpp_gchandle_new;
+        const auto saved_gc_target = il2cpp::il2cpp_gchandle_get_target;
+        const auto saved_gc_free = il2cpp::il2cpp_gchandle_free;
+
+        il2cpp::il2cpp_class_get_methods = [](Il2CppClass* c, void** iter) -> const MethodInfo* {
+            auto* fc = reinterpret_cast<FakeMsgClass*>(c);
+            if (!fc || !iter) return nullptr;
+            uintptr_t idx = reinterpret_cast<uintptr_t>(*iter);
+            if (idx >= fc->methods.size()) return nullptr;
+            *iter = reinterpret_cast<void*>(idx + 1);
+            return reinterpret_cast<const MethodInfo*>(&fc->methods[idx]);
+        };
+        il2cpp::il2cpp_class_get_parent = [](Il2CppClass* c) -> Il2CppClass* {
+            auto* fc = reinterpret_cast<FakeMsgClass*>(c);
+            return fc ? reinterpret_cast<Il2CppClass*>(fc->parent) : nullptr;
+        };
+        il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        il2cpp::il2cpp_class_get_name = [](Il2CppClass* c) -> const char* {
+            auto* fc = reinterpret_cast<FakeMsgClass*>(c);
+            return fc ? fc->name : "";
+        };
+        il2cpp::il2cpp_class_get_namespace = [](Il2CppClass* c) -> const char* {
+            auto* fc = reinterpret_cast<FakeMsgClass*>(c);
+            return fc ? fc->ns : "";
+        };
+        il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* {
+            return reinterpret_cast<const FakeMsgMethod*>(m)->name;
+        };
+        il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+        il2cpp::il2cpp_method_get_param_count = [](const MethodInfo* m) -> uint32_t {
+            return uint32_t(reinterpret_cast<const FakeMsgMethod*>(m)->params.size());
+        };
+        il2cpp::il2cpp_method_get_param = [](const MethodInfo* m, uint32_t i) -> const Il2CppType* {
+            return reinterpret_cast<const Il2CppType*>(reinterpret_cast<const FakeMsgMethod*>(m)->params[i]);
+        };
+        il2cpp::il2cpp_method_get_return_type = [](const MethodInfo* m) -> const Il2CppType* {
+            return reinterpret_cast<const Il2CppType*>(reinterpret_cast<const FakeMsgMethod*>(m)->ret);
+        };
+        il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
+            return reinterpret_cast<const FakeMsgType*>(t)->type_enum;
+        };
+        il2cpp::il2cpp_type_is_byref = [](const Il2CppType* t) -> bool {
+            return reinterpret_cast<const FakeMsgType*>(t)->byref;
+        };
+        il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
+            return reinterpret_cast<Il2CppClass*>(reinterpret_cast<const FakeMsgType*>(t)->klass);
+        };
+        il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) -> Il2CppClass* {
+            return o ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeWrapper*>(o)->klass) : nullptr;
+        };
+        il2cpp::il2cpp_gc_alloc_fixed = [](size_t) -> void* { return nullptr; };
+        il2cpp::il2cpp_gchandle_new = [](Il2CppObject* o, bool) -> Il2CppGCHandle {
+            return reinterpret_cast<Il2CppGCHandle>(o);
+        };
+        il2cpp::il2cpp_gchandle_get_target = [](Il2CppGCHandle h) -> Il2CppObject* {
+            return reinterpret_cast<Il2CppObject*>(h);
+        };
+        il2cpp::il2cpp_gchandle_free = [](Il2CppGCHandle) {};
+        il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* self, void** params,
+                                           Il2CppException** exc) -> Il2CppObject* {
+            if (exc) *exc = nullptr;
+            const auto* fm = reinterpret_cast<const FakeMsgMethod*>(m);
+            const auto* sw = reinterpret_cast<const FakeWrapper*>(self);
+            auto* mb = sw ? reinterpret_cast<MonoBehaviour*>(sw->cached_ptr) : nullptr;
+            const int32_t recv_go_id = (mb && mb->game_object) ? mb->game_object->instance_id : 0;
+            if (std::strcmp(fm->name, "OnParticleCollision") == 0) {
+                const auto* ow = (params && params[0]) ? reinterpret_cast<const FakeWrapper*>(params[0]) : nullptr;
+                auto* other_go = ow ? reinterpret_cast<GameObject*>(ow->cached_ptr) : nullptr;
+                g_msg_log->collisions.push_back({recv_go_id, other_go ? other_go->instance_id : 0});
+            } else if (std::strcmp(fm->name, "OnParticleTrigger") == 0) {
+                g_msg_log->triggers.push_back(recv_go_id);
+            }
+            return nullptr;
+        };
+        player::reset_physics_message_cache_for_test();
+
+        auto bind_wrapper = [&](Object* o, void* klass) -> Il2CppObject* {
+            FakeWrapper& w = wrappers[o];
+            w.cached_ptr = reinterpret_cast<intptr_t>(o);
+            w.klass = klass;
+            managed::bind_wrapper(o, reinterpret_cast<Il2CppObject*>(&w));
+            return reinterpret_cast<Il2CppObject*>(&w);
+        };
+        auto attach_listener = [&](GameObject* go) -> MonoBehaviour* {
+            bind_wrapper(go, &cls_go);
+            auto* mb = new MonoBehaviour();
+            mb->managed_class.store(reinterpret_cast<Il2CppClass*>(&cls_listener));
+            mb->did_awake = true;
+            go->add_component(mb);
+            bind_wrapper(mb, &cls_listener);
+            return mb;
+        };
+
+        struct FakeParticleCollisionEvent {
+            Vector3 intersection;
+            Vector3 normal;
+            Vector3 velocity;
+            int32_t collider_instance_id;
+        };
+        static_assert(sizeof(FakeParticleCollisionEvent) == 40);
+        struct FakeManagedParticle {
+            Vector3 position, velocity, animated_velocity, initial_velocity, axis_of_rotation, rotation,
+                angular_velocity, start_size;
+            uint32_t start_color;
+            uint32_t random_seed, parent_random_seed;
+            float lifetime, start_lifetime;
+            int32_t mesh_index;
+            float emit_accumulator0, emit_accumulator1;
+            uint32_t flags;
+        };
+        static_assert(sizeof(FakeManagedParticle) == 132);
+
+        // 2. CollisionModule 2D World collision: bounce, dampen, lifetimeLoss, GetCollisionEvents,
+        //    OnParticleCollision (once per frame per collider pair), layer mask, triggers, dynamic colliders.
+        {
+            physics2d::reset_for_test();
+            using SetBool = void (*)(Il2CppObject**, bool);
+            using SetI32 = void (*)(Il2CppObject**, int32_t);
+            using SetF32 = void (*)(Il2CppObject**, float);
+            using GetF32 = float (*)(Il2CppObject**);
+            using SetMask = void (*)(Il2CppObject**, const int32_t*);
+            using GetMask = void (*)(Il2CppObject**, int32_t*);
+            using GetColSize = int32_t (*)(intptr_t);
+            using GetColEvents = int32_t (*)(intptr_t, intptr_t, bindings::BlittableListWrapper*);
+
+            const auto col_set_enabled = test::test_icall<SetBool>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_enabled(System.Boolean)");
+            const auto col_set_type = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_type(UnityEngine.ParticleSystemCollisionType)");
+            const auto col_set_mode = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_mode(UnityEngine.ParticleSystemCollisionMode)");
+            const auto col_set_quality = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_quality(UnityEngine.ParticleSystemCollisionQuality)");
+            const auto col_set_dyn = test::test_icall<SetBool>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_enableDynamicColliders(System.Boolean)");
+            const auto col_set_msg = test::test_icall<SetBool>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_sendCollisionMessages(System.Boolean)");
+            const auto col_set_mask = test::test_icall<SetMask>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_collidesWith_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&,UnityEngine.LayerMask&)");
+            const auto col_get_mask = test::test_icall<GetMask>(
+                "UnityEngine.ParticleSystem/CollisionModule::get_collidesWith_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&,UnityEngine.LayerMask&)");
+            const auto col_get_rad = test::test_icall<GetF32>(
+                "UnityEngine.ParticleSystem/CollisionModule::get_radiusScale()");
+            const auto col_set_rad = test::test_icall<SetF32>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_radiusScale(System.Single)");
+            const auto col_set_bounce = test::test_icall<SetF32>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_bounceMultiplier(System.Single)");
+            const auto col_set_dampen = test::test_icall<SetF32>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_dampenMultiplier(System.Single)");
+            const auto col_set_loss = test::test_icall<SetF32>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_lifetimeLossMultiplier(System.Single)");
+            const auto get_safe_col_size = test::test_icall<GetColSize>(
+                "UnityEngine.ParticleSystemExtensionsImpl::GetSafeCollisionEventSize_Injected(System.IntPtr)");
+            const auto get_col_events = test::test_icall<GetColEvents>(
+                "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents_Injected("
+                "System.IntPtr,System.IntPtr,UnityEngine.Bindings.BlittableListWrapper&)");
+
+            expect(col_set_enabled && col_set_type && col_set_mode && col_set_quality && col_set_dyn &&
+                       col_set_msg && col_set_mask && col_get_mask && col_get_rad && col_set_rad &&
+                       col_set_bounce && col_set_dampen && col_set_loss && get_safe_col_size && get_col_events,
+                   "CollisionModule and GetCollisionEvents icalls registered");
+
+            if (col_set_enabled && col_set_type && col_set_mode && col_set_quality && col_set_dyn &&
+                col_set_msg && col_set_mask && col_get_mask && col_get_rad && col_set_rad &&
+                col_set_bounce && col_set_dampen && col_set_loss && get_safe_col_size && get_col_events) {
+                GameObject* wall_go = make_go("col2d-wall", {2.0f, 0.0f, 0.0f});
+                wall_go->layer = 4;
+                auto* wall_col = new physics2d::Collider2D(ClassID::BoxCollider2D);
+                wall_col->size = {1.0f, 4.0f};  // left edge at x = 1.5
+                wall_go->add_component(wall_col);
+                attach_listener(wall_go);
+
+                ParticleSystem* ps = make_system("col2d-ps", {0.0f, 0.0f, 0.0f});
+                ps->edit().main.simulation_space = 1;  // World
+                attach_listener(ps->game_object);
+
+                intptr_t ps_cached = reinterpret_cast<intptr_t>(ps);
+                auto* ps_ref = reinterpret_cast<Il2CppObject*>(&ps_cached);
+                col_set_enabled(&ps_ref, true);
+                col_set_type(&ps_ref, 1);     // World
+                col_set_mode(&ps_ref, 1);     // Collision2D
+                col_set_quality(&ps_ref, 0);  // High
+                col_set_dyn(&ps_ref, true);
+                col_set_msg(&ps_ref, true);
+                col_set_rad(&ps_ref, 1.0f);
+                col_set_bounce(&ps_ref, 0.5f);
+                col_set_dampen(&ps_ref, 0.2f);
+                col_set_loss(&ps_ref, 0.25f);
+                int32_t layer_mask = 1 << 4;
+                col_set_mask(&ps_ref, &layer_mask);
+                int32_t read_mask = 0;
+                col_get_mask(&ps_ref, &read_mask);
+                expect(read_mask == (1 << 4) && near(col_get_rad(&ps_ref), 1.0f),
+                       "CollisionModule collidesWith and radiusScale round-trip");
+
+                // Emit 3 particles heading right toward the wall in the same frame.
+                for (int k = 0; k < 3; ++k) {
+                    Particle p{};
+                    p.position = {1.0f, float(k - 1) * 0.5f, 0.0f};
+                    p.velocity = {10.0f, 0.0f, 0.0f};
+                    p.start_size = {0.2f, 0.2f, 0.2f};  // radius = 0.1
+                    p.lifetime = 10.0f;
+                    p.start_lifetime = 10.0f;
+                    p.seed = 500u + uint32_t(k);
+                    emit_particle(ps, p);
+                }
+
+                msg_log.collisions.clear();
+                step(ps, 0.1f);  // travel 1.0 unit from x=1.0 -> x=2.0, hitting left face x=1.5
+
+                bool phys_ok = ps->particle_count() == 3;
+                for (const Particle& p : ps->particles) {
+                    // v_after = -10 * bounce(0.5) * (1 - dampen(0.2)) = -4.0; lifetime = 10 - 0.1 - 2.5 = 7.4
+                    if (!near(p.velocity.x, -4.0f, 1e-2f) || p.position.x > 1.5f ||
+                        !near(p.lifetime, 7.4f, 1e-2f)) {
+                        phys_ok = false;
+                    }
+                }
+                expect(phys_ok, "CollisionModule 2D bounces, dampens, loses lifetime, and prevents tunneling");
+
+                FakeParticleCollisionEvent ev_buf[8]{};
+                bindings::BlittableListWrapper lw{};
+                lw.array.data = ev_buf;
+                lw.array.size = 8;
+                const int32_t safe_n = get_safe_col_size(reinterpret_cast<intptr_t>(ps));
+                const int32_t got_n = get_col_events(reinterpret_cast<intptr_t>(ps),
+                                                     reinterpret_cast<intptr_t>(wall_go), &lw);
+                expect(safe_n == 3 && got_n == 3 && lw.list_size == 3 &&
+                           ev_buf[0].collider_instance_id == wall_col->instance_id &&
+                           near(ev_buf[0].normal.x, -1.0f, 1e-2f) && near(ev_buf[0].velocity.x, 10.0f, 1e-2f),
+                       "GetSafeCollisionEventSize and GetCollisionEvents report 2D collision hits");
+
+                // Once-per-frame-per-collider-pair dispatch on both ps_go and wall_go.
+                const bool msg_pair_ok =
+                    msg_log.collisions.size() == 2 &&
+                    msg_log.collisions[0].first == ps->game_object->instance_id &&
+                    msg_log.collisions[0].second == wall_go->instance_id &&
+                    msg_log.collisions[1].first == wall_go->instance_id &&
+                    msg_log.collisions[1].second == ps->game_object->instance_id;
+                expect(msg_pair_ok,
+                       "OnParticleCollision fires once per frame per collider pair on both ParticleSystem and Collider2D GameObjects");
+
+                // sendCollisionMessages == false: still collides, no message dispatched.
+                clear(ps);
+                col_set_msg(&ps_ref, false);
+                Particle p_nomsg{};
+                p_nomsg.position = {1.0f, 0.0f, 0.0f};
+                p_nomsg.velocity = {10.0f, 0.0f, 0.0f};
+                p_nomsg.start_size = {0.2f, 0.2f, 0.2f};
+                p_nomsg.lifetime = p_nomsg.start_lifetime = 10.0f;
+                p_nomsg.seed = 601u;
+                emit_particle(ps, p_nomsg);
+                msg_log.collisions.clear();
+                step(ps, 0.1f);
+                expect(ps->particle_count() == 1 && near(ps->particles[0].velocity.x, -4.0f, 1e-2f) &&
+                           msg_log.collisions.empty(),
+                       "sendCollisionMessages == false skips OnParticleCollision dispatch");
+
+                // Layer mask mismatch: particle passes through with no collision or message.
+                clear(ps);
+                col_set_msg(&ps_ref, true);
+                int32_t wrong_mask = 1 << 5;
+                col_set_mask(&ps_ref, &wrong_mask);
+                emit_particle(ps, p_nomsg);
+                msg_log.collisions.clear();
+                step(ps, 0.1f);
+                expect(ps->particle_count() == 1 && near(ps->particles[0].position.x, 2.0f, 1e-2f) &&
+                           near(ps->particles[0].velocity.x, 10.0f, 1e-2f) && msg_log.collisions.empty() &&
+                           get_safe_col_size(reinterpret_cast<intptr_t>(ps)) == 0,
+                       "CollisionModule collidesWith layer mask filters out non-matching colliders");
+
+                // Trigger collider skipped by World collision.
+                clear(ps);
+                col_set_mask(&ps_ref, &layer_mask);
+                wall_col->is_trigger = true;
+                physics2d::collider_changed(wall_col, true);
+                emit_particle(ps, p_nomsg);
+                msg_log.collisions.clear();
+                step(ps, 0.1f);
+                expect(ps->particle_count() == 1 && near(ps->particles[0].position.x, 2.0f, 1e-2f) &&
+                           msg_log.collisions.empty(),
+                       "CollisionModule 2D skips trigger colliders");
+                wall_col->is_trigger = false;
+                physics2d::collider_changed(wall_col, true);
+
+                // enableDynamicColliders == false skips Dynamic Rigidbody2D colliders.
+                auto* dyn_rb = new physics2d::Rigidbody2D();
+                dyn_rb->body_type = 0;  // Dynamic
+                wall_go->add_component(dyn_rb);
+                physics2d::mark_dirty(wall_go);
+                clear(ps);
+                col_set_dyn(&ps_ref, false);
+                emit_particle(ps, p_nomsg);
+                msg_log.collisions.clear();
+                step(ps, 0.1f);
+                const bool skipped_dyn = ps->particle_count() == 1 && near(ps->particles[0].position.x, 2.0f, 1e-2f) &&
+                                         msg_log.collisions.empty();
+                clear(ps);
+                col_set_dyn(&ps_ref, true);
+                emit_particle(ps, p_nomsg);
+                msg_log.collisions.clear();
+                step(ps, 0.1f);
+                const bool hit_dyn = ps->particle_count() == 1 && near(ps->particles[0].velocity.x, -4.0f, 1e-2f) &&
+                                     msg_log.collisions.size() == 2;
+                expect(skipped_dyn && hit_dyn, "CollisionModule enableDynamicColliders filters dynamic Rigidbody2Ds");
+            }
+        }
+
+        // 3. TriggerModule 2D trigger: AddCollider/RemoveCollider/colliderCount, Kill, Callback,
+        //    GetSafeTriggerParticlesSize, GetTriggerParticles, SetTriggerParticles, OnParticleTrigger.
+        {
+            physics2d::reset_for_test();
+            using SetBool = void (*)(Il2CppObject**, bool);
+            using SetI32 = void (*)(Il2CppObject**, int32_t);
+            using GetI32 = int32_t (*)(Il2CppObject**);
+            using SetF32 = void (*)(Il2CppObject**, float);
+            using AddCol = void (*)(Il2CppObject**, intptr_t);
+            using GetCol = intptr_t (*)(Il2CppObject**, int32_t);
+            using GetTrigSize = int32_t (*)(intptr_t, int32_t);
+            using GetTrigList = int32_t (*)(intptr_t, int32_t, bindings::BlittableListWrapper*);
+            using SetTrigList = void (*)(intptr_t, int32_t, bindings::BlittableListWrapper*, int32_t, int32_t);
+
+            const auto tr_set_enabled = test::test_icall<SetBool>(
+                "UnityEngine.ParticleSystem/TriggerModule::set_enabled(System.Boolean)");
+            const auto tr_set_enter = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/TriggerModule::set_enter(UnityEngine.ParticleSystemOverlapAction)");
+            const auto tr_set_exit = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/TriggerModule::set_exit(UnityEngine.ParticleSystemOverlapAction)");
+            const auto tr_set_inside = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/TriggerModule::set_inside(UnityEngine.ParticleSystemOverlapAction)");
+            const auto tr_set_outside = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/TriggerModule::set_outside(UnityEngine.ParticleSystemOverlapAction)");
+            const auto tr_set_rad = test::test_icall<SetF32>(
+                "UnityEngine.ParticleSystem/TriggerModule::set_radiusScale(System.Single)");
+            const auto tr_set_qmode = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/TriggerModule::set_colliderQueryMode("
+                "UnityEngine.ParticleSystemColliderQueryMode)");
+            const auto tr_get_count = test::test_icall<GetI32>(
+                "UnityEngine.ParticleSystem/TriggerModule::get_colliderCount()");
+            const auto tr_add_col = test::test_icall<AddCol>(
+                "UnityEngine.ParticleSystem/TriggerModule::AddCollider_Injected("
+                "UnityEngine.ParticleSystem/TriggerModule&,System.IntPtr)");
+            const auto tr_rem_col = test::test_icall<SetI32>(
+                "UnityEngine.ParticleSystem/TriggerModule::RemoveCollider(System.Int32)");
+            const auto tr_get_col = test::test_icall<GetCol>(
+                "UnityEngine.ParticleSystem/TriggerModule::GetCollider_Injected("
+                "UnityEngine.ParticleSystem/TriggerModule&,System.Int32)");
+            const auto get_safe_trig_size = test::test_icall<GetTrigSize>(
+                "UnityEngine.ParticleSystemExtensionsImpl::GetSafeTriggerParticlesSize_Injected("
+                "System.IntPtr,System.Int32)");
+            const auto get_trig_list = test::test_icall<GetTrigList>(
+                "UnityEngine.ParticleSystemExtensionsImpl::GetTriggerParticles_Injected("
+                "System.IntPtr,System.Int32,UnityEngine.Bindings.BlittableListWrapper&)");
+            const auto set_trig_list = test::test_icall<SetTrigList>(
+                "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles_Injected("
+                "System.IntPtr,System.Int32,UnityEngine.Bindings.BlittableListWrapper&,System.Int32,System.Int32)");
+
+            expect(tr_set_enabled && tr_set_enter && tr_set_exit && tr_set_inside && tr_set_outside &&
+                       tr_set_rad && tr_set_qmode && tr_get_count && tr_add_col && tr_rem_col &&
+                       tr_get_col && get_safe_trig_size && get_trig_list && set_trig_list,
+                   "TriggerModule and TriggerParticles icalls registered");
+
+            if (tr_set_enabled && tr_set_enter && tr_set_exit && tr_set_inside && tr_set_outside &&
+                tr_set_rad && tr_set_qmode && tr_get_count && tr_add_col && tr_rem_col &&
+                tr_get_col && get_safe_trig_size && get_trig_list && set_trig_list) {
+                GameObject* zone_go = make_go("trig2d-zone", {2.0f, 0.0f, 0.0f});
+                auto* zone_col = new physics2d::Collider2D(ClassID::BoxCollider2D);
+                zone_col->size = {2.0f, 2.0f};  // x in [1, 3]
+                zone_col->is_trigger = true;
+                zone_go->add_component(zone_col);
+                bind_wrapper(zone_col, &cls_go);
+
+                ParticleSystem* ps = make_system("trig2d-ps", {0.0f, 0.0f, 0.0f});
+                ps->edit().main.simulation_space = 1;  // World
+                attach_listener(ps->game_object);
+
+                intptr_t ps_cached = reinterpret_cast<intptr_t>(ps);
+                auto* ps_ref = reinterpret_cast<Il2CppObject*>(&ps_cached);
+                tr_set_enabled(&ps_ref, true);
+                tr_set_rad(&ps_ref, 1.0f);
+                tr_set_qmode(&ps_ref, 1);  // One
+                tr_add_col(&ps_ref, reinterpret_cast<intptr_t>(zone_col));
+                const intptr_t got_col = tr_get_col(&ps_ref, 0);
+                expect(tr_get_count(&ps_ref) == 1 && ps->cfg().trigger.get().collider_ids[0] == zone_col->instance_id &&
+                           got_col == reinterpret_cast<intptr_t>(zone_col->wrapper_handle.load()),
+                       "TriggerModule AddCollider/GetCollider update colliderCount and return stored collider");
+
+                // 3a. Kill action on Enter.
+                tr_set_enter(&ps_ref, 1);    // Kill
+                tr_set_inside(&ps_ref, 0);   // Ignore
+                tr_set_exit(&ps_ref, 0);     // Ignore
+                tr_set_outside(&ps_ref, 0);  // Ignore
+                Particle p{};
+                p.position = {0.0f, 0.0f, 0.0f};
+                p.velocity = {10.0f, 0.0f, 0.0f};
+                p.start_size = {0.2f, 0.2f, 0.2f};  // radius = 0.1
+                p.lifetime = p.start_lifetime = 10.0f;
+                p.seed = 701u;
+                emit_particle(ps, p);
+                step(ps, 0.05f);  // x = 0.5 (outside)
+                const bool alive_outside = ps->particle_count() == 1;
+                step(ps, 0.10f);  // x = 1.5 (enters [1, 3]) -> killed
+                const bool killed_on_enter = ps->particle_count() == 0;
+                expect(alive_outside && killed_on_enter, "TriggerModule Kill action kills particles entering collider");
+
+                // 3b. Callback action on Enter / Inside / Exit.
+                tr_set_enter(&ps_ref, 2);    // Callback
+                tr_set_inside(&ps_ref, 2);   // Callback
+                tr_set_exit(&ps_ref, 2);     // Callback
+                tr_set_outside(&ps_ref, 0);  // Ignore
+                emit_particle(ps, p);
+
+                msg_log.triggers.clear();
+                step(ps, 0.05f);  // x = 0.5: outside (Ignore)
+                const bool s1_ok = msg_log.triggers.empty() &&
+                                   get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 2) == 0;
+
+                msg_log.triggers.clear();
+                step(ps, 0.10f);  // x = 1.5: Enter + Inside
+                FakeManagedParticle tp_buf[4]{};
+                bindings::BlittableListWrapper tlw{};
+                tlw.array.data = tp_buf;
+                tlw.array.size = 4;
+                const int32_t enter_n = get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 2);
+                const int32_t inside_n1 = get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 0);
+                const int32_t exit_n1 = get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 3);
+                const int32_t got_tp = get_trig_list(reinterpret_cast<intptr_t>(ps), 2, &tlw);
+                const bool s2_ok = msg_log.triggers.size() == 1 &&
+                                   msg_log.triggers[0] == ps->game_object->instance_id &&
+                                   enter_n == 1 && inside_n1 == 1 && exit_n1 == 0 && got_tp == 1 &&
+                                   tp_buf[0].random_seed == 701u && near(tp_buf[0].position.x, 1.5f, 1e-2f);
+
+                msg_log.triggers.clear();
+                step(ps, 0.10f);  // x = 2.5: Inside only
+                const bool s3_ok = msg_log.triggers.size() == 1 &&
+                                   get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 2) == 0 &&
+                                   get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 0) == 1 &&
+                                   get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 3) == 0;
+
+                msg_log.triggers.clear();
+                step(ps, 0.10f);  // x = 3.5: Exit
+                const bool s4_ok = msg_log.triggers.size() == 1 &&
+                                   get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 2) == 0 &&
+                                   get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 0) == 0 &&
+                                   get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 3) == 1;
+
+                // SetTriggerParticles can kill the exited particle directly.
+                tlw.array.data = tp_buf;
+                tlw.array.size = 4;
+                const int32_t exit_got = get_trig_list(reinterpret_cast<intptr_t>(ps), 3, &tlw);
+                tp_buf[0].lifetime = 0.0f;
+                set_trig_list(reinterpret_cast<intptr_t>(ps), 3, &tlw, 0, exit_got);
+                const bool set_killed = exit_got == 1 && ps->particle_count() == 0;
+
+                expect(s1_ok && s2_ok && s3_ok && s4_ok && set_killed,
+                       "TriggerModule Enter/Inside/Exit callbacks, GetSafeTriggerParticlesSize, Get/SetTriggerParticles work");
+
+                // 3c. RemoveCollider removes the trigger collider.
+                tr_rem_col(&ps_ref, 0);
+                emit_particle(ps, p);
+                msg_log.triggers.clear();
+                step(ps, 0.15f);  // x = 1.5 (would have entered)
+                expect(tr_get_count(&ps_ref) == 0 && msg_log.triggers.empty() && ps->particle_count() == 1,
+                       "TriggerModule RemoveCollider stops triggering against removed collider");
+            }
+        }
+
+        // Detach stack wrappers before restoring IL2CPP hooks and destroying the map.
+        for (const auto& kv : wrappers) {
+            managed::release_wrapper(const_cast<Object*>(kv.first));
+        }
+        // Restore IL2CPP hooks and clear physics message cache.
+        il2cpp::il2cpp_class_get_methods = saved_get_methods;
+        il2cpp::il2cpp_class_get_parent = saved_get_parent;
+        il2cpp::il2cpp_class_get_declaring_type = saved_get_decl;
+        il2cpp::il2cpp_class_get_name = saved_get_name;
+        il2cpp::il2cpp_class_get_namespace = saved_get_ns;
+        il2cpp::il2cpp_method_get_name = saved_m_name;
+        il2cpp::il2cpp_method_is_instance = saved_m_inst;
+        il2cpp::il2cpp_method_get_param_count = saved_m_pcount;
+        il2cpp::il2cpp_method_get_param = saved_m_param;
+        il2cpp::il2cpp_method_get_return_type = saved_m_ret;
+        il2cpp::il2cpp_type_get_type = saved_t_type;
+        il2cpp::il2cpp_type_is_byref = saved_t_byref;
+        il2cpp::il2cpp_class_from_type = saved_c_from_t;
+        il2cpp::il2cpp_runtime_invoke = saved_invoke;
+        il2cpp::il2cpp_object_get_class = saved_obj_cls;
+        il2cpp::il2cpp_gc_alloc_fixed = saved_gc_alloc;
+        il2cpp::il2cpp_gchandle_new = saved_gc_new;
+        il2cpp::il2cpp_gchandle_get_target = saved_gc_target;
+        il2cpp::il2cpp_gchandle_free = saved_gc_free;
+        player::reset_physics_message_cache_for_test();
+        g_msg_log = nullptr;
+        physics2d::reset_for_test();
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

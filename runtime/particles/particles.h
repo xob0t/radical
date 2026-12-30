@@ -33,8 +33,10 @@
 // (grid and sprites), sub-emitters (birth: the sub-system's rate and bursts over the parent particle's age, along its
 // path; death: the same schedule run from where it died, for one duration).
 // Mesh, MeshRenderer and SkinnedMeshRenderer shapes sample vertices, edges and triangles with normal offset, submesh
-// filtering and vertex colors. Unsupported features include collision, triggers, external forces, lights, trails,
-// custom data, lifetime by emitter speed, ring buffer mode and custom vertex streams. See docs/plan.md.
+// filtering and vertex colors. CollisionModule (2D World mode) and TriggerModule (2D colliders) simulate bounce,
+// dampen, lifetime loss, overlap actions, event queries and OnParticleCollision / OnParticleTrigger dispatch.
+// Unsupported features include 3D/plane collisions, external forces, lights, trails, custom data, lifetime by
+// emitter speed, ring buffer mode and custom vertex streams. See docs/plan.md.
 #pragma once
 
 #include <cstdint>
@@ -394,6 +396,47 @@ struct SubEmittersModule {
     std::vector<SubEmitter> emitters;
 };
 
+// ParticleSystemCollisionType: 0 Planes, 1 World.
+// ParticleSystemCollisionMode: 0 Collision3D, 1 Collision2D.
+// ParticleSystemCollisionQuality: 0 High, 1 Medium, 2 Low.
+struct CollisionModule {
+    bool enabled = false;
+    int32_t type = 0;
+    int32_t mode = 0;
+    MinMaxCurve dampen{0.0f};
+    MinMaxCurve bounce{1.0f};
+    MinMaxCurve lifetime_loss{0.0f};
+    float min_kill_speed = 0.0f;
+    float max_kill_speed = 10000.0f;
+    float radius_scale = 1.0f;
+    uint32_t collides_with = 0xffffffffu;
+    int32_t max_collision_shapes = 256;
+    int32_t quality = 0;
+    float voxel_size = 0.5f;
+    bool send_collision_messages = false;
+    bool enable_dynamic_colliders = true;
+    bool interior_collisions = false;
+    float collider_force = 0.0f;
+    bool multiply_collider_force_by_particle_size = false;
+    bool multiply_collider_force_by_particle_speed = false;
+    bool multiply_collider_force_by_collision_angle = false;
+    std::vector<int32_t> plane_ids;  // Transform by instance id
+};
+
+// ParticleSystemOverlapAction: 0 Ignore, 1 Kill, 2 Callback.
+// ParticleSystemColliderQueryMode: 0 Disabled, 1 One, 2 All.
+// ParticleSystemTriggerEventType: 0 Inside, 1 Outside, 2 Enter, 3 Exit.
+struct TriggerModule {
+    bool enabled = false;
+    int32_t inside = 0;
+    int32_t outside = 0;
+    int32_t enter = 0;
+    int32_t exit = 0;
+    int32_t collider_query_mode = 0;
+    float radius_scale = 1.0f;
+    std::vector<int32_t> collider_ids;  // Component (Collider2D/Collider) by instance id
+};
+
 // Everything serialized on a ParticleSystem; shared between a prefab's instances until written.
 // Optional modules are heap-allocated on demand so disabled modules cost only one pointer (8 bytes).
 struct SystemConfig {
@@ -413,9 +456,9 @@ struct SystemConfig {
     OptionalBox<NoiseModule> noise;
     OptionalBox<TextureSheetModule> texture_sheet;
     OptionalBox<SubEmittersModule> sub_emitters;
+    OptionalBox<CollisionModule> collision;
+    OptionalBox<TriggerModule> trigger;
     bool trails_enabled = false;  // read for TrailModule.enabled; trails are not drawn
-    bool collision_enabled = false;
-    bool collision_send_messages = false;
 };
 
 // --- Particles and systems --------------------------------------------------------------------------------------
@@ -433,6 +476,39 @@ struct Particle {
     uint32_t start_color;       // RGBA8, r in the low byte
     uint32_t seed;              // the particle's randoms
     bool fresh;                 // not yet updated: its birth sub-emitters start from age 0
+    bool trigger_inside;        // overlapping a TriggerModule collider on the previous step (fits in tail padding)
+};
+
+// One recorded particle collision event for ParticlePhysicsExtensions.GetCollisionEvents.
+struct ParticleCollisionEvent {
+    Vector3 intersection{0, 0, 0};
+    Vector3 normal{0, 0, 0};
+    Vector3 velocity{0, 0, 0};
+    int32_t collider_instance_id = 0;
+    int32_t collider_go_id = 0;
+    int32_t target_go_id = 0;  // Rigidbody2D's GameObject when present, else the collider's GameObject
+};
+
+// One particle captured by a TriggerModule Callback action for GetTriggerParticles / SetTriggerParticles.
+struct TriggerParticleEntry {
+    Particle particle{};
+    uint32_t live_index = 0;
+    int32_t collider_id = 0;
+};
+
+// Per-system transient collision/trigger buffers; null when neither module has fired on this system.
+struct ParticlePhysicsState {
+    std::vector<ParticleCollisionEvent> collision_events;
+    std::vector<int32_t> collision_notify_gos;       // unique target_go_ids to send OnParticleCollision to this frame
+    std::vector<TriggerParticleEntry> trigger_events[4];  // indexed by ParticleSystemTriggerEventType (0..3)
+    bool trigger_callback_pending = false;
+
+    void clear_frame() {
+        collision_events.clear();
+        collision_notify_gos.clear();
+        for (auto& v : trigger_events) v.clear();
+        trigger_callback_pending = false;
+    }
 };
 
 // ParticleSystem.EmitParams overrides for emit(ps, params, count).
@@ -528,6 +604,11 @@ public:
     Vector3 emitter_velocity{0, 0, 0};
 
     std::vector<Particle> particles;  // live particles; capacity grows to max particles
+    std::unique_ptr<ParticlePhysicsState> physics_state;
+    ParticlePhysicsState& ensure_physics_state() {
+        if (!physics_state) physics_state = std::make_unique<ParticlePhysicsState>();
+        return *physics_state;
+    }
     uint64_t geometry_version = 1;    // bumped on every particle or config mutation (for same-frame render cache)
     mutable ParticleSystemRenderer* cached_renderer = nullptr;
     void unlink_cached_renderer();
