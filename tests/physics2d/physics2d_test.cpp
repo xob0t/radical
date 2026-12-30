@@ -8186,6 +8186,31 @@ int main() {
                    ("45b: HingeJoint2D useConnectedAnchor=false frees linear translation (x=" +
                     std::to_string(arm_go->transform()->position().x) + ")").c_str());
 
+            // NaN limits, motor params, and anchors must not poison the Box2D solver.
+            {
+                const float nan_f = std::numeric_limits<float>::quiet_NaN();
+                JointAngleLimits2DTest nan_lim{nan_f, 30.0f};
+                h_set_limits(hp, &nan_lim);
+                JointMotor2DTest nan_mot{nan_f, nan_f};
+                h_set_motor(hp, &nan_mot);
+                Vector2 nan_anc{nan_f, 0.0f};
+                a_set_anchor(hp, &nan_anc);
+                steps(5, 0.02f);
+                const Vector3 p_nan = arm_go->transform()->position();
+                const b2Vec2 v_nan = arm_rb->body ? arm_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                const float w_nan = arm_rb->body ? arm_rb->body->GetAngularVelocity() : 0.0f;
+                expect(std::isfinite(p_nan.x) && std::isfinite(p_nan.y) && std::isfinite(v_nan.x) &&
+                           std::isfinite(v_nan.y) && std::isfinite(w_nan) && std::isfinite(h_joint_angle(hp)),
+                       "45b: HingeJoint2D with NaN limits/motor/anchor keeps body position and velocity finite");
+                // Restore clean values before cloning check.
+                lim = {0.0f, 0.0f};
+                h_set_limits(hp, &lim);
+                mot = {-180.0f, 500.0f};
+                h_set_motor(hp, &mot);
+                anc = {0, 0};
+                a_set_anchor(hp, &anc);
+            }
+
             // Instantiate cloning remaps connectedBody to cloned Rigidbody2D.
             GameObject* root = make_go("hinge_prefab", {500.0f, 500.0f, 0.0f});
             base_go->transform()->set_parent(root->transform(), true);
@@ -8324,6 +8349,55 @@ int main() {
 
             destroy(wall);
             destroy(mover);
+
+            // Rigid mode (frequency == 0) stiffly pulls body to target, and huge/+Inf/NaN frequency stays finite.
+            GameObject* rigid_go = make_go("target_rigid", {0.0f, 0.0f, 0.0f});
+            add_box(rigid_go, {1, 1});
+            Rigidbody2D* rigid_rb = add_body(rigid_go, 0);
+            rigid_rb->gravity_scale = 0.0f;
+            rigid_rb->constraints = 4;  // freeze rotation
+            auto* rtj = new Joint2D(ClassID::TargetJoint2D);
+            rigid_go->add_component(rtj);
+            const intptr_t rtp = reinterpret_cast<intptr_t>(rtj);
+            t_set_auto(rtp, false);
+            t_set_maxf(rtp, 1000.0f);
+            t_set_damp(rtp, 0.0f);
+            t_set_freq(rtp, 0.0f);
+            tgt = {4.0f, -2.0f};
+            t_set_target(rtp, &tgt);
+            steps(40, 0.02f);
+            expect(near_f(rigid_go->transform()->position().x, 4.0f, 0.05f) &&
+                       near_f(rigid_go->transform()->position().y, -2.0f, 0.05f),
+                   ("45c: TargetJoint2D with frequency == 0 stiffly pulls body to target (pos=" +
+                    std::to_string(rigid_go->transform()->position().x) + "," +
+                    std::to_string(rigid_go->transform()->position().y) + ")").c_str());
+
+            const float inf_f = std::numeric_limits<float>::infinity();
+            const float nan_f = std::numeric_limits<float>::quiet_NaN();
+            for (const float test_freq : {1e20f, inf_f, nan_f}) {
+                t_set_freq(rtp, test_freq);
+                tgt = {6.0f, 1.0f};
+                t_set_target(rtp, &tgt);
+                steps(10, 0.02f);
+                const Vector3 p = rigid_go->transform()->position();
+                const b2Vec2 v = rigid_rb->body ? rigid_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                expect(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(v.x) && std::isfinite(v.y),
+                       "45c: TargetJoint2D with frequency = 1e20/+Inf/NaN keeps body position and velocity finite");
+            }
+            // Also verify non-finite target/dampingRatio/maxForce stay finite.
+            t_set_damp(rtp, nan_f);
+            t_set_maxf(rtp, inf_f);
+            tgt = {nan_f, inf_f};
+            t_set_target(rtp, &tgt);
+            steps(5, 0.02f);
+            {
+                const Vector3 p = rigid_go->transform()->position();
+                const b2Vec2 v = rigid_rb->body ? rigid_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                expect(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(v.x) && std::isfinite(v.y),
+                       "45c: TargetJoint2D with non-finite target/dampingRatio/maxForce keeps body finite");
+            }
+
+            destroy(rigid_go);
             flush_graveyard();
         }
 
@@ -8437,8 +8511,87 @@ int main() {
                        near_f(follower_deg2, 45.0f, 1.0f),
                    "45d: RelativeJoint2D tracks dynamically updated linearOffset and angularOffset");
 
-            destroy(follower);
-            destroy(leader);
+            // NaN correctionScale and non-finite offsets/forces must not poison the Box2D solver.
+            {
+                const float nan_f = std::numeric_limits<float>::quiet_NaN();
+                r_set_corr(rp, nan_f);
+                Vector2 nan_lin{nan_f, 1.0f};
+                r_set_lin(rp, &nan_lin);
+                r_set_ang(rp, nan_f);
+                r_set_maxf(rp, nan_f);
+                r_set_maxt(rp, nan_f);
+                steps(5, 0.02f);
+                const Vector3 p = follower->transform()->position();
+                const b2Vec2 v = follower_rb->body ? follower_rb->body->GetLinearVelocity() : b2Vec2{0, 0};
+                const float w = follower_rb->body ? follower_rb->body->GetAngularVelocity() : 0.0f;
+                expect(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(v.x) && std::isfinite(v.y) &&
+                           std::isfinite(w),
+                       "45d: RelativeJoint2D with NaN correctionScale/offsets/forces keeps body finite");
+                // Restore clean values before cloning check.
+                r_set_corr(rp, 0.5f);
+                r_set_lin(rp, &new_lin);
+                r_set_ang(rp, -45.0f);
+                r_set_maxf(rp, 5000.0f);
+                r_set_maxt(rp, 5000.0f);
+            }
+
+            // Instantiate cloning remaps connectedBody to cloned Rigidbody2D.
+            {
+                GameObject* root = make_go("rel_prefab", {0.0f, 0.0f, 0.0f});
+                leader->transform()->set_parent(root->transform(), true);
+                follower->transform()->set_parent(root->transform(), true);
+                GameObject* cloned_root = fast_object_cast<GameObject>(player::instantiate(root));
+                expect(cloned_root != nullptr, "45d: Instantiate clones hierarchy containing RelativeJoint2D");
+                if (cloned_root) {
+                    Transform* c_leader_tf = cloned_root->transform()->children[0];
+                    Transform* c_follower_tf = cloned_root->transform()->children[1];
+                    Rigidbody2D* c_leader_rb = nullptr;
+                    Joint2D* c_rel = nullptr;
+                    for (Component* comp : c_leader_tf->game_object->components)
+                        if (comp && comp->class_id == ClassID::Rigidbody2D)
+                            c_leader_rb = static_cast<Rigidbody2D*>(comp);
+                    for (Component* comp : c_follower_tf->game_object->components)
+                        if (comp && comp->class_id == ClassID::RelativeJoint2D) c_rel = static_cast<Joint2D*>(comp);
+                    expect(c_rel && c_leader_rb && c_rel->connected_body_id == c_leader_rb->instance_id &&
+                               near_f(c_rel->max_force, rj->max_force) && near_f(c_rel->max_torque, rj->max_torque) &&
+                               near_f(c_rel->correction_scale, rj->correction_scale) &&
+                               c_rel->auto_configure_offset == rj->auto_configure_offset &&
+                               near_f(c_rel->linear_offset.x, rj->linear_offset.x) &&
+                               near_f(c_rel->linear_offset.y, rj->linear_offset.y) &&
+                               near_f(c_rel->angular_offset, rj->angular_offset),
+                           "45d: cloned RelativeJoint2D preserves properties and remaps connectedBody");
+                    destroy(cloned_root);
+                }
+                destroy(root);
+            }
+
+            // RelativeJoint2D with null connectedBody anchors to world origin.
+            {
+                GameObject* solo = make_go("rel_solo", {1.0f, 1.0f, 0.0f});
+                add_box(solo, {1, 1});
+                Rigidbody2D* solo_rb = add_body(solo, 0);
+                solo_rb->gravity_scale = 0.0f;
+                auto* srj = new Joint2D(ClassID::RelativeJoint2D);
+                srj->connected_body_id = 0;
+                srj->auto_configure_offset = false;
+                srj->linear_offset = {3.5f, -1.5f};
+                srj->angular_offset = 30.0f;
+                srj->max_force = 2000.0f;
+                srj->max_torque = 2000.0f;
+                srj->correction_scale = 0.5f;
+                solo->add_component(srj);
+                const intptr_t srp = reinterpret_cast<intptr_t>(srj);
+                steps(40, 0.02f);
+                Vector2 solo_tgt{};
+                r_get_tgt(srp, &solo_tgt);
+                const float solo_deg = transform_pose(solo->transform()).angle * (180.0f / 3.14159265359f);
+                expect(near_f(solo_tgt.x, 3.5f, 0.05f) && near_f(solo_tgt.y, -1.5f, 0.05f) &&
+                           near_f(solo->transform()->position().x, 3.5f, 0.1f) &&
+                           near_f(solo->transform()->position().y, -1.5f, 0.1f) && near_f(solo_deg, 30.0f, 1.0f),
+                       "45d: RelativeJoint2D with null connectedBody drives body to world-space offset and angle");
+                destroy(solo);
+            }
+
             flush_graveyard();
         }
     }

@@ -151,19 +151,23 @@ list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_revolute_jo
 
 # b2MouseJoint, as Unity's TargetJoint2D has it:
 # - SetLocalAnchorB: allow an explicit body-local anchor instead of assuming the anchor starts on the target.
-# - SetSpringFrequency: Box2D 2.3's frequency/dampingRatio spring recomputed from bodyB's mass each step.
+# - SetSpringFrequency: Box2D 2.3's frequency/dampingRatio spring recomputed from bodyB's mass each step, with
+#   Unity's frequency <= 0 rigid limit (exact k -> inf limit: gamma = 0, beta = inv_dt) and overflow guards.
 radical_box2d_read(RADICAL_B2_MOUSE_JOINT_H include/box2d/b2_mouse_joint.h)
 radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_H include/box2d/b2_mouse_joint.h
   "\tconst b2Vec2& GetTarget() const;"
-  "\tconst b2Vec2& GetTarget() const;\n\n\t/// Radical: set the local anchor on bodyB (relative to bodyB's origin).\n\tvoid SetLocalAnchorB(const b2Vec2& anchorB) { m_localAnchorB = anchorB; }\n\tconst b2Vec2& GetLocalAnchorB() const { return m_localAnchorB; }\n\n\t/// Radical: spring at frequency (Hz) and damping ratio from bodyB's mass each step (Box2D 2.3).\n\tvoid SetSpringFrequency(float frequencyHz, float dampingRatio) { m_frequencyHz = frequencyHz; m_dampingRatio = dampingRatio; }")
+  "\tconst b2Vec2& GetTarget() const;\n\n\t/// Radical: set the local anchor on bodyB (relative to bodyB's origin).\n\tvoid SetLocalAnchorB(const b2Vec2& anchorB) { m_localAnchorB = anchorB; }\n\tconst b2Vec2& GetLocalAnchorB() const { return m_localAnchorB; }\n\n\t/// Radical: spring at frequency (Hz) and damping ratio from bodyB's mass each step (Box2D 2.3).\n\t/// frequencyHz <= 0 selects Unity's rigid mode (k -> inf limit, subject to maxForce).\n\tvoid SetSpringFrequency(float frequencyHz, float dampingRatio) { m_useFrequency = true; m_frequencyHz = frequencyHz; m_dampingRatio = dampingRatio; }")
 radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_H include/box2d/b2_mouse_joint.h
   "\tb2Vec2 m_localAnchorB;"
-  "\tfloat m_frequencyHz = 0.0f;\n\tfloat m_dampingRatio = 0.0f;\n\tb2Vec2 m_localAnchorB;")
+  "\tbool m_useFrequency = false;\n\tfloat m_frequencyHz = 0.0f;\n\tfloat m_dampingRatio = 0.0f;\n\tb2Vec2 m_localAnchorB;")
 radical_box2d_write(include/box2d/b2_mouse_joint.h "${RADICAL_B2_MOUSE_JOINT_H}")
 radical_box2d_read(RADICAL_B2_MOUSE_JOINT_CPP src/dynamics/b2_mouse_joint.cpp)
 radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_CPP src/dynamics/b2_mouse_joint.cpp
-  "\tfloat d = m_damping;\n\tfloat k = m_stiffness;"
-  "\tfloat d = m_damping;\n\tfloat k = m_stiffness;\n\tif (m_frequencyHz > 0.0f)\n\t{\n\t\tfloat mass = m_bodyB->GetMass();\n\t\tfloat omega = 2.0f * b2_pi * m_frequencyHz;\n\t\td = 2.0f * mass * m_dampingRatio * omega;\n\t\tk = mass * omega * omega;\n\t}")
+  "#include \"box2d/b2_time_step.h\""
+  "#include \"box2d/b2_time_step.h\"\n#include <cmath>")
+radical_box2d_replace(RADICAL_B2_MOUSE_JOINT_CPP src/dynamics/b2_mouse_joint.cpp
+  "\tfloat d = m_damping;\n\tfloat k = m_stiffness;\n\n\t// magic formulas\n\t// gamma has units of inverse mass.\n\t// beta has units of inverse time.\n\tfloat h = data.step.dt;\n\tm_gamma = h * (d + h * k);\n\tif (m_gamma != 0.0f)\n\t{\n\t\tm_gamma = 1.0f / m_gamma;\n\t}\n\tm_beta = h * k * m_gamma;"
+  "\t// magic formulas\n\t// gamma has units of inverse mass.\n\t// beta has units of inverse time.\n\tfloat h = data.step.dt;\n\tif (m_useFrequency)\n\t{\n\t\tbool soft = false;\n\t\tif (m_frequencyHz > 0.0f && std::isfinite(m_frequencyHz) && std::isfinite(m_dampingRatio))\n\t\t{\n\t\t\tfloat mass = m_bodyB->GetMass();\n\t\t\tfloat omega = 2.0f * b2_pi * m_frequencyHz;\n\t\t\tfloat d = 2.0f * mass * m_dampingRatio * omega;\n\t\t\tfloat k = mass * omega * omega;\n\t\t\tfloat denom = h * (d + h * k);\n\t\t\tif (std::isfinite(denom) && denom > 0.0f && std::isfinite(k))\n\t\t\t{\n\t\t\t\tfloat gamma = 1.0f / denom;\n\t\t\t\tfloat beta = h * k * gamma;\n\t\t\t\tif (std::isfinite(gamma) && std::isfinite(beta))\n\t\t\t\t{\n\t\t\t\t\tm_gamma = gamma;\n\t\t\t\t\tm_beta = beta;\n\t\t\t\t\tsoft = true;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tif (!soft)\n\t\t{\n\t\t\t// Exact k -> inf rigid limit (Unity frequency <= 0, or stiffness/denom overflow).\n\t\t\tm_gamma = 0.0f;\n\t\t\tm_beta = (m_bodyB->GetMass() > 0.0f) ? data.step.inv_dt : 0.0f;\n\t\t}\n\t}\n\telse\n\t{\n\t\tfloat d = m_damping;\n\t\tfloat k = m_stiffness;\n\t\tm_gamma = h * (d + h * k);\n\t\tif (m_gamma != 0.0f)\n\t\t{\n\t\t\tm_gamma = 1.0f / m_gamma;\n\t\t}\n\t\tm_beta = h * k * m_gamma;\n\t}")
 radical_box2d_write(src/dynamics/b2_mouse_joint.cpp "${RADICAL_B2_MOUSE_JOINT_CPP}")
 list(REMOVE_ITEM RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/dynamics/b2_mouse_joint.cpp)
 list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_mouse_joint.cpp)

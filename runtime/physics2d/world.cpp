@@ -1850,31 +1850,56 @@ void record_joint_basis(Rigidbody2D* rb) {
     rb->has_synced_joint_basis = true;
 }
 
+float finite_or(float v, float fallback = 0.0f) {
+    return std::isfinite(v) ? v : fallback;
+}
+
+float finite_nonneg(float v, float inf_cap = 1e30f) {
+    if (std::isfinite(v)) return std::max(0.0f, v);
+    return v > 0.0f ? inf_cap : 0.0f;
+}
+
+Vector2 finite_v2(Vector2 v) {
+    return {finite_or(v.x), finite_or(v.y)};
+}
+
+b2Vec2 finite_vec2(Vector2 v) {
+    return {finite_or(v.x), finite_or(v.y)};
+}
+
+float sanitize_target_frequency(float v) {
+    return (std::isfinite(v) && v > 0.0f) ? std::min(v, 1000000.0f) : 0.0f;
+}
+
 // The joint's Box2D anchors from its anchors: in its body's frame, and the connected body's (or the world's).
 void joint_anchors(const Joint2D* j, const Rigidbody2D* other, b2Vec2& la, b2Vec2& lb) {
     const Transform* ta = transform_of(j);
     const Transform* tb = other ? transform_of(other) : nullptr;
-    const Vector2 a = ta ? body_anchor(ta, j->anchor) : j->anchor;
+    const Vector2 raw_a = finite_v2(j->anchor);
+    const Vector2 a = ta ? body_anchor(ta, raw_a) : raw_a;
     if (j->class_id == ClassID::TargetJoint2D) {
-        la = {a.x, a.y};
+        la = finite_vec2(a);
         lb = {0.0f, 0.0f};
         return;
     }
-    const Vector2 b = tb ? body_anchor(tb, j->connected_anchor) : j->connected_anchor;
-    la = {a.x, a.y};
-    lb = {b.x, b.y};
+    const Vector2 raw_b = finite_v2(j->connected_anchor);
+    const Vector2 b = tb ? body_anchor(tb, raw_b) : raw_b;
+    la = finite_vec2(a);
+    lb = finite_vec2(b);
 }
 
 void update_joint_anchors(Joint2D* j, const b2Vec2& la, const b2Vec2& lb) {
+    const b2Vec2 safe_a{finite_or(la.x), finite_or(la.y)};
+    const b2Vec2 safe_b{finite_or(lb.x), finite_or(lb.y)};
     switch (j->class_id) {
         case ClassID::SpringJoint2D:
-            static_cast<b2DistanceJoint*>(j->joint)->SetLocalAnchors(la, lb);
+            static_cast<b2DistanceJoint*>(j->joint)->SetLocalAnchors(safe_a, safe_b);
             break;
         case ClassID::HingeJoint2D:
-            static_cast<b2RevoluteJoint*>(j->joint)->SetLocalAnchors(la, lb);
+            static_cast<b2RevoluteJoint*>(j->joint)->SetLocalAnchors(safe_a, safe_b);
             break;
         case ClassID::TargetJoint2D:
-            static_cast<b2MouseJoint*>(j->joint)->SetLocalAnchorB(la);
+            static_cast<b2MouseJoint*>(j->joint)->SetLocalAnchorB(safe_a);
             break;
         case ClassID::RelativeJoint2D:
             break;
@@ -1911,34 +1936,32 @@ void apply_joint_params(Joint2D* j) {
             auto* rj = static_cast<b2RevoluteJoint*>(j->joint);
             rj->SetUseConnectedAnchor(j->use_connected_anchor);
             rj->EnableLimit(j->use_limits);
-            const float lo = std::min(j->limits_min, j->limits_max) * kDeg;
-            const float hi = std::max(j->limits_min, j->limits_max) * kDeg;
+            const float lmin = finite_or(j->limits_min);
+            const float lmax = finite_or(j->limits_max);
+            const float lo = std::min(lmin, lmax) * kDeg;
+            const float hi = std::max(lmin, lmax) * kDeg;
             rj->SetLimits(lo, hi);
             rj->EnableMotor(j->use_motor);
-            rj->SetMotorSpeed(j->motor_speed * kDeg);
-            rj->SetMaxMotorTorque(std::max(0.0f, j->motor_max_torque));
+            rj->SetMotorSpeed(finite_or(j->motor_speed) * kDeg);
+            rj->SetMaxMotorTorque(finite_nonneg(j->motor_max_torque));
             break;
         }
         case ClassID::TargetJoint2D: {
             auto* mj = static_cast<b2MouseJoint*>(j->joint);
-            mj->SetTarget({j->target.x, j->target.y});
-            mj->SetMaxForce(std::max(0.0f, j->max_force));
-            const float freq = std::max(0.0f, j->frequency);
-            const float damp = std::max(0.0f, j->damping_ratio);
+            mj->SetTarget(finite_vec2(j->target));
+            mj->SetMaxForce(finite_nonneg(j->max_force));
+            const float freq = sanitize_target_frequency(j->frequency);
+            const float damp = finite_nonneg(j->damping_ratio, 0.0f);
             mj->SetSpringFrequency(freq, damp);
-            if (!(freq > 0.0f)) {
-                mj->SetStiffness(0.0f);
-                mj->SetDamping(0.0f);
-            }
             break;
         }
         case ClassID::RelativeJoint2D: {
             auto* mj = static_cast<b2MotorJoint*>(j->joint);
-            mj->SetLinearOffset({j->linear_offset.x, j->linear_offset.y});
-            mj->SetAngularOffset(j->angular_offset * kDeg);
-            mj->SetMaxForce(std::max(0.0f, j->max_force));
-            mj->SetMaxTorque(std::max(0.0f, j->max_torque));
-            mj->SetCorrectionFactor(std::clamp(j->correction_scale, 0.0f, 1.0f));
+            mj->SetLinearOffset(finite_vec2(j->linear_offset));
+            mj->SetAngularOffset(finite_or(j->angular_offset) * kDeg);
+            mj->SetMaxForce(finite_nonneg(j->max_force));
+            mj->SetMaxTorque(finite_nonneg(j->max_torque));
+            mj->SetCorrectionFactor(std::clamp(finite_nonneg(j->correction_scale, 1.0f), 0.0f, 1.0f));
             break;
         }
         default:
@@ -2089,14 +2112,16 @@ void sync_joints(bool check_anchors) {
                 def.bodyB = b;
                 def.localAnchorA = la;
                 def.localAnchorB = lb;
-                def.referenceAngle = b->GetAngle() - a->GetAngle();
+                def.referenceAngle = finite_or(b->GetAngle() - a->GetAngle());
                 def.collideConnected = j->enable_collision;
                 def.enableLimit = j->use_limits;
-                def.lowerAngle = std::min(j->limits_min, j->limits_max) * kDeg;
-                def.upperAngle = std::max(j->limits_min, j->limits_max) * kDeg;
+                const float lmin = finite_or(j->limits_min);
+                const float lmax = finite_or(j->limits_max);
+                def.lowerAngle = std::min(lmin, lmax) * kDeg;
+                def.upperAngle = std::max(lmin, lmax) * kDeg;
                 def.enableMotor = j->use_motor;
-                def.motorSpeed = j->motor_speed * kDeg;
-                def.maxMotorTorque = std::max(0.0f, j->motor_max_torque);
+                def.motorSpeed = finite_or(j->motor_speed) * kDeg;
+                def.maxMotorTorque = finite_nonneg(j->motor_max_torque);
                 def.userData.pointer = reinterpret_cast<uintptr_t>(j);
                 j->joint = g_world->CreateJoint(&def);
                 break;
@@ -2106,8 +2131,8 @@ void sync_joints(bool check_anchors) {
                 def.bodyA = b;  // ground body
                 def.bodyB = a;  // attached body
                 def.collideConnected = true;
-                def.target = {j->target.x, j->target.y};
-                def.maxForce = std::max(0.0f, j->max_force);
+                def.target = finite_vec2(j->target);
+                def.maxForce = finite_nonneg(j->max_force);
                 def.userData.pointer = reinterpret_cast<uintptr_t>(j);
                 j->joint = g_world->CreateJoint(&def);
                 if (j->joint) static_cast<b2MouseJoint*>(j->joint)->SetLocalAnchorB(la);
@@ -2118,11 +2143,11 @@ void sync_joints(bool check_anchors) {
                 def.bodyA = b;  // connected body (or ground)
                 def.bodyB = a;  // attached body
                 def.collideConnected = j->enable_collision;
-                def.linearOffset = {j->linear_offset.x, j->linear_offset.y};
-                def.angularOffset = j->angular_offset * kDeg;
-                def.maxForce = std::max(0.0f, j->max_force);
-                def.maxTorque = std::max(0.0f, j->max_torque);
-                def.correctionFactor = std::clamp(j->correction_scale, 0.0f, 1.0f);
+                def.linearOffset = finite_vec2(j->linear_offset);
+                def.angularOffset = finite_or(j->angular_offset) * kDeg;
+                def.maxForce = finite_nonneg(j->max_force);
+                def.maxTorque = finite_nonneg(j->max_torque);
+                def.correctionFactor = std::clamp(finite_nonneg(j->correction_scale, 1.0f), 0.0f, 1.0f);
                 def.userData.pointer = reinterpret_cast<uintptr_t>(j);
                 j->joint = g_world->CreateJoint(&def);
                 break;
