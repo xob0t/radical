@@ -65,7 +65,6 @@ public:
     bool is_file_closing(const SerializedFile* f) const;
     // Returns all files belonging to force-reclaim retired bundles that are now completely unpinned.
     std::vector<SerializedFile*> unpinned_force_reclaim_files() const;
-    const std::vector<std::shared_ptr<Bundle>>& mounted_bundles() const { return mounted_bundles_; }
     // All currently open SerializedFiles that were opened from `bundle`.
     std::vector<SerializedFile*> files_from_bundle(const Bundle* bundle) const;
     // The game's Unity version from globalgamemanagers (used as schema fallback for stripped "0.0.0" bundle files).

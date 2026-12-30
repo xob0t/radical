@@ -45,7 +45,6 @@ public:
     ~AssetBundle() override;
     void on_retire() override;
 
-    const std::string& file_path() const { return file_path_; }
     const std::string& canonical_path() const { return canonical_path_; }
     uint64_t file_offset() const { return file_offset_; }
     const std::shared_ptr<serialize::Bundle>& bundle() const { return bundle_; }
@@ -92,7 +91,6 @@ public:
 private:
     void cleanup_on_retire_or_destroy();
 
-    std::string file_path_;
     std::string canonical_path_;
     uint64_t file_offset_ = 0;
     std::shared_ptr<serialize::Bundle> bundle_;

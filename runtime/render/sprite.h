@@ -479,7 +479,6 @@ public:
             ids_.push_back(id);
             hash_valid_ = false;
         }
-        void invalidate_hash() const noexcept { hash_valid_ = false; }
         bool hash_cached_for_test() const noexcept { return hash_valid_; }
         operator const std::vector<int32_t>&() const noexcept { return ids_; }
 

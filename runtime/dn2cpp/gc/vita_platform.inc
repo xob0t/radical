@@ -73,17 +73,8 @@ GC_STATIC_ASSERT_RADICAL_SLOTS_FIT(RADICAL_SLOTS);
 #define RADICAL_STOP_ATTEMPTS 4
 static unsigned long radical_stop_retries;
 /* The time from each stop's start to its last attempt: the failed attempts (every thread resumed after each) and the
- * waits between them, while the world runs. The world-stopped time (radical_world_us, and the host's stop timing)
- * leaves it out. */
+ * waits between them, while the world runs. The host's stop timing leaves it out. */
 static unsigned long long radical_stop_retry_us;
-
-/* Test switch (rt_gc_inject_context_faults): the next n context reads report a failure. */
-static volatile int radical_fault_context_reads;
-
-void radical_gc_inject_context_faults(int n)
-{
-    radical_fault_context_reads = n;
-}
 
 /* For the host's stall watchdog (hosts/vita/game_main.cpp): the allocation lock, only if it is free. GC_stop_world runs
  * under it, so while it is held here no collection is stopping the world, or can start to: a thread the watchdog
@@ -109,11 +100,6 @@ void radical_gc_unhold(void)
 #endif
 }
 
-unsigned long radical_gc_stop_retries(void)
-{
-    return radical_stop_retries;
-}
-
 /* The retries so far and their time (radical_stop_retry_us). Read under the allocation lock, or by the host's
  * collection-event callback, which runs under it. */
 void radical_gc_retry_stats(unsigned long *retries, unsigned long long *us_total)
@@ -137,12 +123,6 @@ static void radical_check_tls(SceUID uid)
                   uid, w[0], w[-5], w[-4], w[-3], w[-2], w[-1], w[0], w[1], w[2], w[3], w[4]);
 }
 
-/* Counters the host reports (radical_gc_stats). */
-static unsigned long radical_stop_count;
-static unsigned long radical_threads_suspended;
-static unsigned long long radical_stop_us_total, radical_stop_us_max;
-static unsigned long long radical_world_us_total, radical_world_us_max;
-static SceUInt64 radical_world_t0;
 /* Tracks the collecting thread's SceUID while mutators are suspended (vita_world_stop.h).
  * Set after radical_stop_all() succeeds and cleared BEFORE radical_resume_all(), so only
  * the collecting thread itself (e.g. a GC profiler callback) takes a try_lock fallback in
@@ -167,8 +147,6 @@ SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry
 #define RADICAL_FENCE_CREATE_THREAD __real_sceKernelCreateThread
 #include "vita_core_fence.h"
 #define RADICAL_FENCE_TIMEOUT_US 2000000
-static unsigned long radical_fence_count;
-static unsigned long long radical_fence_us_total, radical_fence_us_max;
 
 /* Every thread also gets at least 64 KB of stack: GC_clear_stack alone scrubs 8 KB below sp in any thread that
  * allocates, and pthread-embedded's default is 4 KB, which overflows into the next memory block. A program can ask
@@ -328,18 +306,12 @@ static GC_bool radical_stop_all(int *suspended)
                 return FALSE;
             }
             w[RADICAL_SUSPENDED_SLOT] = 1;
-            radical_threads_suspended++;
             (*suspended)++;
             memset(&regs, 0, sizeof(regs));
             regs.size = sizeof(regs);
             memset(&vfp, 0, sizeof(vfp));
             vfp.size = sizeof(vfp);
-            if (radical_fault_context_reads > 0) {
-                radical_fault_context_reads--;
-                r = (int)0x80020001;  /* injected (tests) */
-            } else {
-                r = sceKernelGetThreadContextForVM(uid, &regs, &vfp);
-            }
+            r = sceKernelGetThreadContextForVM(uid, &regs, &vfp);
             if (r < 0) {
                 radical_fail_what = "sceKernelGetThreadContextForVM (core and VFP registers)";
                 radical_fail_uid = uid;
@@ -570,7 +542,6 @@ GC_INNER void GC_stop_world(void)
         int suspended = 0;
         /* The world is stopped from the start of the attempt that succeeds; earlier ones count as retries. */
         SceUInt64 attempt_t0 = attempt == 1 ? t0 : sceKernelGetProcessTimeWide();
-        radical_world_t0 = attempt_t0;
         /* As pthread_stop_world.c: no thread may be stopped in the middle of setting a dirty bit (incremental
          * mode's write barrier). A no-op where the bits are set atomically. */
         GC_acquire_dirty_lock();
@@ -583,20 +554,14 @@ GC_INNER void GC_stop_world(void)
                 radical_prof_lap(&radical_prof_rec->suspend_us);
             }
             if (suspended > 0) {
-                SceUInt64 f0 = sceKernelGetProcessTimeWide(), fdt;
                 int r = radical_fence_cores(RADICAL_FENCE_TIMEOUT_US);
                 if (r < 0) {
                     sceClibPrintf("vita_platform: the core fence failed: 0x%08X (helpers on cores %d %d %d)\n", r,
                                   radical_fence[0].cpu, radical_fence[1].cpu, radical_fence[2].cpu);
                     ABORT("vita_platform: no release from every core; not scanning stacks that may be stale");
                 }
-                fdt = sceKernelGetProcessTimeWide() - f0;
                 if (radical_prof_open)
                     radical_prof_lap(&radical_prof_rec->fence_us);
-                radical_fence_count++;
-                radical_fence_us_total += fdt;
-                if (fdt > radical_fence_us_max)
-                    radical_fence_us_max = fdt;
             }
             radical_stop_retry_us += attempt_t0 - t0;
             break;
@@ -612,13 +577,6 @@ GC_INNER void GC_stop_world(void)
         sceKernelDelayThread(1000);
     }
     radical_check_tls(sceKernelGetThreadId());
-    {
-        SceUInt64 dt = sceKernelGetProcessTimeWide() - t0;
-        radical_stop_count++;
-        radical_stop_us_total += dt;
-        if (dt > radical_stop_us_max)
-            radical_stop_us_max = dt;
-    }
 }
 
 GC_INNER void GC_start_world(void)
@@ -630,12 +588,6 @@ GC_INNER void GC_start_world(void)
     if (radical_prof_open) {
         radical_prof_lap(&radical_prof_rec->resume_us);
         radical_prof_close();
-    }
-    {
-        SceUInt64 dt = sceKernelGetProcessTimeWide() - radical_world_t0;
-        radical_world_us_total += dt;
-        if (dt > radical_world_us_max)
-            radical_world_us_max = dt;
     }
 }
 
@@ -708,113 +660,12 @@ GC_API int GC_CALL GC_get_stack_base(struct GC_stack_base *sb)
     return GC_SUCCESS;
 }
 
-/* Test hooks (VitaTest.cs): exercise a reused FINISHED GC_Thread_Rep with stale non-zero stack bounds
- * (uid_only == 0) or a UID-only mismatch whose cached bounds still cover sp (uid_only != 0) during
- * the gap between __real_GC_register_my_thread and radical_record_stack. GC_dont_gc is raised across
- * the brief FINISHED transition so a concurrent collection cannot skip this thread's stack roots
- * before __real_GC_register_my_thread clears FINISHED. */
-int radical_gc_enter_reused_rep_gap(int uid_only)
-{
-    struct GC_stack_base sb;
-    GC_thread me;
-    word *w;
-    unsigned char old_flags;
-    word poison_lo = (word)0x1000u;
-    word poison_hi = (word)0x2000u;
-    word poison_uid = (word)0x7FFFFFFFu;
-    int r;
-    DCL_LOCK_STATE;
-
-    if (GC_get_stack_base(&sb) != GC_SUCCESS)
-        return 0;
-    if (uid_only) {
-        SceUID self = sceKernelGetThreadId();
-        word real_lo = 0, real_hi = 0;
-        if (radical_thread_stack(self, &real_lo, &real_hi) < 0)
-            return 0;
-        /* Keep sp inside [poison_lo, poison_hi] so only RADICAL_STACK_UID_SLOT != uid triggers refresh. */
-        poison_lo = ((word)&sb > real_lo + 16) ? (real_lo + 16) : real_lo;
-        poison_hi = real_hi;
-        poison_uid = (word)self ^ (word)0x12345u;
-        if (poison_uid == (word)self)
-            poison_uid ^= 1u;
-    }
-    LOCK();
-    me = GC_lookup_thread(pthread_self());
-    if (!me) {
-        UNLOCK();
-        return 0;
-    }
-    old_flags = me->flags;
-    w = RADICAL_REG_WORDS(me);
-    w[RADICAL_STACK_LO_SLOT] = poison_lo;
-    w[RADICAL_STACK_HI_SLOT] = poison_hi;
-    w[RADICAL_STACK_UID_SLOT] = poison_uid;
-    me->flags = (unsigned char)((me->flags & ~DETACHED) | FINISHED);
-    GC_dont_gc++;
-    UNLOCK();
-
-    r = __real_GC_register_my_thread(&sb);
-
-    LOCK();
-    GC_dont_gc--;
-    me = GC_lookup_thread(pthread_self());
-    if (r != GC_SUCCESS || !me) {
-        if (me) {
-            me->flags = old_flags;
-            radical_record_stack(me);
-        }
-        UNLOCK();
-        return 0;
-    }
-    w = RADICAL_REG_WORDS(me);
-    {
-        int stale = (me->flags & FINISHED) == 0 &&
-                    w[RADICAL_STACK_LO_SLOT] == poison_lo &&
-                    w[RADICAL_STACK_HI_SLOT] == poison_hi &&
-                    w[RADICAL_STACK_UID_SLOT] == poison_uid;
-        if (!stale) {
-            me->flags |= DETACHED;
-            radical_record_stack(me);
-        }
-        UNLOCK();
-        return stale;
-    }
-}
-
-int radical_gc_finish_reused_rep_gap(void)
-{
-    GC_thread me;
-    word *w;
-    word lo = 0, hi = 0;
-    SceUID self = sceKernelGetThreadId();
-    int ok = 0;
-    DCL_LOCK_STATE;
-
-    if (radical_thread_stack(self, &lo, &hi) < 0)
-        return 0;
-    LOCK();
-    me = GC_lookup_thread(pthread_self());
-    if (me) {
-        w = RADICAL_REG_WORDS(me);
-        ok = (w[RADICAL_STACK_LO_SLOT] == lo &&
-              w[RADICAL_STACK_HI_SLOT] == hi &&
-              w[RADICAL_STACK_UID_SLOT] == (word)self);
-        me->flags |= DETACHED;
-        if (!ok)
-            radical_record_stack(me);
-    }
-    UNLOCK();
-    return ok;
-}
-
 /* ---- The GC heap: kernel memory blocks (Boehm never gives GET_MEM memory back in this configuration) ----
  * Small requests (the GC's own tables, heap growth below a chunk) are carved from 4 MB blocks; a request of a chunk
  * or more gets a block of its own, so the current chunk's tail stays in use. */
 
 #include "vita_mem_arena.h"
 static RadicalMemArena radical_arena;
-static unsigned long radical_arena_blocks;
 static unsigned long long radical_arena_bytes;
 static int radical_phycont_inited;
 
@@ -836,7 +687,6 @@ static void *radical_alloc_memblock(const char *name, SceKernelMemBlockType type
         sceKernelFreeMemBlock(uid);
         return NULL;
     }
-    radical_arena_blocks++;
     radical_arena_bytes += size;
     memset(&fm, 0, sizeof(fm));
     fm.size = sizeof(fm);
@@ -901,36 +751,4 @@ void *platform_get_mem(size_t bytes)
      * guarantees newly allocated user memblocks are zero-filled; skip a redundant memset. */
     radical_init_phycont_budget();
     return radical_arena_alloc(&radical_arena, bytes, radical_block_pool_alloc, &radical_block_pool, NULL);
-}
-
-/* Statistics for the host's report. */
-void radical_gc_stats(unsigned long *stops, unsigned long *threads, unsigned long long *suspend_us_total,
-                      unsigned long long *suspend_us_max, unsigned long long *world_us_total,
-                      unsigned long long *world_us_max, unsigned long *arena_blocks,
-                      unsigned long long *arena_bytes)
-{
-    *stops = radical_stop_count;
-    *threads = radical_threads_suspended;
-    *suspend_us_total = radical_stop_us_total;
-    *suspend_us_max = radical_stop_us_max;
-    *world_us_total = radical_world_us_total;
-    *world_us_max = radical_world_us_max;
-    *arena_blocks = radical_arena_blocks;
-    *arena_bytes = radical_arena_bytes;
-}
-
-/* The core fences so far (vita_core_fence.h): how many, and their time in all and at most. */
-void radical_gc_fence_stats(unsigned long *count, unsigned long long *us_total, unsigned long long *us_max)
-{
-    *count = radical_fence_count;
-    *us_total = radical_fence_us_total;
-    *us_max = radical_fence_us_max;
-}
-
-/* Resets the maxima, so a test section can measure its own worst pause. */
-void radical_gc_reset_max(void)
-{
-    radical_stop_us_max = 0;
-    radical_world_us_max = 0;
-    radical_fence_us_max = 0;
 }

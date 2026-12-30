@@ -396,8 +396,6 @@ LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>&
 uint64_t pass_draw_plan_builds_for_test();
 bool legacy_prepass_active(const CamEnv& env);
 bool material_uses_legacy_prepass(const Material* material);
-bool material_needs_legacy_prepass_targets(const Material* material, const Renderer* renderer, bool want_hdr,
-                                           bool has_lights);
 bool material_needs_legacy_prepass_targets_mask(const Material* material, uint8_t lm_mask, bool want_hdr,
                                                 bool has_lights);
 // True when `material` is a non-stencil, non-blended, ZWrite-on opaque material (queue <= 2500)
@@ -412,7 +410,6 @@ constexpr uint8_t kDynBatch3dForwardAddAllowed = 1u << 5;
 constexpr uint8_t kInstanceForwardAddRows = 1u << 6;
 uint8_t material_dynamic_batch_3d_flags(Material* material);
 uint8_t material_dynamic_batch_3d_flags(Material* material, OnePassLightMode* out_onepass);
-OnePassLightMode material_lit_onepass_mode(Material* material);
 // Submits a pre-built indexed DrawCall (e.g., dynamically batched world-space 3D meshes) through
 // Legacy Deferred, Forward PassDrawPlan, or generic pass submission with `world`.
 void submit_mesh_draw_call(const gfx::DrawCall& call, const Matrix4& world, Material* material);

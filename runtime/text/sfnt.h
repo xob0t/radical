@@ -78,7 +78,6 @@ private:
     };
     struct PrivateDict {
         Index subrs;
-        float nominal_width = 0;
     };
     Index cff_charstrings_, cff_gsubrs_;
     std::vector<PrivateDict> cff_privates_;  // one, or one per FD of a CID-keyed font

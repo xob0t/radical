@@ -182,12 +182,6 @@ namespace Radical.Fmod
             return index < FmodRuntime.Buses.Length ? index : (index == 0 ? 0 : -1);
         }
 
-        static FmodBus ChannelGroupBusOf(IntPtr handle)
-        {
-            int idx = ChannelGroupBusIndexOf(handle);
-            return idx >= 0 && idx < FmodRuntime.Buses.Length ? FmodRuntime.Buses[idx] : null;
-        }
-
         static FmodDspSlot DspOf(IntPtr handle)
         {
             if (KindOf(handle) != KindDsp) return null;
@@ -828,22 +822,6 @@ namespace Radical.Fmod
             Initialize();
             int index = ParameterIndex(id);
             return SetGlobal(index, LabelValue(index, label));
-        }
-
-        public static int M_System_SetParametersByIDs(IntPtr system, IntPtr ids, float[] values, int count, bool ignoreseekspeed)
-        {
-            Initialize();
-            if (ids == IntPtr.Zero || values == null) return ERR_INVALID_PARAM;
-            FmodParameterId* arr = (FmodParameterId*)ids;
-            int n = Math.Min(count, values.Length);
-            for (int i = 0; i < n; i++)
-            {
-                FmodParameterId id = arr[i];
-                int index = (int)id.data1 - 1;
-                if (id.data2 == ParameterTag && index >= 0 && index < FmodRuntime.Data.parameters.Length)
-                    SetGlobal(index, values[i]);
-            }
-            return OK;
         }
 
         static float LabelValue(int index, string label)
@@ -1601,25 +1579,6 @@ namespace Radical.Fmod
             int slot = instance.SlotOf(index);
             if (slot < 0) return ERR_EVENT_NOTFOUND;
             instance.SetParameter(slot, LabelValue(index, label));
-            return OK;
-        }
-
-        public static int M_EventInstance_SetParametersByIDs(IntPtr _event, IntPtr ids, float[] values, int count, bool ignoreseekspeed)
-        {
-            FmodInstance instance = InstanceOf(_event);
-            if (instance == null) return ERR_INVALID_HANDLE;
-            if (ids == IntPtr.Zero || values == null) return ERR_INVALID_PARAM;
-            FmodParameterId* arr = (FmodParameterId*)ids;
-            int n = Math.Min(count, values.Length);
-            for (int i = 0; i < n; i++)
-            {
-                FmodParameterId id = arr[i];
-                int index = (int)id.data1 - 1;
-                if (id.data2 != ParameterTag || index < 0 || index >= FmodRuntime.Data.parameters.Length) continue;
-                int slot = instance.SlotOf(index);
-                if (slot >= 0) instance.SetParameter(slot, values[i]);
-                else if (FmodRuntime.Data.parameters[index].global) SetGlobal(index, values[i]);
-            }
             return OK;
         }
 

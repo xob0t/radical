@@ -1725,16 +1725,6 @@ def generate_cg_jobs(
     return [jobs[k] for k in sorted(jobs)]
 
 
-def generate_cg_jobs_bytes(
-    shaders: list[ShaderSpec],
-    *,
-    game_programs: list[CgProgram] = (),
-    builtin_cg: BuiltinCgCatalog | dict | str | Path,
-) -> bytes:
-    """Convenience wrapper returning encoded RCGJ v1 `cg-jobs.bin` bytes."""
-    return encode_cg_jobs(generate_cg_jobs(shaders, game_programs=game_programs, builtin_cg=builtin_cg))
-
-
 def generate_cg_jobs_from_data_dir(
     data_dir: str | Path,
     *,

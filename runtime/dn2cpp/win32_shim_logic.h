@@ -81,9 +81,7 @@ constexpr uint32_t kMoveFileReplaceExisting = 0x1u;
 
 // POSIX errno values carried in the low 16 bits of SCE_ERROR_ERRNO_* (0x8001xxxx).
 constexpr int kSceEnoent = 2;
-constexpr int kSceEio = 5;
 constexpr int kSceEexist = 17;
-constexpr int kSceErrIo = static_cast<int>(0x80010005u);
 
 inline int sce_errno(int rc) { return static_cast<int>(static_cast<uint32_t>(rc) & 0xFFFFu); }
 
