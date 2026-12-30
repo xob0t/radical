@@ -1,8 +1,10 @@
 // Unity 2020 MeshFilter and Mesh instance calls take managed wrappers, including the Bounds calls.
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -319,6 +321,8 @@ void test_bone_weights_and_bindposes() {
         test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.Mesh::GetBoneWeightsNonAllocImpl(UnityEngine.BoneWeight[])");
     auto get_bw_6000 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*)>(
         "UnityEngine.Mesh::GetBoneWeightsImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto get_bw_na_6000 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*)>(
+        "UnityEngine.Mesh::GetBoneWeightsNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
     auto set_bw_6000 = test_icall<void (*)(intptr_t, const bindings::ManagedSpanWrapper*)>(
         "UnityEngine.Mesh::SetBoneWeightsImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
     auto bp_count = test_icall<int32_t (*)(Obj)>("UnityEngine.Mesh::GetBindposeCount()");
@@ -327,6 +331,8 @@ void test_bone_weights_and_bindposes() {
         test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.Mesh::GetBindposesNonAllocImpl(UnityEngine.Matrix4x4[])");
     auto get_bp_6000 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*)>(
         "UnityEngine.Mesh::get_bindposes_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto get_bp_na_6000 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*)>(
+        "UnityEngine.Mesh::GetBindposesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
     auto set_bp_6000 = test_icall<void (*)(intptr_t, const bindings::ManagedSpanWrapper*)>(
         "UnityEngine.Mesh::set_bindposes_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
     if (g_failures) return;
@@ -386,6 +392,12 @@ void test_bone_weights_and_bindposes() {
         expect(!std::memcmp(bw_in, owned->data, sizeof(bw_in)), "Unity 6000 boneWeights payload matches");
         managed::bindings_free(bw_ret.data);
     }
+    BoneWeight bw_na_u6[2]{};
+    bindings::BlittableArrayWrapper bw_na_wrap{bw_na_u6, 2, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    get_bw_na_6000(managed::cached_ptr(self), &bw_na_wrap);
+    expect(!std::memcmp(bw_in, bw_na_u6, sizeof(bw_in)) &&
+               bw_na_wrap.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded,
+           "Unity 6000 GetBoneWeightsNonAllocImpl_Injected fills BlittableArrayWrapper in place");
 
     bindings::ManagedSpanWrapper bp_span{bp_in, 2};
     set_bp_6000(managed::cached_ptr(self), &bp_span);
@@ -397,6 +409,12 @@ void test_bone_weights_and_bindposes() {
         expect(!std::memcmp(bp_in, owned->data, sizeof(bp_in)), "Unity 6000 bindposes payload matches");
         managed::bindings_free(bp_ret.data);
     }
+    Matrix4 bp_na_u6[2]{};
+    bindings::BlittableArrayWrapper bp_na_wrap{bp_na_u6, 2, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    get_bp_na_6000(managed::cached_ptr(self), &bp_na_wrap);
+    expect(!std::memcmp(bp_in, bp_na_u6, sizeof(bp_in)) &&
+               bp_na_wrap.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded,
+           "Unity 6000 GetBindposesNonAllocImpl_Injected fills BlittableArrayWrapper in place");
 
     // Non-readable mesh hides boneWeights and rejects writes.
     mesh.readable = false;
@@ -938,7 +956,7 @@ void test_mesh_set_indices_native_array() {
                out.size() == 3 && out[0] == 5 && out[1] == 4 && out[2] == 3,
            "Unity 2020 direct SetIndicesNativeArrayImpl updates submesh 2");
 
-    // 4. Unaligned UInt32 buffer and >256 indices (heap path) for both UInt16 and UInt32.
+    // 4. Unaligned UInt32 buffer (stack and >256 heap path) and >256 UInt16 indices (heap path).
     {
         uint8_t unaligned[1 + 3 * sizeof(uint32_t)]{};
         const uint32_t uvals[3] = {2, 1, 0};
@@ -946,6 +964,15 @@ void test_mesh_set_indices_native_array() {
         set_idx_na(mp, 0, 0, 1, reinterpret_cast<intptr_t>(unaligned + 1), 0, 3, false, 0);
         expect(mesh.get_indices(0, false, out) && out.size() == 3 && out[0] == 2 && out[1] == 1 && out[2] == 0,
                "SetIndicesNativeArrayImpl_Injected handles unaligned UInt32 pointer safely");
+
+        std::vector<uint8_t> unaligned_big32(1 + 300 * sizeof(uint32_t), 0);
+        for (uint32_t i = 0; i < 300; ++i) {
+            const uint32_t v = i % 6u;
+            std::memcpy(unaligned_big32.data() + 1 + size_t(i) * sizeof(uint32_t), &v, sizeof(uint32_t));
+        }
+        set_idx_na(mp, 0, 0, 1, reinterpret_cast<intptr_t>(unaligned_big32.data() + 1), 0, 300, false, 0);
+        expect(mesh.get_indices(0, false, out) && out.size() == 300 && out[0] == 0 && out[299] == 5,
+               "SetIndicesNativeArrayImpl_Injected handles >256 unaligned UInt32 indices (heap path)");
 
         std::vector<uint16_t> big16(300);
         for (size_t i = 0; i < big16.size(); ++i) big16[i] = uint16_t(i % 6);
@@ -967,6 +994,8 @@ void test_mesh_set_indices_native_array() {
     set_idx_na(mp, 0, 0, 0, reinterpret_cast<intptr_t>(raw16), -1, 3, false, 0);         // negative start
     set_idx_na(mp, 0, 0, 1, reinterpret_cast<intptr_t>(raw32), INT32_MAX, 1, false, 0);  // start*4 + len overflow
     set_idx_na(mp, 0, 0, 1, reinterpret_cast<intptr_t>(raw32), 0, INT32_MAX, false, 0);  // count*4 overflow
+    set_idx_na(mp, 0, 0, 0, reinterpret_cast<intptr_t>(raw16), 0, 0x40000000, false, 0); // UInt16 expanded*4 overflow
+    set_idx_na(mp, 0, 0, 0, reinterpret_cast<intptr_t>(raw16), 0, INT32_MAX, false, 0);  // UInt16 INT32_MAX overflow
     set_idx_na(mp, -2, 0, 0, reinterpret_cast<intptr_t>(raw16), 2, 3, false, 0);         // out-of-range negative submesh
     set_idx_na(mp, 65535, 0, 0, reinterpret_cast<intptr_t>(raw16), 2, 3, false, 0);      // submesh >= kMaxSubMeshes
     set_idx_na(mp, INT32_MAX, 0, 0, reinterpret_cast<intptr_t>(raw16), 2, 3, false, 0);  // INT32_MAX submesh
@@ -989,7 +1018,7 @@ void test_mesh_set_indices_native_array() {
                out[0] == 0 && out[1] == 1 && out[2] == 2,
            "invalid SetIndicesNativeArray / SetIndicesImpl arguments preserve mesh state");
 
-    // Non-readable mesh rejects writes.
+    // Non-readable mesh rejects writes without allocating or reading raw_ptr.
     mesh.readable = false;
     set_idx_na(mp, 0, 0, 1, reinterpret_cast<intptr_t>(raw32), 1, 3, false, 3);
     mesh.readable = true;
@@ -999,6 +1028,13 @@ void test_mesh_set_indices_native_array() {
     // Empty count=0 clears the submesh (both non-null and null ptr with start=0).
     set_idx_na(mp, 1, 0, 0, 0, 0, 0, false, 0);
     expect(get_idx_count(mp, 1) == 0u, "SetIndicesNativeArrayImpl_Injected count=0 clears submesh");
+
+    // submesh == -1 collapses all submeshes to a single submesh 0.
+    const uint16_t all_sm[3] = {5, 4, 3};
+    set_idx_na(mp, -1, 0, 0, reinterpret_cast<intptr_t>(all_sm), 0, 3, false, 0);
+    expect(mesh.submesh_count() == 1 && mesh.get_indices(0, false, out) && out.size() == 3 && out[0] == 5 &&
+               out[1] == 4 && out[2] == 3,
+           "SetIndicesNativeArrayImpl_Injected submesh == -1 replaces all submeshes with submesh 0");
 }
 
 void test_mesh_sibling_native_array_and_nonalloc_icalls() {
@@ -1010,14 +1046,22 @@ void test_mesh_sibling_native_array_and_nonalloc_icalls() {
         "UnityEngine.Mesh::GetTrianglesCountImpl_Injected(System.IntPtr,System.Int32)");
     auto get_tri_cnt_6000_3 = test_icall<uint32_t (*)(intptr_t, int32_t, int32_t)>(
         "UnityEngine.Mesh::GetTrianglesCountImpl_Injected(System.IntPtr,System.Int32,System.Int32)");
-    auto get_tri_na_u6 = test_icall<void (*)(intptr_t, bindings::ManagedSpanWrapper*, int32_t, bool)>(
-        "UnityEngine.Mesh::GetTrianglesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)");
-    auto get_tri_na16_u6 = test_icall<void (*)(intptr_t, bindings::ManagedSpanWrapper*, int32_t, bool)>(
-        "UnityEngine.Mesh::GetTrianglesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)");
-    auto get_idx_na_u6 = test_icall<void (*)(intptr_t, bindings::ManagedSpanWrapper*, int32_t, bool)>(
-        "UnityEngine.Mesh::GetIndicesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)");
-    auto get_idx_na16_u6 = test_icall<void (*)(intptr_t, bindings::ManagedSpanWrapper*, int32_t, bool)>(
-        "UnityEngine.Mesh::GetIndicesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)");
+    auto get_tri_na_u6 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool)>(
+        "UnityEngine.Mesh::GetTrianglesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean)");
+    auto get_tri_na_6000_3 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool, int32_t)>(
+        "UnityEngine.Mesh::GetTrianglesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean,System.Int32)");
+    auto get_tri_na16_u6 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool)>(
+        "UnityEngine.Mesh::GetTrianglesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean)");
+    auto get_tri_na16_6000_3 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool, int32_t)>(
+        "UnityEngine.Mesh::GetTrianglesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean,System.Int32)");
+    auto get_idx_na_u6 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool)>(
+        "UnityEngine.Mesh::GetIndicesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean)");
+    auto get_idx_na_6000_3 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool, int32_t)>(
+        "UnityEngine.Mesh::GetIndicesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean,System.Int32)");
+    auto get_idx_na16_u6 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool)>(
+        "UnityEngine.Mesh::GetIndicesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean)");
+    auto get_idx_na16_6000_3 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*, int32_t, bool, int32_t)>(
+        "UnityEngine.Mesh::GetIndicesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Boolean,System.Int32)");
     auto get_tri_na16_dir = test_icall<void (*)(Obj, Il2CppArray*, int32_t, bool)>(
         "UnityEngine.Mesh::GetTrianglesNonAllocImpl16(System.UInt16[],System.Int32,System.Boolean)");
     auto get_idx_na_dir = test_icall<void (*)(Obj, Il2CppArray*, int32_t, bool)>(
@@ -1037,16 +1081,22 @@ void test_mesh_sibling_native_array_and_nonalloc_icalls() {
         "UnityEngine.Mesh::SetVertexBufferParamsFromArray(System.Int32,UnityEngine.Rendering.VertexAttributeDescriptor[])");
     auto set_vb_params_ptr_dir = test_icall<void (*)(Obj, int32_t, intptr_t, int32_t)>(
         "UnityEngine.Mesh::SetVertexBufferParamsFromPtr(System.Int32,System.IntPtr,System.Int32)");
+    auto set_vb_data_arr_dir = test_icall<void (*)(Obj, int32_t, Il2CppArray*, int32_t, int32_t, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::InternalSetVertexBufferDataFromArray(System.Int32,System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
     auto set_vb_data_ptr_dir = test_icall<void (*)(Obj, int32_t, intptr_t, int32_t, int32_t, int32_t, int32_t, int32_t)>(
         "UnityEngine.Mesh::InternalSetVertexBufferData(System.Int32,System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
     auto set_ib_params_dir = test_icall<void (*)(Obj, int32_t, int32_t)>(
         "UnityEngine.Mesh::SetIndexBufferParams(System.Int32,UnityEngine.Rendering.IndexFormat)");
+    auto set_ib_data_arr_dir = test_icall<void (*)(Obj, Il2CppArray*, int32_t, int32_t, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::InternalSetIndexBufferDataFromArray(System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
     auto set_ib_data_ptr_dir = test_icall<void (*)(Obj, intptr_t, int32_t, int32_t, int32_t, int32_t, int32_t)>(
         "UnityEngine.Mesh::InternalSetIndexBufferData(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
     auto set_submesh_dir = test_icall<void (*)(Obj, int32_t, const SubMeshDescriptor*, int32_t)>(
         "UnityEngine.Mesh::SetSubMesh_Injected(System.Int32,UnityEngine.Rendering.SubMeshDescriptor&,UnityEngine.Rendering.MeshUpdateFlags)");
     auto get_submesh_dir = test_icall<void (*)(Obj, int32_t, SubMeshDescriptor*)>(
         "UnityEngine.Mesh::GetSubMesh_Injected(System.Int32,UnityEngine.Rendering.SubMeshDescriptor&)");
+    auto set_all_sm_arr_dir = test_icall<void (*)(Obj, Il2CppArray*, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::SetAllSubMeshesAtOnceFromArray(UnityEngine.Rendering.SubMeshDescriptor[],System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
     auto set_all_sm_na_dir = test_icall<void (*)(Obj, intptr_t, int32_t, int32_t, int32_t)>(
         "UnityEngine.Mesh::SetAllSubMeshesAtOnceFromNativeArray(System.IntPtr,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
     auto get_stride_dir = test_icall<int32_t (*)(Obj, int32_t)>("UnityEngine.Mesh::GetVertexBufferStride(System.Int32)");
@@ -1082,7 +1132,7 @@ void test_mesh_sibling_native_array_and_nonalloc_icalls() {
     expect(mesh.vertex_count() == 4 && mesh.has_channel(0),
            "SetNativeArrayForChannelImpl_Injected rejects null ptr + positive count and invalid args without clearing");
 
-    // 2. GetTrianglesCountImpl_Injected + GetTrianglesNonAllocImpl* + GetIndicesNonAllocImpl*.
+    // 2. GetTrianglesCountImpl_Injected + GetTrianglesNonAllocImpl* + GetIndicesNonAllocImpl* (6000.0 + 6000.3 lod).
     mesh.set_submesh_count(2);
     const uint32_t quad[4] = {0, 1, 2, 3};
     const uint32_t line[2] = {1, 3};
@@ -1091,22 +1141,42 @@ void test_mesh_sibling_native_array_and_nonalloc_icalls() {
     expect(get_tri_cnt_u6(mp, 0) == 2u && get_tri_cnt_6000_3(mp, 0, 0) == 2u && get_tri_cnt_u6(mp, 1) == 0u,
            "GetTrianglesCountImpl_Injected returns quad triangle count and 0 for lines");
 
-    int32_t tri32[6]{};
-    uint16_t tri16[6]{};
-    bindings::ManagedSpanWrapper s_tri32{tri32, 6}, s_tri16{tri16, 6};
-    get_tri_na_u6(mp, &s_tri32, 0, false);
-    get_tri_na16_u6(mp, &s_tri16, 0, false);
+    int32_t tri32[6]{}, tri32_lod[6]{};
+    uint16_t tri16[6]{}, tri16_lod[6]{};
+    bindings::BlittableArrayWrapper w_tri32{tri32, 6, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    bindings::BlittableArrayWrapper w_tri16{tri16, 6, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    bindings::BlittableArrayWrapper w_tri32_lod{tri32_lod, 6, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    bindings::BlittableArrayWrapper w_tri16_lod{tri16_lod, 6, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    get_tri_na_u6(mp, &w_tri32, 0, false);
+    get_tri_na16_u6(mp, &w_tri16, 0, false);
+    get_tri_na_6000_3(mp, &w_tri32_lod, 0, false, 0);
+    get_tri_na16_6000_3(mp, &w_tri16_lod, 0, false, 0);
     expect(tri32[0] == 0 && tri32[1] == 1 && tri32[2] == 2 && tri32[3] == 0 && tri32[4] == 2 && tri32[5] == 3 &&
-               tri16[3] == 0 && tri16[4] == 2 && tri16[5] == 3,
-           "GetTrianglesNonAllocImpl(_Injected/16) triangulates quad submesh");
+               tri16[3] == 0 && tri16[4] == 2 && tri16[5] == 3 &&
+               !std::memcmp(tri32, tri32_lod, sizeof(tri32)) && !std::memcmp(tri16, tri16_lod, sizeof(tri16)) &&
+               w_tri32.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded &&
+               w_tri16.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded &&
+               w_tri32_lod.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded &&
+               w_tri16_lod.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded,
+           "GetTrianglesNonAllocImpl(_Injected/16, 6000.0 & 6000.3) triangulates quad in place");
 
-    int32_t idx32[4]{};
-    uint16_t idx16[4]{};
-    bindings::ManagedSpanWrapper s_idx32{idx32, 4}, s_idx16{idx16, 4};
-    get_idx_na_u6(mp, &s_idx32, 0, false);
-    get_idx_na16_u6(mp, &s_idx16, 1, false);
-    expect(idx32[0] == 0 && idx32[1] == 1 && idx32[2] == 2 && idx32[3] == 3 && idx16[0] == 1 && idx16[1] == 3,
-           "GetIndicesNonAllocImpl(_Injected/16) preserves quad and line indices");
+    int32_t idx32[4]{}, idx32_lod[4]{};
+    uint16_t idx16[4]{}, idx16_lod[4]{};
+    bindings::BlittableArrayWrapper w_idx32{idx32, 4, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    bindings::BlittableArrayWrapper w_idx16{idx16, 4, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    bindings::BlittableArrayWrapper w_idx32_lod{idx32_lod, 4, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    bindings::BlittableArrayWrapper w_idx16_lod{idx16_lod, 4, bindings::BlittableUpdateFlags::kNoUpdateNeeded};
+    get_idx_na_u6(mp, &w_idx32, 0, false);
+    get_idx_na16_u6(mp, &w_idx16, 1, false);
+    get_idx_na_6000_3(mp, &w_idx32_lod, 0, false, 0);
+    get_idx_na16_6000_3(mp, &w_idx16_lod, 1, false, 0);
+    expect(idx32[0] == 0 && idx32[1] == 1 && idx32[2] == 2 && idx32[3] == 3 && idx16[0] == 1 && idx16[1] == 3 &&
+               !std::memcmp(idx32, idx32_lod, sizeof(idx32)) && !std::memcmp(idx16, idx16_lod, sizeof(idx16)) &&
+               w_idx32.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded &&
+               w_idx16.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded &&
+               w_idx32_lod.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded &&
+               w_idx16_lod.update_flags == bindings::BlittableUpdateFlags::kNoUpdateNeeded,
+           "GetIndicesNonAllocImpl(_Injected/16, 6000.0 & 6000.3) preserves quad and line indices in place");
 
     uint16_t dir_tri16[6]{}, dir_idx16[2]{};
     int32_t dir_idx32[2]{};
@@ -1125,32 +1195,72 @@ void test_mesh_sibling_native_array_and_nonalloc_icalls() {
     expect(mesh.bind_poses().size() == 2 && mesh.bind_poses()[0].m[12] == 3.25f && mesh.bind_poses()[1].m[14] == -7.5f,
            "SetBindposesFromScript_NativeArray_Injected writes bind poses");
     set_bp_na(mp, 0, 2);  // invalid null + count > 0 must not clear
-    expect(mesh.bind_poses().size() == 2, "SetBindposesFromScript_NativeArray rejects null ptr with count > 0");
+    set_bp_na(mp, reinterpret_cast<intptr_t>(bp), INT32_MAX);  // overflow guard must not crash or overwrite
+    expect(mesh.bind_poses().size() == 2 && mesh.bind_poses()[0].m[12] == 3.25f,
+           "SetBindposesFromScript_NativeArray rejects null ptr and INT32_MAX overflow");
+    mesh.readable = false;
+    bp[0].m[12] = 99.0f;
+    set_bp_na(mp, reinterpret_cast<intptr_t>(bp), 1);
+    mesh.readable = true;
+    expect(mesh.bind_poses().size() == 2 && mesh.bind_poses()[0].m[12] == 3.25f,
+           "SetBindposesFromScript_NativeArray ignores non-readable mesh");
+    uint8_t unaligned_bp[1 + 2 * sizeof(Matrix4)]{};
+    bp[0].m[12] = 4.5f;
+    bp[1].m[14] = -1.25f;
+    std::memcpy(unaligned_bp + 1, bp, sizeof(bp));
+    set_bp_na(mp, reinterpret_cast<intptr_t>(unaligned_bp + 1), 2);
+    expect(mesh.bind_poses().size() == 2 && mesh.bind_poses()[0].m[12] == 4.5f && mesh.bind_poses()[1].m[14] == -1.25f,
+           "SetBindposesFromScript_NativeArray handles unaligned Matrix4 pointer safely");
     bp[0].m[12] = 9.0f;
     set_bp_na_dir(self, reinterpret_cast<intptr_t>(bp), 1);
     expect(mesh.bind_poses().size() == 1 && mesh.bind_poses()[0].m[12] == 9.0f,
            "Unity 2020 direct SetBindposesFromScript_NativeArray updates bind poses");
 
-    const uint8_t bpv[4] = {2, 5, 1, 0};
-    const BoneWeight1 bw1[8] = {
-        {0.7f, 1}, {0.3f, 2},                                     // v0: 2 bones
-        {0.4f, 0}, {0.2f, 1}, {0.1f, 2}, {0.1f, 3}, {0.2f, 4},   // v1: 5 bones -> top 4 renormalized (sum 0.8)
-        {1.0f, 3},                                                // v2: 1 bone
+    // InternalSetBoneWeights: unsorted >4 top-4 selection (with tie order preservation), zero-sum >4,
+    // non-finite/negative weights, unaligned BoneWeight1*, weights_len mismatch, and non-readable guard.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const uint8_t bpv[4] = {2, 5, 5, 6};
+    const BoneWeight1 bw1[18] = {
+        {0.7f, 1}, {0.3f, 2},                                           // v0: 2 bones
+        {0.1f, 2}, {0.2f, 1}, {0.4f, 0}, {0.1f, 3}, {0.2f, 4},          // v1: unsorted 5 -> top 4 (0.4@0, 0.2@1, 0.2@4, 0.1@2), sum 0.9
+        {0.0f, 0}, {0.0f, 1}, {0.0f, 2}, {0.0f, 3}, {0.0f, 4},          // v2: zero-sum n > 4 -> all 0 (no NaN)
+        {qnan, 0}, {pinf, 1}, {-0.5f, 2}, {0.2f, 5}, {0.6f, 6}, {0.0f, 7},  // v3: non-finite/negative ignored -> (0.75@6, 0.25@5)
     };
-    set_bw1_u6(mp, reinterpret_cast<intptr_t>(bpv), 4, reinterpret_cast<intptr_t>(bw1), 8);
+    uint8_t unaligned_bw1[1 + sizeof(bw1)]{};
+    std::memcpy(unaligned_bw1 + 1, bw1, sizeof(bw1));
+    set_bw1_u6(mp, reinterpret_cast<intptr_t>(bpv), 4, reinterpret_cast<intptr_t>(unaligned_bw1 + 1), 18);
     std::vector<uint8_t> wbuf, ibuf;
     expect(mesh.get_channel(12, gfx::AttribFormat::Float32, 4, wbuf) &&
                mesh.get_channel(13, gfx::AttribFormat::UInt32, 4, ibuf),
-           "InternalSetBoneWeights_Injected populates channels 12 and 13");
-    float v1w[4]{};
-    uint32_t v0i[4]{};
+           "InternalSetBoneWeights_Injected populates channels 12 and 13 from unaligned BoneWeight1*");
+    float v1w[4]{}, v2w[4]{}, v3w[4]{};
+    uint32_t v0i[4]{}, v1i[4]{}, v3i[4]{};
     std::memcpy(v1w, wbuf.data() + 1 * 16, 16);
-    std::memcpy(v0i, ibuf.data(), 16);
-    expect(v0i[0] == 1u && v0i[1] == 2u && std::abs(v1w[0] - 0.5f) < 1e-5f && std::abs(v1w[1] - 0.25f) < 1e-5f,
-           "InternalSetBoneWeights_Injected packs bone indices and renormalizes >4 influences");
-    // Invalid mismatch (weights_len < sum(bpv)) must be ignored; empty clears.
-    set_bw1_dir(self, reinterpret_cast<intptr_t>(bpv), 4, reinterpret_cast<intptr_t>(bw1), 3);
-    expect(mesh.has_channel(12) && mesh.has_channel(13), "InternalSetBoneWeights rejects truncated weight array");
+    std::memcpy(v2w, wbuf.data() + 2 * 16, 16);
+    std::memcpy(v3w, wbuf.data() + 3 * 16, 16);
+    std::memcpy(v0i, ibuf.data() + 0 * 16, 16);
+    std::memcpy(v1i, ibuf.data() + 1 * 16, 16);
+    std::memcpy(v3i, ibuf.data() + 3 * 16, 16);
+    expect(v0i[0] == 1u && v0i[1] == 2u &&
+               v1i[0] == 0u && v1i[1] == 1u && v1i[2] == 4u && v1i[3] == 2u &&
+               std::abs(v1w[0] - (0.4f / 0.9f)) < 1e-5f && std::abs(v1w[1] - (0.2f / 0.9f)) < 1e-5f &&
+               std::abs(v1w[2] - (0.2f / 0.9f)) < 1e-5f && std::abs(v1w[3] - (0.1f / 0.9f)) < 1e-5f,
+           "InternalSetBoneWeights_Injected selects top-4 from unsorted >4 influences preserving tie order");
+    expect(v2w[0] == 0.0f && v2w[1] == 0.0f && v2w[2] == 0.0f && v2w[3] == 0.0f,
+           "InternalSetBoneWeights_Injected handles zero-sum n > 4 without NaN");
+    expect(v3i[0] == 6u && v3i[1] == 5u && std::abs(v3w[0] - 0.75f) < 1e-5f && std::abs(v3w[1] - 0.25f) < 1e-5f &&
+               v3w[2] == 0.0f && v3w[3] == 0.0f,
+           "InternalSetBoneWeights_Injected ignores non-finite and negative weights before renormalizing");
+
+    // Invalid mismatches (weights_len < sum(bpv), weights_len > sum(bpv)) and non-readable mesh must be ignored.
+    set_bw1_dir(self, reinterpret_cast<intptr_t>(bpv), 4, reinterpret_cast<intptr_t>(bw1), 3);   // truncated
+    set_bw1_dir(self, reinterpret_cast<intptr_t>(bpv), 4, reinterpret_cast<intptr_t>(bw1), 19);  // oversized
+    mesh.readable = false;
+    set_bw1_dir(self, 0, 0, 0, 0);  // non-readable must not clear
+    mesh.readable = true;
+    expect(mesh.has_channel(12) && mesh.has_channel(13),
+           "InternalSetBoneWeights rejects truncated/oversized weights and non-readable mesh");
     set_bw1_dir(self, 0, 0, 0, 0);
     expect(!mesh.has_channel(12) && !mesh.has_channel(13), "InternalSetBoneWeights empty clears bone weights");
 
@@ -1198,11 +1308,27 @@ void test_mesh_sibling_native_array_and_nonalloc_icalls() {
         expect(got.index_count == 3 && got.vertex_count == 3 && m2.center.x == 1.5f,
                "Unity 2020 direct SetVertexBufferParamsFromPtr/SetIndexBufferData/SetSubMesh round-trip");
 
-        SubMeshDescriptor bulk[1] = {sm};
-        set_all_sm_na_dir(s2, reinterpret_cast<intptr_t>(bulk), 0, 1, 0);
+        // Unaligned SubMeshDescriptor* via SetAllSubMeshesAtOnceFromNativeArray.
+        uint8_t unaligned_sm[1 + sizeof(SubMeshDescriptor)]{};
+        std::memcpy(unaligned_sm + 1, &sm, sizeof(SubMeshDescriptor));
+        set_all_sm_na_dir(s2, reinterpret_cast<intptr_t>(unaligned_sm + 1), 0, 1, 0);
         std::vector<uint32_t> iout;
         expect(m2.submesh_count() == 1 && m2.get_indices(0, false, iout) && iout.size() == 3 && iout[2] == 2,
-               "Unity 2020 direct SetAllSubMeshesAtOnceFromNativeArray populates submesh");
+               "Unity 2020 direct SetAllSubMeshesAtOnceFromNativeArray populates submesh from unaligned ptr");
+
+        // Unity 2020 direct FromArray siblings: InternalSetVertexBufferDataFromArray,
+        // InternalSetIndexBufferDataFromArray, and SetAllSubMeshesAtOnceFromArray.
+        Vector3 arr_p[3] = {{0, 0, 0}, {6, 0, 0}, {0, 6, 0}};
+        uint16_t arr_i[3] = {2, 1, 0};
+        Array a_p{arr_p, 3}, a_i{arr_i, 3};
+        set_vb_data_arr_dir(s2, 0, a_p.managed(), 0, 0, 3, sizeof(Vector3), 0);
+        set_ib_data_arr_dir(s2, a_i.managed(), 0, 0, 3, sizeof(uint16_t), 0);
+        SubMeshDescriptor sm_arr_data[2] = {SubMeshDescriptor{}, sm};
+        Array sm_arr{sm_arr_data, 2};
+        set_all_sm_arr_dir(s2, sm_arr.managed(), 1, 1, 0);
+        expect(m2.submesh_count() == 1 && m2.center.x == 3.0f && m2.get_indices(0, false, iout) &&
+                   iout.size() == 3 && iout[0] == 2 && iout[2] == 0,
+               "Unity 2020 direct InternalSetVertexBufferDataFromArray/IndexBufferDataFromArray/SetAllSubMeshesAtOnceFromArray");
     }
 }
 }  // namespace
