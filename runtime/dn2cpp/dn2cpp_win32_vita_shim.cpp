@@ -18,6 +18,7 @@
 #include <malloc.h>
 #endif
 
+#include "win32_bcrypt_aes.h"
 #include "win32_bcrypt_hash.h"
 #include "win32_shim_logic.h"
 #include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
@@ -727,22 +728,35 @@ uint32_t finish_iosb(void* io_status_block, uint32_t status, intptr_t informatio
     return status;
 }
 
+enum class BCryptAlgKind : uint8_t {
+    None = 0,
+    Hash,
+    Aes,
+};
+
 struct BCryptAlgHandle {
+    BCryptAlgKind kind = BCryptAlgKind::None;
     BCryptHashAlg alg = BCryptHashAlg::None;
     bool hmac = false;
     bool reusable = false;
+    BCryptChainMode chain_mode = BCryptChainMode::Cbc;
+    uint32_t msg_block_len = 1;
+    bool is_pseudo = false;
 };
 
 constexpr intptr_t kBCryptAlgHandleBase = 0x7D000000;
 constexpr intptr_t kBCryptHashHandleBase = 0x7C000000;
+constexpr intptr_t kBCryptKeyHandleBase = 0x7B000000;
 constexpr int32_t kBCryptAlgHmacFlag = 0x00000008;
 constexpr int32_t kBCryptHashReusableFlag = 0x00000020;
 
 radical::platform::Mutex g_bcrypt_mu;
 std::unordered_map<intptr_t, BCryptAlgHandle> g_bcrypt_algs;
 std::unordered_map<intptr_t, std::shared_ptr<BCryptHashContext>> g_bcrypt_hashes;
+std::unordered_map<intptr_t, std::shared_ptr<BCryptAesKey>> g_bcrypt_keys;
 intptr_t g_next_bcrypt_alg = 1;
 intptr_t g_next_bcrypt_hash = 1;
+intptr_t g_next_bcrypt_key = 1;
 
 bool utf16_iequals_ascii(const void* wstr, const char* ascii) {
     if (!wstr || !ascii) return false;
@@ -759,14 +773,113 @@ bool utf16_iequals_ascii(const void* wstr, const char* ascii) {
     return p[i] == 0 && ascii[i] == 0;
 }
 
+bool utf16_bytes_iequals_ascii(const void* data, size_t byte_len, const char* ascii) {
+    if (!data || !ascii || (byte_len & 1u) != 0u) return false;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    size_t units = byte_len / 2u;
+    auto read_u16 = [bytes](size_t idx) -> uint16_t {
+        uint16_t v = 0;
+        std::memcpy(&v, bytes + idx * 2u, 2u);
+        return v;
+    };
+    while (units > 0u && read_u16(units - 1u) == 0u) --units;
+    size_t i = 0;
+    while (i < units && ascii[i] != 0) {
+        uint16_t a = read_u16(i);
+        uint16_t b = static_cast<uint8_t>(ascii[i]);
+        if (a >= 'a' && a <= 'z') a = uint16_t(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = uint16_t(b - 'a' + 'A');
+        if (a != b) return false;
+        ++i;
+    }
+    return i == units && ascii[i] == 0;
+}
+
+bool parse_bcrypt_chain_mode(const void* data, size_t byte_len, BCryptChainMode& out_mode) {
+    if (utf16_bytes_iequals_ascii(data, byte_len, "ChainingModeCBC")) {
+        out_mode = BCryptChainMode::Cbc;
+        return true;
+    }
+    if (utf16_bytes_iequals_ascii(data, byte_len, "ChainingModeECB")) {
+        out_mode = BCryptChainMode::Ecb;
+        return true;
+    }
+    if (utf16_bytes_iequals_ascii(data, byte_len, "ChainingModeCFB")) {
+        out_mode = BCryptChainMode::Cfb;
+        return true;
+    }
+    return false;
+}
+
+const uint16_t* bcrypt_chain_mode_utf16(BCryptChainMode mode, size_t& out_bytes) {
+    static constexpr uint16_t kCbc[] = {'C', 'h', 'a', 'i', 'n', 'i', 'n', 'g', 'M', 'o', 'd', 'e', 'C', 'B', 'C', 0};
+    static constexpr uint16_t kEcb[] = {'C', 'h', 'a', 'i', 'n', 'i', 'n', 'g', 'M', 'o', 'd', 'e', 'E', 'C', 'B', 0};
+    static constexpr uint16_t kCfb[] = {'C', 'h', 'a', 'i', 'n', 'i', 'n', 'g', 'M', 'o', 'd', 'e', 'C', 'F', 'B', 0};
+    out_bytes = sizeof(kCbc);
+    switch (mode) {
+        case BCryptChainMode::Ecb: return kEcb;
+        case BCryptChainMode::Cfb: return kCfb;
+        case BCryptChainMode::Cbc:
+        default: return kCbc;
+    }
+}
+
+inline void bcrypt_write_u32(void* dst, uint32_t val) { std::memcpy(dst, &val, 4u); }
+
 bool decode_bcrypt_pseudo_handle(uintptr_t h, BCryptAlgHandle& out) {
+    out = {};
     switch (h) {
-        case 0x00000021u: out = {BCryptHashAlg::Md5, false, false}; return true;     // BCRYPT_MD5_ALG_HANDLE
-        case 0x00000031u: out = {BCryptHashAlg::Sha1, false, false}; return true;    // BCRYPT_SHA1_ALG_HANDLE
-        case 0x00000041u: out = {BCryptHashAlg::Sha256, false, false}; return true;  // BCRYPT_SHA256_ALG_HANDLE
-        case 0x00000091u: out = {BCryptHashAlg::Md5, true, false}; return true;      // BCRYPT_HMAC_MD5_ALG_HANDLE
-        case 0x000000A1u: out = {BCryptHashAlg::Sha1, true, false}; return true;     // BCRYPT_HMAC_SHA1_ALG_HANDLE
-        case 0x000000B1u: out = {BCryptHashAlg::Sha256, true, false}; return true;   // BCRYPT_HMAC_SHA256_ALG_HANDLE
+        case 0x00000021u:  // BCRYPT_MD5_ALG_HANDLE
+            out.kind = BCryptAlgKind::Hash;
+            out.alg = BCryptHashAlg::Md5;
+            out.is_pseudo = true;
+            return true;
+        case 0x00000031u:  // BCRYPT_SHA1_ALG_HANDLE
+            out.kind = BCryptAlgKind::Hash;
+            out.alg = BCryptHashAlg::Sha1;
+            out.is_pseudo = true;
+            return true;
+        case 0x00000041u:  // BCRYPT_SHA256_ALG_HANDLE
+            out.kind = BCryptAlgKind::Hash;
+            out.alg = BCryptHashAlg::Sha256;
+            out.is_pseudo = true;
+            return true;
+        case 0x00000091u:  // BCRYPT_HMAC_MD5_ALG_HANDLE
+            out.kind = BCryptAlgKind::Hash;
+            out.alg = BCryptHashAlg::Md5;
+            out.hmac = true;
+            out.is_pseudo = true;
+            return true;
+        case 0x000000A1u:  // BCRYPT_HMAC_SHA1_ALG_HANDLE
+            out.kind = BCryptAlgKind::Hash;
+            out.alg = BCryptHashAlg::Sha1;
+            out.hmac = true;
+            out.is_pseudo = true;
+            return true;
+        case 0x000000B1u:  // BCRYPT_HMAC_SHA256_ALG_HANDLE
+            out.kind = BCryptAlgKind::Hash;
+            out.alg = BCryptHashAlg::Sha256;
+            out.hmac = true;
+            out.is_pseudo = true;
+            return true;
+        case 0x000001A1u:  // BCRYPT_AES_CBC_ALG_HANDLE
+            out.kind = BCryptAlgKind::Aes;
+            out.chain_mode = BCryptChainMode::Cbc;
+            out.msg_block_len = 1;
+            out.is_pseudo = true;
+            return true;
+        case 0x000001B1u:  // BCRYPT_AES_ECB_ALG_HANDLE
+            out.kind = BCryptAlgKind::Aes;
+            out.chain_mode = BCryptChainMode::Ecb;
+            out.msg_block_len = 1;
+            out.is_pseudo = true;
+            return true;
+        case 0x000001C1u:  // BCRYPT_AES_CFB_ALG_HANDLE
+            out.kind = BCryptAlgKind::Aes;
+            out.chain_mode = BCryptChainMode::Cfb;
+            out.msg_block_len = 1;
+            out.is_pseudo = true;
+            return true;
         default: return false;
     }
 }
@@ -784,6 +897,15 @@ std::shared_ptr<BCryptHashContext> find_bcrypt_hash(intptr_t handle) {
     std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
     auto it = g_bcrypt_hashes.find(handle);
     return (it != g_bcrypt_hashes.end()) ? it->second : nullptr;
+}
+
+std::shared_ptr<BCryptAesKey> resolve_bcrypt_key(intptr_t handle, BCryptChainMode& out_mode, uint32_t& out_mbl) {
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    auto it = g_bcrypt_keys.find(handle);
+    if (it == g_bcrypt_keys.end()) return nullptr;
+    out_mode = it->second->chain_mode;
+    out_mbl = it->second->msg_block_len;
+    return it->second;
 }
 
 }  // namespace
@@ -2055,16 +2177,32 @@ uint32_t BCryptOpenAlgorithmProvider(void* algorithm, void* alg_id, void* impl, 
     (void)impl;
     if (!algorithm || !alg_id) return kStatusInvalidParam;
     *static_cast<intptr_t*>(algorithm) = 0;
-    BCryptHashAlg alg = BCryptHashAlg::None;
-    if (utf16_iequals_ascii(alg_id, "MD5")) alg = BCryptHashAlg::Md5;
-    else if (utf16_iequals_ascii(alg_id, "SHA1")) alg = BCryptHashAlg::Sha1;
-    else if (utf16_iequals_ascii(alg_id, "SHA256")) alg = BCryptHashAlg::Sha256;
-    else return kStatusNotSupported;
 
     BCryptAlgHandle entry{};
-    entry.alg = alg;
-    entry.hmac = (flags & kBCryptAlgHmacFlag) != 0;
-    entry.reusable = (flags & kBCryptHashReusableFlag) != 0;
+    if (utf16_iequals_ascii(alg_id, "MD5")) {
+        entry.kind = BCryptAlgKind::Hash;
+        entry.alg = BCryptHashAlg::Md5;
+        entry.hmac = (flags & kBCryptAlgHmacFlag) != 0;
+        entry.reusable = (flags & kBCryptHashReusableFlag) != 0;
+    } else if (utf16_iequals_ascii(alg_id, "SHA1")) {
+        entry.kind = BCryptAlgKind::Hash;
+        entry.alg = BCryptHashAlg::Sha1;
+        entry.hmac = (flags & kBCryptAlgHmacFlag) != 0;
+        entry.reusable = (flags & kBCryptHashReusableFlag) != 0;
+    } else if (utf16_iequals_ascii(alg_id, "SHA256")) {
+        entry.kind = BCryptAlgKind::Hash;
+        entry.alg = BCryptHashAlg::Sha256;
+        entry.hmac = (flags & kBCryptAlgHmacFlag) != 0;
+        entry.reusable = (flags & kBCryptHashReusableFlag) != 0;
+    } else if (utf16_iequals_ascii(alg_id, "AES")) {
+        if (flags != 0) return kStatusInvalidParam;
+        entry.kind = BCryptAlgKind::Aes;
+        entry.chain_mode = BCryptChainMode::Cbc;
+        entry.msg_block_len = 1;
+    } else {
+        return kStatusNotSupported;
+    }
+
     std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
     const intptr_t h = kBCryptAlgHandleBase + (g_next_bcrypt_alg++);
     g_bcrypt_algs[h] = entry;
@@ -2081,61 +2219,303 @@ uint32_t BCryptCloseAlgorithmProvider(intptr_t algorithm, int32_t flags) {
 }
 
 uint32_t BCryptSetProperty(intptr_t obj, void* prop, void* input, int32_t input_len, int32_t flags) {
-    (void)obj;
-    (void)prop;
-    (void)input;
-    (void)input_len;
-    (void)flags;
-    return kStatusNotSupported;
+    if (!prop || !input || input_len <= 0 || flags != 0) return kStatusInvalidParam;
+    BCryptAlgHandle pseudo{};
+    if (decode_bcrypt_pseudo_handle(static_cast<uintptr_t>(obj), pseudo)) return kStatusInvalidHandle;
+
+    const bool is_chain_mode = utf16_iequals_ascii(prop, "ChainingMode");
+    const bool is_msg_block_len = !is_chain_mode && utf16_iequals_ascii(prop, "MessageBlockLength");
+
+    auto apply_aes_prop = [&](BCryptChainMode& mode_slot, uint32_t& mbl_slot) -> uint32_t {
+        if (is_chain_mode) {
+            if ((static_cast<uint32_t>(input_len) & 1u) != 0u) return kStatusInvalidParam;
+            BCryptChainMode parsed_mode = BCryptChainMode::Cbc;
+            if (!parse_bcrypt_chain_mode(input, static_cast<size_t>(input_len), parsed_mode))
+                return kStatusNotSupported;
+            mode_slot = parsed_mode;
+            return kStatusSuccess;
+        }
+        if (is_msg_block_len) {
+            if (input_len < 4) return kStatusInvalidParam;
+            uint32_t parsed_mbl = 0;
+            std::memcpy(&parsed_mbl, input, 4u);
+            if (parsed_mbl < 1u || parsed_mbl > 16u) return kStatusInvalidParam;
+            mbl_slot = parsed_mbl;
+            return kStatusSuccess;
+        }
+        return kStatusNotSupported;
+    };
+
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    if (auto it = g_bcrypt_algs.find(obj); it != g_bcrypt_algs.end()) {
+        if (it->second.kind != BCryptAlgKind::Aes) return kStatusNotSupported;
+        return apply_aes_prop(it->second.chain_mode, it->second.msg_block_len);
+    }
+    if (auto it = g_bcrypt_keys.find(obj); it != g_bcrypt_keys.end()) {
+        return apply_aes_prop(it->second->chain_mode, it->second->msg_block_len);
+    }
+    if (g_bcrypt_hashes.find(obj) != g_bcrypt_hashes.end()) return kStatusNotSupported;
+    return kStatusInvalidHandle;
 }
 
 uint32_t BCryptImportKey(intptr_t algorithm, intptr_t import_key, void* blob_type, void* key_handle,
                          intptr_t key_object, int32_t key_object_len, void* input, int32_t input_len, int32_t flags) {
-    (void)algorithm;
-    (void)import_key;
-    (void)blob_type;
     (void)key_object;
     (void)key_object_len;
-    (void)input;
-    (void)input_len;
-    (void)flags;
     if (key_handle) *static_cast<intptr_t*>(key_handle) = 0;
-    return kStatusNotSupported;
+    if (!key_handle || !blob_type || !input || input_len < 12 || flags != 0 || import_key != 0)
+        return kStatusInvalidParam;
+
+    BCryptAlgHandle alg{};
+    if (!resolve_bcrypt_alg(static_cast<uintptr_t>(algorithm), alg)) return kStatusInvalidHandle;
+    if (alg.kind != BCryptAlgKind::Aes) return kStatusNotSupported;
+    if (!utf16_iequals_ascii(blob_type, "KeyDataBlob")) return kStatusNotSupported;
+
+    const auto* bytes = static_cast<const uint8_t*>(input);
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint32_t cb_key_data = 0;
+    std::memcpy(&magic, bytes + 0, 4u);
+    std::memcpy(&version, bytes + 4, 4u);
+    std::memcpy(&cb_key_data, bytes + 8, 4u);
+    if (magic != kBCryptKeyDataBlobMagic || version != kBCryptKeyDataBlobVersion1) return kStatusInvalidParam;
+    if (cb_key_data != 16u && cb_key_data != 24u && cb_key_data != 32u) return kStatusInvalidParam;
+    if (12u + cb_key_data > static_cast<uint32_t>(input_len)) return kStatusInvalidParam;
+
+    auto key = std::make_shared<BCryptAesKey>();
+    if (!key->init(bytes + 12, cb_key_data, alg.chain_mode, alg.msg_block_len)) return kStatusInvalidParam;
+
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    const intptr_t h = kBCryptKeyHandleBase + (g_next_bcrypt_key++);
+    g_bcrypt_keys[h] = std::move(key);
+    *static_cast<intptr_t*>(key_handle) = h;
+    return kStatusSuccess;
 }
 
 uint32_t BCryptDestroyKey(intptr_t key) {
-    (void)key;
+    std::shared_ptr<BCryptAesKey> removed;
+    {
+        std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+        auto it = g_bcrypt_keys.find(key);
+        if (it == g_bcrypt_keys.end()) return kStatusInvalidHandle;
+        removed = std::move(it->second);
+        g_bcrypt_keys.erase(it);
+    }
     return kStatusSuccess;
 }
 
 uint32_t BCryptEncrypt(intptr_t key, void* input, int32_t input_len, intptr_t padding_info, void* iv, int32_t iv_len,
                        void* output, int32_t output_len, void* result_len, int32_t flags) {
-    (void)key;
-    (void)input;
-    (void)input_len;
-    (void)padding_info;
-    (void)iv;
-    (void)iv_len;
-    (void)output;
-    (void)output_len;
-    (void)result_len;
-    (void)flags;
-    return kStatusNotSupported;
+    if (!result_len) return kStatusInvalidParam;
+    bcrypt_write_u32(result_len, 0u);
+    if (input_len < 0 || iv_len < 0 || output_len < 0) return kStatusInvalidParam;
+    if (input_len > 0 && !input) return kStatusInvalidParam;
+    if (iv_len > 0 && !iv) return kStatusInvalidParam;
+    if (padding_info != 0) return kStatusInvalidParam;
+    if ((flags & ~static_cast<int32_t>(kBCryptBlockPadding)) != 0) return kStatusInvalidParam;
+
+    BCryptChainMode mode = BCryptChainMode::Cbc;
+    uint32_t mbl = 1u;
+    auto k = resolve_bcrypt_key(key, mode, mbl);
+    if (!k) return kStatusInvalidHandle;
+
+    const bool use_padding = (flags & static_cast<int32_t>(kBCryptBlockPadding)) != 0;
+    const bool needs_iv = (mode == BCryptChainMode::Cbc || mode == BCryptChainMode::Cfb);
+    if (needs_iv) {
+        if (output != nullptr) {
+            if (!iv || iv_len != static_cast<int32_t>(kAesBlockSize)) return kStatusInvalidParam;
+        } else if (iv != nullptr && iv_len != static_cast<int32_t>(kAesBlockSize)) {
+            return kStatusInvalidParam;
+        }
+    }
+
+    const uint32_t in_len = static_cast<uint32_t>(input_len);
+    uint32_t needed = 0u;
+    if (!use_padding) {
+        const uint32_t unit = (mode == BCryptChainMode::Cfb) ? mbl : kAesBlockSize;
+        if ((in_len % unit) != 0u) return kStatusInvalidBufferSize;
+        needed = in_len;
+    } else {
+        const uint32_t pad = kAesBlockSize - (in_len % kAesBlockSize);
+        if (in_len > 0x7FFFFFFFu - pad) return kStatusInvalidParam;
+        needed = in_len + pad;
+        if (mode == BCryptChainMode::Cfb && (kAesBlockSize % mbl) != 0u) return kStatusInvalidParam;
+    }
+
+    if (!output) {
+        bcrypt_write_u32(result_len, needed);
+        return kStatusSuccess;
+    }
+    if (static_cast<uint32_t>(output_len) < needed) {
+        bcrypt_write_u32(result_len, needed);
+        return kStatusBufferTooSmall;
+    }
+    if (needed == 0u) {
+        bcrypt_write_u32(result_len, 0u);
+        return kStatusSuccess;
+    }
+
+    uint8_t local_iv[16]{};
+    if (needs_iv) std::memcpy(local_iv, iv, 16u);
+
+    const auto* in_bytes = static_cast<const uint8_t*>(input);
+    auto* out_bytes = static_cast<uint8_t*>(output);
+    const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in_bytes);
+    const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_bytes);
+    const bool forward_overlap = (in_len > 0u) && (out_addr > in_addr) && (out_addr < in_addr + in_len);
+
+    std::vector<uint8_t> scratch;
+    if (forward_overlap) {
+        scratch.assign(in_bytes, in_bytes + in_len);
+        in_bytes = scratch.data();
+    }
+
+    if (!use_padding) {
+        k->encrypt_raw(in_bytes, out_bytes, in_len, needs_iv ? local_iv : nullptr, mode, mbl);
+    } else {
+        const size_t full_bytes = (static_cast<size_t>(in_len) / kAesBlockSize) * kAesBlockSize;
+        const size_t rem = static_cast<size_t>(in_len) - full_bytes;
+        const uint8_t pad = static_cast<uint8_t>(kAesBlockSize - rem);
+        uint8_t last_blk[16];
+        if (rem > 0u) std::memcpy(last_blk, in_bytes + full_bytes, rem);
+        std::memset(last_blk + rem, pad, pad);
+        if (full_bytes > 0u) {
+            k->encrypt_raw(in_bytes, out_bytes, full_bytes, needs_iv ? local_iv : nullptr, mode, mbl);
+        }
+        k->encrypt_raw(last_blk, out_bytes + full_bytes, kAesBlockSize, needs_iv ? local_iv : nullptr, mode, mbl);
+        ws::detail::aes_secure_zero(last_blk, sizeof(last_blk));
+    }
+
+    if (!scratch.empty()) ws::detail::aes_secure_zero(scratch.data(), scratch.size());
+    if (needs_iv) {
+        std::memcpy(iv, local_iv, 16u);
+        ws::detail::aes_secure_zero(local_iv, sizeof(local_iv));
+    }
+    bcrypt_write_u32(result_len, needed);
+    return kStatusSuccess;
 }
 
 uint32_t BCryptDecrypt(intptr_t key, void* input, int32_t input_len, intptr_t padding_info, void* iv, int32_t iv_len,
                        void* output, int32_t output_len, void* result_len, int32_t flags) {
-    (void)key;
-    (void)input;
-    (void)input_len;
-    (void)padding_info;
-    (void)iv;
-    (void)iv_len;
-    (void)output;
-    (void)output_len;
-    (void)result_len;
-    (void)flags;
-    return kStatusNotSupported;
+    if (!result_len) return kStatusInvalidParam;
+    bcrypt_write_u32(result_len, 0u);
+    if (input_len < 0 || iv_len < 0 || output_len < 0) return kStatusInvalidParam;
+    if (input_len > 0 && !input) return kStatusInvalidParam;
+    if (iv_len > 0 && !iv) return kStatusInvalidParam;
+    if (padding_info != 0) return kStatusInvalidParam;
+    if ((flags & ~static_cast<int32_t>(kBCryptBlockPadding)) != 0) return kStatusInvalidParam;
+
+    BCryptChainMode mode = BCryptChainMode::Cbc;
+    uint32_t mbl = 1u;
+    auto k = resolve_bcrypt_key(key, mode, mbl);
+    if (!k) return kStatusInvalidHandle;
+
+    const bool use_padding = (flags & static_cast<int32_t>(kBCryptBlockPadding)) != 0;
+    const bool needs_iv = (mode == BCryptChainMode::Cbc || mode == BCryptChainMode::Cfb);
+    if (needs_iv) {
+        if (output != nullptr) {
+            if (!iv || iv_len != static_cast<int32_t>(kAesBlockSize)) return kStatusInvalidParam;
+        } else if (iv != nullptr && iv_len != static_cast<int32_t>(kAesBlockSize)) {
+            return kStatusInvalidParam;
+        }
+    }
+
+    const uint32_t in_len = static_cast<uint32_t>(input_len);
+    if (!use_padding) {
+        const uint32_t unit = (mode == BCryptChainMode::Cfb) ? mbl : kAesBlockSize;
+        if ((in_len % unit) != 0u) return kStatusInvalidBufferSize;
+    } else {
+        if (in_len == 0u || (in_len % kAesBlockSize) != 0u) return kStatusInvalidBufferSize;
+        if (mode == BCryptChainMode::Cfb && (kAesBlockSize % mbl) != 0u) return kStatusInvalidParam;
+    }
+
+    if (!output) {
+        bcrypt_write_u32(result_len, in_len);
+        return kStatusSuccess;
+    }
+    if (!use_padding && in_len == 0u) {
+        bcrypt_write_u32(result_len, 0u);
+        return kStatusSuccess;
+    }
+
+    const auto* in_bytes = static_cast<const uint8_t*>(input);
+    auto* out_bytes = static_cast<uint8_t*>(output);
+    uint8_t local_iv[16]{};
+    if (needs_iv) std::memcpy(local_iv, iv, 16u);
+
+    if (!use_padding) {
+        if (static_cast<uint32_t>(output_len) < in_len) {
+            bcrypt_write_u32(result_len, in_len);
+            ws::detail::aes_secure_zero(local_iv, sizeof(local_iv));
+            return kStatusBufferTooSmall;
+        }
+        const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in_bytes);
+        const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_bytes);
+        const bool forward_overlap = (out_addr > in_addr) && (out_addr < in_addr + in_len);
+        std::vector<uint8_t> scratch;
+        if (forward_overlap) {
+            scratch.assign(in_bytes, in_bytes + in_len);
+            in_bytes = scratch.data();
+        }
+        k->decrypt_raw(in_bytes, out_bytes, in_len, needs_iv ? local_iv : nullptr, mode, mbl);
+        if (!scratch.empty()) ws::detail::aes_secure_zero(scratch.data(), scratch.size());
+        if (needs_iv) {
+            std::memcpy(iv, local_iv, 16u);
+            ws::detail::aes_secure_zero(local_iv, sizeof(local_iv));
+        }
+        bcrypt_write_u32(result_len, in_len);
+        return kStatusSuccess;
+    }
+
+    // Padded decrypt: decrypt and constant-time-validate the final 16-byte block first so neither
+    // output nor iv is mutated on STATUS_DATA_ERROR or STATUS_BUFFER_TOO_SMALL.
+    const size_t prefix_len = static_cast<size_t>(in_len) - kAesBlockSize;
+    uint8_t last_iv[16]{};
+    if (needs_iv) {
+        std::memcpy(last_iv, (prefix_len == 0u) ? local_iv : (in_bytes + prefix_len - kAesBlockSize), 16u);
+    }
+    uint8_t last_plain[16]{};
+    k->decrypt_raw(in_bytes + prefix_len, last_plain, kAesBlockSize, needs_iv ? last_iv : nullptr, mode, mbl);
+
+    uint8_t pad = 0u;
+    if (!validate_pkcs7_block(last_plain, pad)) {
+        ws::detail::aes_secure_zero(last_plain, sizeof(last_plain));
+        ws::detail::aes_secure_zero(last_iv, sizeof(last_iv));
+        ws::detail::aes_secure_zero(local_iv, sizeof(local_iv));
+        return kStatusDataError;
+    }
+
+    const uint32_t unpadded_len = in_len - static_cast<uint32_t>(pad);
+    if (static_cast<uint32_t>(output_len) < unpadded_len) {
+        bcrypt_write_u32(result_len, unpadded_len);
+        ws::detail::aes_secure_zero(last_plain, sizeof(last_plain));
+        ws::detail::aes_secure_zero(last_iv, sizeof(last_iv));
+        ws::detail::aes_secure_zero(local_iv, sizeof(local_iv));
+        return kStatusBufferTooSmall;
+    }
+
+    if (prefix_len > 0u) {
+        const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in_bytes);
+        const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_bytes);
+        const bool forward_overlap = (out_addr > in_addr) && (out_addr < in_addr + prefix_len);
+        std::vector<uint8_t> scratch;
+        const uint8_t* prefix_in = in_bytes;
+        if (forward_overlap) {
+            scratch.assign(in_bytes, in_bytes + prefix_len);
+            prefix_in = scratch.data();
+        }
+        k->decrypt_raw(prefix_in, out_bytes, prefix_len, needs_iv ? local_iv : nullptr, mode, mbl);
+        if (!scratch.empty()) ws::detail::aes_secure_zero(scratch.data(), scratch.size());
+    }
+    const size_t tail_plain = kAesBlockSize - static_cast<size_t>(pad);
+    if (tail_plain > 0u) std::memcpy(out_bytes + prefix_len, last_plain, tail_plain);
+    if (needs_iv) std::memcpy(iv, last_iv, 16u);
+
+    ws::detail::aes_secure_zero(last_plain, sizeof(last_plain));
+    ws::detail::aes_secure_zero(last_iv, sizeof(last_iv));
+    ws::detail::aes_secure_zero(local_iv, sizeof(local_iv));
+    bcrypt_write_u32(result_len, unpadded_len);
+    return kStatusSuccess;
 }
 
 uint32_t BCryptCreateHash(intptr_t algorithm, void* hash_handle, intptr_t hash_object, int32_t hash_object_len,
@@ -2146,6 +2526,7 @@ uint32_t BCryptCreateHash(intptr_t algorithm, void* hash_handle, intptr_t hash_o
     *static_cast<intptr_t*>(hash_handle) = 0;
     BCryptAlgHandle alg{};
     if (!resolve_bcrypt_alg(static_cast<uintptr_t>(algorithm), alg)) return kStatusInvalidHandle;
+    if (alg.kind != BCryptAlgKind::Hash) return kStatusNotSupported;
     const bool is_hmac = alg.hmac || (secret != nullptr && secret_len > 0);
     const bool is_reusable = alg.reusable || ((flags & kBCryptHashReusableFlag) != 0);
     auto ctx = std::make_shared<BCryptHashContext>();
@@ -2183,34 +2564,99 @@ uint32_t BCryptGetProperty(intptr_t obj, void* prop, void* output, int32_t outpu
                            int32_t flags) {
     (void)flags;
     if (!prop || !result_len || output_len < 0) return kStatusInvalidParam;
-    *static_cast<int32_t*>(result_len) = 0;
+    bcrypt_write_u32(result_len, 0u);
 
-    BCryptHashAlg alg = BCryptHashAlg::None;
+    auto write_prop = [&](const void* src, size_t needed) -> uint32_t {
+        bcrypt_write_u32(result_len, static_cast<uint32_t>(needed));
+        if (!output) return kStatusSuccess;
+        if (static_cast<size_t>(output_len) < needed) return kStatusBufferTooSmall;
+        std::memcpy(output, src, needed);
+        return kStatusSuccess;
+    };
+
     BCryptAlgHandle a{};
     if (resolve_bcrypt_alg(static_cast<uintptr_t>(obj), a)) {
-        alg = a.alg;
-    } else if (auto h = find_bcrypt_hash(obj)) {
-        alg = h->alg;
-    } else {
+        if (a.kind == BCryptAlgKind::Hash) {
+            uint32_t val = 0;
+            if (utf16_iequals_ascii(prop, "HashDigestLength")) {
+                val = bcrypt_digest_len(a.alg);
+            } else if (utf16_iequals_ascii(prop, "HashBlockLength")) {
+                val = bcrypt_block_len(a.alg);
+            } else if (utf16_iequals_ascii(prop, "ObjectLength")) {
+                val = static_cast<uint32_t>(sizeof(BCryptHashContext));
+            } else {
+                return kStatusNotSupported;
+            }
+            return write_prop(&val, 4u);
+        }
+        if (a.kind == BCryptAlgKind::Aes) {
+            if (utf16_iequals_ascii(prop, "BlockLength")) {
+                const uint32_t val = kAesBlockSize;
+                return write_prop(&val, 4u);
+            }
+            if (utf16_iequals_ascii(prop, "ObjectLength")) {
+                const uint32_t val = static_cast<uint32_t>(sizeof(BCryptAesKey));
+                return write_prop(&val, 4u);
+            }
+            if (utf16_iequals_ascii(prop, "MessageBlockLength")) {
+                const uint32_t val = a.msg_block_len;
+                return write_prop(&val, 4u);
+            }
+            if (utf16_iequals_ascii(prop, "KeyLengths")) {
+                const uint32_t kl[3] = {128u, 256u, 64u};
+                return write_prop(kl, sizeof(kl));
+            }
+            if (utf16_iequals_ascii(prop, "ChainingMode")) {
+                size_t bytes = 0;
+                const uint16_t* s = bcrypt_chain_mode_utf16(a.chain_mode, bytes);
+                return write_prop(s, bytes);
+            }
+            return kStatusNotSupported;
+        }
         return kStatusInvalidHandle;
     }
 
-    uint32_t val = 0;
-    if (utf16_iequals_ascii(prop, "HashDigestLength")) {
-        val = bcrypt_digest_len(alg);
-    } else if (utf16_iequals_ascii(prop, "HashBlockLength")) {
-        val = bcrypt_block_len(alg);
-    } else if (utf16_iequals_ascii(prop, "ObjectLength")) {
-        val = static_cast<uint32_t>(sizeof(BCryptHashContext));
-    } else {
+    if (auto h = find_bcrypt_hash(obj)) {
+        uint32_t val = 0;
+        if (utf16_iequals_ascii(prop, "HashDigestLength")) {
+            val = bcrypt_digest_len(h->alg);
+        } else if (utf16_iequals_ascii(prop, "HashBlockLength")) {
+            val = bcrypt_block_len(h->alg);
+        } else if (utf16_iequals_ascii(prop, "ObjectLength")) {
+            val = static_cast<uint32_t>(sizeof(BCryptHashContext));
+        } else {
+            return kStatusNotSupported;
+        }
+        return write_prop(&val, 4u);
+    }
+
+    BCryptChainMode key_mode = BCryptChainMode::Cbc;
+    uint32_t key_mbl = 1u;
+    if (auto k = resolve_bcrypt_key(obj, key_mode, key_mbl)) {
+        if (utf16_iequals_ascii(prop, "BlockLength")) {
+            const uint32_t val = kAesBlockSize;
+            return write_prop(&val, 4u);
+        }
+        if (utf16_iequals_ascii(prop, "ObjectLength")) {
+            const uint32_t val = static_cast<uint32_t>(sizeof(BCryptAesKey));
+            return write_prop(&val, 4u);
+        }
+        if (utf16_iequals_ascii(prop, "MessageBlockLength")) {
+            return write_prop(&key_mbl, 4u);
+        }
+        if (utf16_iequals_ascii(prop, "KeyLengths")) {
+            const uint32_t kl[3] = {128u, 256u, 64u};
+            return write_prop(kl, sizeof(kl));
+        }
+        if (utf16_iequals_ascii(prop, "ChainingMode")) {
+            size_t bytes = 0;
+            const uint16_t* s = bcrypt_chain_mode_utf16(key_mode, bytes);
+            return write_prop(s, bytes);
+        }
         return kStatusNotSupported;
     }
 
-    *static_cast<int32_t*>(result_len) = 4;
-    if (!output) return kStatusSuccess;
-    if (output_len < 4) return kStatusBufferTooSmall;
-    std::memcpy(output, &val, 4);
-    return kStatusSuccess;
+    return kStatusInvalidHandle;
 }
 
 uint32_t BCryptDestroyHash(intptr_t hash_handle) {
@@ -2225,6 +2671,7 @@ uint32_t BCryptHash(uintptr_t algorithm, void* secret, int32_t secret_len, void*
         return kStatusInvalidParam;
     BCryptAlgHandle alg{};
     if (!resolve_bcrypt_alg(algorithm, alg)) return kStatusInvalidHandle;
+    if (alg.kind != BCryptAlgKind::Hash) return kStatusNotSupported;
     const uint32_t need = bcrypt_digest_len(alg.alg);
     if (static_cast<uint32_t>(output_len) < need) return kStatusBufferTooSmall;
     BCryptHashContext ctx{};

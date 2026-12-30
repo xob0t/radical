@@ -67,6 +67,7 @@ constexpr uint32_t kStatusObjectNameNotFound = 0xC0000034u;
 constexpr uint32_t kStatusObjectNameCollision = 0xC0000035u;
 constexpr uint32_t kStatusObjectPathInvalid = 0xC0000039u;
 constexpr uint32_t kStatusObjectPathNotFound = 0xC000003Au;
+constexpr uint32_t kStatusDataError = 0xC000003Eu;
 constexpr uint32_t kStatusSharingViolation = 0xC0000043u;
 constexpr uint32_t kStatusDeletePending = 0xC0000056u;
 constexpr uint32_t kStatusDiskFull = 0xC000007Fu;
@@ -76,6 +77,7 @@ constexpr uint32_t kStatusNotSupported = 0xC00000BBu;
 constexpr uint32_t kStatusDirectoryNotEmpty = 0xC0000101u;
 constexpr uint32_t kStatusNotADirectory = 0xC0000103u;
 constexpr uint32_t kStatusCannotDelete = 0xC0000121u;
+constexpr uint32_t kStatusInvalidBufferSize = 0xC0000206u;
 
 constexpr uint32_t kMoveFileReplaceExisting = 0x1u;
 
