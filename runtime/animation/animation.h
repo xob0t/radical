@@ -133,6 +133,9 @@ int32_t layer_index(Animator* a, const std::string& name);
 std::string layer_name(Animator* a, int32_t layer);
 // m_TOS: a hash's name in the controller ("" if unknown).
 std::string resolve_hash(Animator* a, int32_t hash);
+// Animator.playbackTime (-1 when no recorder buffer is active; finite negative writes clamp to 0).
+float playback_time(const Animator* a);
+void set_playback_time(Animator* a, float time);
 
 // ---- parameters (by Animator.StringToHash) ----
 

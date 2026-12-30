@@ -51,6 +51,9 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "audio/audio.h"
+#include "audio/clip.h"
+#include "audio/mixer.h"
 #include "core/object.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
@@ -60,6 +63,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "player/player.h"
 #include "player/player_test_hooks.h"
 #include "render/camera.h"
+#include "render/lighting.h"
 #include "render/objects.h"
 #include "render/line.h"
 #include "render/renderer.h"
@@ -71,6 +75,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/program.h"
+#include "test_env.h"
 
 using namespace radical;
 
@@ -247,6 +252,588 @@ void test_avatar_data() {
            "AvatarConstant reads typed vectors and scalar fields safely with a missing skeleton");
     serialize::ByteReader truncated(bytes, sizeof data - 1);
     expect(program && !program->run(truncated, &avatar, 0), "reject truncated avatar data");
+}
+
+void test_audiosource_light_and_playback_time() {
+    auto finalize_ctrl = [](RuntimeAnimatorController* c) {
+        std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
+    };
+
+    // 1. AudioSource (ClassID 82) animated properties (before audio engine starts: must not lazily start mixer).
+    {
+        expect(h("m_Volume") == 0xf4a59a16u, "AudioSource.m_Volume CRC32 matches 0xf4a59a16");
+        GameObject* go = make_go("audio-anim", nullptr);
+        auto* src = new audio::AudioSourceComponent();
+        src->source.volume = 0.8f;
+        src->source.pitch = 1.0f;
+        src->source.priority = 128;
+        src->source.pan = 0.0f;
+        src->source.loop = false;
+        src->source.mute = false;
+        src->spatial.doppler_level = 1.0f;
+        src->spatial.min_distance = 1.0f;
+        src->spatial.max_distance = 500.0f;
+        src->spatial.blend = 0.2f;
+        src->spatial.spread = 0.0f;
+        src->spatial.zone_mix = 1.0f;
+        go->add_component(src);
+
+        auto drive_data = std::make_shared<anim::ClipData>();
+        auto add_as = [&](const char* prop, float v0, float v1) {
+            const uint32_t idx = drive_data->streamed_count;
+            add_streamed_curve(*drive_data, {{0.0f, v0}, {1.0f, v1}}, true);
+            anim::Binding b{};
+            b.attribute = h(prop);
+            b.type_id = int(ClassID::AudioSource);
+            b.curves = 1;
+            b.first_curve = idx;
+            drive_data->bindings.push_back(b);
+        };
+        add_as("m_Volume", 0.8f, 0.2f);
+        add_as("m_Pitch", 1.0f, 2.0f);
+        add_as("Priority", 64.0f, 200.0f);
+        add_as("Pan2D", -0.5f, 0.5f);
+        add_as("DopplerLevel", 0.5f, 2.5f);
+        add_as("MinDistance", 2.0f, 10.0f);
+        add_as("MaxDistance", 100.0f, 200.0f);
+        add_as("Loop", 1.0f, 1.0f);
+        add_as("Mute", 1.0f, 1.0f);
+        add_as("panLevelCustomCurve.m_Curve.Array.data[0].value", 0.0f, 1.0f);
+        add_as("spreadCustomCurve.m_Curve.Array.data[0].value", 0.0f, 0.5f);
+        add_as("reverbZoneMixCustomCurve.m_Curve.Array.data[0].value", 1.0f, 0.4f);
+
+        auto* drive_clip = make_clip("AudioDrive", 1.0f, false, drive_data);
+        auto* rest_clip = make_clip("AudioRest", 1.0f, false, std::make_shared<anim::ClipData>());
+
+        auto clamp_data = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*clamp_data, {{0.0f, 2.5f}, {1.0f, -0.5f}}, true);
+        {
+            anim::Binding b{};
+            b.attribute = h("m_Volume");
+            b.type_id = int(ClassID::AudioSource);
+            b.first_curve = 0;
+            clamp_data->bindings.push_back(b);
+        }
+        add_streamed_curve(*clamp_data, {{0.0f, 5.0f}, {1.0f, -5.0f}}, true);
+        {
+            anim::Binding b{};
+            b.attribute = h("m_Pitch");
+            b.type_id = int(ClassID::AudioSource);
+            b.first_curve = 1;
+            clamp_data->bindings.push_back(b);
+        }
+        auto* clamp_clip = make_clip("AudioClamp", 1.0f, false, clamp_data);
+
+        anim::StateMachine sm;
+        sm.states.push_back(state("Drive", 0));
+        sm.states.push_back(state("Rest", 1));
+        sm.states.push_back(state("Clamp", 2));
+        sm.default_state = 0;
+
+        auto* c = make_ctrl({drive_clip, rest_clip, clamp_clip}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(c);
+        auto* an = new Animator();
+        go->add_component(an);
+        an->controller = c;
+        an->ensure_initialized();
+
+        const bool audio_was_started = audio::started();
+        anim::update(0.5f, 0.5f, 1.0f);
+        expect(!audio_was_started ? !audio::started() : true,
+               "AudioSource animated write does not lazily start audio mixer");
+        expect(near(src->source.volume, 0.5f), "AudioSource.m_Volume midpoint = 0.5");
+        expect(near(src->source.pitch, 1.5f), "AudioSource.m_Pitch midpoint = 1.5");
+        expect(src->source.priority == 132, "AudioSource.Priority midpoint = 132");
+        expect(near(src->source.pan, 0.0f), "AudioSource.Pan2D midpoint = 0.0");
+        expect(near(src->spatial.doppler_level, 1.5f), "AudioSource.DopplerLevel midpoint = 1.5");
+        expect(near(src->spatial.min_distance, 6.0f), "AudioSource.MinDistance midpoint = 6.0");
+        expect(near(src->spatial.max_distance, 150.0f), "AudioSource.MaxDistance midpoint = 150.0");
+        expect(src->source.loop, "AudioSource.Loop animated true");
+        expect(src->source.mute, "AudioSource.Mute animated true");
+        expect(near(src->spatial.blend, 0.5f), "AudioSource spatialBlend curve midpoint = 0.5");
+        expect(near(src->spatial.spread, 90.0f), "AudioSource spread curve midpoint = 90 deg");
+        expect(near(src->spatial.zone_mix, 0.7f), "AudioSource reverbZoneMix curve midpoint = 0.7");
+
+        anim::update(0.5f, 0.5f, 1.0f);
+        expect(near(src->source.volume, 0.2f), "AudioSource.m_Volume end = 0.2");
+        expect(near(src->source.pitch, 2.0f), "AudioSource.m_Pitch end = 2.0");
+        expect(src->source.priority == 200, "AudioSource.Priority end = 200");
+        expect(near(src->source.pan, 0.5f), "AudioSource.Pan2D end = 0.5");
+        expect(near(src->spatial.spread, 180.0f), "AudioSource spread curve end = 180 deg");
+        expect(near(src->spatial.zone_mix, 0.4f), "AudioSource reverbZoneMix curve end = 0.4");
+
+        // Clamping bounds on volume [0, 1] and pitch [-3, 3].
+        anim::play(an, h("Clamp"), 0, 0.0f, false);
+        anim::update(0.0f, 0.0f, 1.0f);
+        expect(near(src->source.volume, 1.0f) && near(src->source.pitch, 3.0f),
+               "AudioSource animated volume/pitch clamp upper bounds");
+        anim::update(1.0f, 1.0f, 1.0f);
+        expect(near(src->source.volume, 0.0f) && near(src->source.pitch, -3.0f),
+               "AudioSource animated volume/pitch clamp lower bounds");
+
+        // Transition to an empty WriteDefaults state restores all bind-time defaults.
+        anim::play(an, h("Rest"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(src->source.volume, 0.8f) && near(src->source.pitch, 1.0f) &&
+                   src->source.priority == 128 && near(src->source.pan, 0.0f) &&
+                   !src->source.loop && !src->source.mute &&
+                   near(src->spatial.doppler_level, 1.0f) && near(src->spatial.min_distance, 1.0f) &&
+                   near(src->spatial.max_distance, 500.0f) && near(src->spatial.blend, 0.2f) &&
+                   near(src->spatial.spread, 0.0f) && near(src->spatial.zone_mix, 1.0f),
+               "AudioSource WriteDefaults restores all bind-time defaults");
+
+        player::destroy_immediate(go);
+        retire_object(c);
+        retire_object(drive_clip);
+        retire_object(rest_clip);
+        retire_object(clamp_clip);
+        flush_graveyard();
+    }
+
+    // 2. Light (ClassID 108) animated properties (both custom_type=0 and custom_type=kCustomLight).
+    {
+        GameObject* go = make_go("light-anim", nullptr);
+        auto* l = new render::Light();
+        l->type = render::Light::Point;
+        l->color = {1.0f, 0.8f, 0.6f, 1.0f};
+        l->intensity = 1.0f;
+        l->range = 10.0f;
+        l->spot_angle = 30.0f;
+        l->inner_spot_angle = 20.0f;
+        l->cookie_size = 10.0f;
+        l->bounce_intensity = 1.0f;
+        l->color_temperature = 6500.0f;
+        l->use_color_temperature = false;
+        l->shadow_strength = 1.0f;
+        l->shadow_bias = 0.05f;
+        l->shadow_normal_bias = 0.4f;
+        l->shadow_near_plane = 0.2f;
+        go->add_component(l);
+
+        auto drive_data = std::make_shared<anim::ClipData>();
+        auto add_lt = [&](const char* prop, float v0, float v1, uint8_t custom) {
+            const uint32_t idx = drive_data->streamed_count;
+            add_streamed_curve(*drive_data, {{0.0f, v0}, {1.0f, v1}}, true);
+            anim::Binding b{};
+            b.attribute = h(prop);
+            b.type_id = int(ClassID::Light);
+            b.custom_type = custom;
+            b.curves = 1;
+            b.first_curve = idx;
+            drive_data->bindings.push_back(b);
+        };
+        add_lt("m_Intensity", 2.0f, -1.0f, anim::kCustomLight);
+        add_lt("m_Range", 10.0f, 30.0f, 0);
+        add_lt("m_SpotAngle", 30.0f, 60.0f, anim::kCustomLight);
+        add_lt("m_InnerSpotAngle", 20.0f, 40.0f, 0);
+        add_lt("m_Color.r", 1.0f, 0.2f, anim::kCustomLight);
+        add_lt("m_Color.g", 0.8f, 0.4f, anim::kCustomLight);
+        add_lt("m_Color.b", 0.6f, 0.0f, 0);
+        add_lt("m_Color.a", 1.0f, 0.5f, 0);
+        add_lt("m_BounceIntensity", 1.0f, 2.0f, 0);
+        add_lt("m_ColorTemperature", 6500.0f, 3500.0f, 0);
+        add_lt("m_UseColorTemperature", 1.0f, 1.0f, 0);
+        add_lt("m_Shadows.m_Strength", 1.0f, 0.2f, 0);
+        add_lt("m_Shadows.m_Bias", 0.05f, 0.15f, 0);
+        add_lt("m_Shadows.m_NormalBias", 0.4f, 0.8f, 0);
+        add_lt("m_Shadows.m_NearPlane", 0.2f, 0.6f, 0);
+        add_lt("m_CookieSize", 10.0f, 20.0f, 0);
+
+        auto* drive_clip = make_clip("LightDrive", 1.0f, false, drive_data);
+        auto* rest_clip = make_clip("LightRest", 1.0f, false, std::make_shared<anim::ClipData>());
+
+        anim::StateMachine sm;
+        sm.states.push_back(state("Drive", 0));
+        sm.states.push_back(state("Rest", 1));
+        sm.default_state = 0;
+
+        auto* c = make_ctrl({drive_clip, rest_clip}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(c);
+        auto* an = new Animator();
+        go->add_component(an);
+        an->controller = c;
+        an->ensure_initialized();
+
+        auto sample_point_block = [&]() -> const render::LightBlock* {
+            auto box_bounds = [](const void*, Vector3& center, Vector3& extents) {
+                center = {0, 0, 0};
+                extents = {0.5f, 0.5f, 0.5f};
+            };
+            render::LightTarget lt{nullptr, 0, box_bounds, nullptr};
+            render::ScopedLightTarget slt(&lt);
+            render::begin_camera_lighting();
+            const render::ObjectLights& ol = render::object_lights(render::OnePassLightMode::Off);
+            return ol.add_count == 1 ? ol.add[0] : nullptr;
+        };
+
+        const render::LightBlock* lb0 = sample_point_block();
+        const uint64_t ver0 = lb0 ? lb0->version : 0;
+        expect(lb0 != nullptr && near(lb0->light_color[0], 1.0f) && near(lb0->inverse_range, 0.1f),
+               "Light initial ForwardAdd block reflects bind-time defaults");
+
+        anim::update(0.5f, 0.5f, 1.0f);
+        const render::LightBlock* lb1 = sample_point_block();
+        expect(lb1 != nullptr && lb1->version > ver0 && near(lb1->light_color[0], 0.3f) &&
+                   near(lb1->inverse_range, 1.0f / 20.0f),
+               "Light animated update refreshes ForwardAdd light block");
+        expect(near(l->intensity, 0.5f), "Light.m_Intensity midpoint = 0.5 (customType=25)");
+        expect(near(l->range, 20.0f), "Light.m_Range midpoint = 20.0");
+        expect(near(l->spot_angle, 45.0f), "Light.m_SpotAngle midpoint = 45.0");
+        expect(near(l->inner_spot_angle, 30.0f), "Light.m_InnerSpotAngle midpoint = 30.0");
+        expect(near(l->color.r, 0.6f) && near(l->color.g, 0.6f) &&
+                   near(l->color.b, 0.3f) && near(l->color.a, 0.75f),
+               "Light.m_Color.rgba midpoint matches");
+        expect(near(l->bounce_intensity, 1.5f), "Light.m_BounceIntensity midpoint = 1.5");
+        expect(near(l->color_temperature, 5000.0f) && l->use_color_temperature,
+               "Light color temperature midpoint and toggle match");
+        expect(near(l->shadow_strength, 0.6f) && near(l->shadow_bias, 0.1f) &&
+                   near(l->shadow_normal_bias, 0.6f) && near(l->shadow_near_plane, 0.4f),
+               "Light shadow properties midpoint match");
+        expect(near(l->cookie_size, 15.0f), "Light.m_CookieSize midpoint = 15.0");
+
+        // End of clip: negative m_Intensity clamps to 0 and removes the light from ForwardAdd.
+        anim::update(0.5f, 0.5f, 1.0f);
+        expect(near(l->intensity, 0.0f), "Light.m_Intensity clamps negative values to 0");
+        expect(near(l->range, 30.0f) && near(l->color.r, 0.2f), "Light end values match");
+        expect(sample_point_block() == nullptr, "Light clamped to intensity=0 drops out of ForwardAdd");
+
+        // Steady-state frame at end of non-looping clip must not dirty lighting generation.
+        const uint64_t epoch_end = render::lighting_global_epoch_for_test();
+        anim::update(0.5f, 0.5f, 1.0f);
+        (void)sample_point_block();
+        expect(render::lighting_global_epoch_for_test() == epoch_end,
+               "Light unchanged steady-state animated frame does not bump lighting generation");
+
+        // Transition to empty WriteDefaults state restores all bind-time defaults.
+        anim::play(an, h("Rest"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const render::LightBlock* lb_rest = sample_point_block();
+        expect(lb_rest != nullptr && render::lighting_global_epoch_for_test() > epoch_end &&
+                   near(lb_rest->light_color[0], 1.0f) && near(lb_rest->inverse_range, 0.1f),
+               "Light WriteDefaults restoration refreshes ForwardAdd light block");
+        expect(near(l->intensity, 1.0f) && near(l->range, 10.0f) && near(l->spot_angle, 30.0f) &&
+                   near(l->inner_spot_angle, 20.0f) && near(l->color.r, 1.0f) && near(l->color.g, 0.8f) &&
+                   near(l->color.b, 0.6f) && near(l->color.a, 1.0f) && near(l->bounce_intensity, 1.0f) &&
+                   near(l->color_temperature, 6500.0f) && !l->use_color_temperature &&
+                   near(l->shadow_strength, 1.0f) && near(l->shadow_bias, 0.05f) &&
+                   near(l->shadow_normal_bias, 0.4f) && near(l->shadow_near_plane, 0.2f) &&
+                   near(l->cookie_size, 10.0f),
+               "Light WriteDefaults restores all bind-time defaults");
+
+        player::destroy_immediate(go);
+        retire_object(c);
+        retire_object(drive_clip);
+        retire_object(rest_clip);
+        flush_graveyard();
+    }
+
+    // 2b. Cross-clip Light customType=25 (kCustomLight) vs customType=0 slot sharing under WriteDefaults,
+    //     same-clip duplicate-slot detection, and Unity 6.3 m_CookieSize2D.x alias.
+    {
+        GameObject* go = make_go("light-cross-custom", nullptr);
+        auto* l = new render::Light();
+        l->type = render::Light::Point;
+        l->intensity = 1.0f;
+        l->cookie_size = 10.0f;
+        go->add_component(l);
+
+        auto make_const_light_clip = [&](const char* name,
+                                         std::initializer_list<std::tuple<const char*, float, uint8_t>> entries) {
+            auto d = std::make_shared<anim::ClipData>();
+            uint32_t idx = 0;
+            for (const auto& [prop, val, custom] : entries) {
+                d->constants.push_back(val);
+                anim::Binding b{};
+                b.attribute = h(prop);
+                b.type_id = int(ClassID::Light);
+                b.custom_type = custom;
+                b.curves = 1;
+                b.first_curve = idx++;
+                d->bindings.push_back(b);
+            }
+            return make_clip(name, 1.0f, false, d);
+        };
+
+        auto* clip_a = make_const_light_clip(
+            "LightCustom25", {{"m_Intensity", 3.0f, anim::kCustomLight}, {"m_CookieSize2D.x", 24.0f, 0}});
+        auto* clip_b = make_const_light_clip("LightCustom0", {{"m_Intensity", 5.0f, 0}});
+        auto* clip_rest = make_clip("LightCrossRest", 1.0f, false, std::make_shared<anim::ClipData>());
+        auto* clip_dup = make_const_light_clip(
+            "LightDupSameClip", {{"m_Intensity", 2.0f, anim::kCustomLight}, {"m_Intensity", 4.0f, 0}});
+        clip_dup->data->ensure_meta();
+        expect(clip_dup->data->has_duplicate_slot_keys,
+               "ClipData::ensure_meta marks same-clip Light customType=25 and customType=0 as duplicate slot keys");
+
+        anim::StateMachine sm;
+        sm.states.push_back(state("A", 0));
+        sm.states.push_back(state("B", 1));
+        sm.states.push_back(state("Rest", 2));
+        sm.default_state = 0;
+
+        auto* c = make_ctrl({clip_a, clip_b, clip_rest}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(c);
+        auto* an = new Animator();
+        go->add_component(an);
+        an->controller = c;
+        an->ensure_initialized();
+
+        // State A (customType=25): must not be clobbered to bind default (1.0) by State B's customType=0 binding.
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(an->runtime && an->runtime->slots.size() == 2,
+               "Light customType=25 and customType=0 bindings collapse into one shared slot (2 total with m_CookieSize2D.x)");
+        expect(near(l->intensity, 3.0f) && near(l->cookie_size, 24.0f),
+               "Light customType=25 clip drives m_Intensity without WriteDefaults clobber from customType=0 clip and drives m_CookieSize2D.x");
+
+        // State B (customType=0): must drive m_Intensity to 5.0 without clobber from State A's customType=25 binding,
+        // while WriteDefaults restores m_CookieSize2D.x to bind default (10.0).
+        anim::play(an, h("B"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->intensity, 5.0f) && near(l->cookie_size, 10.0f),
+               "Light customType=0 clip shares slot with customType=25 under WriteDefaults and restores unkeyed cookie size");
+
+        // Switch back to State A and then to empty Rest state to verify WriteDefaults restores bind default (1.0).
+        anim::play(an, h("A"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->intensity, 3.0f), "Light switches back to customType=25 state cleanly");
+
+        anim::play(an, h("Rest"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->intensity, 1.0f) && near(l->cookie_size, 10.0f),
+               "Light empty WriteDefaults state restores shared m_Intensity slot to bind-time default");
+
+        player::destroy_immediate(go);
+        retire_object(c);
+        retire_object(clip_a);
+        retire_object(clip_b);
+        retire_object(clip_rest);
+        retire_object(clip_dup);
+        flush_graveyard();
+    }
+
+    // 2c. Light setter guards: NaN/+Inf/-Inf rejection on float/intensity/enum setters and enum range clamping.
+    {
+        GameObject* go = make_go("light-guards", nullptr);
+        auto* l = new render::Light();
+        l->type = render::Light::Point;  // 2
+        l->color = {0.4f, 0.5f, 0.6f, 0.8f};
+        l->intensity = 2.0f;
+        l->range = 15.0f;
+        l->shadows = 1;
+        l->render_mode = render::Light::ForcePixel;  // 1
+        go->add_component(l);
+
+        auto make_guard_clip = [&](const char* name, float intensity, float range, float color_r, float shadows,
+                                   float type_v, float render_mode) {
+            auto d = std::make_shared<anim::ClipData>();
+            const std::pair<const char*, float> items[] = {
+                {"m_Intensity", intensity}, {"m_Range", range}, {"m_Color.r", color_r},
+                {"m_Shadows.m_Type", shadows}, {"m_Type", type_v}, {"m_RenderMode", render_mode},
+            };
+            uint32_t idx = 0;
+            for (const auto& [prop, val] : items) {
+                d->constants.push_back(val);
+                anim::Binding b{};
+                b.attribute = h(prop);
+                b.type_id = int(ClassID::Light);
+                b.curves = 1;
+                b.first_curve = idx++;
+                d->bindings.push_back(b);
+            }
+            return make_clip(name, 1.0f, false, d);
+        };
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        auto* clip_nan = make_guard_clip("LightNaN", qnan, qnan, qnan, qnan, qnan, qnan);
+        auto* clip_pinf = make_guard_clip("LightPosInf", pinf, pinf, pinf, pinf, pinf, pinf);
+        auto* clip_ninf = make_guard_clip("LightNegInf", ninf, ninf, ninf, ninf, ninf, ninf);
+        auto* clip_hi = make_guard_clip("LightEnumHigh", 2.5f, 20.0f, 0.7f, 1e20f, 1e20f, 1e20f);
+        auto* clip_lo = make_guard_clip("LightEnumLow", 2.5f, 20.0f, 0.7f, -1e20f, -1e20f, -1e20f);
+        auto* clip_mid = make_guard_clip("LightEnumMid", 2.5f, 20.0f, 0.7f, 1.0f, 3.0f, 1.0f);
+
+        anim::StateMachine sm;
+        sm.states.push_back(state("NaN", 0));
+        sm.states.push_back(state("PosInf", 1));
+        sm.states.push_back(state("NegInf", 2));
+        sm.states.push_back(state("EnumHigh", 3));
+        sm.states.push_back(state("EnumLow", 4));
+        sm.states.push_back(state("EnumMid", 5));
+        sm.default_state = 0;
+
+        auto* c = make_ctrl({clip_nan, clip_pinf, clip_ninf, clip_hi, clip_lo, clip_mid}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(c);
+        auto* an = new Animator();
+        go->add_component(an);
+        an->controller = c;
+        an->ensure_initialized();
+
+        auto expect_unchanged = [&](const char* label) {
+            expect(near(l->intensity, 2.0f) && near(l->range, 15.0f) && near(l->color.r, 0.4f) && l->shadows == 1 &&
+                       l->type == render::Light::Point && l->render_mode == render::Light::ForcePixel,
+                   label);
+        };
+
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect_unchanged("Light setters ignore NaN across intensity, floats, and enums");
+
+        anim::play(an, h("PosInf"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect_unchanged("Light setters ignore +Inf across intensity, floats, and enums");
+
+        anim::play(an, h("NegInf"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect_unchanged("Light setters ignore -Inf across intensity, floats, and enums");
+
+        anim::play(an, h("EnumHigh"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(l->shadows == 2 && l->type == render::Light::Disc && l->render_mode == render::Light::ForceVertex,
+               "Light enum setters clamp large positive out-of-range floats to upper bounds");
+
+        anim::play(an, h("EnumLow"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(l->shadows == 0 && l->type == render::Light::Spot && l->render_mode == render::Light::Auto,
+               "Light enum setters clamp large negative out-of-range floats to 0");
+
+        anim::play(an, h("EnumMid"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(l->shadows == 1 && l->type == render::Light::Rectangle && l->render_mode == render::Light::ForcePixel,
+               "Light enum setters apply valid in-range values");
+
+        player::destroy_immediate(go);
+        retire_object(c);
+        retire_object(clip_nan);
+        retire_object(clip_pinf);
+        retire_object(clip_ninf);
+        retire_object(clip_hi);
+        retire_object(clip_lo);
+        retire_object(clip_mid);
+        flush_graveyard();
+    }
+
+    // 3. Animator.playbackTime getter/setter and icall registrations (injected & direct).
+    {
+        using GetPlaybackInjected = float (*)(intptr_t);
+        using SetPlaybackInjected = void (*)(intptr_t, float);
+        auto* get_inj = reinterpret_cast<GetPlaybackInjected>(
+            icalls::registered_for_test("UnityEngine.Animator::get_playbackTime_Injected(System.IntPtr)"));
+        auto* set_inj = reinterpret_cast<SetPlaybackInjected>(
+            icalls::registered_for_test("UnityEngine.Animator::set_playbackTime_Injected(System.IntPtr,System.Single)"));
+        void* get_dir = icalls::registered_for_test("UnityEngine.Animator::get_playbackTime()");
+        void* set_dir = icalls::registered_for_test("UnityEngine.Animator::set_playbackTime(System.Single)");
+        expect(get_inj != nullptr && set_inj != nullptr && get_dir != nullptr && set_dir != nullptr,
+               "Animator playbackTime icalls registered (injected and direct)");
+
+        GameObject* go = make_go("playback-time", nullptr);
+        auto* an = new Animator();
+        go->add_component(an);
+        const auto ptr = reinterpret_cast<intptr_t>(an);
+        expect(near(anim::playback_time(nullptr), -1.0f) && near(get_inj(ptr), -1.0f),
+               "Animator.playbackTime defaults to -1 without active recorder");
+
+        set_inj(ptr, 0.0f);
+        expect(near(get_inj(ptr), 0.0f), "Animator.playbackTime accepts 0");
+        set_inj(ptr, 2.75f);
+        expect(near(get_inj(ptr), 2.75f), "Animator.playbackTime stores positive value");
+        set_inj(ptr, -4.0f);
+        expect(near(get_inj(ptr), 0.0f), "Animator.playbackTime clamps negative value to 0");
+        set_inj(ptr, 1.5f);
+        set_inj(ptr, std::numeric_limits<float>::quiet_NaN());
+        set_inj(ptr, std::numeric_limits<float>::infinity());
+        set_inj(ptr, -std::numeric_limits<float>::infinity());
+        expect(near(get_inj(ptr), 1.5f), "Animator.playbackTime ignores NaN and infinities");
+
+        player::destroy_immediate(go);
+        flush_graveyard();
+    }
+
+    // 4. AudioSource animated m_Volume / m_Pitch live voice propagation in the mixer.
+    {
+        radical::test::set_env("RADICAL_AUDIO", "null");
+        radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
+        radical::test::set_env("RADICAL_AUDIO_RATE", "48000");
+        audio::Mixer* m = audio::mixer();
+        expect(m != nullptr, "AudioSource live animation test opens null frame-driven mixer");
+        if (m) {
+            GameObject* go = make_go("audio-live-anim", nullptr);
+            auto* src = new audio::AudioSourceComponent();
+            src->source.volume = 1.0f;
+            src->source.pitch = 1.0f;
+            go->add_component(src);
+
+            auto clip_audio = audio::ClipAudio::from_pcm16("tone", std::vector<int16_t>(48000, 16384), 1, 48000);
+            m->set_clip(src->source, clip_audio);
+            m->set_loop(src->source, true);
+            audio::route_source(src);
+            m->play(src->source);
+
+            const int block = m->config().block;
+            std::vector<float> pcm(size_t(block) * 2, 0.0f);
+            auto measure_peak = [&]() {
+                m->render(pcm.data(), block);
+                m->render(pcm.data(), block);
+                float peak = 0.0f;
+                for (float s : pcm) peak = std::max(peak, std::fabs(s));
+                return peak;
+            };
+            const float peak_full = measure_peak();
+            expect(peak_full > 0.3f, "AudioSource live voice produces non-zero PCM at volume=1");
+
+            auto fade_data = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*fade_data, {{0.0f, 1.0f}, {1.0f, 0.25f}}, true);
+            {
+                anim::Binding b{};
+                b.attribute = h("m_Volume");
+                b.type_id = int(ClassID::AudioSource);
+                b.first_curve = 0;
+                fade_data->bindings.push_back(b);
+            }
+            add_streamed_curve(*fade_data, {{0.0f, 1.0f}, {1.0f, 1.5f}}, true);
+            {
+                anim::Binding b{};
+                b.attribute = h("m_Pitch");
+                b.type_id = int(ClassID::AudioSource);
+                b.first_curve = 1;
+                fade_data->bindings.push_back(b);
+            }
+            auto* fade_clip = make_clip("AudioFade", 1.0f, false, fade_data);
+            auto* rest_clip = make_clip("AudioFadeRest", 1.0f, false, std::make_shared<anim::ClipData>());
+
+            anim::StateMachine sm;
+            sm.states.push_back(state("Fade", 0));
+            sm.states.push_back(state("Rest", 1));
+            sm.default_state = 0;
+            auto* c = make_ctrl({fade_clip, rest_clip}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(c);
+            auto* an = new Animator();
+            go->add_component(an);
+            an->controller = c;
+            an->ensure_initialized();
+
+            const uint32_t pitch_gen_before = src->source.shared->catch_up_gen.load(std::memory_order_acquire);
+            anim::update(1.0f, 1.0f, 1.0f);
+            const float peak_faded = measure_peak();
+            const uint32_t pitch_gen_after = src->source.shared->catch_up_gen.load(std::memory_order_acquire);
+            expect(near(peak_faded, peak_full * 0.25f, 0.03f),
+                   "AudioSource animated m_Volume scales live playing voice output to 25%");
+            expect(pitch_gen_after > pitch_gen_before && near(src->source.pitch, 1.5f),
+                   "AudioSource animated m_Pitch updates active voice parameters");
+
+            anim::play(an, h("Rest"), 0, 0.0f, false);
+            anim::update(0.1f, 0.1f, 1.0f);
+            const float peak_restored = measure_peak();
+            expect(near(peak_restored, peak_full, 0.03f) && near(src->source.pitch, 1.0f),
+                   "AudioSource WriteDefaults restores live voice volume and pitch");
+
+            audio::stop_source(src);
+            player::destroy_immediate(go);
+            retire_object(c);
+            retire_object(fade_clip);
+            retire_object(rest_clip);
+            flush_graveyard();
+            audio::shutdown();
+        }
+    }
 }
 
 // Simulate the four signatures on distinct classes so we exercise the actual method cache.
@@ -10407,6 +10994,8 @@ int main() {
         retire_object(kept_asset);
         flush_graveyard();
     }
+
+    test_audiosource_light_and_playback_time();
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;

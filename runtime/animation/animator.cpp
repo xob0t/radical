@@ -6768,6 +6768,13 @@ Vector3 velocity(Animator* a) {
     return rt ? rt->velocity : Vector3{0, 0, 0};
 }
 
+float playback_time(const Animator* a) { return a ? a->playback_time : -1.0f; }
+
+void set_playback_time(Animator* a, float time) {
+    if (!a || !std::isfinite(time)) return;
+    a->playback_time = std::max(0.0f, time);
+}
+
 void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), void* ctx) {
     if (!a || !visit) return;
     auto visit_rt = [&](const AnimatorRuntime& rt) {

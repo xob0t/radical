@@ -437,6 +437,14 @@ RADICAL_ICALL("UnityEngine.Animator::set_speed_Injected(System.IntPtr,System.Sin
               (intptr_t self, float v)) {
     if (Animator* a = animator(self)) a->speed = v;
 }
+RADICAL_ICALL("UnityEngine.Animator::get_playbackTime_Injected(System.IntPtr)", float, animator_get_playback_time,
+              (intptr_t self)) {
+    return anim::playback_time(animator(self));
+}
+RADICAL_ICALL("UnityEngine.Animator::set_playbackTime_Injected(System.IntPtr,System.Single)", void,
+              animator_set_playback_time, (intptr_t self, float time)) {
+    anim::set_playback_time(animator(self), time);
+}
 RADICAL_ICALL("UnityEngine.Animator::get_updateMode_Injected(System.IntPtr)", int32_t, animator_get_update_mode,
               (intptr_t self)) {
     Animator* a = animator(self);
@@ -714,6 +722,8 @@ DIRECT("OnUpdateModeChanged()", animator_on_update_mode_changed);
 DIRECT("OnCullingModeChanged()", animator_on_culling_mode_changed);
 DIRECT("get_speed()", animator_get_speed);
 DIRECT("set_speed(System.Single)", animator_set_speed);
+DIRECT("get_playbackTime()", animator_get_playback_time);
+DIRECT("set_playbackTime(System.Single)", animator_set_playback_time);
 DIRECT("get_updateMode()", animator_get_update_mode);
 DIRECT("set_updateMode(UnityEngine.AnimatorUpdateMode)", animator_set_update_mode);
 DIRECT("get_cullingMode()", animator_get_culling_mode);
