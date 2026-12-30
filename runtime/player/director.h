@@ -56,6 +56,9 @@ public:
     // PlayableDirector.time = v: the next evaluation (Evaluate() or update_directors) consumes this and evaluates at
     // pd->time with dt = 0 (unclamped/unwrapped).
     bool time_dirty = false;
+    // Explicit audio seek / loop-wrap flag: set by director_set_time, director_set_root_time, and Loop wraps so
+    // evaluate_audio_tracks() and director_resume() re-seek active AudioTrack voices even for small (< 0.25 s) jumps.
+    bool audio_seek_dirty = false;
     // Evaluate() on a playing DirectorWrapMode.None timeline with an ActivationTrack at time >= duration: Unity's
     // PlayableDirector.state reports Paused while update_directors still runs its end-clamp, evaluation, and stop.
     bool eval_done = false;

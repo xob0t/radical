@@ -26,6 +26,7 @@
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "audio/audio.h"
+#include "bindings/playables.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/object.h"
@@ -195,7 +196,6 @@ struct PlayableNode {
 
     // Audio playable properties.
     bool audio_looped = false;
-    bool audio_has_looped = false;
     bool audio_normalize_volumes = false;
     float audio_volume = 1.0f;
     float audio_stereo_pan = 0.0f;
@@ -203,6 +203,7 @@ struct PlayableNode {
     double audio_start_delay = 0.0;
     double audio_pause_delay = 0.0;
     bool audio_voice_playing = false;
+    bool audio_seek_dirty = false;
     std::shared_ptr<audio::Source> audio_voice;
 
     std::vector<InputPort> inputs;
@@ -297,6 +298,21 @@ void stop_node_audio_voice(PlayableNode& n) {
         if (audio::Mixer* m = audio::mixer()) m->stop(*n.audio_voice);
     }
     n.audio_voice_playing = false;
+    n.audio_seek_dirty = false;
+}
+
+void stop_graph_audio(const GraphKey& gkey) {
+    auto& r = registry();
+    auto it = r.graphs.find(gkey);
+    if (it == r.graphs.end()) return;
+    for (uint32_t slot : it->second.node_slots) {
+        if (slot < r.nodes.size() && r.nodes[slot].alive) stop_node_audio_voice(r.nodes[slot]);
+    }
+}
+
+void sanitize_audio_bus(int& bus_id, float& input_scale) {
+    if (bus_id < 0 || bus_id >= audio::Mixer::kMaxBuses) bus_id = 0;
+    if (!std::isfinite(input_scale) || input_scale < 0.0f) input_scale = 0.0f;
 }
 
 void release_node_slot(PlayableRegistry& r, uint32_t slot) {
@@ -510,6 +526,7 @@ void set_node_time_recursive(PlayableNode* n, double value, int depth) {
     n->previous_time = n->time;
     n->time = value;
     n->done_cleared = false;
+    n->audio_seek_dirty = true;
     if (!n->propagate_set_time) return;
     for (const InputPort& p : n->inputs) {
         if (PlayableNode* child = node_of(&p.source)) set_node_time_recursive(child, value, depth + 1);
@@ -581,8 +598,19 @@ void evaluate_audio_node(PlayableNode* n, float weight, double dt, bool graph_pl
     }
 
     if (n->kind == NodeKind::AudioClip) {
-        const double step = std::max(0.0, dt);
-        if (node_active && step > 0.0) {
+        const double raw_step = std::max(0.0, dt);
+        if (node_active && raw_step > 0.0) {
+            double step = raw_step;
+            bool pause_triggered = false;
+            if (n->audio_pause_delay > 0.0 && std::isfinite(n->audio_pause_delay)) {
+                if (step >= n->audio_pause_delay) {
+                    step = n->audio_pause_delay;
+                    n->audio_pause_delay = 0.0;
+                    pause_triggered = true;
+                } else {
+                    n->audio_pause_delay -= step;
+                }
+            }
             if (n->audio_start_delay > 0.0) {
                 if (step >= n->audio_start_delay) {
                     const double rem = step - n->audio_start_delay;
@@ -596,18 +624,11 @@ void evaluate_audio_node(PlayableNode* n, float weight, double dt, bool graph_pl
                 n->previous_time = n->time;
                 n->time += step * n->speed;
             }
-            if (n->audio_pause_delay > 0.0 && std::isfinite(n->audio_pause_delay)) {
-                if (step >= n->audio_pause_delay) {
-                    n->audio_pause_delay = 0.0;
-                    n->play_state = 0;
-                } else {
-                    n->audio_pause_delay -= step;
-                }
-            }
+            if (pause_triggered) n->play_state = 0;
             if (n->audio_looped && std::isfinite(n->duration) && n->duration > 0.0 && n->time >= n->duration) {
                 n->time = std::fmod(n->time, n->duration);
                 if (n->time < 0.0) n->time += n->duration;
-                n->audio_has_looped = true;
+                n->audio_seek_dirty = true;
             }
         }
 
@@ -624,15 +645,20 @@ void evaluate_audio_node(PlayableNode* n, float weight, double dt, bool graph_pl
         }
         auto clip_data = audio::clip_audio(clip);
         if (!clip_data) {
-            n->audio_voice_playing = true;
+            stop_node_audio_voice(*n);
             return;
         }
         audio::Mixer* m = audio::mixer();
         if (!m) {
-            n->audio_voice_playing = false;
+            stop_node_audio_voice(*n);
             return;
         }
         if (!n->audio_voice) n->audio_voice = make_playable_audio_voice();
+        const int prev_bus_id = n->audio_voice->bus_id;
+        const float prev_bus_input_scale = n->audio_voice->bus_input_scale;
+        int new_bus_id = 0;
+        float new_bus_input_scale = 1.0f;
+
         const float target_vol = target ? std::clamp(target->source.volume, 0.0f, 1.0f) : 1.0f;
         const float target_pan = target ? target->source.pan : 0.0f;
         const float target_pitch = target ? target->source.pitch : 1.0f;
@@ -647,8 +673,8 @@ void evaluate_audio_node(PlayableNode* n, float weight, double dt, bool graph_pl
         n->audio_voice->loop = n->audio_looped;
         if (target) {
             audio::route_source(target);
-            n->audio_voice->bus_id = target->source.bus_id;
-            n->audio_voice->bus_input_scale = target->source.bus_input_scale;
+            new_bus_id = target->source.bus_id;
+            new_bus_input_scale = target->source.bus_input_scale;
             n->audio_voice->priority = target->source.priority;
             n->audio_voice->ignore_listener_pause = target->source.ignore_listener_pause;
             const float blend = std::clamp(std::max(n->audio_spatial_blend, target->spatial.blend), 0.0f, 1.0f);
@@ -656,26 +682,33 @@ void evaluate_audio_node(PlayableNode* n, float weight, double dt, bool graph_pl
             n->audio_voice->spatial_pan = blend > 0.0f ? target->source.spatial_pan : audio::SpatialPan{};
             n->audio_voice->spatial_pan.blend = blend;
         } else {
-            n->audio_voice->bus_id = 0;
-            n->audio_voice->bus_input_scale = 1.0f;
             n->audio_voice->attenuation = 1.0f;
             n->audio_voice->spatial_pan = audio::SpatialPan{};
         }
+        sanitize_audio_bus(new_bus_id, new_bus_input_scale);
 
         const int rate = clip_data->rate() > 0 ? clip_data->rate() : (clip->frequency > 0 ? clip->frequency : m->rate());
         int64_t sample_frame = 0;
         audio::seconds_to_sample(float(std::max(0.0, n->time)), rate, sample_frame);
+        const bool seek_voice = n->audio_seek_dirty || (n->speed > 0.0 && n->time < n->previous_time) ||
+                                (n->speed < 0.0 && n->time > n->previous_time);
+        n->audio_seek_dirty = false;
         if (!n->audio_voice_playing || !n->audio_voice->active) {
             m->set_clip(*n->audio_voice, clip_data);
             m->set_loop(*n->audio_voice, n->audio_looped);
-            m->set_source_bus(*n->audio_voice, n->audio_voice->bus_id, n->audio_voice->bus_input_scale);
+            m->set_source_bus(*n->audio_voice, new_bus_id, new_bus_input_scale);
             n->audio_voice->start_frame = sample_frame;
             m->update_params(*n->audio_voice);
             m->play(*n->audio_voice);
             n->audio_voice_playing = true;
         } else {
+            if (prev_bus_id != new_bus_id || prev_bus_input_scale != new_bus_input_scale) {
+                m->set_source_bus(*n->audio_voice, new_bus_id, new_bus_input_scale);
+            }
+            if (n->audio_voice->paused) m->unpause(*n->audio_voice);
             m->set_loop(*n->audio_voice, n->audio_looped);
             m->update_params(*n->audio_voice);
+            if (seek_voice) m->set_position(*n->audio_voice, sample_frame);
         }
         return;
     }
@@ -755,7 +788,48 @@ AudioClip* get_audio_clip_impl(const ManagedHandle* handle) {
     return fast_object_cast<AudioClip>(find_object(n->clip_id));
 }
 
+// The signature used for icall lookup omits the return type. Unity 2020-2022 PlayableOutputHandle *_Injected
+// object getters return a managed wrapper directly (IL2CPP_TYPE_CLASS), whereas Unity 6 returns an IntPtr
+// GCHandle (IL2CPP_TYPE_I) for UnmarshalUnityObject.
+bool playable_output_getter_returns_wrapper(const char* method_name, int argc) {
+    if (!il2cpp::il2cpp_class_get_method_from_name || !il2cpp::il2cpp_method_get_return_type ||
+        !il2cpp::il2cpp_type_get_type) {
+        return false;
+    }
+    Il2CppClass* k = managed::find_class("UnityEngine.Playables", "PlayableOutputHandle");
+    const MethodInfo* m = k ? il2cpp::il2cpp_class_get_method_from_name(k, method_name, argc) : nullptr;
+    if (!m) return false;
+    const Il2CppType* ret = il2cpp::il2cpp_method_get_return_type(m);
+    return ret && il2cpp::il2cpp_type_get_type(ret) == IL2CPP_TYPE_CLASS;
+}
+
+intptr_t return_playable_output_object(Object* obj, bool direct_wrapper) {
+    if (!obj || obj->destroying) return 0;
+    if (direct_wrapper) return reinterpret_cast<intptr_t>(managed::wrapper_of(obj));
+    return managed::return_object(obj);
+}
+
 }  // namespace
+
+namespace radical::bindings {
+
+void playables_release_graph(player::PlayableGraphHandle graph) {
+    if (!graph.handle) return;
+    const GraphKey gkey{graph.handle, graph.version};
+    auto& r = registry();
+    if (auto it = r.graphs.find(gkey); it != r.graphs.end()) {
+        for (uint32_t ns : it->second.node_slots) release_node_slot(r, ns);
+        for (uint32_t os : it->second.output_slots) release_output_slot(r, os);
+        r.graphs.erase(it);
+    }
+}
+
+void playables_stop_graph_audio(player::PlayableGraphHandle graph) {
+    if (!graph.handle) return;
+    stop_graph_audio(GraphKey{graph.handle, graph.version});
+}
+
+}  // namespace radical::bindings
 
 // --- PlayableDirector.playableGraph & PlayOnFrame -------------------------------------------
 
@@ -832,12 +906,16 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableGraph::Play_Injected(UnityEngine.Pl
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableGraph::Stop()", void, playable_graph_stop, (ManagedHandle* self)) {
+    if (!self) return;
     if (StandaloneGraph* sg = standalone_graph_of(self)) {
         sg->playing = false;
-        evaluate_graph_outputs({self->handle, self->version}, 0.0, false);
+        stop_graph_audio({self->handle, self->version});
         return;
     }
-    if (PlayableDirector* pd = director_of(self, "PlayableGraph.Stop")) player::director_pause(pd);
+    if (PlayableDirector* pd = director_of(self, "PlayableGraph.Stop")) {
+        player::director_pause(pd);
+        stop_graph_audio({self->handle, self->version});
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableGraph::Stop_Injected(UnityEngine.Playables.PlayableGraph&)", void,
@@ -1663,6 +1741,16 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableHandle::GetOutputPortFromInputIndex
 
 // --- PlayableOutputHandle -------------------------------------------------------------------
 
+RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::IsNull()", bool, playable_output_is_null,
+              (ManagedHandle* self)) {
+    return !self || !self->handle;
+}
+
+RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::IsNull_Injected(UnityEngine.Playables.PlayableOutputHandle&)",
+              bool, playable_output_is_null_injected, (ManagedHandle* self)) {
+    return playable_output_is_null(self);
+}
+
 RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::IsValid()", bool, playable_output_is_valid,
               (ManagedHandle* self)) {
     return output_of(self) != nullptr;
@@ -1746,16 +1834,10 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::SetWeight_Injected(Un
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::GetReferenceObject_Injected(UnityEngine.Playables.PlayableOutputHandle&)",
               intptr_t, playable_output_get_reference_object_injected, (ManagedHandle* self)) {
+    static const bool direct = playable_output_getter_returns_wrapper("GetReferenceObject_Injected", 1);
     PlayableOutput* o = output_of(self);
     Object* native = (o && o->reference_object_id) ? find_object(o->reference_object_id) : nullptr;
-    return managed::return_object(native && !native->destroying ? native : nullptr);
-}
-
-RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::GetReferenceObject()", Il2CppObject*,
-              playable_output_get_reference_object, (ManagedHandle* self)) {
-    PlayableOutput* o = output_of(self);
-    Object* native = (o && o->reference_object_id) ? find_object(o->reference_object_id) : nullptr;
-    return managed::wrapper_of(native && !native->destroying ? native : nullptr);
+    return return_playable_output_object(native, direct);
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::SetReferenceObject_Injected(UnityEngine.Playables.PlayableOutputHandle&,System.IntPtr)",
@@ -1773,16 +1855,10 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::SetReferenceObject_In
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::GetUserData_Injected(UnityEngine.Playables.PlayableOutputHandle&)",
               intptr_t, playable_output_get_user_data_injected, (ManagedHandle* self)) {
+    static const bool direct = playable_output_getter_returns_wrapper("GetUserData_Injected", 1);
     PlayableOutput* o = output_of(self);
     Object* native = (o && o->user_data_id) ? find_object(o->user_data_id) : nullptr;
-    return managed::return_object(native && !native->destroying ? native : nullptr);
-}
-
-RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::GetUserData()", Il2CppObject*,
-              playable_output_get_user_data, (ManagedHandle* self)) {
-    PlayableOutput* o = output_of(self);
-    Object* native = (o && o->user_data_id) ? find_object(o->user_data_id) : nullptr;
-    return managed::wrapper_of(native && !native->destroying ? native : nullptr);
+    return return_playable_output_object(native, direct);
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::SetUserData(UnityEngine.Object)", void,
@@ -1864,6 +1940,13 @@ RADICAL_ICALL("UnityEngine.Animations.AnimationClipPlayable::GetAnimationClipInt
     PlayableNode* n = node_of(handle);
     Object* clip = (n && n->clip_id) ? find_object(n->clip_id) : nullptr;
     return managed::return_object(clip && !clip->destroying ? clip : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Animations.AnimationClipPlayable::GetAnimationClipInternal(UnityEngine.Playables.PlayableHandle&)",
+              Il2CppObject*, anim_clip_playable_get_clip, (ManagedHandle* handle)) {
+    PlayableNode* n = node_of(handle);
+    Object* clip = (n && n->clip_id) ? find_object(n->clip_id) : nullptr;
+    return managed::wrapper_of(clip && !clip->destroying ? clip : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.Animations.AnimationClipPlayable::GetApplyFootIKInternal(UnityEngine.Playables.PlayableHandle&)",
@@ -2204,11 +2287,24 @@ RADICAL_ICALL("UnityEngine.Audio.AudioClipPlayable::SetPauseDelayInternal(UnityE
 RADICAL_ICALL("UnityEngine.Audio.AudioClipPlayable::GetIsChannelPlayingInternal(UnityEngine.Playables.PlayableHandle&)",
               bool, audio_clip_playable_is_channel_playing, (ManagedHandle* handle)) {
     PlayableNode* n = node_of(handle);
-    return n && n->audio_voice_playing;
+    if (!n || !n->audio_voice_playing || !n->audio_voice) return false;
+    if (audio::started()) {
+        if (audio::Mixer* m = audio::mixer()) return m->is_playing(*n->audio_voice);
+    }
+    return false;
 }
 
-RADICAL_ICALL("UnityEngine.Audio.AudioClipPlayable::GetHasLoopedInternal(UnityEngine.Playables.PlayableHandle&)", bool,
-              audio_clip_playable_has_looped, (ManagedHandle* handle)) {
+RADICAL_ICALL("UnityEngine.Audio.AudioClipPlayable::GetClipPositionSecInternal(UnityEngine.Playables.PlayableHandle&)",
+              float, audio_clip_playable_get_clip_position_sec, (ManagedHandle* handle)) {
     PlayableNode* n = node_of(handle);
-    return n && n->audio_has_looped;
+    if (!n) return 0.0f;
+    if (n->audio_voice_playing && n->audio_voice && n->audio_voice->active && audio::started()) {
+        if (audio::Mixer* m = audio::mixer()) {
+            const int rate = (n->audio_voice->clip && n->audio_voice->clip->rate() > 0)
+                                 ? n->audio_voice->clip->rate()
+                                 : m->rate();
+            if (rate > 0) return float(double(m->position(*n->audio_voice)) / double(rate));
+        }
+    }
+    return float(std::max(0.0, n->time));
 }
