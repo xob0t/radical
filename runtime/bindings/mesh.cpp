@@ -16,6 +16,9 @@ using bindings::ManagedSpanWrapper;
 
 namespace {
 
+inline bool checked_mul_size(size_t a, size_t b, size_t& out) { return !__builtin_mul_overflow(a, b, &out); }
+inline bool checked_add_size(size_t a, size_t b, size_t& out) { return !__builtin_add_overflow(a, b, &out); }
+
 // UnityEngine.BoneWeight (sequential 32-byte layout: weight0..3, boneIndex0..3).
 struct BoneWeight {
     float weight0;
@@ -28,6 +31,13 @@ struct BoneWeight {
     int32_t bone_index3;
 };
 static_assert(sizeof(BoneWeight) == 32, "UnityEngine.BoneWeight layout");
+
+// UnityEngine.BoneWeight1 (sequential 8-byte layout: weight, boneIndex).
+struct BoneWeight1 {
+    float weight;
+    int32_t bone_index;
+};
+static_assert(sizeof(BoneWeight1) == 8, "UnityEngine.BoneWeight1 layout");
 
 void collect_mesh_bone_weights(const Mesh* m, std::vector<BoneWeight>& out) {
     out.clear();
@@ -138,6 +148,123 @@ void write_mesh_bone_weights(Mesh* m, const BoneWeight* src, size_t count) {
     m->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(indices.data()), int(count), false);
 }
 
+void write_mesh_bone_weights_1(Mesh* m, const uint8_t* bones_per_vertex, int32_t bpv_len, const BoneWeight1* weights,
+                               int32_t weights_len) {
+    if (!m || bpv_len < 0 || weights_len < 0) return;
+    if (!m->readable) {
+        RWARN("mesh", "'%s': boneWeights not set: the mesh isn't readable", m->name.c_str());
+        return;
+    }
+    if (bpv_len == 0) {
+        if (weights_len == 0) write_mesh_bone_weights(m, nullptr, 0);
+        return;
+    }
+    if (!bones_per_vertex || bpv_len != m->vertex_count()) return;
+    uint64_t total_weights = 0;
+    for (int32_t v = 0; v < bpv_len; ++v) total_weights += bones_per_vertex[v];
+    if (total_weights > uint64_t(weights_len)) return;
+    if (total_weights > 0 && !weights) return;
+
+    std::vector<BoneWeight> packed(size_t(bpv_len), BoneWeight{});
+    size_t cursor = 0;
+    for (int32_t v = 0; v < bpv_len; ++v) {
+        const uint8_t n = bones_per_vertex[v];
+        BoneWeight& bw = packed[size_t(v)];
+        float w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int32_t idx[4] = {0, 0, 0, 0};
+        const uint8_t take = n < 4 ? n : 4;
+        for (uint8_t k = 0; k < take; ++k) {
+            const BoneWeight1& src = weights[cursor + k];
+            w[k] = src.weight;
+            idx[k] = src.bone_index > 0 ? src.bone_index : 0;
+        }
+        if (n > 4) {
+            const float sum = w[0] + w[1] + w[2] + w[3];
+            if (sum > 0.0f) {
+                const float inv = 1.0f / sum;
+                for (int k = 0; k < 4; ++k) w[k] *= inv;
+            }
+        }
+        bw.weight0 = w[0];
+        bw.weight1 = w[1];
+        bw.weight2 = w[2];
+        bw.weight3 = w[3];
+        bw.bone_index0 = idx[0];
+        bw.bone_index1 = idx[1];
+        bw.bone_index2 = idx[2];
+        bw.bone_index3 = idx[3];
+        cursor += n;
+    }
+    write_mesh_bone_weights(m, packed.data(), packed.size());
+}
+
+void set_mesh_channel_from_ptr(Mesh* m, int32_t channel, int32_t format, int32_t dim, const uint8_t* raw_ptr,
+                               int32_t array_size, int32_t start, int32_t count, int32_t flags) {
+    if (!m || start < 0 || count < 0 || dim < 0 || array_size < 0) return;
+    if (start > array_size || count > array_size - start) return;
+    if (count == 0) {
+        if (!raw_ptr && start > 0) return;
+        m->set_channel(channel, gfx::AttribFormat(format), dim, nullptr, 0, !(flags & 8));
+        return;
+    }
+    if (!raw_ptr || dim == 0 || format < 0 || format > int32_t(gfx::AttribFormat::SInt32)) return;
+    const size_t fmt_bytes = gfx::attrib_format_bytes(gfx::AttribFormat(format));
+    size_t elem = 0, byte_off = 0, byte_len = 0, byte_end = 0;
+    if (fmt_bytes == 0 || !checked_mul_size(fmt_bytes, size_t(dim), elem) ||
+        !checked_mul_size(size_t(start), elem, byte_off) ||
+        !checked_mul_size(size_t(count), elem, byte_len) ||
+        !checked_add_size(byte_off, byte_len, byte_end) || uint64_t(byte_len) > uint64_t(UINT32_MAX))
+        return;
+    // Unity recalculates the bounds when the positions change, unless told not to
+    // (MeshUpdateFlags.DontRecalculateBounds).
+    m->set_channel(channel, gfx::AttribFormat(format), dim, raw_ptr + byte_off, count, !(flags & 8));
+}
+
+void set_mesh_indices_from_ptr(Mesh* m, int32_t submesh, int32_t topology, int32_t index_format,
+                               const uint8_t* raw_ptr, int32_t start, int32_t count, bool calc_bounds,
+                               int32_t base_vertex) {
+    if (!m || start < 0 || count < 0 || start > INT32_MAX - count) return;
+    if (index_format != 0 && index_format != 1) return;
+    if (submesh < -1 || submesh >= 0xffff) return;
+    if (topology < 0 || topology > 5) return;
+    if (count == 0) {
+        if (!raw_ptr && start > 0) return;
+        m->set_indices(submesh, topology, nullptr, 0, calc_bounds, base_vertex);
+        return;
+    }
+    if (!raw_ptr) return;
+    const size_t n = size_t(count);
+    const size_t elem_bytes = (index_format == 1) ? 4u : 2u;
+    size_t byte_off = 0, byte_len = 0, byte_end = 0;
+    if (!checked_mul_size(size_t(start), elem_bytes, byte_off) ||
+        !checked_mul_size(n, elem_bytes, byte_len) ||
+        !checked_add_size(byte_off, byte_len, byte_end) || uint64_t(byte_len) > uint64_t(UINT32_MAX))
+        return;
+    const uint8_t* src_bytes = raw_ptr + byte_off;
+    if (index_format == 1) {
+        if ((reinterpret_cast<uintptr_t>(src_bytes) % alignof(uint32_t)) == 0) {
+            m->set_indices(submesh, topology, reinterpret_cast<const uint32_t*>(src_bytes), count, calc_bounds,
+                           base_vertex);
+            return;
+        }
+        uint32_t stack_idx[256];
+        std::vector<uint32_t> heap_idx;
+        uint32_t* dst = n <= 256 ? stack_idx : (heap_idx.resize(n), heap_idx.data());
+        std::memcpy(dst, src_bytes, byte_len);
+        m->set_indices(submesh, topology, dst, count, calc_bounds, base_vertex);
+        return;
+    }
+    uint32_t stack_idx[256];
+    std::vector<uint32_t> heap_idx;
+    uint32_t* dst = n <= 256 ? stack_idx : (heap_idx.resize(n), heap_idx.data());
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t v = 0;
+        std::memcpy(&v, src_bytes + i * 2u, 2u);
+        dst[i] = v;
+    }
+    m->set_indices(submesh, topology, dst, count, calc_bounds, base_vertex);
+}
+
 void write_mesh_bindposes(Mesh* m, const Matrix4* src, size_t count) {
     if (!m) return;
     if (!m->readable) {
@@ -189,6 +316,24 @@ void collect_mesh_indices(const Mesh* m, int32_t submesh, bool apply_base_vertex
             }
         }
     }
+}
+
+void copy_mesh_indices_i32(const Mesh* m, int32_t submesh, bool apply_base_vertex, bool triangles_only, int32_t* dst,
+                           size_t cap) {
+    if (!dst || cap == 0) return;
+    std::vector<int32_t> out;
+    collect_mesh_indices(m, submesh, apply_base_vertex, triangles_only, out);
+    const size_t n = std::min(cap, out.size());
+    if (n > 0) std::memcpy(dst, out.data(), n * sizeof(int32_t));
+}
+
+void copy_mesh_indices_u16(const Mesh* m, int32_t submesh, bool apply_base_vertex, bool triangles_only, uint16_t* dst,
+                           size_t cap) {
+    if (!dst || cap == 0) return;
+    std::vector<int32_t> out;
+    collect_mesh_indices(m, submesh, apply_base_vertex, triangles_only, out);
+    const size_t n = std::min(cap, out.size());
+    for (size_t i = 0; i < n; ++i) dst[i] = uint16_t(out[i]);
 }
 
 // UnityEngine.Rendering.VertexAttributeDescriptor (16-byte layout).
@@ -321,15 +466,16 @@ RADICAL_ICALL("UnityEngine.Mesh::SetArrayForChannelImpl_Injected(System.IntPtr,U
               (intptr_t self, int32_t channel, int32_t format, int32_t dim, Il2CppArray* values, int32_t array_size,
                int32_t start, int32_t count, int32_t flags)) {
     auto* m = object_cast<Mesh>(self);
-    if (!m) return;
-    const uint8_t* data = nullptr;
-    if (values && count > 0) {
-        size_t elem = gfx::attrib_format_bytes(gfx::AttribFormat(format)) * size_t(dim);
-        data = static_cast<const uint8_t*>(managed::array_data(values)) + size_t(start) * elem;
+    if (!m || start < 0 || count < 0) return;
+    if (!values) {
+        if (count == 0 && start == 0 && array_size >= 0)
+            set_mesh_channel_from_ptr(m, channel, format, dim, nullptr, 0, 0, 0, flags);
+        return;
     }
-    // Unity recalculates the bounds when the positions change, unless told not to
-    // (MeshUpdateFlags.DontRecalculateBounds).
-    m->set_channel(channel, gfx::AttribFormat(format), dim, data, values ? count : 0, !(flags & 8));
+    const uint32_t arr_len = il2cpp::il2cpp_array_length(values);
+    if (uint64_t(start) + uint64_t(count) > uint64_t(arr_len)) return;
+    const auto* raw = static_cast<const uint8_t*>(managed::array_data(values));
+    set_mesh_channel_from_ptr(m, channel, format, dim, raw, array_size, start, count, flags);
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl_Injected(System.IntPtr,System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.Array,System.Int32,System.Int32,System.Boolean,System.Int32)",
@@ -337,36 +483,41 @@ RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl_Injected(System.IntPtr,System.In
               (intptr_t self, int32_t submesh, int32_t topology, int32_t index_format, Il2CppArray* indices, int32_t start,
                int32_t count, bool calc_bounds, int32_t base_vertex)) {
     auto* m = object_cast<Mesh>(self);
-    if (!m) return;
-    const size_t n = size_t(count > 0 ? count : 0);
-    if (!indices || n == 0) {
-        m->set_indices(submesh, topology, nullptr, 0, calc_bounds, base_vertex);
+    if (!m || start < 0 || count < 0) return;
+    if (!indices) {
+        if (count == 0 && start == 0)
+            set_mesh_indices_from_ptr(m, submesh, topology, index_format, nullptr, 0, 0, calc_bounds, base_vertex);
         return;
     }
-    const uint8_t* p = static_cast<const uint8_t*>(managed::array_data(indices));
-    if (index_format == 1) {
-        // UInt32 indices are already contiguous uint32_t elements in the managed array.
-        const auto* src = reinterpret_cast<const uint32_t*>(p + size_t(start) * 4);
-        m->set_indices(submesh, topology, src, int(n), calc_bounds, base_vertex);
-        return;
-    }
-    uint32_t stack_idx[256];
-    std::vector<uint32_t> heap_idx;
-    uint32_t* dst = n <= 256 ? stack_idx : (heap_idx.resize(n), heap_idx.data());
-    for (size_t i = 0; i < n; i++) {
-        uint16_t v;
-        std::memcpy(&v, p + (size_t(start) + i) * 2, 2);
-        dst[i] = v;
-    }
-    m->set_indices(submesh, topology, dst, int(n), calc_bounds, base_vertex);
+    const uint32_t arr_len = il2cpp::il2cpp_array_length(indices);
+    if (uint64_t(start) + uint64_t(count) > uint64_t(arr_len)) return;
+    const auto* raw = static_cast<const uint8_t*>(managed::array_data(indices));
+    set_mesh_indices_from_ptr(m, submesh, topology, index_format, raw, start, count, calc_bounds, base_vertex);
 }
 
 // Unity 6000.3 added a trailing `int lod` parameter to SetIndicesImpl_Injected.
 RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl_Injected(System.IntPtr,System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.Array,System.Int32,System.Int32,System.Boolean,System.Int32,System.Int32)",
               void, mesh_set_indices_6000_3,
               (intptr_t self, int32_t submesh, int32_t topology, int32_t index_format, Il2CppArray* indices, int32_t start,
-               int32_t count, bool calc_bounds, int32_t base_vertex, int32_t lod)) {
+               int32_t count, bool calc_bounds, int32_t base_vertex, int32_t /*lod*/)) {
     mesh_set_indices(self, submesh, topology, index_format, indices, start, count, calc_bounds, base_vertex);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetIndicesNativeArrayImpl_Injected(System.IntPtr,System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.IntPtr,System.Int32,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_set_indices_native_array,
+              (intptr_t self, int32_t submesh, int32_t topology, int32_t index_format, intptr_t indices, int32_t start,
+               int32_t count, bool calc_bounds, int32_t base_vertex)) {
+    set_mesh_indices_from_ptr(object_cast<Mesh>(self), submesh, topology, index_format,
+                              reinterpret_cast<const uint8_t*>(indices), start, count, calc_bounds, base_vertex);
+}
+
+// Unity 6000.3 added a trailing `int lod` parameter to SetIndicesNativeArrayImpl_Injected.
+RADICAL_ICALL("UnityEngine.Mesh::SetIndicesNativeArrayImpl_Injected(System.IntPtr,System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.IntPtr,System.Int32,System.Int32,System.Boolean,System.Int32,System.Int32)",
+              void, mesh_set_indices_native_array_6000_3,
+              (intptr_t self, int32_t submesh, int32_t topology, int32_t index_format, intptr_t indices, int32_t start,
+               int32_t count, bool calc_bounds, int32_t base_vertex, int32_t /*lod*/)) {
+    mesh_set_indices_native_array(self, submesh, topology, index_format, indices, start, count, calc_bounds,
+                                  base_vertex);
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::ClearImpl_Injected(System.IntPtr,System.Boolean)", void, mesh_clear,
@@ -513,6 +664,72 @@ RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesImpl_Injected(System.IntPtr,System.
     mesh_get_triangles_6000_3(self, submesh, apply_base_vertex, 0, ret);
 }
 
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesCountImpl_Injected(System.IntPtr,System.Int32,System.Int32)", uint32_t,
+              mesh_get_triangles_count_6000_3, (intptr_t self, int32_t submesh, int32_t /*lod*/)) {
+    return count_mesh_triangles(object_cast<Mesh>(self), submesh);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesCountImpl_Injected(System.IntPtr,System.Int32)", uint32_t,
+              mesh_get_triangles_count_6000_0, (intptr_t self, int32_t submesh)) {
+    return mesh_get_triangles_count_6000_3(self, submesh, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_get_triangles_nonalloc_6000_3,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex, int32_t /*lod*/)) {
+    if (!values || !values->begin || values->length <= 0) return;
+    copy_mesh_indices_i32(object_cast<Mesh>(self), submesh, apply_base_vertex, true,
+                          static_cast<int32_t*>(values->begin), size_t(values->length));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)",
+              void, mesh_get_triangles_nonalloc_6000_0,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex)) {
+    mesh_get_triangles_nonalloc_6000_3(self, values, submesh, apply_base_vertex, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_get_triangles_nonalloc16_6000_3,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex, int32_t /*lod*/)) {
+    if (!values || !values->begin || values->length <= 0) return;
+    copy_mesh_indices_u16(object_cast<Mesh>(self), submesh, apply_base_vertex, true,
+                          static_cast<uint16_t*>(values->begin), size_t(values->length));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)",
+              void, mesh_get_triangles_nonalloc16_6000_0,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex)) {
+    mesh_get_triangles_nonalloc16_6000_3(self, values, submesh, apply_base_vertex, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_get_indices_nonalloc_6000_3,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex, int32_t /*lod*/)) {
+    if (!values || !values->begin || values->length <= 0) return;
+    copy_mesh_indices_i32(object_cast<Mesh>(self), submesh, apply_base_vertex, false,
+                          static_cast<int32_t*>(values->begin), size_t(values->length));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)",
+              void, mesh_get_indices_nonalloc_6000_0,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex)) {
+    mesh_get_indices_nonalloc_6000_3(self, values, submesh, apply_base_vertex, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_get_indices_nonalloc16_6000_3,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex, int32_t /*lod*/)) {
+    if (!values || !values->begin || values->length <= 0) return;
+    copy_mesh_indices_u16(object_cast<Mesh>(self), submesh, apply_base_vertex, false,
+                          static_cast<uint16_t*>(values->begin), size_t(values->length));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesNonAllocImpl16_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean)",
+              void, mesh_get_indices_nonalloc16_6000_0,
+              (intptr_t self, ManagedSpanWrapper* values, int32_t submesh, bool apply_base_vertex)) {
+    mesh_get_indices_nonalloc16_6000_3(self, values, submesh, apply_base_vertex, 0);
+}
+
 RADICAL_ICALL("UnityEngine.Mesh::GetArrayFromChannelImpl_Injected(System.IntPtr,UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array)",
               void, mesh_get_array_from_channel,
               (intptr_t self, int32_t ch, int32_t fmt, int32_t dim, Il2CppArray* out_arr)) {
@@ -602,7 +819,19 @@ RADICAL_ICALL("UnityEngine.Mesh::GetBindposesNonAllocImpl_Injected(System.IntPtr
     bindings::fill_span(span, m->bind_poses());
 }
 
-inline bool checked_mul_size(size_t a, size_t b, size_t& out) { return !__builtin_mul_overflow(a, b, &out); }
+RADICAL_ICALL("UnityEngine.Mesh::SetBindposesFromScript_NativeArray_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              void, mesh_set_bindposes_native_array, (intptr_t self, intptr_t poses_ptr, int32_t poses_count)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m || poses_count < 0 || (poses_count > 0 && !poses_ptr)) return;
+    write_mesh_bindposes(m, reinterpret_cast<const Matrix4*>(poses_ptr), size_t(poses_count));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::InternalSetBoneWeights_Injected(System.IntPtr,System.IntPtr,System.Int32,System.IntPtr,System.Int32)",
+              void, mesh_internal_set_bone_weights,
+              (intptr_t self, intptr_t bones_per_vertex, int32_t bpv_len, intptr_t weights, int32_t weights_len)) {
+    write_mesh_bone_weights_1(object_cast<Mesh>(self), reinterpret_cast<const uint8_t*>(bones_per_vertex), bpv_len,
+                              reinterpret_cast<const BoneWeight1*>(weights), weights_len);
+}
 
 // --- Unity 6 low-level vertex/index buffer and submesh descriptor API ----------------------------
 
@@ -738,7 +967,9 @@ RADICAL_ICALL(
     (intptr_t self, intptr_t descs_ptr, int32_t start, int32_t count, int32_t flags)) {
     auto* m = object_cast<Mesh>(self);
     if (!m || start < 0 || count < 0 || count > 0xffff || start > INT32_MAX - count) return;
-    if (count > 0 && !descs_ptr) return;
+    size_t byte_end = 0;
+    if (count > 0 && (!descs_ptr || !checked_mul_size(size_t(start) + size_t(count), sizeof(SubMeshDescriptor), byte_end)))
+        return;
     m->set_submesh_count(count);
     const auto* src = reinterpret_cast<const SubMeshDescriptor*>(descs_ptr);
     for (int32_t i = 0; i < count; ++i) m->set_submesh(i, to_native_submesh_desc(src[size_t(start) + size_t(i)]), flags);
@@ -749,19 +980,8 @@ RADICAL_ICALL(
     void, mesh_set_native_array_for_channel,
     (intptr_t self, int32_t channel, int32_t format, int32_t dim, intptr_t values, int32_t array_size, int32_t start,
      int32_t count, int32_t flags)) {
-    auto* m = object_cast<Mesh>(self);
-    if (!m || start < 0 || count < 0 || dim < 0) return;
-    if (array_size >= 0 && (start > array_size || count > array_size - start)) return;
-    const uint8_t* data = nullptr;
-    if (values && count > 0) {
-        const size_t fmt_bytes = gfx::attrib_format_bytes(gfx::AttribFormat(format));
-        size_t elem = 0, byte_off = 0;
-        if (fmt_bytes == 0 || dim == 0 || !checked_mul_size(fmt_bytes, size_t(dim), elem) ||
-            !checked_mul_size(size_t(start), elem, byte_off))
-            return;
-        data = reinterpret_cast<const uint8_t*>(values) + byte_off;
-    }
-    m->set_channel(channel, gfx::AttribFormat(format), dim, data, values ? count : 0, !(flags & 8));
+    set_mesh_channel_from_ptr(object_cast<Mesh>(self), channel, format, dim, reinterpret_cast<const uint8_t*>(values),
+                              array_size, start, count, flags);
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::GetVertexBufferStride_Injected(System.IntPtr,System.Int32)", int32_t,
@@ -853,11 +1073,28 @@ RADICAL_ICALL("UnityEngine.Mesh::SetArrayForChannelImpl(UnityEngine.Rendering.Ve
     mesh_set_array_for_channel_direct(self, channel, format, dim, values, array_size, start, count, 0);
 }
 
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetNativeArrayForChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.IntPtr,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_native_array_for_channel_direct,
+    (Il2CppObject* self, int32_t channel, int32_t format, int32_t dim, intptr_t values, int32_t array_size,
+     int32_t start, int32_t count, int32_t flags)) {
+    mesh_set_native_array_for_channel(managed::cached_ptr(self), channel, format, dim, values, array_size, start, count,
+                                      flags);
+}
+
 RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl(System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.Array,System.Int32,System.Int32,System.Boolean,System.Int32)",
               void, mesh_set_indices_direct,
               (Il2CppObject* self, int32_t submesh, int32_t topology, int32_t index_format, Il2CppArray* indices,
                int32_t start, int32_t count, bool calc_bounds, int32_t base_vertex)) {
     mesh_set_indices(managed::cached_ptr(self), submesh, topology, index_format, indices, start, count, calc_bounds, base_vertex);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetIndicesNativeArrayImpl(System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.IntPtr,System.Int32,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_set_indices_native_array_direct,
+              (Il2CppObject* self, int32_t submesh, int32_t topology, int32_t index_format, intptr_t indices,
+               int32_t start, int32_t count, bool calc_bounds, int32_t base_vertex)) {
+    mesh_set_indices_native_array(managed::cached_ptr(self), submesh, topology, index_format, indices, start, count,
+                                  calc_bounds, base_vertex);
 }
 
 RADICAL_DIRECT_VOID1("UnityEngine.Mesh::ClearImpl(System.Boolean)", mesh_clear_direct, mesh_clear, bool)
@@ -926,40 +1163,135 @@ RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesNonAllocImpl(System.Int32[],System.
               mesh_get_triangles_nonalloc_direct,
               (Il2CppObject* self, Il2CppArray* values, int32_t submesh, bool apply_base_vertex)) {
     if (!values) return;
-    std::vector<int32_t> out;
-    collect_mesh_indices(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, true, out);
-    const size_t cap = size_t(il2cpp::il2cpp_array_length(values));
-    const size_t n = std::min(cap, out.size());
-    if (n > 0) std::memcpy(managed::array_data(values), out.data(), n * sizeof(int32_t));
+    copy_mesh_indices_i32(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, true,
+                          static_cast<int32_t*>(managed::array_data(values)),
+                          size_t(il2cpp::il2cpp_array_length(values)));
 }
 
-RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeCountImpl()", int32_t, mesh_get_vertex_attribute_count_direct,
-              (Il2CppObject* self)) {
-    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
-    if (!m) return 0;
-    int32_t count = 0;
-    for (int ch = 0; ch < Mesh::kChannels; ++ch)
-        if (m->has_channel(ch)) ++count;
-    return count;
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesNonAllocImpl16(System.UInt16[],System.Int32,System.Boolean)", void,
+              mesh_get_triangles_nonalloc16_direct,
+              (Il2CppObject* self, Il2CppArray* values, int32_t submesh, bool apply_base_vertex)) {
+    if (!values) return;
+    copy_mesh_indices_u16(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, true,
+                          static_cast<uint16_t*>(managed::array_data(values)),
+                          size_t(il2cpp::il2cpp_array_length(values)));
 }
 
-RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttribute_Injected(System.Int32,UnityEngine.Rendering.VertexAttributeDescriptor&)",
-              void, mesh_get_vertex_attribute_direct,
-              (Il2CppObject* self, int32_t index, VertexAttributeDescriptor* ret)) {
-    if (!ret) return;
-    *ret = {0, 0, 0, 0};
-    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
-    if (!m || index < 0) return;
-    int32_t seen = 0;
-    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
-        if (!m->has_channel(ch)) continue;
-        if (seen++ == index) {
-            const MeshBlob* b = m->channel(ch);
-            *ret = {ch, b ? int32_t(b->format) : 0, b ? int32_t(b->dim) : 0, 0};
-            return;
-        }
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesNonAllocImpl(System.Int32[],System.Int32,System.Boolean)", void,
+              mesh_get_indices_nonalloc_direct,
+              (Il2CppObject* self, Il2CppArray* values, int32_t submesh, bool apply_base_vertex)) {
+    if (!values) return;
+    copy_mesh_indices_i32(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, false,
+                          static_cast<int32_t*>(managed::array_data(values)),
+                          size_t(il2cpp::il2cpp_array_length(values)));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesNonAllocImpl16(System.UInt16[],System.Int32,System.Boolean)", void,
+              mesh_get_indices_nonalloc16_direct,
+              (Il2CppObject* self, Il2CppArray* values, int32_t submesh, bool apply_base_vertex)) {
+    if (!values) return;
+    copy_mesh_indices_u16(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, false,
+                          static_cast<uint16_t*>(managed::array_data(values)),
+                          size_t(il2cpp::il2cpp_array_length(values)));
+}
+
+RADICAL_DIRECT_GET("UnityEngine.Mesh::GetVertexAttributeCountImpl()", int32_t, mesh_get_vertex_attribute_count_direct,
+                   mesh_get_vertex_attribute_count)
+
+RADICAL_DIRECT_VOID2(
+    "UnityEngine.Mesh::GetVertexAttribute_Injected(System.Int32,UnityEngine.Rendering.VertexAttributeDescriptor&)",
+    mesh_get_vertex_attribute_direct, mesh_get_vertex_attribute, int32_t, VertexAttributeDescriptor*)
+
+RADICAL_DIRECT_CALL1("UnityEngine.Mesh::GetVertexBufferStride(System.Int32)", int32_t,
+                     mesh_get_vertex_buffer_stride_direct, mesh_get_vertex_buffer_stride, int32_t)
+RADICAL_DIRECT_CALL1("UnityEngine.Mesh::GetVertexAttributeOffset(UnityEngine.Rendering.VertexAttribute)", int32_t,
+                     mesh_get_vertex_attribute_offset_direct, mesh_get_vertex_attribute_offset, int32_t)
+RADICAL_DIRECT_CALL1("UnityEngine.Mesh::GetVertexAttributeStream(UnityEngine.Rendering.VertexAttribute)", int32_t,
+                     mesh_get_vertex_attribute_stream_direct, mesh_get_vertex_attribute_stream, int32_t)
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributesArray(UnityEngine.Rendering.VertexAttributeDescriptor[])", int32_t,
+              mesh_get_vertex_attributes_array_direct, (Il2CppObject* self, Il2CppArray* attributes)) {
+    if (!attributes) return 0;
+    ManagedSpanWrapper span{managed::array_data(attributes), int32_t(il2cpp::il2cpp_array_length(attributes))};
+    return mesh_get_vertex_attributes_array(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetVertexBufferParamsFromArray(System.Int32,UnityEngine.Rendering.VertexAttributeDescriptor[])",
+    void, mesh_set_vertex_buffer_params_from_array_direct,
+    (Il2CppObject* self, int32_t vertex_count, Il2CppArray* attributes)) {
+    ManagedSpanWrapper span{};
+    if (attributes) {
+        span.begin = managed::array_data(attributes);
+        span.length = int32_t(il2cpp::il2cpp_array_length(attributes));
     }
+    mesh_set_vertex_buffer_params_from_array(managed::cached_ptr(self), vertex_count, &span);
 }
+
+RADICAL_DIRECT_VOID3("UnityEngine.Mesh::SetVertexBufferParamsFromPtr(System.Int32,System.IntPtr,System.Int32)",
+                     mesh_set_vertex_buffer_params_from_ptr_direct, mesh_set_vertex_buffer_params_from_ptr, int32_t,
+                     intptr_t, int32_t)
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetVertexBufferDataFromArray(System.Int32,System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_vertex_buffer_data_from_array_direct,
+    (Il2CppObject* self, int32_t stream, Il2CppArray* data, int32_t data_start, int32_t mesh_buffer_start,
+     int32_t count, int32_t elem_size, int32_t flags)) {
+    mesh_set_vertex_buffer_data_from_array(managed::cached_ptr(self), stream, data, data_start, mesh_buffer_start,
+                                           count, elem_size, flags);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetVertexBufferData(System.Int32,System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_vertex_buffer_data_from_ptr_direct,
+    (Il2CppObject* self, int32_t stream, intptr_t data_ptr, int32_t data_start, int32_t mesh_buffer_start,
+     int32_t count, int32_t elem_size, int32_t flags)) {
+    mesh_set_vertex_buffer_data_from_ptr(managed::cached_ptr(self), stream, data_ptr, data_start, mesh_buffer_start,
+                                         count, elem_size, flags);
+}
+
+RADICAL_DIRECT_VOID2("UnityEngine.Mesh::SetIndexBufferParams(System.Int32,UnityEngine.Rendering.IndexFormat)",
+                     mesh_set_index_buffer_params_direct, mesh_set_index_buffer_params, int32_t, int32_t)
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetIndexBufferDataFromArray(System.Array,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_index_buffer_data_from_array_direct,
+    (Il2CppObject* self, Il2CppArray* data, int32_t data_start, int32_t mesh_buffer_start, int32_t count,
+     int32_t elem_size, int32_t flags)) {
+    mesh_set_index_buffer_data_from_array(managed::cached_ptr(self), data, data_start, mesh_buffer_start, count,
+                                          elem_size, flags);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::InternalSetIndexBufferData(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_index_buffer_data_from_ptr_direct,
+    (Il2CppObject* self, intptr_t data_ptr, int32_t data_start, int32_t mesh_buffer_start, int32_t count,
+     int32_t elem_size, int32_t flags)) {
+    mesh_set_index_buffer_data_from_ptr(managed::cached_ptr(self), data_ptr, data_start, mesh_buffer_start, count,
+                                        elem_size, flags);
+}
+
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Mesh::SetSubMesh_Injected(System.Int32,UnityEngine.Rendering.SubMeshDescriptor&,UnityEngine.Rendering.MeshUpdateFlags)",
+    mesh_set_submesh_direct, mesh_set_submesh, int32_t, const SubMeshDescriptor*, int32_t)
+RADICAL_DIRECT_VOID2("UnityEngine.Mesh::GetSubMesh_Injected(System.Int32,UnityEngine.Rendering.SubMeshDescriptor&)",
+                     mesh_get_submesh_direct, mesh_get_submesh, int32_t, SubMeshDescriptor*)
+
+RADICAL_ICALL(
+    "UnityEngine.Mesh::SetAllSubMeshesAtOnceFromArray(UnityEngine.Rendering.SubMeshDescriptor[],System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    void, mesh_set_all_submeshes_from_array_direct,
+    (Il2CppObject* self, Il2CppArray* descs, int32_t start, int32_t count, int32_t flags)) {
+    ManagedSpanWrapper span{};
+    if (descs) {
+        span.begin = managed::array_data(descs);
+        span.length = int32_t(il2cpp::il2cpp_array_length(descs));
+    }
+    mesh_set_all_submeshes_from_array(managed::cached_ptr(self), &span, start, count, flags);
+}
+
+RADICAL_DIRECT_VOID4(
+    "UnityEngine.Mesh::SetAllSubMeshesAtOnceFromNativeArray(System.IntPtr,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+    mesh_set_all_submeshes_from_ptr_direct, mesh_set_all_submeshes_from_ptr, intptr_t, int32_t, int32_t, int32_t)
 RADICAL_DIRECT_VOID4(
     "UnityEngine.Mesh::GetArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array)",
     mesh_get_array_from_channel_direct, mesh_get_array_from_channel, int32_t, int32_t, int32_t, Il2CppArray*)
@@ -1038,3 +1370,10 @@ RADICAL_ICALL("UnityEngine.Mesh::GetBindposesNonAllocImpl(UnityEngine.Matrix4x4[
     const size_t n = std::min(cap, poses.size());
     if (n > 0) std::memcpy(managed::array_data(out_arr), poses.data(), n * sizeof(Matrix4));
 }
+
+RADICAL_DIRECT_VOID2("UnityEngine.Mesh::SetBindposesFromScript_NativeArray(System.IntPtr,System.Int32)",
+                     mesh_set_bindposes_native_array_direct, mesh_set_bindposes_native_array, intptr_t, int32_t)
+
+RADICAL_DIRECT_VOID4("UnityEngine.Mesh::InternalSetBoneWeights(System.IntPtr,System.Int32,System.IntPtr,System.Int32)",
+                     mesh_internal_set_bone_weights_direct, mesh_internal_set_bone_weights, intptr_t, int32_t, intptr_t,
+                     int32_t)

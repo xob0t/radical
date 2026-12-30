@@ -737,7 +737,7 @@ void Mesh::set_channel_internal(int ch, gfx::AttribFormat format, int dim, const
         return;
     }
     if (count > 0) {
-        if (dim < 1 || dim > 4) return;
+        if (dim < 1 || dim > 4 || format < gfx::AttribFormat::Float32 || format > gfx::AttribFormat::SInt32) return;
         const size_t fmt_bytes = gfx::attrib_format_bytes(format);
         size_t elem_bytes = 0, total_bytes = 0;
         if (fmt_bytes == 0 || !checked_mul_size(fmt_bytes, size_t(dim), elem_bytes) ||
@@ -1014,7 +1014,8 @@ bool Mesh::set_indices_internal(int submesh, int topology, const uint32_t* idx, 
         RWARN("mesh", "'%s': indices not set: the mesh isn't readable", name.c_str());
         return false;
     }
-    if (count < 0 || (count > 0 && !idx) || submesh >= kMaxSubMeshes) return false;
+    if (count < 0 || (count > 0 && !idx) || submesh < -1 || submesh >= kMaxSubMeshes || topology < 0 || topology > 5)
+        return false;
     ensure_loaded();
     bool fits16 = true;
     for (int i = 0; i < count; i++) {
