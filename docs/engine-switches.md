@@ -10,7 +10,7 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 |---|---|---|---|
 | `RADICAL_BATCHING` | once | Disables frame/material batching, tilemap bucketing, and canvas overlay compositing. | `runtime/render/batching.cpp` |
 | `RADICAL_GPU_SKIN` | once | Default **on** for reflected Vita palette programs. `0` forces CPU deformation. See [GXM shader buffers](#gxm-shader-buffers). | `runtime/render/skinning.cpp` |
-| `RADICAL_GPU_SKIN_SCALED` | once | Disables GPU vertex skinning for bones with uniform scale (falls back to CPU skinning). | `runtime/render/sprite.cpp` |
+| `RADICAL_GPU_SKIN_SCALED` | once | `0` rejects differing uniform bone scales within a shared influence group when normals require correction (falls back to CPU skinning; equal uniform scales stay on GPU). | `runtime/render/sprite.cpp` |
 | `RADICAL_PARALLEL_SKIN` | once (test hook) | Disables worker dispatch for CPU skinning. The main thread uses the same packed runs and ring writes. | `runtime/render/skinning.cpp` |
 | `RADICAL_GPU_INSTANCING` | once | Disables [GPU instancing](#gpu-instancing) of adjacent opaque meshes and mesh particles on GXM and D3D11. CPU batching and particle VB caching remain available. | `runtime/render/instancing.h` |
 | `RADICAL_DYNAMIC_BATCHING_3D` | once (test hook) | Disables Unity-style 3D dynamic mesh batching for contiguous small non-skinned `MeshRenderer` draws (`<= 300` verts, `<= 900` attributes; also off when `RADICAL_BATCHING=0`). | `runtime/render/batching.cpp` |

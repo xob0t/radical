@@ -7,7 +7,7 @@ Radical's C++ engine compiles with `vitasdk` (`-DCMAKE_TOOLCHAIN_FILE=$VITASDK/s
 | Path | Role |
 |---|---|
 | `runtime/core/platform_vita.cpp`, `native_thread.h` | Clocks, memory, dirs, and GC-exempt `NativeThread`s (`__real_sceKernelCreateThread`, 256 KiB stack) |
-| `runtime/serialize/io_vita.cpp`, `fd_pool.h`, `block_cache.h` | 64-bit `sceIoPread` FS, 56-FD LRU pool (`RADICAL_IO_FD_CAP`, `RADICAL_IO_FD_LIMIT`), adaptive `malloc`-backed block cache (12 MiB startup -> 1 MiB post-frame-0, up to 8 MiB bursts with >= 4 MiB headroom above Vita's 48 MiB `soft_reserve`; `RADICAL_IO_CACHE_BLOCKS`, `RADICAL_IO_CACHE_POST_STARTUP_BLOCKS`) |
+| `runtime/serialize/io_vita.cpp`, `fd_pool.h`, `block_cache.h` | 64-bit `sceIoPread` FS, 56-FD LRU pool (`RADICAL_IO_FD_CAP`, `RADICAL_IO_FD_LIMIT`), adaptive `malloc`-backed block cache (12 MiB startup -> 1 MiB post-frame-0, up to 8 MiB bursts leaving >= 4 MiB headroom after growth above Vita's 48 MiB `soft_reserve` plus reusable TLSF pool space; `RADICAL_IO_CACHE_BLOCKS`, `RADICAL_IO_CACHE_POST_STARTUP_BLOCKS`) |
 | `runtime/gfx/gxm/device_gxm.cpp`, `gxm_memory.h`, `gxm.h` | `sceGxm` `gfx::Device`, CDRAM/LPDDR heaps, memory/GPU-wait stats, RGBA4444/Morton helpers |
 | `runtime/gfx/gxm/shader_compiler.cpp`, `shader_cache.{h,cpp}` | `SceShaccCg` compilation, RGXC/RGXP cache validation (`validate_gxp`), RCGJ job codec |
 | `runtime/render/program_source.{h,cpp}`, `builtin_cg.cpp` | Cg program registry ([vita-shaders.md](vita-shaders.md)) |

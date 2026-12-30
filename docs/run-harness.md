@@ -53,7 +53,8 @@ For checks without a launch, `common.verified_dn2cpp_assembly(game, PACK, PACKAG
 | `RADICAL_AUDIO_REAL_VOICES=<n>` | Overrides `AudioManager` real voice cap (`1..512`; Vita default caps at `min(m_RealVoiceCount, 16)`) | `runtime/audio/audio.cpp` |
 | `RADICAL_RUN_IN_BACKGROUND=0\|1` | Overrides `PlayerSettings.runInBackground` | `runtime/player/player.cpp` |
 | `RADICAL_XINPUT=0\|1` | Windows XInput override (`0` disables; `1` polls physical pads even when hidden/scripted) | `runtime/input/xinput_win32.cpp` |
-| `RADICAL_RENDER_SHOT=<a,b,..>` | Writes `shot-<frame>-backbuffer.png` and `shot-<frame>-rt-<camera>.png` into `RADICAL_RENDER_PROBE_DIR` (`RADICAL_RENDER_PROBE`, `RADICAL_RENDER_PROBE_FRAME`, `RADICAL_RENDER_PROBE_SHADER` dump draw-call probe details) | `runtime/render/probe.cpp` |
+| `RADICAL_RENDER_SHOT=<a,b,..>` | Writes `shot-<frame>-backbuffer.png` and `shot-<frame>-rt-<camera>.png` into `RADICAL_RENDER_PROBE_DIR` | `runtime/render/renderer.cpp` |
+| `RADICAL_RENDER_PROBE=1` | Injects synthetic diagnostic draws/blits and saves `probe*.png` into `RADICAL_RENDER_PROBE_DIR` (`RADICAL_RENDER_PROBE_FRAME`, `RADICAL_RENDER_PROBE_SHADER`) | `runtime/render/probe.cpp` |
 | `RADICAL_ANIM_TRACE=1` | Logs Animator clip/property bindings | `runtime/animation/animator_binding.cpp`, `animator_timeline.cpp` |
 | `RADICAL_LOG_FIELDS=1`, `RADICAL_LOG_SCENE_DUMP=1` | Per-MonoBehaviour field dumps / per-GameObject scene dumps (verbose, off by default) | `runtime/assets/scene.cpp` |
 | `RADICAL_LOG_SYNC=1` | Synchronous log writes (only for chasing unhandled crashes) | `runtime/core/log.cpp` |
