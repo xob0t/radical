@@ -1181,6 +1181,61 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
                     )
                 self.assertFalse(out_base.exists())
 
+    def test_collect_shaders_streams_loose_files_one_at_a_time(self):
+        from unittest import mock
+        from types import SimpleNamespace
+        from UnityPy.files.SerializedFile import SerializedFile
+
+        data_dir = self.tmp / "Game_Data"
+        data_dir.mkdir()
+        for name in ("globalgamemanagers", "level0", "sharedassets0.assets"):
+            (data_dir / name).write_bytes(b"fake")
+
+        open_now = set()
+        peak_open = 0
+        visit_order = []
+
+        class FakeSF(SerializedFile):
+            def __init__(self, fname, objs, exts):
+                self.name = fname
+                self.objects = objs
+                self.externals = [SimpleNamespace(path=e) for e in exts]
+
+                def _dispose():
+                    open_now.discard(fname)
+
+                self.reader = SimpleNamespace(dispose=_dispose)
+
+        def _fake_obj(pid, class_id, tt):
+            return SimpleNamespace(path_id=pid, type=SimpleNamespace(value=class_id), read_typetree=lambda: tt)
+
+        table = {
+            "globalgamemanagers": (
+                {1: _fake_obj(1, 141, {"scenes": ["s0"]})},
+                ["sharedassets0.assets"],
+            ),
+            "level0": ({}, []),
+            "sharedassets0.assets": ({}, []),
+        }
+
+        def fake_load(path_str):
+            nonlocal peak_open
+            fname = Path(path_str).name
+            visit_order.append(fname)
+            open_now.add(fname)
+            peak_open = max(peak_open, len(open_now))
+            objs, exts = table[fname]
+            sf = FakeSF(fname, objs, exts)
+            return SimpleNamespace(files={fname: sf})
+
+        with mock.patch("UnityPy.load", side_effect=fake_load):
+            shaders = cg_jobs.collect_shaders_from_data_dir(data_dir)
+
+        self.assertEqual(shaders, [])
+        self.assertEqual(visit_order, ["globalgamemanagers", "level0", "sharedassets0.assets"])
+        self.assertEqual(peak_open, 1)
+        self.assertEqual(open_now, set())
+
 
 if __name__ == "__main__":
     unittest.main()

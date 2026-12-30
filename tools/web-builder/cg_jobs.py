@@ -13,7 +13,9 @@ Uses only the Python standard library for job generation and RCGJ encoding/decod
 files on disk (`collect_shaders_from_data_dir` / `generate_cg_jobs_from_data_dir`).
 """
 
+import collections
 from dataclasses import dataclass, field
+import gc
 import json
 from pathlib import Path
 import re
@@ -1372,17 +1374,40 @@ def collect_shaders_from_data_dir(
             raise CgJobsError("failed to load data.unity3d: not a valid UnityFS bundle")
         return bundle_members
 
-    order: list[tuple[str, object]] = []
     seen: set[str] = set()
+    shaders: list[ShaderSpec] = []
+    loose_loaded = 0
 
-    def _open_serialized(name: str):
+    def _collect_from_sf(file_name: str, sf) -> list[str]:
+        for obj in sf.objects.values():
+            if obj.type.value != 48:  # Shader
+                continue
+            try:
+                tt = obj.read_typetree()
+            except Exception as exc:  # noqa: BLE001
+                raise CgJobsError(f"{file_name}: failed to read Shader object {obj.path_id}: {exc}") from None
+            spec = parse_shader_object(tt, cg_shader_names=cg_shader_names)
+            if spec is not None:
+                shaders.append(spec)
+        exts = []
+        for ext in getattr(sf, "externals", ()):
+            ext_path = getattr(ext, "path", "")
+            if ext_path:
+                exts.append(_external_name(str(ext_path)))
+        return exts
+
+    def _process_serialized(name: str, *, read_build_settings: bool = False):
+        """Loads one serialized file (loose or from `data.unity3d`), extracts its Shaders and external names,
+        and immediately releases loose `UnityPy` environments so browser Pyodide heaps don't retain every
+        serialized file simultaneously. Returns `(found, scene_count, externals)`."""
+        nonlocal loose_loaded
         norm = name.replace("\\", "/")
         key = norm.lower()
         if key in seen:
-            return None
+            return False, 0, []
         seen.add(key)
         if Path(norm).suffix.lower() in _SKIP_DATA_SUFFIXES:
-            return None
+            return False, 0, []
 
         disk_path = _resolve_disk_file(norm)
         if disk_path is not None:
@@ -1390,70 +1415,78 @@ def collect_shaders_from_data_dir(
                 env = UnityPy.load(str(disk_path))
             except Exception as exc:  # noqa: BLE001
                 raise CgJobsError(f"failed to load serialized file {norm}: {exc}") from None
-            opened_envs.append(env)
-            sfs = [f for f in env.files.values() if isinstance(f, SerializedFile)]
-            if not sfs:
-                raise CgJobsError(f"failed to load serialized file {norm}: not a valid Unity serialized file")
-            for sf in sfs:
-                order.append((norm, sf))
-            return sfs[0]
+            try:
+                sfs = [f for f in env.files.values() if isinstance(f, SerializedFile)]
+                if not sfs:
+                    raise CgJobsError(f"failed to load serialized file {norm}: not a valid Unity serialized file")
+                scene_count = 0
+                if read_build_settings:
+                    for obj in sfs[0].objects.values():
+                        if obj.type.value != 141:  # BuildSettings
+                            continue
+                        try:
+                            bs = obj.read_typetree()
+                        except Exception as exc:  # noqa: BLE001
+                            raise CgJobsError(
+                                f"{norm}: failed to read BuildSettings object {obj.path_id}: {exc}"
+                            ) from None
+                        scene_count = max(scene_count, len(bs.get("scenes") or ()))
+                exts: list[str] = []
+                for sf in sfs:
+                    exts.extend(_collect_from_sf(norm, sf))
+                return True, scene_count, exts
+            finally:
+                _close_unitypy_env(env)
+                del env
+                loose_loaded += 1
+                if loose_loaded % 8 == 0:
+                    gc.collect()
 
         members = _ensure_data_bundle()
         if key in members:
             member = members[key]
             if not isinstance(member, SerializedFile):
                 raise CgJobsError(f"failed to load serialized file {norm} from data.unity3d: not a valid Unity serialized file")
-            order.append((norm, member))
-            return member
+            scene_count = 0
+            if read_build_settings:
+                for obj in member.objects.values():
+                    if obj.type.value != 141:  # BuildSettings
+                        continue
+                    try:
+                        bs = obj.read_typetree()
+                    except Exception as exc:  # noqa: BLE001
+                        raise CgJobsError(
+                            f"{norm}: failed to read BuildSettings object {obj.path_id}: {exc}"
+                        ) from None
+                    scene_count = len(bs.get("scenes") or ())
+            exts = _collect_from_sf(norm, member)
+            return True, scene_count, exts
 
-        return None
+        return False, 0, []
 
     try:
-        root_name = "globalgamemanagers"
-        ggm = _open_serialized(root_name)
-        if ggm is None:
-            root_name = "mainData"
-            ggm = _open_serialized(root_name)
-        if ggm is None:
+        found, scene_count, root_exts = _process_serialized("globalgamemanagers", read_build_settings=True)
+        if not found:
+            found, scene_count, root_exts = _process_serialized("mainData", read_build_settings=True)
+        if not found:
             raise CgJobsError(f"no globalgamemanagers (or mainData) found in {root}")
 
-        for obj in ggm.objects.values():
-            if obj.type.value != 141:  # BuildSettings
-                continue
-            try:
-                bs = obj.read_typetree()
-            except Exception as exc:  # noqa: BLE001
-                raise CgJobsError(f"{root_name}: failed to read BuildSettings object {obj.path_id}: {exc}") from None
-            for i in range(len(bs.get("scenes") or ())):
-                _open_serialized(f"level{i}")
+        # Follow BuildSettings levels first, then externals in BFS order (matching AssetDatabase::discover()).
+        queue: collections.deque[str] = collections.deque(f"level{i}" for i in range(scene_count))
+        queue.extend(root_exts)
+        while queue:
+            cur_name = queue.popleft()
+            ok, _, exts = _process_serialized(cur_name)
+            if ok:
+                queue.extend(exts)
 
-        # Follow externals until nothing new opens (matching AssetDatabase::discover()).
-        idx = 0
-        while idx < len(order):
-            _, sf = order[idx]
-            idx += 1
-            for ext in getattr(sf, "externals", ()):
-                ext_path = getattr(ext, "path", "")
-                if not ext_path:
-                    continue
-                _open_serialized(_external_name(str(ext_path)))
-
-        shaders: list[ShaderSpec] = []
-        for file_name, sf in order:
-            for obj in sf.objects.values():
-                if obj.type.value != 48:  # Shader
-                    continue
-                try:
-                    tt = obj.read_typetree()
-                except Exception as exc:  # noqa: BLE001
-                    raise CgJobsError(f"{file_name}: failed to read Shader object {obj.path_id}: {exc}") from None
-                spec = parse_shader_object(tt, cg_shader_names=cg_shader_names)
-                if spec is not None:
-                    shaders.append(spec)
         return shaders
     finally:
         for env in opened_envs:
             _close_unitypy_env(env)
+        opened_envs.clear()
+        bundle_members.clear()
+        gc.collect()
 
 
 # ---- Main job enumerator (matching hosts/common/host_common.cpp::export_cg_jobs) -------------------------------
