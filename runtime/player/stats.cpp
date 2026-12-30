@@ -419,6 +419,9 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
                 h.add(at.layers.capacity() * sizeof(std::vector<PlayableDirector::AnimationClipState>));
                 for (const auto& l : at.layers) h.add(l.capacity() * sizeof(PlayableDirector::AnimationClipState));
             }
+            h.add(pd->audio_tracks.capacity() * sizeof(PlayableDirector::AudioTrackState));
+            for (const auto& at : pd->audio_tracks)
+                h.add(at.clips.capacity() * sizeof(PlayableDirector::AudioClipState));
             break;
         }
         case ClassID::AnimationClip: {
