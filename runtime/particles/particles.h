@@ -498,6 +498,8 @@ struct TriggerParticleEntry {
 
 // Per-system transient collision/trigger buffers; null when neither module has fired on this system.
 struct ParticlePhysicsState {
+    static constexpr uint32_t kInvalidTriggerLiveIndex = ~uint32_t(0);
+
     std::vector<ParticleCollisionEvent> collision_events;
     std::vector<int32_t> collision_notify_gos;       // unique target_go_ids to send OnParticleCollision to this frame
     std::vector<TriggerParticleEntry> trigger_events[4];  // indexed by ParticleSystemTriggerEventType (0..3)
@@ -508,6 +510,19 @@ struct ParticlePhysicsState {
         collision_notify_gos.clear();
         for (auto& v : trigger_events) v.clear();
         trigger_callback_pending = false;
+    }
+
+    // Keep recorded trigger live_index values synchronized when swap-removing a dead particle from ps->particles.
+    void on_particle_swap_remove(uint32_t removed_index, uint32_t moved_from_index) {
+        for (auto& list : trigger_events) {
+            for (TriggerParticleEntry& e : list) {
+                if (e.live_index == removed_index) {
+                    e.live_index = kInvalidTriggerLiveIndex;
+                } else if (e.live_index == moved_from_index) {
+                    e.live_index = removed_index;
+                }
+            }
+        }
     }
 };
 

@@ -4513,6 +4513,12 @@ void for_each_native_ref(Object* o, F&& f) {
                 if (cfg.sub_emitters) {
                     for (const auto& se : cfg.sub_emitters.raw()->emitters) by_id(se.system_id);
                 }
+                if (cfg.collision) {
+                    for (int32_t pid : cfg.collision.raw()->plane_ids) by_id(pid);
+                }
+                if (cfg.trigger) {
+                    for (int32_t cid : cfg.trigger.raw()->collider_ids) by_id(cid);
+                }
             }
             break;
         }

@@ -788,6 +788,13 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
     n = std::clamp(n, 0, std::max(0, max - offset));
     // Unity keeps the particles before `offset` and replaces the rest with the array's.
     ps->particles.resize(size_t(offset));
+    if (ps->physics_state) {
+        for (auto& list : ps->physics_state->trigger_events) {
+            for (TriggerParticleEntry& e : list) {
+                if (e.live_index >= uint32_t(offset)) e.live_index = ParticlePhysicsState::kInvalidTriggerLiveIndex;
+            }
+        }
+    }
     if (ps->particles.capacity() < size_t(offset + n)) ps->particles.reserve(size_t(offset + n));
     const auto* in = static_cast<const ManagedParticle*>(w->data);
     for (int32_t i = 0; i < n; i++) {
@@ -1726,6 +1733,8 @@ PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, sendCollisionMessages, bool,
                         v.send_collision_messages, v.send_collision_messages = x, false)
 PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, enableDynamicColliders, bool, "System.Boolean",
                         v.enable_dynamic_colliders, v.enable_dynamic_colliders = x, true)
+PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, enableInteriorCollisions, bool, "System.Boolean",
+                        v.interior_collisions, v.interior_collisions = x, false)
 PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, maxCollisionShapes, int32_t, "System.Int32",
                         v.max_collision_shapes, v.max_collision_shapes = std::max(0, x), 256)
 PS_OPT_MODULE_PROP_BOTH(CollisionModule, collision, minKillSpeed, float, "System.Single", v.min_kill_speed,
@@ -1896,10 +1905,32 @@ RADICAL_ICALL(
     collision_remove_plane(m, index);
 }
 RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::RemovePlaneObject_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,System.IntPtr)",
+    void, collision_remove_plane_object, (ModuleRef* m, intptr_t tr)) {
+    if (ParticleSystem* ps = for_write(m); ps && ps->cfg().collision) {
+        Object* o = object_from_ptr(tr);
+        if (!o) return;
+        auto& ids = ps->edit().collision.ensure().plane_ids;
+        ids.erase(std::remove(ids.begin(), ids.end(), o->instance_id), ids.end());
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/CollisionModule::RemovePlaneObject_Injected(UnityEngine.ParticleSystem/"
+    "CollisionModule&,UnityEngine.Transform)",
+    void, collision_remove_plane_object_2020, (ModuleRef* m, Il2CppObject* tr)) {
+    collision_remove_plane_object(m, managed::cached_ptr(tr));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::RemovePlane(UnityEngine.Transform)", void,
+              collision_remove_plane_object_direct, (ModuleRef* m, Il2CppObject* tr)) {
+    collision_remove_plane_object(m, managed::cached_ptr(tr));
+}
+RADICAL_ICALL(
     "UnityEngine.ParticleSystem/CollisionModule::SetPlane_Injected(UnityEngine.ParticleSystem/"
     "CollisionModule&,System.Int32,System.IntPtr)",
     void, collision_set_plane, (ModuleRef* m, int32_t index, intptr_t tr)) {
-    if (ParticleSystem* ps = for_write(m); ps && index >= 0) {
+    constexpr int32_t kMaxPlaneIndex = 1024;
+    if (ParticleSystem* ps = for_write(m); ps && index >= 0 && index <= kMaxPlaneIndex) {
         auto& ids = ps->edit().collision.ensure().plane_ids;
         if (size_t(index) >= ids.size()) ids.resize(size_t(index) + 1, 0);
         Object* o = object_from_ptr(tr);
@@ -1992,10 +2023,32 @@ RADICAL_ICALL(
     trigger_remove_collider(m, index);
 }
 RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::RemoveColliderObject_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,System.IntPtr)",
+    void, trigger_remove_collider_object, (ModuleRef* m, intptr_t col)) {
+    if (ParticleSystem* ps = for_write(m); ps && ps->cfg().trigger) {
+        Object* o = object_from_ptr(col);
+        if (!o) return;
+        auto& ids = ps->edit().trigger.ensure().collider_ids;
+        ids.erase(std::remove(ids.begin(), ids.end(), o->instance_id), ids.end());
+    }
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystem/TriggerModule::RemoveColliderObject_Injected(UnityEngine.ParticleSystem/"
+    "TriggerModule&,UnityEngine.Component)",
+    void, trigger_remove_collider_object_2020, (ModuleRef* m, Il2CppObject* col)) {
+    trigger_remove_collider_object(m, managed::cached_ptr(col));
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/TriggerModule::RemoveCollider(UnityEngine.Component)", void,
+              trigger_remove_collider_object_direct, (ModuleRef* m, Il2CppObject* col)) {
+    trigger_remove_collider_object(m, managed::cached_ptr(col));
+}
+RADICAL_ICALL(
     "UnityEngine.ParticleSystem/TriggerModule::SetCollider_Injected(UnityEngine.ParticleSystem/"
     "TriggerModule&,System.Int32,System.IntPtr)",
     void, trigger_set_collider, (ModuleRef* m, int32_t index, intptr_t col)) {
-    if (ParticleSystem* ps = for_write(m); ps && index >= 0) {
+    constexpr int32_t kMaxColliderIndex = 1024;
+    if (ParticleSystem* ps = for_write(m); ps && index >= 0 && index <= kMaxColliderIndex) {
         auto& ids = ps->edit().trigger.ensure().collider_ids;
         if (size_t(index) >= ids.size()) ids.resize(size_t(index) + 1, 0);
         Object* o = object_from_ptr(col);
@@ -2075,11 +2128,12 @@ void apply_trigger_particles(ParticleSystem* ps, int32_t type, const ManagedPart
     for (size_t k = 0; k < n; ++k) {
         const size_t slot = size_t(offset) + k;
         TriggerParticleEntry& entry = entries[slot];
+        if (entry.live_index == ParticlePhysicsState::kInvalidTriggerLiveIndex) continue;
         Particle updated = particle_from_managed(data[slot]);
         size_t live = ps->particles.size();
         if (entry.live_index < ps->particles.size() && ps->particles[entry.live_index].seed == entry.particle.seed) {
             live = entry.live_index;
-        } else {
+        } else if (entry.particle.seed != 0) {
             for (size_t j = 0; j < ps->particles.size(); ++j) {
                 if (ps->particles[j].seed == entry.particle.seed) {
                     live = j;
@@ -2100,6 +2154,7 @@ void apply_trigger_particles(ParticleSystem* ps, int32_t type, const ManagedPart
         auto& v = ps->particles;
         for (size_t i = 0; i < v.size();) {
             if (!(v[i].lifetime > 0.0f)) {
+                ps->physics_state->on_particle_swap_remove(uint32_t(i), uint32_t(v.size() - 1));
                 v[i] = v.back();
                 v.pop_back();
             } else {
@@ -2111,6 +2166,21 @@ void apply_trigger_particles(ParticleSystem* ps, int32_t type, const ManagedPart
 }
 
 }  // namespace
+
+// ParticleCollisionEvent.colliderComponent (Unity 6000.3 EntityId&, Unity 6000.0 Int32, Unity 2020 direct).
+RADICAL_ICALL("UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent_Injected(UnityEngine.EntityId&)",
+              intptr_t, particle_collision_event_to_collider_6000_3, (int32_t* entity_id)) {
+    if (!entity_id || *entity_id == 0) return 0;
+    return managed::return_object(find_object(*entity_id));
+}
+RADICAL_ICALL("UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent_Injected(System.Int32)", intptr_t,
+              particle_collision_event_to_collider_6000_0, (int32_t instance_id)) {
+    return instance_id ? managed::return_object(find_object(instance_id)) : 0;
+}
+RADICAL_ICALL("UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent(System.Int32)", Il2CppObject*,
+              particle_collision_event_to_collider_2020, (int32_t instance_id)) {
+    return instance_id ? managed::wrapper_of(find_object(instance_id)) : nullptr;
+}
 
 RADICAL_ICALL("UnityEngine.ParticleSystemExtensionsImpl::GetSafeCollisionEventSize_Injected(System.IntPtr)", int32_t,
               ps_ext_get_safe_collision_event_size_injected, (intptr_t ps_ptr)) {
@@ -2242,6 +2312,14 @@ RADICAL_ICALL(
     "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles(UnityEngine.ParticleSystem,System.Int32,"
     "System.Object,System.Int32,System.Int32)",
     void, ps_ext_set_trigger_particles_obj,
+    (Il2CppObject* ps_obj, int32_t type, Il2CppObject* list, int32_t offset, int32_t count)) {
+    ps_ext_set_trigger_particles_obj_injected(managed::cached_ptr(ps_obj), type, list, offset, count);
+}
+
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles(UnityEngine.ParticleSystem,System.Int32,"
+    "System.Collections.Generic.List_UnityEngine_ParticleSystem_Particle,System.Int32,System.Int32)",
+    void, ps_ext_set_trigger_particles_list,
     (Il2CppObject* ps_obj, int32_t type, Il2CppObject* list, int32_t offset, int32_t count)) {
     ps_ext_set_trigger_particles_obj_injected(managed::cached_ptr(ps_obj), type, list, offset, count);
 }

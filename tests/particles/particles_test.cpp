@@ -7662,6 +7662,529 @@ int main() {
             }
         }
 
+        // 4. CollisionModule 2D edge cases: queriesStartInColliders = false, enableInteriorCollisions,
+        //    corner hits (rejected fraction==0 wall A must not mask wall B), Local-space moving emitter sweep.
+        {
+            physics2d::reset_for_test();
+            using SetBool = void (*)(Il2CppObject**, bool);
+            using GetBool = bool (*)(Il2CppObject**);
+            const auto col_get_int = test::test_icall<GetBool>(
+                "UnityEngine.ParticleSystem/CollisionModule::get_enableInteriorCollisions()");
+            const auto col_set_int = test::test_icall<SetBool>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_enableInteriorCollisions(System.Boolean)");
+            const auto col_get_int_inj = test::test_icall<GetBool>(
+                "UnityEngine.ParticleSystem/CollisionModule::get_enableInteriorCollisions_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&)");
+            const auto col_set_int_inj = test::test_icall<SetBool>(
+                "UnityEngine.ParticleSystem/CollisionModule::set_enableInteriorCollisions_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&,System.Boolean)");
+            expect(col_get_int && col_set_int && col_get_int_inj && col_set_int_inj,
+                   "CollisionModule enableInteriorCollisions direct and _Injected icalls registered");
+
+            // Disable global Physics2D.queriesStartInColliders to verify particle casts override it.
+            physics2d::settings().queries_start_in_colliders = false;
+
+            // Floor A (top edge y = 0.0) and vertical Wall B (left edge x = 1.5) forming a corner.
+            GameObject* floor_go = make_go("corner-floor", {0.0f, -0.5f, 0.0f});
+            auto* floor_col = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            floor_col->size = {10.0f, 1.0f};  // y in [-1.0, 0.0]
+            floor_go->add_component(floor_col);
+
+            GameObject* wall_go = make_go("corner-wall", {2.0f, 1.0f, 0.0f});
+            auto* wall_col = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            wall_col->size = {1.0f, 4.0f};  // x in [1.5, 2.5]
+            wall_go->add_component(wall_col);
+
+            ParticleSystem* ps = make_system("col2d-corner-ps", {0.0f, 0.0f, 0.0f});
+            ps->edit().main.simulation_space = 1;  // World
+            CollisionModule& cm = ps->edit().collision.ensure();
+            cm.enabled = true;
+            cm.type = 1;  // World
+            cm.mode = 1;  // Collision2D
+            cm.bounce = MinMaxCurve(1.0f);
+            cm.dampen = MinMaxCurve(0.0f);
+            cm.radius_scale = 1.0f;
+            cm.interior_collisions = false;
+
+            intptr_t ps_cached = reinterpret_cast<intptr_t>(ps);
+            auto* ps_ref = reinterpret_cast<Il2CppObject*>(&ps_cached);
+            if (col_get_int && col_set_int && col_get_int_inj && col_set_int_inj) {
+                expect(!col_get_int(&ps_ref) && !col_get_int_inj(&ps_ref),
+                       "enableInteriorCollisions defaults to false");
+                col_set_int(&ps_ref, true);
+                expect(col_get_int(&ps_ref) && col_get_int_inj(&ps_ref) && ps->cfg().collision.get().interior_collisions,
+                       "set_enableInteriorCollisions updates interior_collisions");
+                col_set_int_inj(&ps_ref, false);
+                expect(!col_get_int(&ps_ref) && !ps->cfg().collision.get().interior_collisions,
+                       "set_enableInteriorCollisions_Injected updates interior_collisions");
+            }
+
+            // 4a. Particle with radius 0.2 starts grazing floor (y=0.15 -> circle overlaps floor y=0 at fraction==0,
+            //     center p0 outside floor) moving DOWN into floor: MUST bounce up even with queriesStartInColliders=false.
+            Particle p_graze{};
+            p_graze.position = {0.0f, 0.15f, 0.0f};
+            p_graze.velocity = {0.0f, -10.0f, 0.0f};
+            p_graze.start_size = {0.4f, 0.4f, 0.4f};  // radius = 0.2
+            p_graze.lifetime = p_graze.start_lifetime = 5.0f;
+            p_graze.seed = 801u;
+            emit_particle(ps, p_graze);
+            step(ps, 0.1f);
+            expect(ps->particle_count() == 1 && ps->particles[0].velocity.y > 5.0f && ps->particles[0].position.y >= 0.0f,
+                   "grazing fraction==0 particle moving into wall bounces even with queriesStartInColliders=false");
+
+            // 4b. Corner hit: particle starts grazing floor (y=0.15, radius=0.2 -> fraction==0 against floor)
+            //     moving UP-RIGHT (+10, +2) away from floor and INTO wall B at x=1.5:
+            //     rejected fraction==0 floor hit inside accept_hit must NOT mask wall B!
+            clear(ps);
+            Particle p_corner{};
+            p_corner.position = {1.0f, 0.15f, 0.0f};
+            p_corner.velocity = {10.0f, 2.0f, 0.0f};
+            p_corner.start_size = {0.4f, 0.4f, 0.4f};  // radius = 0.2
+            p_corner.lifetime = p_corner.start_lifetime = 5.0f;
+            p_corner.seed = 802u;
+            emit_particle(ps, p_corner);
+            step(ps, 0.1f);  // x: 1.0 -> 2.0 crosses wall B left face x=1.5
+            expect(ps->particle_count() == 1 && ps->particles[0].velocity.x < -5.0f &&
+                       ps->particles[0].position.x <= 1.5f,
+                   "rejected fraction==0 floor hit does not prevent corner bounce off wall B");
+
+            // 4c. Zero-radius raycast path: particle starts strictly INSIDE an enclosing collider A (x in [-0.5, 0.5])
+            //     heading right toward wall B (x in [1.5, 2.5]) with queriesStartInColliders=false:
+            //     - interior_collisions=false -> skips A and bounces off wall B!
+            //     - interior_collisions=true  -> bounces immediately inside A!
+            GameObject* box_a_go = make_go("interior-box-a", {0.0f, 1.0f, 0.0f});
+            auto* box_a_col = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            box_a_col->size = {1.0f, 1.0f};  // x in [-0.5, 0.5], y in [0.5, 1.5]
+            box_a_go->add_component(box_a_col);
+
+            clear(ps);
+            ps->edit().collision.ensure().interior_collisions = false;
+            Particle p_ray{};
+            p_ray.position = {0.0f, 1.0f, 0.0f};  // strictly inside box_a
+            p_ray.velocity = {25.0f, 0.0f, 0.0f};
+            p_ray.start_size = {0.0f, 0.0f, 0.0f};  // radius = 0 -> raycast path
+            p_ray.lifetime = p_ray.start_lifetime = 5.0f;
+            p_ray.seed = 803u;
+            emit_particle(ps, p_ray);
+            step(ps, 0.1f);  // 0.0 -> 2.5, skips box_a, hits wall B at x=1.5
+            const bool ray_skip_a_hit_b = ps->particle_count() == 1 && ps->particles[0].velocity.x < -10.0f &&
+                                          ps->particles[0].position.x > 1.0f && ps->particles[0].position.x <= 1.5f;
+
+            clear(ps);
+            ps->edit().collision.ensure().interior_collisions = true;
+            emit_particle(ps, p_ray);
+            step(ps, 0.1f);  // interior collision immediately at x=0.0 inside box_a even with queriesStartInColliders=false
+            const bool ray_hit_a_interior = ps->particle_count() == 1 && ps->particles[0].velocity.x < -10.0f &&
+                                            ps->particles[0].position.x < 0.5f;
+            expect(ray_skip_a_hit_b && ray_hit_a_interior,
+                   "raycast collision respects enableInteriorCollisions and scans past interior collider even when queriesStartInColliders=false");
+
+            // 4d. Local simulation space: stationary local particle carried across wall B by emitter motion sweeps cleanly.
+            ParticleSystem* ps_loc = make_system("col2d-local-sweep", {0.5f, 1.0f, 0.0f});
+            ps_loc->edit().main.simulation_space = 0;  // Local
+            CollisionModule& lcm = ps_loc->edit().collision.ensure();
+            lcm.enabled = true;
+            lcm.type = 1;
+            lcm.mode = 1;
+            lcm.bounce = MinMaxCurve(0.5f);
+            lcm.dampen = MinMaxCurve(0.0f);
+            lcm.interior_collisions = false;
+            Particle p_loc{};
+            p_loc.position = {0.0f, 0.0f, 0.0f};
+            p_loc.velocity = {0.0f, 0.0f, 0.0f};
+            p_loc.start_size = {0.2f, 0.2f, 0.2f};
+            p_loc.lifetime = p_loc.start_lifetime = 5.0f;
+            p_loc.seed = 804u;
+            emit_particle(ps_loc, p_loc);
+            step(ps_loc, 0.01f);  // establish last_world_pos at x = 0.5
+            ps_loc->game_object->transform()->set_local_position({2.2f, 1.0f, 0.0f});  // move across wall B (x=1.5)
+            step(ps_loc, 0.05f);
+            // World position after hit must remain on left side of wall B (world x <= 1.5), i.e. local x <= -0.7.
+            const float world_x_after = 2.2f + (ps_loc->particle_count() ? ps_loc->particles[0].position.x : 99.0f);
+            expect(ps_loc->particle_count() == 1 && world_x_after <= 1.5f,
+                   "Local simulation space sweeps from prev_emitter_pos when emitter moves across a 2D collider");
+
+            physics2d::settings().queries_start_in_colliders = true;
+        }
+
+        // 5. simulate(..., restart=false) honors deferred ps->needs_prewarm.
+        {
+            ParticleSystem* ps_pw = make_system("sim-prewarm");
+            SystemConfig& cfg = ps_pw->edit();
+            cfg.main.duration = 1.0f;
+            cfg.main.looping = true;
+            cfg.main.prewarm = true;
+            cfg.main.play_on_awake = false;
+            cfg.main.start_lifetime = MinMaxCurve(2.0f);
+            cfg.emission.enabled = true;
+            cfg.emission.rate_over_time = MinMaxCurve(20.0f);
+            play(ps_pw);
+            const bool armed = ps_pw->needs_prewarm && ps_pw->particle_count() == 0;
+            simulate(ps_pw, 0.05f, /*restart=*/false, /*fixed_time_step=*/true);
+            expect(armed && !ps_pw->needs_prewarm && ps_pw->particle_count() >= 15,
+                   "simulate(restart=false) runs deferred prewarm before advancing substeps");
+        }
+
+        // 6. Multi-substep TriggerModule swap-remove & seed==0 SetTriggerParticles + stale trigger_inside clearing.
+        {
+            physics2d::reset_for_test();
+            using GetTrigSize = int32_t (*)(intptr_t, int32_t);
+            using GetTrigList = int32_t (*)(intptr_t, int32_t, bindings::BlittableListWrapper*);
+            using SetTrigList = void (*)(intptr_t, int32_t, bindings::BlittableListWrapper*, int32_t, int32_t);
+            const auto get_safe_trig_size = test::test_icall<GetTrigSize>(
+                "UnityEngine.ParticleSystemExtensionsImpl::GetSafeTriggerParticlesSize_Injected("
+                "System.IntPtr,System.Int32)");
+            const auto get_trig_list = test::test_icall<GetTrigList>(
+                "UnityEngine.ParticleSystemExtensionsImpl::GetTriggerParticles_Injected("
+                "System.IntPtr,System.Int32,UnityEngine.Bindings.BlittableListWrapper&)");
+            const auto set_trig_list = test::test_icall<SetTrigList>(
+                "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles_Injected("
+                "System.IntPtr,System.Int32,UnityEngine.Bindings.BlittableListWrapper&,System.Int32,System.Int32)");
+
+            GameObject* zone_go = make_go("substep-trig-zone", {2.0f, 0.0f, 0.0f});
+            auto* zone_col = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            zone_col->size = {2.0f, 2.0f};  // x in [1, 3]
+            zone_col->is_trigger = true;
+            zone_go->add_component(zone_col);
+
+            ParticleSystem* ps = make_system("substep-trig-ps");
+            ps->edit().main.simulation_space = 1;  // World
+            ps->edit().main.play_on_awake = false;
+            ps->edit().emission.enabled = false;
+            TriggerModule& tm = ps->edit().trigger.ensure();
+            tm.enabled = true;
+            tm.enter = 2;   // Callback
+            tm.inside = 2;  // Callback
+            tm.exit = 0;
+            tm.outside = 0;
+            tm.collider_ids = {zone_col->instance_id};
+            attach_listener(ps->game_object);
+
+            // Emit 3 particles ALL with seed == 0. Also verify emit_particle resets trigger_inside = false.
+            Particle p0{};
+            p0.position = {2.0f, 0.0f, 0.0f};
+            p0.start_size = {0.2f, 0.2f, 0.2f};
+            p0.lifetime = p0.start_lifetime = 0.06f;  // alive in substep 0 (0.05s), dies in substep 1 (0.05s)
+            p0.start_color = 0x01010101u;
+            p0.seed = 0u;
+            p0.trigger_inside = true;  // emit_particle must clear this to false!
+            emit_particle(ps, p0);
+            const bool emit_cleared_inside = ps->particle_count() == 1 && !ps->particles[0].trigger_inside;
+
+            Particle p1{};
+            p1.position = {-5.0f, 0.0f, 0.0f};  // outside trigger, seed == 0
+            p1.start_size = {0.2f, 0.2f, 0.2f};
+            p1.lifetime = p1.start_lifetime = 5.0f;
+            p1.start_color = 0x02020202u;
+            p1.seed = 0u;
+            emit_particle(ps, p1);
+
+            Particle p2{};
+            p2.position = {2.2f, 0.0f, 0.0f};  // inside trigger at slot 2 -> swap-moved to slot 0 when p0 dies
+            p2.start_size = {0.2f, 0.2f, 0.2f};
+            p2.lifetime = p2.start_lifetime = 5.0f;
+            p2.start_color = 0x03030303u;
+            p2.seed = 0u;
+            emit_particle(ps, p2);
+
+            // Force 2 substeps (dt=0.10, max_step=0.05).
+            msg_log.triggers.clear();
+            update(0.10f, 0.10f, 0.05f);
+
+            const int32_t enter_sz = get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 2);
+            const int32_t inside_sz = get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 0);
+            FakeManagedParticle tp_buf[4]{};
+            bindings::BlittableListWrapper tlw{};
+            tlw.array.data = tp_buf;
+            tlw.array.size = 4;
+            const int32_t got_in = get_trig_list(reinterpret_cast<intptr_t>(ps), 0, &tlw);
+            // Modify both returned Inside entries: [0] was dead p0 (must NOT clobber outside p1 with seed==0!),
+            // [1] is alive p2 now at slot 0 (MUST update p2!).
+            if (got_in == 2) {
+                tp_buf[0].start_color = 0xdeadbeefu;
+                tp_buf[1].start_color = 0x11223344u;
+                set_trig_list(reinterpret_cast<intptr_t>(ps), 0, &tlw, 0, got_in);
+            }
+            const bool swap_seed0_ok = emit_cleared_inside && ps->particle_count() == 2 && enter_sz == 2 &&
+                                       inside_sz == 2 && got_in == 2 &&
+                                       ps->particles[0].start_color == 0x11223344u &&
+                                       ps->particles[1].start_color == 0x02020202u;
+            expect(swap_seed0_ok,
+                   "multi-substep TriggerModule swap-remove updates live_index and prevents seed==0 SetTriggerParticles mismatch");
+
+            // Stale trigger_inside clearing when trig_cols becomes empty while exit==0 && outside==0.
+            ps->edit().trigger.ensure().collider_ids.clear();
+            step(ps, 0.02f);  // trig_cols empty -> must clear p2.trigger_inside
+            const bool cleared_when_empty = ps->particle_count() == 2 && !ps->particles[0].trigger_inside;
+            ps->edit().trigger.ensure().collider_ids = {zone_col->instance_id};
+            step(ps, 0.02f);  // re-added collider -> p2 should trigger Enter again!
+            const int32_t reenter_sz = get_safe_trig_size(reinterpret_cast<intptr_t>(ps), 2);
+            expect(cleared_when_empty && reenter_sz == 1,
+                   "TriggerModule clears trigger_inside when collider list becomes empty so re-adding fires Enter");
+        }
+
+        // 7. New Unity 6000 / 2020 icalls: ParticleCollisionEvent::InstanceIDToColliderComponent*,
+        //    RemovePlaneObject / RemoveColliderObject, SetPlane/SetCollider index guard, SetTriggerParticles(List).
+        {
+            using EntityIdToCol = intptr_t (*)(int32_t*);
+            using IntToColInj = intptr_t (*)(int32_t);
+            using IntToColDirect = Il2CppObject* (*)(int32_t);
+            using AddObj = void (*)(Il2CppObject**, intptr_t);
+            using SetObjIdx = void (*)(Il2CppObject**, int32_t, intptr_t);
+            using GetCount = int32_t (*)(Il2CppObject**);
+            using SetTrigListDirect = void (*)(Il2CppObject*, int32_t, Il2CppObject*, int32_t, int32_t);
+
+            const auto pce_6000_3 = test::test_icall<EntityIdToCol>(
+                "UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent_Injected(UnityEngine.EntityId&)");
+            const auto pce_6000_0 = test::test_icall<IntToColInj>(
+                "UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent_Injected(System.Int32)");
+            const auto pce_2020 = test::test_icall<IntToColDirect>(
+                "UnityEngine.ParticleCollisionEvent::InstanceIDToColliderComponent(System.Int32)");
+            const auto col_add_plane = test::test_icall<AddObj>(
+                "UnityEngine.ParticleSystem/CollisionModule::AddPlane_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&,System.IntPtr)");
+            const auto col_set_plane = test::test_icall<SetObjIdx>(
+                "UnityEngine.ParticleSystem/CollisionModule::SetPlane_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&,System.Int32,System.IntPtr)");
+            const auto col_rem_plane_obj = test::test_icall<AddObj>(
+                "UnityEngine.ParticleSystem/CollisionModule::RemovePlaneObject_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&,System.IntPtr)");
+            const auto col_rem_plane_2020 = test::test_icall<void (*)(Il2CppObject**, Il2CppObject*)>(
+                "UnityEngine.ParticleSystem/CollisionModule::RemovePlaneObject_Injected("
+                "UnityEngine.ParticleSystem/CollisionModule&,UnityEngine.Transform)");
+            const auto col_rem_plane_dir = test::test_icall<void (*)(Il2CppObject**, Il2CppObject*)>(
+                "UnityEngine.ParticleSystem/CollisionModule::RemovePlane(UnityEngine.Transform)");
+            const auto col_plane_count = test::test_icall<GetCount>(
+                "UnityEngine.ParticleSystem/CollisionModule::get_planeCount()");
+            const auto tr_add_col = test::test_icall<AddObj>(
+                "UnityEngine.ParticleSystem/TriggerModule::AddCollider_Injected("
+                "UnityEngine.ParticleSystem/TriggerModule&,System.IntPtr)");
+            const auto tr_set_col = test::test_icall<SetObjIdx>(
+                "UnityEngine.ParticleSystem/TriggerModule::SetCollider_Injected("
+                "UnityEngine.ParticleSystem/TriggerModule&,System.Int32,System.IntPtr)");
+            const auto tr_rem_col_obj = test::test_icall<AddObj>(
+                "UnityEngine.ParticleSystem/TriggerModule::RemoveColliderObject_Injected("
+                "UnityEngine.ParticleSystem/TriggerModule&,System.IntPtr)");
+            const auto tr_rem_col_2020 = test::test_icall<void (*)(Il2CppObject**, Il2CppObject*)>(
+                "UnityEngine.ParticleSystem/TriggerModule::RemoveColliderObject_Injected("
+                "UnityEngine.ParticleSystem/TriggerModule&,UnityEngine.Component)");
+            const auto tr_rem_col_dir = test::test_icall<void (*)(Il2CppObject**, Il2CppObject*)>(
+                "UnityEngine.ParticleSystem/TriggerModule::RemoveCollider(UnityEngine.Component)");
+            const auto tr_col_count = test::test_icall<GetCount>(
+                "UnityEngine.ParticleSystem/TriggerModule::get_colliderCount()");
+            const auto set_trig_typed_list = test::test_icall<SetTrigListDirect>(
+                "UnityEngine.ParticleSystemExtensionsImpl::SetTriggerParticles(UnityEngine.ParticleSystem,"
+                "System.Int32,System.Collections.Generic.List_UnityEngine_ParticleSystem_Particle,"
+                "System.Int32,System.Int32)");
+
+            expect(pce_6000_3 && pce_6000_0 && pce_2020 && col_add_plane && col_set_plane && col_rem_plane_obj &&
+                       col_rem_plane_2020 && col_rem_plane_dir && col_plane_count && tr_add_col && tr_set_col &&
+                       tr_rem_col_obj && tr_rem_col_2020 && tr_rem_col_dir && tr_col_count && set_trig_typed_list,
+                   "ParticleCollisionEvent, RemovePlaneObject, RemoveColliderObject, and typed List SetTriggerParticles icalls registered");
+
+            if (pce_6000_3 && pce_6000_0 && pce_2020 && col_add_plane && col_set_plane && col_rem_plane_obj &&
+                col_plane_count && tr_add_col && tr_set_col && tr_rem_col_obj && tr_col_count) {
+                GameObject* cgo = make_go("pce-col-go");
+                auto* c2d = new physics2d::Collider2D(ClassID::BoxCollider2D);
+                cgo->add_component(c2d);
+                Il2CppObject* c2d_wrap = bind_wrapper(c2d, &cls_go);
+                int32_t cid = c2d->instance_id;
+                int32_t zero_id = 0;
+                expect(pce_6000_3(&cid) == reinterpret_cast<intptr_t>(c2d_wrap) && pce_6000_3(&zero_id) == 0 &&
+                           pce_6000_0(cid) == reinterpret_cast<intptr_t>(c2d_wrap) && pce_6000_0(0) == 0 &&
+                           pce_2020(cid) == c2d_wrap && pce_2020(0) == nullptr,
+                       "ParticleCollisionEvent::InstanceIDToColliderComponent resolves collider across Unity 2020/6000.0/6000.3");
+
+                ParticleSystem* ps = make_system("rem-obj-ps");
+                intptr_t ps_cached = reinterpret_cast<intptr_t>(ps);
+                auto* ps_ref = reinterpret_cast<Il2CppObject*>(&ps_cached);
+                Transform* tr_a = make_go("plane-a")->transform();
+                Transform* tr_b = make_go("plane-b")->transform();
+                col_add_plane(&ps_ref, reinterpret_cast<intptr_t>(tr_a));
+                col_add_plane(&ps_ref, reinterpret_cast<intptr_t>(tr_b));
+                col_set_plane(&ps_ref, 5000, reinterpret_cast<intptr_t>(tr_a));  // absurd index > 1024 rejected
+                const bool plane_guard_ok = col_plane_count(&ps_ref) == 2;
+                col_rem_plane_obj(&ps_ref, reinterpret_cast<intptr_t>(tr_a));
+                const bool plane_rem_ok = col_plane_count(&ps_ref) == 1 &&
+                                          ps->cfg().collision.get().plane_ids[0] == tr_b->instance_id;
+                expect(plane_guard_ok && plane_rem_ok,
+                       "CollisionModule RemovePlaneObject removes matching plane and SetPlane rejects index > 1024");
+
+                tr_add_col(&ps_ref, reinterpret_cast<intptr_t>(c2d));
+                tr_set_col(&ps_ref, 5000, reinterpret_cast<intptr_t>(c2d));  // absurd index > 1024 rejected
+                const bool trig_guard_ok = tr_col_count(&ps_ref) == 1;
+                tr_rem_col_obj(&ps_ref, reinterpret_cast<intptr_t>(c2d));
+                const bool trig_rem_ok = tr_col_count(&ps_ref) == 0;
+                expect(trig_guard_ok && trig_rem_ok,
+                       "TriggerModule RemoveColliderObject removes matching collider and SetCollider rejects index > 1024");
+            }
+        }
+
+        // 8. Disabled-module serialized bounce/dampen preservation and Unity <=2020.1 plane0/collisionShape0 load.
+        {
+            auto push_be32 = [&](std::vector<uint8_t>& v, uint32_t x) {
+                v.push_back(uint8_t(x >> 24)); v.push_back(uint8_t(x >> 16));
+                v.push_back(uint8_t(x >> 8));  v.push_back(uint8_t(x));
+            };
+            auto push_le16 = [&](std::vector<uint8_t>& v, uint16_t x) {
+                v.push_back(uint8_t(x)); v.push_back(uint8_t(x >> 8));
+            };
+            auto push_le32 = [&](std::vector<uint8_t>& v, uint32_t x) {
+                v.push_back(uint8_t(x));       v.push_back(uint8_t(x >> 8));
+                v.push_back(uint8_t(x >> 16)); v.push_back(uint8_t(x >> 24));
+            };
+            auto push_le64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+                push_le32(v, uint32_t(x)); push_le32(v, uint32_t(x >> 32));
+            };
+            auto push_f32 = [&](std::vector<uint8_t>& v, float f) {
+                uint32_t u = 0; std::memcpy(&u, &f, 4); push_le32(v, u);
+            };
+            struct TTNode {
+                uint8_t level; const char* type; const char* name; int32_t size; uint32_t flags;
+            };
+            auto write_tree = [&](std::vector<uint8_t>& meta, const std::vector<TTNode>& nodes) {
+                std::string strs;
+                auto intern = [&](const char* s) -> uint32_t {
+                    uint32_t off = uint32_t(strs.size()); strs.append(s); strs.push_back('\0'); return off;
+                };
+                std::vector<std::pair<uint32_t, uint32_t>> offs;
+                for (const TTNode& n : nodes) offs.push_back({intern(n.type), intern(n.name)});
+                push_le32(meta, uint32_t(nodes.size()));
+                push_le32(meta, uint32_t(strs.size()));
+                for (size_t i = 0; i < nodes.size(); i++) {
+                    push_le16(meta, 1); meta.push_back(nodes[i].level); meta.push_back(0);
+                    push_le32(meta, offs[i].first); push_le32(meta, offs[i].second);
+                    push_le32(meta, uint32_t(nodes[i].size)); push_le32(meta, uint32_t(i));
+                    push_le32(meta, nodes[i].flags);
+                }
+                meta.insert(meta.end(), strs.begin(), strs.end());
+            };
+
+            // Type 0: ParticleSystem with disabled CollisionModule (m_Bounce, m_Dampen, legacy plane0)
+            //         and disabled TriggerModule (legacy collisionShape0).
+            const std::vector<TTNode> tree_ps = {
+                {0, "ParticleSystem", "Base", -1, 0},
+                {1, "CollisionModule", "CollisionModule", -1, 0},
+                {2, "bool", "enabled", 1, 0x4000},
+                {2, "PPtr<Transform>", "plane0", 12, 0},
+                {3, "int", "m_FileID", 4, 0},
+                {3, "SInt64", "m_PathID", 8, 0},
+                {2, "MinMaxCurve", "m_Dampen", -1, 0},
+                {3, "UInt16", "minMaxState", 2, 0x4000},
+                {3, "float", "scalar", 4, 0},
+                {3, "float", "minScalar", 4, 0},
+                {2, "MinMaxCurve", "m_Bounce", -1, 0},
+                {3, "UInt16", "minMaxState", 2, 0x4000},
+                {3, "float", "scalar", 4, 0},
+                {3, "float", "minScalar", 4, 0},
+                {1, "TriggerModule", "TriggerModule", -1, 0},
+                {2, "bool", "enabled", 1, 0x4000},
+                {2, "PPtr<Component>", "collisionShape0", 12, 0},
+                {3, "int", "m_FileID", 4, 0},
+                {3, "SInt64", "m_PathID", 8, 0},
+            };
+            // Type 1: Minimal BoxCollider2D (all fields optional; PPtr target for plane0 / collisionShape0).
+            const std::vector<TTNode> tree_col = {
+                {0, "BoxCollider2D", "Base", -1, 0},
+            };
+
+            // obj 201: disabled CollisionModule with bounce=0.25, dampen=0.6, plane0->200, collisionShape0->200.
+            std::vector<uint8_t> pay_custom;
+            pay_custom.push_back(0); pay_custom.push_back(0); pay_custom.push_back(0); pay_custom.push_back(0);  // enabled=false + align4
+            push_le32(pay_custom, 0); push_le64(pay_custom, 200);  // plane0 -> pathID 200
+            push_le16(pay_custom, 0); push_le16(pay_custom, 0); push_f32(pay_custom, 0.6f); push_f32(pay_custom, 0.6f);   // dampen
+            push_le16(pay_custom, 0); push_le16(pay_custom, 0); push_f32(pay_custom, 0.25f); push_f32(pay_custom, 0.25f); // bounce
+            pay_custom.push_back(0); pay_custom.push_back(0); pay_custom.push_back(0); pay_custom.push_back(0);  // trig enabled=false + align4
+            push_le32(pay_custom, 0); push_le64(pay_custom, 200);  // collisionShape0 -> pathID 200
+
+            // obj 202: all-default disabled CollisionModule & TriggerModule (must stay unmaterialized!).
+            std::vector<uint8_t> pay_default;
+            pay_default.push_back(0); pay_default.push_back(0); pay_default.push_back(0); pay_default.push_back(0);
+            push_le32(pay_default, 0); push_le64(pay_default, 0);  // null plane0
+            push_le16(pay_default, 0); push_le16(pay_default, 0); push_f32(pay_default, 0.0f); push_f32(pay_default, 0.0f);
+            push_le16(pay_default, 0); push_le16(pay_default, 0); push_f32(pay_default, 1.0f); push_f32(pay_default, 1.0f);
+            pay_default.push_back(0); pay_default.push_back(0); pay_default.push_back(0); pay_default.push_back(0);
+            push_le32(pay_default, 0); push_le64(pay_default, 0);  // null collisionShape0
+
+            std::vector<uint8_t> meta;
+            const char* ver = "2020.1.17f1";
+            meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+            push_le32(meta, 5);
+            meta.push_back(1);
+            push_le32(meta, 2);
+            for (int ti = 0; ti < 2; ti++) {
+                push_le32(meta, int32_t(ti == 0 ? ClassID::ParticleSystem : ClassID::BoxCollider2D));
+                meta.push_back(0);
+                push_le16(meta, 0xFFFF);
+                for (int i = 0; i < 16; i++) meta.push_back(0);
+                write_tree(meta, ti == 0 ? tree_ps : tree_col);
+            }
+            push_le32(meta, 3);
+            auto push_obj = [&](int64_t pid, uint32_t off, uint32_t sz, uint32_t type_idx) {
+                while (meta.size() % 4) meta.push_back(0);
+                push_le64(meta, uint64_t(pid));
+                push_le32(meta, off);
+                push_le32(meta, sz);
+                push_le32(meta, type_idx);
+            };
+            push_obj(200, 0, 0, 1);  // Transform
+            push_obj(201, 0, uint32_t(pay_custom.size()), 0);
+            push_obj(202, uint32_t(pay_custom.size()), uint32_t(pay_default.size()), 0);
+            push_le32(meta, 0);
+            push_le32(meta, 0);
+            meta.push_back(0);
+
+            const uint32_t header_size = 20;
+            const uint32_t data_offset = (header_size + uint32_t(meta.size()) + 15u) & ~15u;
+            const uint32_t file_size = data_offset + uint32_t(pay_custom.size() + pay_default.size());
+            std::vector<uint8_t> file_bytes;
+            push_be32(file_bytes, uint32_t(meta.size()));
+            push_be32(file_bytes, file_size);
+            push_be32(file_bytes, 17);
+            push_be32(file_bytes, data_offset);
+            file_bytes.resize(20, 0);
+            file_bytes.insert(file_bytes.end(), meta.begin(), meta.end());
+            file_bytes.resize(data_offset, 0);
+            file_bytes.insert(file_bytes.end(), pay_custom.begin(), pay_custom.end());
+            file_bytes.insert(file_bytes.end(), pay_default.begin(), pay_default.end());
+
+            radical::test::TempDir tmp("radical_particles_col_trig_load_test_");
+            const std::filesystem::path tmp_dir = tmp.path();
+            {
+                std::ofstream out(tmp_dir / "level_col_trig_test", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(file_bytes.data()), std::streamsize(file_bytes.size()));
+            }
+            const std::string prev_overlay = assets::db().overlay_dir();
+            assets::db().set_overlay_dir(tmp_dir.string());
+            serialize::SerializedFile* sf = assets::db().file("level_col_trig_test");
+            expect(sf != nullptr, "opened synthetic SerializedFile for CollisionModule/TriggerModule load test");
+            if (sf) {
+                auto load_obj = [&](int64_t pid) -> Object* {
+                    const serialize::ObjectInfo* oi = sf->find(pid);
+                    return oi ? assets::load(serialize::ObjectHandle{sf, oi}) : nullptr;
+                };
+                Object* tr_obj = load_obj(200);
+                auto* ps_custom = dynamic_cast<ParticleSystem*>(load_obj(201));
+                auto* ps_def = dynamic_cast<ParticleSystem*>(load_obj(202));
+                const bool custom_ok = tr_obj != nullptr && ps_custom != nullptr &&
+                                       bool(ps_custom->cfg().collision) &&
+                                       !ps_custom->cfg().collision.raw()->enabled &&
+                                       near(ps_custom->cfg().collision.raw()->bounce.scalar, 0.25f) &&
+                                       near(ps_custom->cfg().collision.raw()->dampen.scalar, 0.6f) &&
+                                       ps_custom->cfg().collision.raw()->plane_ids.size() == 1 &&
+                                       ps_custom->cfg().collision.raw()->plane_ids[0] == tr_obj->instance_id &&
+                                       bool(ps_custom->cfg().trigger) &&
+                                       !ps_custom->cfg().trigger.raw()->enabled &&
+                                       ps_custom->cfg().trigger.raw()->collider_ids.size() == 1 &&
+                                       ps_custom->cfg().trigger.raw()->collider_ids[0] == tr_obj->instance_id;
+                const bool default_ok = ps_def != nullptr && !bool(ps_def->cfg().collision) &&
+                                        !bool(ps_def->cfg().trigger);
+                expect(custom_ok && default_ok,
+                       "load.cpp preserves disabled CollisionModule bounce/dampen and reads Unity <=2020.1 plane0/collisionShape0 while keeping defaults unmaterialized");
+            }
+            assets::db().set_overlay_dir(prev_overlay);
+        }
+
         // Detach stack wrappers before restoring IL2CPP hooks and destroying the map.
         for (const auto& kv : wrappers) {
             managed::release_wrapper(const_cast<Object*>(kv.first));
