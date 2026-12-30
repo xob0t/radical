@@ -1729,6 +1729,28 @@ def _generate_cpp(p, cmd, env, fw_dir, preserve_entries):
         stamp.write_bytes(objcache.key(key, tree_digest(cpp)).encode())
 
 
+def _dn2cpp_root_assembly(pack):
+    """Selects the primary input (AppModule) assembly name for dn2cpp.
+
+    Under --trim-reflection, dn2cpp keeps full member reflection metadata for
+    AppModule; picking a compat shim or replacement assembly ahead of the game's
+    main assembly would strip reflection from the game's own non-Object types.
+    Prefer Assembly-CSharp (case-insensitive, preserving pack casing), then the
+    first non-replacement assembly, then the first non-new_assembly, else the
+    first assembly in the pack.
+    """
+    for asm in pack.assemblies:
+        if asm.name.lower() == "assembly-csharp":
+            return asm.name
+    for asm in pack.assemblies:
+        if asm.replacement is None:
+            return asm.name
+    for asm in pack.assemblies:
+        if not asm.replacement.new_assembly:
+            return asm.name
+    return pack.names()[0]
+
+
 def dn2cpp_transpile(p, a):
     """Transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
     (tools/dn2cpp-radical) into <il2cpp_out>/cpp. Zero Unity il2cpp.exe and zero global-metadata.dat."""
@@ -1752,7 +1774,7 @@ def dn2cpp_transpile(p, a):
     if not p.dn2cpp_cli.is_file():
         sys.exit(f"dn2cpp build produced no {p.dn2cpp_cli}; see {p.arch_dir / 'dn2cpp-build.log'}")
     pack_names = p.pack.names()
-    root_name = pack_names[0] + ".dll"
+    root_name = _dn2cpp_root_assembly(p.pack) + ".dll"
     root_dll = p.linked / root_name
     if not root_dll.is_file():
         sys.exit(f"dn2cpp: missing root assembly {root_dll}")

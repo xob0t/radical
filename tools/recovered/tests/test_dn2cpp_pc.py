@@ -668,6 +668,112 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
                 transpile_cmd = seen_cmds[-1]
                 self.assertEqual("--keep-ui-toolkit" in transpile_cmd, expect_flag, transpile_cmd)
 
+    def test_dn2cpp_root_assembly_selection(self):
+        def make_pack(specs):
+            p = packs.Pack()
+            for name, repl_mode in specs:
+                repl = None
+                if repl_mode == "new":
+                    repl = packs.Replacement([], ["mscorlib.dll"], [], new_assembly=True)
+                elif repl_mode == "replace":
+                    repl = packs.Replacement([], ["mscorlib.dll"], [], new_assembly=False)
+                p.assemblies.append(packs.Assembly(name, None, [], [], [], repl))
+            return p
+
+        # Prefers Assembly-CSharp over preceding new_assembly / replacement shims, preserving pack casing.
+        self.assertEqual(
+            build._dn2cpp_root_assembly(make_pack([("CompatShim", "new"), ("Assembly-CSharp", None)])),
+            "Assembly-CSharp",
+        )
+        self.assertEqual(
+            build._dn2cpp_root_assembly(make_pack([("CompatShim", "new"), ("StoreStub", "replace"), ("assembly-csharp", None)])),
+            "assembly-csharp",
+        )
+        # Without Assembly-CSharp, picks first non-replacement assembly (skipping new_assembly and replacement shims).
+        self.assertEqual(
+            build._dn2cpp_root_assembly(make_pack([("CompatShim", "new"), ("StoreStub", "replace"), ("MainGame", None), ("Extra", None)])),
+            "MainGame",
+        )
+        # If every assembly has a replacement, picks first non-new_assembly.
+        self.assertEqual(
+            build._dn2cpp_root_assembly(make_pack([("CompatShim", "new"), ("ReplacedMain", "replace")])),
+            "ReplacedMain",
+        )
+        # If every assembly is new_assembly, falls back to the first entry.
+        self.assertEqual(
+            build._dn2cpp_root_assembly(make_pack([("CompatA", "new"), ("CompatB", "new")])),
+            "CompatA",
+        )
+
+        # Verify dn2cpp_transpile passes Assembly-CSharp as primary input, CompatShim via -r, and all pack
+        # assemblies via --root-assembly.
+        pack_dir = self.dir / "root-asm-pack"
+        pack_dir.mkdir()
+        shim_cs = pack_dir / "CompatShim.cs"
+        shim_cs.write_text("public static class CompatShim {}\n", encoding="utf-8")
+        (pack_dir / "game-pack.json").write_text(json.dumps({
+            "format": 1,
+            "name": "root-asm-demo",
+            "game": {
+                "scripting": "mono",
+                "managed_dir": "Demo_Data/Managed",
+                "builds": [{"name": "v1", "files": {
+                    "Demo_Data/Managed/Assembly-CSharp.dll": sha(b"game"),
+                }}],
+            },
+            "assemblies": [
+                {
+                    "name": "CompatShim",
+                    "replacement": {
+                        "sources": ["CompatShim.cs"],
+                        "references": ["mscorlib.dll"],
+                        "new_assembly": True,
+                    },
+                },
+                {"name": "Assembly-CSharp"},
+            ],
+        }), encoding="utf-8")
+        root_pack = packs.load(pack_dir)
+        fake_dn2cpp = self.dir / "fake-dn2cpp-root-asm"
+        fake_dn2cpp.mkdir()
+        work = self.dir / "work-root-asm"
+        a = type("A", (), {
+            "arch": "x64", "config": "Release", "backend": "dn2cpp",
+            "recovered": [], "game": None, "unity": None,
+            "dn2cpp": str(fake_dn2cpp), "dotnet": "dotnet",
+            "preserve_list": [],
+        })()
+        seen_cmds = []
+        with mock.patch.object(build, "WORK", work):
+            p = build.Paths(a, root_pack)
+            p.linked.mkdir(parents=True)
+            for fname in ("CompatShim.dll", "Assembly-CSharp.dll", "UnityEngine.CoreModule.dll"):
+                (p.linked / fname).write_bytes(fname.encode())
+            p.dn2cpp_cli = self.dir / "cli-root-asm" / "RadicalDn2Cpp.dll"
+            p.dn2cpp_cli.parent.mkdir(parents=True, exist_ok=True)
+            p.dn2cpp_cli.write_bytes(b"cli")
+
+            def fake_run(cmd, **kw):
+                seen_cmds.append([str(x) for x in cmd])
+                if "build" in cmd:
+                    return 0
+                (p.il2cpp_out / "cpp").mkdir(parents=True, exist_ok=True)
+                (p.il2cpp_out / "cpp" / "generated.cpp").write_text("// gen\n", encoding="utf-8")
+                return 0
+
+            pinned = {"base": "b" * 40, "patch": "c" * 64, "tree": "d" * 40, "pinned": True}
+            with mock.patch.object(build, "run", fake_run), \
+                 mock.patch.object(vita, "dn2cpp_source", return_value=pinned), \
+                 mock.patch.object(build, "dotnet_framework_dir", return_value=Path("11.0.0")):
+                build.dn2cpp_transpile(p, a)
+        transpile_cmd = seen_cmds[-1]
+        cli_idx = transpile_cmd.index(str(p.dn2cpp_cli))
+        self.assertEqual(Path(transpile_cmd[cli_idx + 1]), p.linked / "Assembly-CSharp.dll")
+        ref_names = [Path(transpile_cmd[i + 1]).name for i, tok in enumerate(transpile_cmd) if tok == "-r"]
+        self.assertEqual(ref_names, ["CompatShim.dll", "UnityEngine.CoreModule.dll"])
+        root_asms = [transpile_cmd[i + 1] for i, tok in enumerate(transpile_cmd) if tok == "--root-assembly"]
+        self.assertEqual(root_asms, ["CompatShim", "Assembly-CSharp"])
+
 
 class RadicalBackendRooting(unittest.TestCase):
     """End-to-end transpiler test for RadicalBackend multi-assembly rooting, Unity messages,
@@ -851,6 +957,8 @@ namespace SecondGame {
         void OnDidApplyAnimationProperties() { Hits += 32; }
         void OnWillRenderObject() { Hits += 64; }
         void OnParticleSystemStopped() { Hits += 128; }
+        void OnParticleCollision(UnityEngine.Object other) { Hits += 512; }
+        void OnParticleTrigger() { Hits += 1024; }
         void CustomSendMessageTarget() { Hits += 256; }
     }
 
@@ -1004,6 +1112,8 @@ namespace Shared {
             '"OnDidApplyAnimationProperties"',
             '"OnWillRenderObject"',
             '"OnParticleSystemStopped"',
+            '"OnParticleCollision"',
+            '"OnParticleTrigger"',
             '"CustomSendMessageTarget"',
             '"OnRectTransformDimensionsChange"',
             '"OnCanvasGroupChanged"',
@@ -1458,7 +1568,8 @@ namespace Game {
     def test_trim_reflection_metadata_and_chunked_md_ptr_pool(self):
         """Under --trim-reflection:
         - a UnityEngine.Object-derived class in a non-app assembly keeps reflection metadata (for GetMethod),
-          while a plain non-UnityEngine.Object class in that same assembly is stripped;
+          a non-UnityEngine.Object class in a non-app assembly matched by --preserve-list also keeps reflection
+          metadata, while an unpreserved plain non-UnityEngine.Object class in that same assembly is stripped;
         - int[]'s synthetic generic interfaces (IList<int>, IEnumerable<int>, ...) are marked
           DN2CPP_TF_METADATA_STRIPPED so GetMethods() throws PlatformNotSupportedException rather than returning empty;
         - metadata blocks share per-chunk md_ptr_<N> pointer pools instead of emitting one pool per block;
@@ -1494,11 +1605,19 @@ namespace PluginAsm {
     public class PlainData {
         public int Value;
     }
+    // Non-UnityEngine.Object class in a non-app assembly explicitly matched by --preserve-list:
+    // KeepReflectionMetadata must retain its reflection tables under --trim-reflection.
+    [Serializable]
+    public class PreservedData {
+        public int Value;
+        public int Ping(int x) { return x + 2; }
+    }
     // UnityEngine.Object subclass in a non-app assembly, never typeof'd or new'd in IL
     // (created by the scene loader at run time): KeepReflectionMetadata must retain its
     // reflection tables so runtime GetMethod("Ping") succeeds.
     public class ExtraBehaviour : MonoBehaviour {
         public PlainData Data;
+        public PreservedData Preserved;
         public static int Sink;
         void Awake() { Sink = Ping(1); }
         public int Ping(int x) { return x + 1; }
@@ -1530,6 +1649,13 @@ namespace AppMain {
         )
         app_dll = csc(d / "AppMain.dll", app_cs, f"-r:{ue_core_dll}", f"-r:{plugin_dll}")
 
+        preserve_file = d / "preserve.txt"
+        preserve_file.write_text(
+            "[PluginAsm] PluginAsm.PreservedData\n"
+            "[OtherAsm] PluginAsm.PlainData\n",
+            encoding="utf-8",
+        )
+
         clean_env = {k: v for k, v in os.environ.items()
                      if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
         r_build = subprocess.run(
@@ -1544,7 +1670,9 @@ namespace AppMain {
         cmd = [
             str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(app_dll),
             "-r", str(ue_core_dll), "-r", str(plugin_dll),
-            "--auto-ref", "--no-ildiet", "--trim-reflection", "-o", str(out),
+            "--auto-ref", "--no-ildiet", "--trim-reflection",
+            "--preserve-list", str(preserve_file),
+            "-o", str(out),
         ]
         r = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=180)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1555,10 +1683,14 @@ namespace AppMain {
             self.assertEqual(len(rows), 1, f"expected 1 TypeInfo for {cpp_name}, got {len(rows)}")
             return rows[0]
 
-        # 1. Non-app UnityEngine.Object subclass keeps reflection metadata (GetMethod works); plain class is stripped.
+        # 1. Non-app UnityEngine.Object subclass and --preserve-list matched non-Object class keep reflection
+        #    metadata; unpreserved plain class (including with a non-matching assembly filter) stays stripped.
         extra_ti = ti_line("PluginAsm_ExtraBehaviour")
         self.assertNotIn("DN2CPP_TF_METADATA_STRIPPED", extra_ti)
         self.assertIn("methtab_PluginAsm_ExtraBehaviour", gen)
+        preserved_ti = ti_line("PluginAsm_PreservedData")
+        self.assertNotIn("DN2CPP_TF_METADATA_STRIPPED", preserved_ti)
+        self.assertIn("methtab_PluginAsm_PreservedData", gen)
         self.assertIn("DN2CPP_TF_METADATA_STRIPPED", ti_line("PluginAsm_PlainData"))
 
         # 2. Synthetic generic interface on int[] carries DN2CPP_TF_METADATA_STRIPPED (GetMethods throws PNSE).

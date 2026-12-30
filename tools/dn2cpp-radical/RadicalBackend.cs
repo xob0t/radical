@@ -26,7 +26,7 @@ internal sealed class RadicalBackend : IEmitBackend
         "OnTransformParentChanged", "OnTransformChildrenChanged",
         "OnRectTransformDimensionsChange", "OnChildRectTransformDimensionsChange", "OnCanvasGroupChanged",
         "OnDidApplyAnimationProperties",
-        "OnParticleSystemStopped",
+        "OnParticleSystemStopped", "OnParticleCollision", "OnParticleTrigger",
     };
 
     private static readonly HashSet<string> s_scriptableObjectMessages = new(StringComparer.Ordinal)
@@ -299,7 +299,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private bool IsClassPreserved(ClassInfo cls)
     {
         if (_preserveRules.Count == 0) return false;
-        string clsName = Il2CppNameOf(cls);
+        string clsName = s_ruleNames.GetOrAdd(cls, Il2CppNameOf);
         string asmName = cls.Module.AssemblyName ?? "";
         foreach (var r in _preserveRules)
         {
@@ -428,7 +428,7 @@ internal sealed class RadicalBackend : IEmitBackend
         string asmName = cls.Module.AssemblyName ?? "";
         if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName) || IsCoreUnityEngineModule(asmName))
             return false;
-        return InheritsFrom(cls, "UnityEngine.Object");
+        return InheritsFrom(cls, "UnityEngine.Object") || IsClassPreserved(cls);
     }
 
     private static readonly (string Type, string Method)[] s_uiToolkitBridgeCuts =
