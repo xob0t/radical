@@ -4604,6 +4604,11 @@ void for_each_native_ref(Object* o, F&& f) {
                 for (const auto& layer : t.layers)
                     for (const auto& clip : layer) by_id(clip.clip_id);
             }
+            for (const PlayableDirector::AudioTrackState& t : pd->audio_tracks) {
+                by_id(t.track_id);
+                by_id(t.audio_source_id);
+                for (const auto& clip : t.clips) by_id(clip.clip_id);
+            }
             break;
         }
         case ClassID::AudioSource:

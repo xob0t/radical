@@ -10,7 +10,10 @@
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "animation/timeline.h"
+#include "assets/asset_objects.h"
+#include "audio/audio.h"
 #include "bindings/managed_list.h"
+#include "bindings/playables.h"
 #include "core/animation_curve.h"
 #include "core/class_cache.h"
 #include "core/log.h"
@@ -254,6 +257,288 @@ GameObject* resolve_activation_track_target(Object* bound) {
     if (bound->class_id == ClassID::GameObject) target = static_cast<GameObject*>(bound);
     else if (auto* c = fast_object_cast<Component>(bound)) target = c->game_object;
     return target && !target->destroyed && !target->destroying ? target : nullptr;
+}
+
+audio::AudioSourceComponent* resolve_audio_track_source(Object* bound) {
+    if (!bound || bound->destroying) return nullptr;
+    if (auto* s = fast_object_cast<audio::AudioSourceComponent>(bound)) return s;
+    if (auto* go = fast_object_cast<GameObject>(bound)) {
+        for (Component* c : go->components)
+            if (c && c->class_id == ClassID::AudioSource && !c->destroying)
+                return static_cast<audio::AudioSourceComponent*>(c);
+    }
+    return nullptr;
+}
+
+std::shared_ptr<audio::Source> make_director_audio_voice() {
+    return std::shared_ptr<audio::Source>(new audio::Source(), [](audio::Source* s) {
+        if (!s) return;
+        if (s->active && audio::started()) {
+            if (audio::Mixer* m = audio::mixer()) m->stop(*s);
+        }
+        delete s;
+    });
+}
+
+void sanitize_audio_bus(int& bus_id, float& input_scale) {
+    if (bus_id < 0 || bus_id >= audio::Mixer::kMaxBuses) bus_id = 0;
+    if (!std::isfinite(input_scale) || input_scale < 0.0f) input_scale = 0.0f;
+}
+
+void stop_audio_tracks(PlayableDirector* pd) {
+    if (!pd) return;
+    audio::Mixer* m = audio::started() ? audio::mixer() : nullptr;
+    for (auto& tr : pd->audio_tracks) {
+        for (auto& c : tr.clips) {
+            if (c.voice && c.voice->active && m) m->stop(*c.voice);
+            c.playing = false;
+        }
+    }
+}
+
+void pause_audio_tracks(PlayableDirector* pd) {
+    if (!pd) return;
+    if (audio::started()) {
+        if (audio::Mixer* m = audio::mixer()) {
+            for (auto& tr : pd->audio_tracks) {
+                for (auto& c : tr.clips) {
+                    if (!c.playing || !c.voice || !c.voice->active) continue;
+                    m->pause(*c.voice);
+                }
+            }
+        }
+    }
+    bindings::playables_stop_graph_audio(director_graph(pd));
+}
+
+void resume_audio_tracks(PlayableDirector* pd) {
+    if (!pd || !audio::started()) return;
+    audio::Mixer* m = audio::mixer();
+    if (!m) return;
+    const bool audible = !pd->root_paused && std::fabs(pd->root_speed) > 1e-6;
+    const double cur_time = pd->time;
+    const bool seek_needed = pd->audio_seek_dirty || pd->time_dirty;
+    for (auto& tr : pd->audio_tracks) {
+        for (auto& c : tr.clips) {
+            if (!c.playing || !c.voice || !c.voice->active) continue;
+            const bool in_range = audible && cur_time >= c.start && cur_time < c.end;
+            auto* clip = in_range ? fast_object_cast<AudioClip>(find_object(c.clip_id)) : nullptr;
+            auto clip_data = (clip && !clip->destroying) ? audio::clip_audio(clip) : nullptr;
+            if (!clip_data) {
+                m->stop(*c.voice);
+                c.playing = false;
+                continue;
+            }
+            const double scale = c.time_scale > 0.0 ? c.time_scale : 1.0;
+            double local = (cur_time - c.start) * scale + c.clip_in;
+            if (local < 0.0) local = 0.0;
+            const double clip_len = clip->length > 0.0f ? double(clip->length) : 0.0;
+            if (!c.loop && clip_len > 0.0 && local >= clip_len) {
+                m->stop(*c.voice);
+                c.playing = false;
+                continue;
+            }
+            if (c.loop && clip_len > 0.0) local = std::fmod(local, clip_len);
+            if (seek_needed) {
+                const int rate =
+                    clip_data->rate() > 0 ? clip_data->rate() : (clip->frequency > 0 ? clip->frequency : m->rate());
+                int64_t sample_frame = 0;
+                audio::seconds_to_sample(float(local), rate, sample_frame);
+                m->set_position(*c.voice, sample_frame);
+            }
+            m->unpause(*c.voice);
+        }
+    }
+    if (!pd->time_dirty) pd->audio_seek_dirty = false;
+}
+
+float audio_clip_mix_weight(const PlayableDirector::AudioClipState& c, double t) {
+    float w = 1.0f;
+    const double rel_in = t - c.start;
+    if (c.mix_in > 0.0 && rel_in < c.mix_in) {
+        const float u = std::clamp(float(rel_in / c.mix_in), 0.0f, 1.0f);
+        if (c.mix_in_curve) w *= std::clamp(c.mix_in_curve->evaluate(u), 0.0f, 1.0f);
+        else w *= u;
+    }
+    const double rel_out = c.end - t;
+    if (c.mix_out > 0.0 && rel_out < c.mix_out) {
+        const float u = std::clamp(float(rel_out / c.mix_out), 0.0f, 1.0f);
+        if (c.mix_out_curve) w *= std::clamp(c.mix_out_curve->evaluate(1.0f - u), 0.0f, 1.0f);
+        else w *= u;
+    }
+    return std::clamp(w, 0.0f, 1.0f);
+}
+
+void parse_audio_track(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end) {
+    PlayableDirector::AudioTrackState st;
+    st.track_id = native_id(track_obj);
+    if (auto* src = resolve_audio_track_source(track_binding(pd, track_obj))) st.audio_source_id = src->instance_id;
+    Il2CppObject* track_props = nullptr;
+    if (read_field_val(track_obj, "m_TrackProperties", &track_props) && track_props) {
+        read_field_val(track_props, "volume", &st.volume);
+        read_field_val(track_props, "stereoPan", &st.stereo_pan);
+        read_field_val(track_props, "spatialBlend", &st.spatial_blend);
+    }
+    const double curves_end = track_curves_length(track_obj);
+    if (curves_end > max_end) max_end = curves_end;
+
+    Il2CppObject* clips_list = nullptr;
+    read_field_val(track_obj, "m_Clips", &clips_list);
+    size_t clip_count = 0;
+    Il2CppObject* const* clip_slots = bindings::read_ref_list(clips_list, clip_count);
+    for (size_t ci = 0; ci < clip_count; ci++) {
+        Il2CppObject* clip_obj = clip_slots[ci];
+        if (!clip_obj) continue;
+        PlayableDirector::AudioClipState c;
+        double dur = 0.0, ease_in = 0.0, ease_out = 0.0, blend_in = 0.0, blend_out = 0.0;
+        read_field_val(clip_obj, "m_Start", &c.start);
+        read_field_val(clip_obj, "m_Duration", &dur);
+        read_field_val(clip_obj, "m_ClipIn", &c.clip_in);
+        read_field_val(clip_obj, "m_TimeScale", &c.time_scale);
+        read_field_val(clip_obj, "m_EaseInDuration", &ease_in);
+        read_field_val(clip_obj, "m_EaseOutDuration", &ease_out);
+        read_field_val(clip_obj, "m_BlendInDuration", &blend_in);
+        read_field_val(clip_obj, "m_BlendOutDuration", &blend_out);
+        c.mix_in = blend_in > 0.0 ? blend_in : ease_in;
+        c.mix_out = blend_out > 0.0 ? blend_out : ease_out;
+        auto authored = [&](const char* field) -> std::shared_ptr<NativeAnimationCurve> {
+            Il2CppObject* curve = nullptr;
+            intptr_t ptr = 0;
+            if (!read_field_val(clip_obj, field, &curve) || !curve || !read_field_val(curve, "m_Ptr", &ptr) || !ptr)
+                return nullptr;
+            std::shared_ptr<NativeAnimationCurve> native = acquire_animation_curve(ptr);
+            if (!native) return nullptr;
+            std::lock_guard<NativeAnimationCurve::Mutex> lock(native->mutex);
+            return native->keys.size() >= 2 ? native : nullptr;
+        };
+        c.mix_in_curve = authored("m_MixInCurve");
+        c.mix_out_curve = authored("m_MixOutCurve");
+        c.end = c.start + dur;
+        if (c.end > max_end) max_end = c.end;
+
+        Il2CppObject* asset = nullptr;
+        read_field_val(clip_obj, "m_Asset", &asset);
+        if (!asset || !track_is(asset, "AudioPlayableAsset")) continue;
+        Il2CppObject* audio_clip = nullptr;
+        read_field_val(asset, "m_Clip", &audio_clip);
+        uint8_t loop = 0;
+        read_field_val(asset, "m_Loop", &loop);
+        c.loop = loop != 0;
+        Il2CppObject* clip_props = nullptr;
+        if (read_field_val(asset, "m_ClipProperties", &clip_props) && clip_props)
+            read_field_val(clip_props, "volume", &c.clip_volume);
+        c.clip_id = native_id(audio_clip);
+        if (c.clip_id && dur > 0.0) st.clips.push_back(std::move(c));
+    }
+    if (!st.clips.empty()) pd->audio_tracks.push_back(std::move(st));
+}
+
+void evaluate_audio_tracks(PlayableDirector* pd, double prev_time, double cur_time) {
+    if (!pd) return;
+    const bool seek_dirty = pd->audio_seek_dirty;
+    pd->audio_seek_dirty = false;
+    if (pd->audio_tracks.empty()) return;
+    const bool audible_step = pd->play_state == 1 && !pd->root_paused && std::fabs(pd->root_speed) > 1e-6;
+    const bool wrapped = (pd->root_speed > 0.0 && prev_time >= 0.0 && cur_time < prev_time) ||
+                         (pd->root_speed < 0.0 && prev_time >= 0.0 && cur_time > prev_time);
+    const bool jumped = seek_dirty || wrapped || prev_time < 0.0 || std::fabs(cur_time - prev_time) > 0.25;
+    for (auto& tr : pd->audio_tracks) {
+        auto* target =
+            tr.audio_source_id ? fast_object_cast<audio::AudioSourceComponent>(find_object(tr.audio_source_id)) : nullptr;
+        if (target && target->destroying) target = nullptr;
+        const bool target_muted =
+            target && (target->source.mute || !target->enabled ||
+                       (target->game_object && !target->game_object->active_in_hierarchy()));
+        const float track_vol = std::clamp(tr.volume, 0.0f, 1.0f);
+        const float target_vol = target ? std::clamp(target->source.volume, 0.0f, 1.0f) : 1.0f;
+        const float target_pan = target ? target->source.pan : 0.0f;
+        const float target_pitch = target ? target->source.pitch : 1.0f;
+        for (auto& c : tr.clips) {
+            const bool in_range = audible_step && cur_time >= c.start && cur_time < c.end;
+            if (!in_range) {
+                if (c.playing || (c.voice && c.voice->active)) {
+                    if (c.voice && c.voice->active && audio::started()) {
+                        if (audio::Mixer* m = audio::mixer()) m->stop(*c.voice);
+                    }
+                    c.playing = false;
+                }
+                continue;
+            }
+            auto* clip = fast_object_cast<AudioClip>(find_object(c.clip_id));
+            auto clip_data = (clip && !clip->destroying) ? audio::clip_audio(clip) : nullptr;
+            if (!clip_data) {
+                if (c.voice && c.voice->active && audio::started()) {
+                    if (audio::Mixer* m = audio::mixer()) m->stop(*c.voice);
+                }
+                c.playing = false;
+                continue;
+            }
+            audio::Mixer* m = audio::mixer();
+            if (!m) {
+                c.playing = false;
+                continue;
+            }
+            const double scale = c.time_scale > 0.0 ? c.time_scale : 1.0;
+            double local = (cur_time - c.start) * scale + c.clip_in;
+            if (local < 0.0) local = 0.0;
+            const double clip_len = clip->length > 0.0f ? double(clip->length) : 0.0;
+            if (!c.loop && clip_len > 0.0 && local >= clip_len) {
+                if (c.playing && c.voice && c.voice->active) m->stop(*c.voice);
+                c.playing = false;
+                continue;
+            }
+            if (c.loop && clip_len > 0.0) local = std::fmod(local, clip_len);
+
+            if (!c.voice) c.voice = make_director_audio_voice();
+            const int prev_bus_id = c.voice->bus_id;
+            const float prev_bus_input_scale = c.voice->bus_input_scale;
+            int new_bus_id = 0;
+            float new_bus_input_scale = 1.0f;
+
+            const float mix_w = audio_clip_mix_weight(c, cur_time);
+            c.voice->volume = std::clamp(track_vol * std::clamp(c.clip_volume, 0.0f, 1.0f) * mix_w * target_vol, 0.0f, 1.0f);
+            c.voice->pan = std::clamp(tr.stereo_pan + target_pan, -1.0f, 1.0f);
+            c.voice->pitch = float(scale * pd->root_speed) * target_pitch;
+            c.voice->mute = target_muted;
+            c.voice->loop = c.loop;
+            if (target) {
+                audio::route_source(target);
+                new_bus_id = target->source.bus_id;
+                new_bus_input_scale = target->source.bus_input_scale;
+                c.voice->priority = target->source.priority;
+                c.voice->ignore_listener_pause = target->source.ignore_listener_pause;
+                const float blend = std::clamp(std::max(tr.spatial_blend, target->spatial.blend), 0.0f, 1.0f);
+                c.voice->attenuation = blend > 0.0f ? target->source.attenuation : 1.0f;
+                c.voice->spatial_pan = blend > 0.0f ? target->source.spatial_pan : audio::SpatialPan{};
+                c.voice->spatial_pan.blend = blend;
+            } else {
+                c.voice->attenuation = 1.0f;
+                c.voice->spatial_pan = audio::SpatialPan{};
+            }
+            sanitize_audio_bus(new_bus_id, new_bus_input_scale);
+
+            const int rate = clip_data->rate() > 0 ? clip_data->rate() : (clip->frequency > 0 ? clip->frequency : m->rate());
+            int64_t sample_frame = 0;
+            audio::seconds_to_sample(float(local), rate, sample_frame);
+            if (!c.playing || !c.voice->active) {
+                m->set_clip(*c.voice, clip_data);
+                m->set_loop(*c.voice, c.loop);
+                m->set_source_bus(*c.voice, new_bus_id, new_bus_input_scale);
+                c.voice->start_frame = sample_frame;
+                m->update_params(*c.voice);
+                m->play(*c.voice);
+                c.playing = true;
+            } else {
+                if (prev_bus_id != new_bus_id || prev_bus_input_scale != new_bus_input_scale) {
+                    m->set_source_bus(*c.voice, new_bus_id, new_bus_input_scale);
+                }
+                if (c.voice->paused) m->unpause(*c.voice);
+                m->set_loop(*c.voice, c.loop);
+                m->update_params(*c.voice);
+                if (jumped) m->set_position(*c.voice, sample_frame);
+            }
+        }
+    }
 }
 
 void parse_animation_track_layers(Il2CppObject* track_obj, const Animator* animator, double& max_end, bool parent_muted,
@@ -508,6 +793,11 @@ void apply_surgical_track_binding(PlayableDirector* pd, int32_t key_id, Object* 
         tr.captured_initial = false;
         tr.initial_active = false;
     }
+    for (auto& tr : pd->audio_tracks) {
+        if (tr.track_id != key_id) continue;
+        audio::AudioSourceComponent* new_src = resolve_audio_track_source(value);
+        tr.audio_source_id = new_src ? new_src->instance_id : 0;
+    }
 }
 
 void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end) {
@@ -521,6 +811,10 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
     const char* tname = il2cpp::il2cpp_class_get_name(tk);
     if (tname && std::strcmp(tname, "AnimationTrack") == 0) {
         parse_animation_track(pd, track_obj, max_end, muted != 0);
+        return;
+    }
+    if (tname && std::strcmp(tname, "AudioTrack") == 0) {
+        if (!muted) parse_audio_track(pd, track_obj, max_end);
         return;
     }
     bool is_activation = tname && std::strcmp(tname, "ActivationTrack") == 0;
@@ -574,11 +868,13 @@ void ensure_director_parsed(PlayableDirector* pd) {
     pd->bindings_stale_on_stop = false;
     // A new asset or new bindings: the old tracks let go of their Animators first.
     const int32_t pd_id = pd->instance_id;
+    stop_audio_tracks(pd);
     release_animation_tracks(pd);
     if (live_director(pd_id) != pd) return;
     pd->activation_tracks.clear();
     pd->has_activation_track = false;
     pd->animation_tracks.clear();
+    pd->audio_tracks.clear();
     pd->duration = 0.0;
     Object* playable_asset = pd->playable_asset();
     if (!playable_asset) return;
@@ -636,6 +932,9 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
         if (!pd || pd->destroying) return;
     }
     evaluate_animation_tracks(pd, cur_time, sync);
+    pd = live_director(pd_id);
+    if (!pd || pd->destroying) return;
+    evaluate_audio_tracks(pd, prev_time, cur_time);
 }
 
 namespace {
@@ -817,7 +1116,10 @@ namespace {
 void new_graph(PlayableDirector* pd) {
     pd->graph_version++;
     pd->root_speed = 1.0;
+    pd->root_previous_time = pd->time;
     pd->root_paused = false;
+    pd->root_done = false;
+    pd->root_done_cleared = false;
     pd->graph_active = true;
 }
 
@@ -830,6 +1132,8 @@ void new_graph(PlayableDirector* pd) {
 // the director went away during the callbacks.
 bool release_graph(PlayableDirector* pd, bool defer_activation = false, bool from_destroy = false) {
     const int32_t pd_id = pd->instance_id;
+    stop_audio_tracks(pd);
+    if (pd->graph_version != 0) bindings::playables_release_graph({intptr_t(pd->instance_id), pd->graph_version});
     {
         std::vector<int32_t> animators;
         for (const auto& tr : pd->animation_tracks)
@@ -885,6 +1189,9 @@ void director_play(PlayableDirector* pd) {
             if (!pd || pd->destroying) return;
         }
         new_graph(pd);
+    } else {
+        stop_audio_tracks(pd);
+        bindings::playables_stop_graph_audio(director_graph(pd));
     }
     pd->play_state = 1;
     pd->started_initial = true;
@@ -894,7 +1201,11 @@ void director_play(PlayableDirector* pd) {
     // director's stopped event: tests/conformance timeline-chain) or after it.
     pd->hold_pass = g_director_pass + 1;
     pd->time = pd->initial_time;
+    pd->root_previous_time = pd->initial_time;
+    pd->root_done = false;
+    pd->root_done_cleared = false;
     pd->time_dirty = false;
+    pd->audio_seek_dirty = false;
     pd->eval_done = false;
     pd->end_evaluated = false;
     pd->play_epoch++;
@@ -918,7 +1229,11 @@ void director_stop(PlayableDirector* pd) {
     pd->graph_active = false;
     pd->resume_on_enable = false;
     pd->time = 0.0;
+    pd->root_previous_time = 0.0;
+    pd->root_done = false;
+    pd->root_done_cleared = false;
     pd->time_dirty = false;
+    pd->audio_seek_dirty = false;
     pd->eval_pending = false;
     pd->eval_done = false;
     pd->end_evaluated = false;
@@ -943,6 +1258,7 @@ void director_pause(PlayableDirector* pd) {
     pd->resume_on_enable = false;
     pd->eval_done = false;
     pd->play_epoch++;
+    pause_audio_tracks(pd);
     send_director_event(pd, "SendOnPlayableDirectorPause", "paused");
 }
 
@@ -955,13 +1271,17 @@ void director_resume(PlayableDirector* pd) {
     pd->resume_on_enable = false;
     pd->eval_done = false;
     pd->play_epoch++;
+    resume_audio_tracks(pd);
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");
 }
 
 void director_set_time(PlayableDirector* pd, double value) {
     if (!pd || pd->destroying) return;
+    pd->root_previous_time = pd->time;
     pd->time = value;
+    pd->root_done_cleared = false;
     pd->time_dirty = true;
+    pd->audio_seek_dirty = true;
     pd->eval_done = false;
     pd->end_evaluated = false;
     pd->play_epoch++;
@@ -969,8 +1289,11 @@ void director_set_time(PlayableDirector* pd, double value) {
 
 void director_set_root_time(PlayableDirector* pd, double value) {
     if (!pd || pd->destroying) return;
+    pd->root_previous_time = pd->time;
     pd->time = value;
+    pd->root_done_cleared = false;
     pd->time_dirty = false;
+    pd->audio_seek_dirty = true;
     pd->eval_done = false;
     pd->end_evaluated = false;
     pd->play_epoch++;
@@ -1067,6 +1390,8 @@ void director_advance_impl(PlayableDirector* pd, double dt, std::vector<AutoStop
     }
 
     const double prev = pd->time;
+    pd->root_previous_time = prev;
+    pd->root_done_cleared = false;
     pd->time += delta;
     const double dur = pd->duration;
     if (dur > 0.0 && pd->wrap_mode == 1) {  // Loop, both ways
@@ -1075,6 +1400,7 @@ void director_advance_impl(PlayableDirector* pd, double dt, std::vector<AutoStop
         if (pd->time >= dur || (delta < 0.0 && pd->time < 0.0)) {
             pd->time = std::fmod(pd->time, dur);
             if (pd->time < 0.0) pd->time += dur;
+            pd->audio_seek_dirty = true;
         }
         evaluate_director_interval(pd, prev, pd->time);
         return;
@@ -1176,10 +1502,12 @@ void director_rebind_outputs(PlayableDirector* pd) {
     pd->bindings_stale_on_stop = false;
     const int32_t pd_id = pd->instance_id;
     std::vector<int32_t> keys;
-    keys.reserve(pd->animation_tracks.size() + pd->activation_tracks.size());
+    keys.reserve(pd->animation_tracks.size() + pd->activation_tracks.size() + pd->audio_tracks.size());
     for (const auto& tr : pd->animation_tracks)
         if (tr.track_id) keys.push_back(tr.track_id);
     for (const auto& tr : pd->activation_tracks)
+        if (tr.track_id) keys.push_back(tr.track_id);
+    for (const auto& tr : pd->audio_tracks)
         if (tr.track_id) keys.push_back(tr.track_id);
     for (int32_t key_id : keys) {
         Object* val = nullptr;
@@ -1207,7 +1535,11 @@ void director_destroyed(PlayableDirector* pd) {
     pd->play_state = 0;
     pd->resume_on_enable = false;
     pd->time = 0.0;
+    pd->root_previous_time = 0.0;
+    pd->root_done = false;
+    pd->root_done_cleared = false;
     pd->time_dirty = false;
+    pd->audio_seek_dirty = false;
     pd->eval_pending = false;
     pd->eval_done = false;
     pd->end_evaluated = false;
@@ -1225,6 +1557,7 @@ void director_deactivate(PlayableDirector* pd) {
     pd->started_initial = false;
     pd->resume_on_enable = false;
     pd->time_dirty = false;
+    pd->audio_seek_dirty = false;
     pd->eval_pending = false;
     pd->eval_done = false;
     pd->end_evaluated = false;
@@ -1247,6 +1580,7 @@ void director_set_enabled(PlayableDirector* pd, bool enabled) {
             pd->play_state = 0;
             pd->eval_done = false;
             pd->play_epoch++;
+            pause_audio_tracks(pd);
             release_animation_tracks(pd);
         }
         return;

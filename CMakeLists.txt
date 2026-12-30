@@ -862,6 +862,9 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(u6_2d_tk2d_audio_bindings SOURCES tests/core/u6_2d_tk2d_audio_bindings_test.cpp RUNTIME BUILD_DIR)
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
+  # Unity 6 & Unity 2020 Playables / Timeline / AudioTrack icall bindings and evaluation.
+  radical_add_test(playables_bindings SOURCES tests/player/playables_bindings_test.cpp RUNTIME BUILD_DIR)
+  add_test(NAME playables_bindings_u2020 COMMAND radical_playables_bindings_test u2020 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
   radical_add_test(timing SOURCES tests/player/timing_test.cpp RUNTIME BUILD_DIR)
   # Test-calls path canonicalization and sandbox boundary checks.

@@ -12,6 +12,9 @@
 namespace radical {
 
 struct NativeAnimationCurve;
+namespace audio {
+struct Source;
+}
 
 class PlayableDirector final : public Behaviour {
 public:
@@ -30,7 +33,10 @@ public:
     // a destroyed graph stops being valid, and its root playable's speed (time moves by dt * speed; 0 holds it).
     uint32_t graph_version = 0;
     double root_speed = 1.0;
+    double root_previous_time = 0.0;
     bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
+    bool root_done = false;
+    bool root_done_cleared = false;
     bool started_initial = false;
     bool resume_on_enable = false;  // paused by director.enabled = false while playing; resumes on enabled = true
     bool tracks_parsed = false;
@@ -50,6 +56,9 @@ public:
     // PlayableDirector.time = v: the next evaluation (Evaluate() or update_directors) consumes this and evaluates at
     // pd->time with dt = 0 (unclamped/unwrapped).
     bool time_dirty = false;
+    // Explicit audio seek / loop-wrap flag: set by director_set_time, director_set_root_time, and Loop wraps so
+    // evaluate_audio_tracks() and director_resume() re-seek active AudioTrack voices even for small (< 0.25 s) jumps.
+    bool audio_seek_dirty = false;
     // Evaluate() on a playing DirectorWrapMode.None timeline with an ActivationTrack at time >= duration: Unity's
     // PlayableDirector.state reports Paused while update_directors still runs its end-clamp, evaluation, and stop.
     bool eval_done = false;
@@ -134,6 +143,28 @@ public:
         std::vector<std::vector<AnimationClipState>> layers;
     };
     std::vector<AnimationTrackState> animation_tracks;
+
+    // An AudioTrack (TimelineClips of AudioPlayableAssets), driving an optional bound AudioSource or master output.
+    struct AudioClipState {
+        double start = 0.0, end = 0.0;
+        double clip_in = 0.0, time_scale = 1.0;
+        double mix_in = 0.0, mix_out = 0.0;
+        std::shared_ptr<NativeAnimationCurve> mix_in_curve, mix_out_curve;
+        int32_t clip_id = 0;
+        bool loop = false;
+        float clip_volume = 1.0f;
+        bool playing = false;
+        std::shared_ptr<audio::Source> voice;
+    };
+    struct AudioTrackState {
+        int32_t track_id = 0;
+        int32_t audio_source_id = 0;
+        float volume = 1.0f;
+        float stereo_pan = 0.0f;
+        float spatial_blend = 0.0f;
+        std::vector<AudioClipState> clips;
+    };
+    std::vector<AudioTrackState> audio_tracks;
 };
 
 RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);
