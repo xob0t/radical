@@ -445,6 +445,34 @@ RADICAL_ICALL("UnityEngine.Animator::set_playbackTime_Injected(System.IntPtr,Sys
               animator_set_playback_time, (intptr_t self, float time)) {
     anim::set_playback_time(animator(self), time);
 }
+RADICAL_ICALL("UnityEngine.Animator::StartPlayback_Injected(System.IntPtr)", void, animator_start_playback,
+              (intptr_t self)) {
+    anim::start_playback(animator(self));
+}
+RADICAL_ICALL("UnityEngine.Animator::StopPlayback_Injected(System.IntPtr)", void, animator_stop_playback,
+              (intptr_t self)) {
+    anim::stop_playback(animator(self));
+}
+RADICAL_ICALL("UnityEngine.Animator::StartRecording_Injected(System.IntPtr,System.Int32)", void,
+              animator_start_recording, (intptr_t self, int32_t frame_count)) {
+    anim::start_recording(animator(self), frame_count);
+}
+RADICAL_ICALL("UnityEngine.Animator::StopRecording_Injected(System.IntPtr)", void, animator_stop_recording,
+              (intptr_t self)) {
+    anim::stop_recording(animator(self));
+}
+RADICAL_ICALL("UnityEngine.Animator::get_recorderMode_Injected(System.IntPtr)", int32_t, animator_get_recorder_mode,
+              (intptr_t self)) {
+    return static_cast<int32_t>(anim::recorder_mode(animator(self)));
+}
+RADICAL_ICALL("UnityEngine.Animator::GetRecorderStartTime_Injected(System.IntPtr)", float,
+              animator_get_recorder_start_time, (intptr_t self)) {
+    return anim::recorder_start_time(animator(self));
+}
+RADICAL_ICALL("UnityEngine.Animator::GetRecorderStopTime_Injected(System.IntPtr)", float,
+              animator_get_recorder_stop_time, (intptr_t self)) {
+    return anim::recorder_stop_time(animator(self));
+}
 RADICAL_ICALL("UnityEngine.Animator::get_updateMode_Injected(System.IntPtr)", int32_t, animator_get_update_mode,
               (intptr_t self)) {
     Animator* a = animator(self);
@@ -724,6 +752,13 @@ DIRECT("get_speed()", animator_get_speed);
 DIRECT("set_speed(System.Single)", animator_set_speed);
 DIRECT("get_playbackTime()", animator_get_playback_time);
 DIRECT("set_playbackTime(System.Single)", animator_set_playback_time);
+DIRECT("StartPlayback()", animator_start_playback);
+DIRECT("StopPlayback()", animator_stop_playback);
+DIRECT("StartRecording(System.Int32)", animator_start_recording);
+DIRECT("StopRecording()", animator_stop_recording);
+DIRECT("get_recorderMode()", animator_get_recorder_mode);
+DIRECT("GetRecorderStartTime()", animator_get_recorder_start_time);
+DIRECT("GetRecorderStopTime()", animator_get_recorder_stop_time);
 DIRECT("get_updateMode()", animator_get_update_mode);
 DIRECT("set_updateMode(UnityEngine.AnimatorUpdateMode)", animator_set_update_mode);
 DIRECT("get_cullingMode()", animator_get_culling_mode);

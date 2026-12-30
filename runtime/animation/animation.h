@@ -133,9 +133,25 @@ int32_t layer_index(Animator* a, const std::string& name);
 std::string layer_name(Animator* a, int32_t layer);
 // m_TOS: a hash's name in the controller ("" if unknown).
 std::string resolve_hash(Animator* a, int32_t hash);
-// Animator.playbackTime (-1 when no recorder buffer is active; finite negative writes clamp to 0).
+// UnityEngine.AnimatorRecorderMode
+enum class RecorderMode : int32_t {
+    Offline = 0,
+    Playback = 1,
+    Record = 2,
+};
+
+// Animator recorder and playback state.
+// playbackTime defaults to -1 when offline / without an active recorder buffer; finite negative writes clamp to 0.
+// recorderStartTime / recorderStopTime return -1 when no recorded data exists.
 float playback_time(const Animator* a);
 void set_playback_time(Animator* a, float time);
+void start_playback(Animator* a);
+void stop_playback(Animator* a);
+void start_recording(Animator* a, int32_t frame_count);
+void stop_recording(Animator* a);
+RecorderMode recorder_mode(const Animator* a);
+float recorder_start_time(const Animator* a);
+float recorder_stop_time(const Animator* a);
 
 // ---- parameters (by Animator.StringToHash) ----
 

@@ -254,6 +254,128 @@ void test_avatar_data() {
     expect(program && !program->run(truncated, &avatar, 0), "reject truncated avatar data");
 }
 
+void test_recorder_playback_icalls() {
+    using VoidInjected = void (*)(intptr_t);
+    using StartRecInjected = void (*)(intptr_t, int32_t);
+    using GetModeInjected = int32_t (*)(intptr_t);
+    using GetFloatInjected = float (*)(intptr_t);
+    using SetFloatInjected = void (*)(intptr_t, float);
+
+    auto* start_pb_inj = reinterpret_cast<VoidInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::StartPlayback_Injected(System.IntPtr)"));
+    auto* stop_pb_inj = reinterpret_cast<VoidInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::StopPlayback_Injected(System.IntPtr)"));
+    auto* start_rec_inj = reinterpret_cast<StartRecInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::StartRecording_Injected(System.IntPtr,System.Int32)"));
+    auto* stop_rec_inj = reinterpret_cast<VoidInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::StopRecording_Injected(System.IntPtr)"));
+    auto* get_mode_inj = reinterpret_cast<GetModeInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::get_recorderMode_Injected(System.IntPtr)"));
+    auto* get_start_inj = reinterpret_cast<GetFloatInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::GetRecorderStartTime_Injected(System.IntPtr)"));
+    auto* get_stop_inj = reinterpret_cast<GetFloatInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::GetRecorderStopTime_Injected(System.IntPtr)"));
+    auto* get_pb_time_inj = reinterpret_cast<GetFloatInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::get_playbackTime_Injected(System.IntPtr)"));
+    auto* set_pb_time_inj = reinterpret_cast<SetFloatInjected>(
+        icalls::registered_for_test("UnityEngine.Animator::set_playbackTime_Injected(System.IntPtr,System.Single)"));
+
+    expect(start_pb_inj != nullptr && stop_pb_inj != nullptr && start_rec_inj != nullptr && stop_rec_inj != nullptr &&
+               get_mode_inj != nullptr && get_start_inj != nullptr && get_stop_inj != nullptr &&
+               get_pb_time_inj != nullptr && set_pb_time_inj != nullptr,
+           "Animator recorder/playback Unity 6 _Injected icalls registered");
+
+    void* start_pb_dir = icalls::registered_for_test("UnityEngine.Animator::StartPlayback()");
+    void* stop_pb_dir = icalls::registered_for_test("UnityEngine.Animator::StopPlayback()");
+    void* start_rec_dir = icalls::registered_for_test("UnityEngine.Animator::StartRecording(System.Int32)");
+    void* stop_rec_dir = icalls::registered_for_test("UnityEngine.Animator::StopRecording()");
+    void* get_mode_dir = icalls::registered_for_test("UnityEngine.Animator::get_recorderMode()");
+    void* get_start_dir = icalls::registered_for_test("UnityEngine.Animator::GetRecorderStartTime()");
+    void* get_stop_dir = icalls::registered_for_test("UnityEngine.Animator::GetRecorderStopTime()");
+    void* get_pb_time_dir = icalls::registered_for_test("UnityEngine.Animator::get_playbackTime()");
+    void* set_pb_time_dir = icalls::registered_for_test("UnityEngine.Animator::set_playbackTime(System.Single)");
+
+    expect(start_pb_dir != nullptr && stop_pb_dir != nullptr && start_rec_dir != nullptr && stop_rec_dir != nullptr &&
+               get_mode_dir != nullptr && get_start_dir != nullptr && get_stop_dir != nullptr &&
+               get_pb_time_dir != nullptr && set_pb_time_dir != nullptr,
+           "Animator recorder/playback Unity 2020 direct icalls registered");
+
+    // Null receiver safety.
+    start_pb_inj(0);
+    stop_pb_inj(0);
+    start_rec_inj(0, 0);
+    stop_rec_inj(0);
+    expect(get_mode_inj(0) == static_cast<int32_t>(anim::RecorderMode::Offline) &&
+               near(get_start_inj(0), -1.0f) && near(get_stop_inj(0), -1.0f) && near(get_pb_time_inj(0), -1.0f),
+           "Animator recorder/playback icalls handle null receiver safely");
+
+    GameObject* go = make_go("recorder-playback", nullptr);
+    auto* an = new Animator();
+    go->add_component(an);
+    const auto ptr = reinterpret_cast<intptr_t>(an);
+
+    constexpr int32_t kOffline = static_cast<int32_t>(anim::RecorderMode::Offline);
+    constexpr int32_t kPlayback = static_cast<int32_t>(anim::RecorderMode::Playback);
+    constexpr int32_t kRecord = static_cast<int32_t>(anim::RecorderMode::Record);
+
+    // Initial state: Offline, start/stop/playback times -1.
+    expect(get_mode_inj(ptr) == kOffline && near(get_start_inj(ptr), -1.0f) && near(get_stop_inj(ptr), -1.0f) &&
+               near(get_pb_time_inj(ptr), -1.0f),
+           "Animator recorder starts Offline with -1 times");
+
+    // Invalid transitions while Offline are safe no-ops.
+    stop_rec_inj(ptr);
+    stop_pb_inj(ptr);
+    start_rec_inj(ptr, -1);
+    expect(get_mode_inj(ptr) == kOffline, "Animator recorder ignores StopRecording, StopPlayback, and negative StartRecording while Offline");
+
+    // Offline -> Record (frameCount=0 unlimited) -> Offline; invalid transitions while Recording are no-ops.
+    set_pb_time_inj(ptr, 1.25f);
+    start_rec_inj(ptr, 0);
+    expect(get_mode_inj(ptr) == kRecord && near(get_pb_time_inj(ptr), -1.0f) &&
+               near(get_start_inj(ptr), -1.0f) && near(get_stop_inj(ptr), -1.0f),
+           "StartRecording(0) transitions Offline -> Record and clears playbackTime");
+
+    start_pb_inj(ptr);
+    stop_pb_inj(ptr);
+    start_rec_inj(ptr, 60);
+    expect(get_mode_inj(ptr) == kRecord, "StartPlayback/StopPlayback/StartRecording while Recording are safe no-ops");
+
+    stop_rec_inj(ptr);
+    expect(get_mode_inj(ptr) == kOffline && near(get_start_inj(ptr), -1.0f) && near(get_stop_inj(ptr), -1.0f),
+           "StopRecording transitions Record -> Offline");
+
+    // Offline -> Record (positive frameCount) -> Offline.
+    start_rec_inj(ptr, 120);
+    expect(get_mode_inj(ptr) == kRecord, "StartRecording(positive) transitions Offline -> Record");
+    stop_rec_inj(ptr);
+    expect(get_mode_inj(ptr) == kOffline, "StopRecording transitions back to Offline");
+
+    // Offline -> Playback -> Offline; playbackTime preserved during Playback and reset to -1 on StopPlayback.
+    start_pb_inj(ptr);
+    expect(get_mode_inj(ptr) == kPlayback, "StartPlayback transitions Offline -> Playback");
+    set_pb_time_inj(ptr, 2.5f);
+    expect(near(get_pb_time_inj(ptr), 2.5f), "playbackTime updates while in Playback mode");
+
+    start_rec_inj(ptr, 30);
+    stop_rec_inj(ptr);
+    start_pb_inj(ptr);
+    expect(get_mode_inj(ptr) == kPlayback && near(get_pb_time_inj(ptr), 2.5f),
+           "StartRecording/StopRecording/StartPlayback while in Playback are safe no-ops");
+
+    stop_pb_inj(ptr);
+    expect(get_mode_inj(ptr) == kOffline && near(get_pb_time_inj(ptr), -1.0f),
+           "StopPlayback transitions Playback -> Offline and resets playbackTime to -1");
+
+    // Repeated StopPlayback while Offline is a safe no-op.
+    stop_pb_inj(ptr);
+    expect(get_mode_inj(ptr) == kOffline && near(get_pb_time_inj(ptr), -1.0f),
+           "StopPlayback while already Offline stays Offline");
+
+    player::destroy_immediate(go);
+    flush_graveyard();
+}
+
 void test_audiosource_light_and_playback_time() {
     auto finalize_ctrl = [](RuntimeAnimatorController* c) {
         std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
@@ -10996,6 +11118,7 @@ int main() {
     }
 
     test_audiosource_light_and_playback_time();
+    test_recorder_playback_icalls();
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;

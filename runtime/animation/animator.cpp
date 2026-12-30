@@ -6775,6 +6775,38 @@ void set_playback_time(Animator* a, float time) {
     a->playback_time = std::max(0.0f, time);
 }
 
+void start_playback(Animator* a) {
+    if (!a || a->recorder_mode != static_cast<int32_t>(RecorderMode::Offline)) return;
+    a->recorder_mode = static_cast<int32_t>(RecorderMode::Playback);
+}
+
+void stop_playback(Animator* a) {
+    if (!a || a->recorder_mode != static_cast<int32_t>(RecorderMode::Playback)) return;
+    a->recorder_mode = static_cast<int32_t>(RecorderMode::Offline);
+    a->playback_time = -1.0f;
+}
+
+void start_recording(Animator* a, int32_t frame_count) {
+    if (!a || frame_count < 0 || a->recorder_mode != static_cast<int32_t>(RecorderMode::Offline)) return;
+    a->recorder_mode = static_cast<int32_t>(RecorderMode::Record);
+    a->playback_time = -1.0f;
+    a->recorder_start_time = -1.0f;
+    a->recorder_stop_time = -1.0f;
+}
+
+void stop_recording(Animator* a) {
+    if (!a || a->recorder_mode != static_cast<int32_t>(RecorderMode::Record)) return;
+    a->recorder_mode = static_cast<int32_t>(RecorderMode::Offline);
+}
+
+RecorderMode recorder_mode(const Animator* a) {
+    return a ? static_cast<RecorderMode>(a->recorder_mode) : RecorderMode::Offline;
+}
+
+float recorder_start_time(const Animator* a) { return a ? a->recorder_start_time : -1.0f; }
+
+float recorder_stop_time(const Animator* a) { return a ? a->recorder_stop_time : -1.0f; }
+
 void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), void* ctx) {
     if (!a || !visit) return;
     auto visit_rt = [&](const AnimatorRuntime& rt) {
