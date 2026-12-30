@@ -498,21 +498,29 @@ void test_override_geometry() {
         expect(nearf(sp.uvs[2].x, 384.0f / 2048.0f) && nearf(sp.uvs[2].y, 192.0f / 1024.0f), "runtime v2 uv");
     }
 
-    // 3. Packed 90-degree rotated sprite uses pack_rot + uv_transform matching load_sprite.
+    // 3. Packed 90-degree rotated sprite uses pack_rot + uv_transform around texture_rect (and falls back when unset).
     {
         Sprite sp;
         sp.texture = &tex;
         sp.rect = {0.0f, 0.0f, 100.0f, 200.0f};
+        sp.texture_rect = {400.0f, 250.0f, 200.0f, 100.0f};  // packed rotated 90 deg: (H_unrot=200, W_unrot=100)
         sp.pixels_per_unit = 100.0f;
         sp.pivot_norm = {0.5f, 0.5f};
-        sp.settings_raw = 1u | (4u << 2);  // packed + pack_rot == 4 (ux = ly, uy = -lx)
-        sp.uv_transform = {100.0f, 500.0f, 100.0f, 300.0f};
+        sp.settings_raw = 1u | (4u << 2);  // packed + pack_rot == 4 (Rotate90)
+        sp.uv_transform = {100.0f, 450.0f, 100.0f, 350.0f};  // unrotated: u0 in [400,500], v0 in [250,450]
         const Vector2 verts[3] = {{100.0f, 200.0f}, {0.0f, 200.0f}, {0.0f, 0.0f}};
         const uint16_t tris[3] = {0, 1, 2};
         expect(sp.override_geometry(verts, 3, tris, 3), "rotated atlas override succeeds");
-        // v0: lx = +0.5, ly = +1.0 -> ux = +1.0, uy = -0.5 -> (600/2048, 250/1024)
+        // v0: lx = +0.5, ly = +1.0 -> u0 = 500, v0 = 450 -> u = 400 + (450 - 250) = 600, v = 250 + 100 - (500 - 400) = 250
         expect(nearf(sp.uvs[0].x, 600.0f / 2048.0f) && nearf(sp.uvs[0].y, 250.0f / 1024.0f),
-               "rotated atlas UV applies pack_rot == 4");
+               "rotated atlas UV applies pack_rot == 4 around texture_rect");
+
+        // Degenerate sprite with unset texture_rect still falls back cleanly without crashing.
+        sp.texture_rect = {0.0f, 0.0f, 0.0f, 0.0f};
+        sp.uv_transform = {100.0f, 500.0f, 100.0f, 300.0f};
+        expect(sp.override_geometry(verts, 3, tris, 3), "unset texture_rect rotated fallback succeeds");
+        expect(nearf(sp.uvs[0].x, 600.0f / 2048.0f) && nearf(sp.uvs[0].y, 250.0f / 1024.0f),
+               "unset texture_rect fallback matches local-origin rotation");
     }
 
     // 4. Textureless and destroyed-texture sprites fall back to normalized rect UVs;
@@ -626,6 +634,106 @@ void test_override_geometry() {
     }
 }
 
+void test_pack_rotation_uvs() {
+    Texture2D tex;
+    tex.width = 2048;
+    tex.height = 1024;
+    const float tw = float(tex.width);
+    const float th = float(tex.height);
+
+    auto check_case = [&](const char* label, float w, float h, Vector2 pivot_norm,
+                          float trim_x0, float trim_y0, float trim_w, float trim_h,
+                          float tr_x, float tr_y) {
+        const float ppu = 100.0f;
+        const float piv_x = pivot_norm.x * w;
+        const float piv_y = pivot_norm.y * h;
+        // 4 corners of the trimmed mesh + 1 interior asymmetric point in sprite pixel space.
+        const Vector2 px_verts[5] = {
+            {trim_x0, trim_y0},                                  // BL
+            {trim_x0, trim_y0 + trim_h},                         // TL
+            {trim_x0 + trim_w, trim_y0 + trim_h},                // TR
+            {trim_x0 + trim_w, trim_y0},                         // BR
+            {trim_x0 + trim_w * 0.25f, trim_y0 + trim_h * 0.75f} // interior
+        };
+        const uint16_t tris[9] = {0, 1, 2, 0, 2, 3, 0, 4, 2};
+
+        for (uint32_t rot = 0; rot <= 4; ++rot) {
+            Sprite sp;
+            sp.texture = &tex;
+            sp.rect = {0.0f, 0.0f, w, h};
+            sp.pixels_per_unit = ppu;
+            sp.pivot_norm = pivot_norm;
+            sp.settings_raw = 1u | (rot << 2);
+            const float packed_w = (rot == 4) ? trim_h : trim_w;
+            const float packed_h = (rot == 4) ? trim_w : trim_h;
+            sp.texture_rect = {tr_x, tr_y, packed_w, packed_h};
+            // Unrotated affine transform: maps local (px, py) = ((vx - piv_x)/ppu, (vy - piv_y)/ppu)
+            // into [tr_x, tr_x + trim_w] x [tr_y, tr_y + trim_h].
+            sp.uv_transform = {ppu, tr_x + piv_x - trim_x0, ppu, tr_y + piv_y - trim_y0};
+
+            expect(sp.override_geometry(px_verts, 5, tris, 9), label);
+            const float u_lo = tr_x / tw;
+            const float u_hi = (tr_x + packed_w) / tw;
+            const float v_lo = tr_y / th;
+            const float v_hi = (tr_y + packed_h) / th;
+
+            for (size_t i = 0; i < 5; ++i) {
+                const float lx = (px_verts[i].x - piv_x) / ppu;
+                const float ly = (px_verts[i].y - piv_y) / ppu;
+                const Vector2 direct = sp.uv_from_local(lx, ly, tw, th);
+                expect(nearf(sp.uvs[i].x, direct.x, 1e-6f) && nearf(sp.uvs[i].y, direct.y, 1e-6f),
+                       "override_geometry UV matches Sprite::uv_from_local");
+
+                const float du = px_verts[i].x - trim_x0;
+                const float dv = px_verts[i].y - trim_y0;
+                float exp_u = tr_x + du;
+                float exp_v = tr_y + dv;
+                if (rot == 1) {
+                    exp_u = tr_x + trim_w - du;
+                } else if (rot == 2) {
+                    exp_v = tr_y + trim_h - dv;
+                } else if (rot == 3) {
+                    exp_u = tr_x + trim_w - du;
+                    exp_v = tr_y + trim_h - dv;
+                } else if (rot == 4) {
+                    exp_u = tr_x + dv;
+                    exp_v = tr_y + trim_w - du;
+                }
+                expect(nearf(sp.uvs[i].x, exp_u / tw) && nearf(sp.uvs[i].y, exp_v / th),
+                       "reconstructed UV matches exact packingRotation mapping");
+                expect(sp.uvs[i].x >= u_lo - 1e-6f && sp.uvs[i].x <= u_hi + 1e-6f &&
+                           sp.uvs[i].y >= v_lo - 1e-6f && sp.uvs[i].y <= v_hi + 1e-6f,
+                       "reconstructed UV stays strictly inside texture_rect");
+            }
+
+            // Fallback quad (when m_VertexData is absent) also honors packing_rotation() corners.
+            sp.build_fallback_quad();
+            expect(sp.uvs.size() == 4, "fallback quad produces 4 UVs");
+            const Vector2 exp_quad[5][4] = {
+                {{u_lo, v_lo}, {u_lo, v_hi}, {u_hi, v_hi}, {u_hi, v_lo}},  // rot 0: None
+                {{u_hi, v_lo}, {u_hi, v_hi}, {u_lo, v_hi}, {u_lo, v_lo}},  // rot 1: FlipHorizontal
+                {{u_lo, v_hi}, {u_lo, v_lo}, {u_hi, v_lo}, {u_hi, v_hi}},  // rot 2: FlipVertical
+                {{u_hi, v_hi}, {u_hi, v_lo}, {u_lo, v_lo}, {u_lo, v_hi}},  // rot 3: Rotate180
+                {{u_lo, v_hi}, {u_hi, v_hi}, {u_hi, v_lo}, {u_lo, v_lo}},  // rot 4: Rotate90
+            };
+            for (size_t c = 0; c < 4; ++c) {
+                expect(nearf(sp.uvs[c].x, exp_quad[rot][c].x) && nearf(sp.uvs[c].y, exp_quad[rot][c].y),
+                       "build_fallback_quad applies packing_rotation to outer_uvs corners");
+            }
+        }
+    };
+
+    // Symmetric center-pivot full-rect sprite.
+    check_case("symmetric center-pivot", 100.0f, 200.0f, {0.5f, 0.5f},
+               0.0f, 0.0f, 100.0f, 200.0f, 400.0f, 250.0f);
+    // Asymmetric tight-trimmed sprite with non-center pivot (pivot_px = (20, 150), trimmed [10..70] x [20..180]).
+    check_case("asymmetric tight non-center-pivot", 100.0f, 200.0f, {0.2f, 0.75f},
+               10.0f, 20.0f, 60.0f, 160.0f, 512.5f, 180.25f);
+    // Extreme off-center bottom-left pivot (0, 0) where local coordinates are strictly positive.
+    check_case("bottom-left pivot tight", 96.0f, 48.0f, {0.0f, 0.0f},
+               12.0f, 6.0f, 70.0f, 32.0f, 1024.0f, 600.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -637,6 +745,7 @@ int main() {
     test_geometry_and_winding_rejections();
     test_env_parser_boundaries();
     test_override_geometry();
+    test_pack_rotation_uvs();
     if (g_fails != 0) {
         std::fprintf(stderr, "sprite_rect_mesh_test: %d failures\n", g_fails);
         return 1;

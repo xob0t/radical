@@ -87,6 +87,9 @@ public:
     Vector4 outer_uvs() const;
     Vector4 inner_uvs() const;
     Vector4 padding() const;
+    // Maps a local-space mesh position (units relative to pivot) to normalized atlas UVs using
+    // uv_transform and packing_rotation() reflected/rotated around texture_rect.
+    Vector2 uv_from_local(float px, float py, float tw, float th) const;
     void build_fallback_quad();
     void recompute_bounds();
     // Replaces the sprite's canonical mesh geometry (positions, UVs, indices) from vertices in

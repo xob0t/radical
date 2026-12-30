@@ -1,0 +1,3 @@
+BEGIN sprite-atlas-rotation default
+atlas_rot packed=1 has_rotated=1 has_flip_h_or_v=1 has_rot180=1 mesh_ok=1 override_ok=1
+END
