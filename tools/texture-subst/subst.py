@@ -561,12 +561,18 @@ class Writer:
         folder.mkdir(parents=True, exist_ok=True)
         names = []
         index = {}
+        lower_names = {}
 
         def name_index(n):
             if not _data_name(n):
                 raise SubstError(f'name {n!r}: not a data-relative name')
+            low = n.lower()
+            prev = lower_names.get(low)
+            if prev is not None and prev != n:
+                raise SubstError(f'name {n!r} collides case-insensitively with {prev!r}')
             if n not in index:
                 index[n] = len(names)
+                lower_names[low] = n
                 names.append(n)
             return index[n]
 
@@ -587,9 +593,12 @@ class Writer:
                 if it[2].data_kind == STREAM:
                     name_index(it[2].stream_path)
             items = sorted(unpacked, key=lambda it: (index[it[0]], it[1]))
-        for a, b in zip(items, items[1:]):
-            if (a[0], a[1]) == (b[0], b[1]):
-                raise SubstError(f'{a[0]} {a[1]} added twice')
+        seen_keys = set()
+        for it in items:
+            key = (it[0].lower(), it[1])
+            if key in seen_keys:
+                raise SubstError(f'{it[0]} {it[1]} added twice')
+            seen_keys.add(key)
         if not items:
             raise SubstError('no textures')
         tmp = folder / (CONTAINER + '.tmp')
@@ -739,6 +748,13 @@ def verify_pack(manifest_path):
     manifest_path = Path(manifest_path)
     data = manifest_path.read_bytes()
     m = read_manifest(data)
+    seen_names = {}
+    for n in m.names:
+        low = n.lower()
+        prev = seen_names.get(low)
+        if prev is not None:
+            raise SubstError(f'name {n!r} collides case-insensitively with {prev!r}')
+        seen_names[low] = n
     folder = manifest_path.parent
     digests = {manifest_path.name: hashlib.sha256(data).hexdigest()}
     try:
@@ -1314,26 +1330,47 @@ def texture_source_bytes(tex, data_dir=None):
     paired CAB-*.resS streams inside an open UnityFS bundle) for computing source_sha256."""
     sd = getattr(tex, 'm_StreamData', None)
     streamed = bool(sd and getattr(sd, 'size', 0) and getattr(sd, 'path', None))
+    need = int(sd.size) if streamed else 0
+    tex_name = getattr(tex, 'm_Name', '<unnamed>')
     get_data = getattr(tex, 'get_image_data', None)
+    fnf_err = None
     if callable(get_data):
         try:
             data = get_data()
+            if streamed:
+                if data is None or len(data) < need:
+                    got = 0 if data is None else len(data)
+                    raise SubstError(
+                        f'{tex_name}: streamed data {sd.path!r} truncated ({got} < {need} bytes)'
+                    )
+                return bytes(data)
             if data:
                 return bytes(data)
         except ValueError:
             if not streamed and not getattr(tex, 'image_data', None):
                 return b''
             raise
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             if not streamed or data_dir is None:
                 raise
-    if streamed and data_dir is not None:
+            fnf_err = exc
+    if streamed:
         rel = normalize_stream_path(sd.path)
+        if data_dir is None:
+            raise SubstError(f'{tex_name}: missing streamed data {rel!r}')
         p = Path(data_dir) / rel
-        if p.is_file():
-            with open(p, 'rb') as f:
-                f.seek(int(sd.offset))
-                return f.read(int(sd.size))
+        if not p.is_file():
+            if fnf_err is not None:
+                raise SubstError(f'{tex_name}: missing streamed data {rel!r} ({fnf_err})') from fnf_err
+            raise SubstError(f'{tex_name}: missing streamed data {rel!r}')
+        with open(p, 'rb') as f:
+            f.seek(int(sd.offset))
+            buf = f.read(need)
+        if len(buf) < need:
+            raise SubstError(
+                f'{tex_name}: streamed data {rel!r} truncated ({len(buf)} < {need} bytes at offset {int(sd.offset)})'
+            )
+        return buf
     raw = getattr(tex, 'image_data', None)
     return bytes(raw) if raw else b''
 
@@ -1375,14 +1412,20 @@ def _close_unitypy_env(env):
             mapping.clear()
 
 
-def _bundle_own_files(env):
-    """Returns the set of id(SerializedFile) owned by BundleFile(s) in `env`, or None for flat/mocked envs."""
+def _bundle_own_files(env, unitypy_mod=None):
+    """Returns the set of id(SerializedFile) owned by BundleFile(s) in `env`, or None if `env` has no BundleFile."""
     files = getattr(env, 'files', None)
     if not isinstance(files, dict):
         return None
+    bundle_cls = getattr(getattr(unitypy_mod, 'files', None), 'BundleFile', None) if unitypy_mod is not None else None
     own = set()
     saw_container = False
     for item in files.values():
+        if isinstance(bundle_cls, type):
+            if not isinstance(item, bundle_cls):
+                continue
+        elif not isinstance(getattr(item, 'files', None), dict) or hasattr(item, 'objects'):
+            continue
         sub = getattr(item, 'files', None)
         if isinstance(sub, dict):
             saw_container = True
@@ -1390,6 +1433,30 @@ def _bundle_own_files(env):
                 if hasattr(child, 'objects'):
                     own.add(id(child))
     return own if saw_container else None
+
+
+def _check_unityfs_size(bundle_path, label):
+    """Rejects truncated uncompressed UnityFS bundles that UnityPy loads without raising."""
+    p = Path(bundle_path)
+    try:
+        actual = p.stat().st_size
+        with open(p, 'rb') as f:
+            head = f.read(256)
+    except OSError:
+        return
+    if not head.startswith(b'UnityFS\x00'):
+        return
+    pos = 8 + 4  # magic + format version
+    for _ in range(2):  # version_player, version_engine C-strings
+        nul = head.find(b'\x00', pos)
+        if nul < 0:
+            return
+        pos = nul + 1
+    if pos + 8 > len(head):
+        return
+    declared = struct.unpack('>Q', head[pos:pos + 8])[0]
+    if declared > actual:
+        raise SubstError(f'{label}: not a valid UnityFS bundle (truncated: {actual} < {declared} bytes)')
 
 
 def _inventory_object(obj, name, textures, streams, plan_cache, bundle_label=None):
@@ -1442,13 +1509,16 @@ def _inventory_bundle(data_dir, bundle_path, textures, streams):
     try:
         env = UnityPy.load(str(bundle_path))
     except Exception as e:  # noqa: BLE001
-        raise SubstError(f'{label}: unreadable bundle ({e})') from e
+        raise SubstError(f'{label}: not a valid UnityFS bundle ({e})') from e
     plan_cache = {}
     try:
-        own_files = _bundle_own_files(env)
+        own_files = _bundle_own_files(env, unitypy_mod=UnityPy)
+        if own_files is None:
+            raise SubstError(f'{label}: not a valid UnityFS bundle')
+        _check_unityfs_size(bundle_path, label)
         for obj in env.objects:
             af = getattr(obj, 'assets_file', None)
-            if af is None or (own_files is not None and id(af) not in own_files):
+            if af is None or id(af) not in own_files:
                 continue
             fname = _serialized_file_name(getattr(af, 'name', ''))
             if not fname:
@@ -1536,12 +1606,15 @@ def iter_textures(data_dir, files=None, include_bundles=False, bundles=None):
                 try:
                     env = UnityPy.load(str(bpath))
                 except Exception as e:  # noqa: BLE001
-                    raise SubstError(f'{label}: unreadable bundle ({e})') from e
+                    raise SubstError(f'{label}: not a valid UnityFS bundle ({e})') from e
                 try:
-                    own_files = _bundle_own_files(env)
+                    own_files = _bundle_own_files(env, unitypy_mod=UnityPy)
+                    if own_files is None:
+                        raise SubstError(f'{label}: not a valid UnityFS bundle')
+                    _check_unityfs_size(bpath, label)
                     for obj in env.objects:
                         af = getattr(obj, 'assets_file', None)
-                        if af is None or (own_files is not None and id(af) not in own_files):
+                        if af is None or id(af) not in own_files:
                             continue
                         if obj.type.name != 'Texture2D':
                             continue
@@ -1584,6 +1657,8 @@ def _default_pack_rule(item: LoadedTexture, fmt=None, max_side=MAX_SIDE, mips=Tr
                 (target_fmt == R8 and item.asset.texture_format != TF_R8):
             return None
     if target_fmt in BLOCK:
+        if max_side < 4:
+            raise SubstError(f'max_side {max_side} is too small for block format {FORMAT_NAMES[target_fmt]} (minimum 4)')
         sw = _round_pow2_down(item.asset.width, 4, max_side)
         sh = _round_pow2_down(item.asset.height, 4, max_side)
     else:
@@ -1603,10 +1678,39 @@ def pack_textures(data_dir, dst_folder, build='pack', *, files=None, include_bun
     if not 1 <= max_side <= MAX_SIDE:
         raise SubstError(f'max_side must be 1 to {MAX_SIDE}, not {max_side}')
     w = Writer(build, lz4=lz4, preswizzle_dxt=preswizzle_dxt)
+    seen_names = {}  # lower -> (exact_name, source_label)
+    seen_keys = {}   # (file.lower(), path_id) -> (exact_file, source_label)
     for item in iter_textures(data_dir, files=files, include_bundles=include_bundles, bundles=bundles):
         decision = rule(item) if rule is not None else _default_pack_rule(item, fmt=fmt, max_side=max_side, mips=mips)
         if decision is None:
             continue
+        source = item.bundle if item.bundle is not None else item.file
+        names_to_check = [item.file]
+        if item.asset.data_kind == STREAM and item.asset.stream_path:
+            names_to_check.append(item.asset.stream_path)
+        for n in names_to_check:
+            low = n.lower()
+            prev = seen_names.get(low)
+            if prev is not None and prev[0] != n:
+                raise SubstError(
+                    f'name {n!r} from {source} collides case-insensitively with {prev[0]!r} from {prev[1]}'
+                )
+        if len(names_to_check) == 2 and names_to_check[0].lower() == names_to_check[1].lower() \
+                and names_to_check[0] != names_to_check[1]:
+            raise SubstError(
+                f'name {names_to_check[1]!r} from {source} collides case-insensitively with '
+                f'{names_to_check[0]!r} from {source}'
+            )
+        key = (item.file.lower(), item.path_id)
+        prev_key = seen_keys.get(key)
+        if prev_key is not None:
+            raise SubstError(
+                f'duplicate texture ({item.file!r}, {item.path_id}) from {source} '
+                f'(already seen as {prev_key[0]!r} from {prev_key[1]})'
+            )
+        for n in names_to_check:
+            seen_names.setdefault(n.lower(), (n, source))
+        seen_keys[key] = (item.file, source)
         target_fmt, sw, sh, n_mips, approved_readable = decision
         rgba = item.rgba(sw, sh)
         texels = mip_chain(rgba, target_fmt, n_mips) if n_mips > 1 else encode(rgba, target_fmt)

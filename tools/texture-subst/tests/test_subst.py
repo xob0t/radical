@@ -1385,6 +1385,195 @@ class BundleSubstTest(unittest.TestCase):
                     subst.inventory(data, files=[], include_bundles=True)
             self.assertEqual(open_now, set())
 
+    def test_rejects_non_unityfs_corrupt_truncated_and_loose_serialized_bundles(self):
+        tex_bytes = bytes([10, 20, 30, 255] * 16)
+        sf_bytes = _make_serialized_file([
+            (1, 28, _make_tex2d_payload('loose_tex', 4, 4, inline_data=tex_bytes)),
+        ])
+        valid_raw = _make_unityfs_bundle([('CAB-ok', sf_bytes, 4)], compress_lz4=False)
+        valid_lz4 = _make_unityfs_bundle([('CAB-ok', sf_bytes, 4)], compress_lz4=True)
+
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'Game_Data'
+            sa = data / 'StreamingAssets'
+            sa.mkdir(parents=True)
+
+            bad_cases = {
+                'garbage.bundle': b'not a unityfs bundle at all' * 8,
+                'truncated_hdr.bundle': valid_raw[:24],
+                'truncated_raw.bundle': valid_raw[:-8],
+                'truncated_lz4.bundle': valid_lz4[:-8],
+                'loose.assets': sf_bytes,
+            }
+            for fname, payload in bad_cases.items():
+                p = sa / fname
+                p.write_bytes(payload)
+                rel = f'StreamingAssets/{fname}'
+                with self.subTest(case=fname):
+                    with self.assertRaisesRegex(subst.SubstError, 'not a valid UnityFS bundle'):
+                        subst.inventory(data, files=[], bundles=[rel])
+                    with self.assertRaisesRegex(subst.SubstError, 'not a valid UnityFS bundle'):
+                        list(subst.iter_textures(data, files=[], bundles=[rel]))
+
+    def test_case_insensitive_and_duplicate_key_collisions_rejected(self):
+        from unittest import mock
+
+        tex_bytes = b'\x11\x22\x33\xff' * 16
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+
+            # 1. Writer.write(): same-case duplicate (file, path_id) and differing-case names (file & stream_path).
+            w_same = subst.Writer('b', lz4=False)
+            w_same.add('CAB-deadbeef', 42, asset('t0', kind=subst.INLINE, size=64), subst.RGBA8, 4, 4, 1, tex_bytes)
+            w_same.add('CAB-deadbeef', 42, asset('t1', kind=subst.INLINE, size=64), subst.RGBA8, 4, 4, 1, tex_bytes)
+            with self.assertRaisesRegex(subst.SubstError, 'added twice'):
+                w_same.write(tmp / 'w_same')
+
+            for file_order in (None, ['CAB-deadbeef', 'CAB-DEADBEEF']):
+                w_case = subst.Writer('b', lz4=False)
+                w_case.add('CAB-deadbeef', 1, asset('t0', kind=subst.INLINE, size=64), subst.RGBA8, 4, 4, 1, tex_bytes)
+                w_case.add('CAB-DEADBEEF', 2, asset('t1', kind=subst.INLINE, size=64), subst.RGBA8, 4, 4, 1, tex_bytes)
+                with self.assertRaisesRegex(subst.SubstError, 'collides case-insensitively'):
+                    w_case.write(tmp / 'w_case', file_order=file_order)
+
+            w_stream_case = subst.Writer('b', lz4=False)
+            w_stream_case.add('CAB-aaa', 1, asset('t0', path='CAB-deadbeef.resS', off=0, size=64),
+                              subst.RGBA8, 4, 4, 1, tex_bytes)
+            w_stream_case.add('CAB-bbb', 2, asset('t1', path='CAB-DEADBEEF.resS', off=0, size=64),
+                              subst.RGBA8, 4, 4, 1, tex_bytes)
+            with self.assertRaisesRegex(subst.SubstError, 'collides case-insensitively'):
+                w_stream_case.write(tmp / 'w_stream_case')
+
+            # 2. verify_pack(): hand-crafted v1 manifest with case-colliding names ['CAB-deadbeef', 'CAB-DEADBEEF'].
+            w_ok = subst.Writer('b', lz4=False)
+            w_ok.add('CAB-aaaa1111', 1, asset('t0', kind=subst.INLINE, size=64), subst.RGBA8, 4, 4, 1, tex_bytes)
+            w_ok.add('CAB-bbbb2222', 2, asset('t1', kind=subst.INLINE, size=64), subst.RGBA8, 4, 4, 1, tex_bytes)
+            man_ok = w_ok.write(tmp / 'verify_case')
+            raw_man = man_ok.read_bytes()
+            patched = raw_man.replace(b'CAB-aaaa1111', b'CAB-deadbeef').replace(b'CAB-bbbb2222', b'CAB-DEADBEEF')
+            self.assertNotEqual(patched, raw_man)
+            man_ok.write_bytes(patched)
+            with self.assertRaisesRegex(subst.SubstError, 'collides case-insensitively'):
+                subst.verify_pack(man_ok)
+
+            # 3. pack_textures(): both same-case duplicate (file, path_id) and differing-case CAB names across bundles
+            # fail upfront BEFORE encoding the colliding texture, naming both colliding sources.
+            data = tmp / 'Game_Data'
+            sa = data / 'StreamingAssets'
+            sa.mkdir(parents=True)
+
+            sf_a = _make_serialized_file([
+                (42, 28, _make_tex2d_payload('tex_a', 4, 4, inline_data=tex_bytes)),
+            ])
+            sf_b_same_pid = _make_serialized_file([
+                (42, 28, _make_tex2d_payload('tex_b', 4, 4, inline_data=tex_bytes)),
+            ])
+            sf_b_diff_pid = _make_serialized_file([
+                (99, 28, _make_tex2d_payload('tex_b', 4, 4, inline_data=tex_bytes)),
+            ])
+
+            (sa / 'a.bundle').write_bytes(_make_unityfs_bundle([('CAB-deadbeef', sf_a, 4)]))
+            (sa / 'b_same.bundle').write_bytes(_make_unityfs_bundle([('CAB-deadbeef', sf_b_same_pid, 4)]))
+            (sa / 'b_case.bundle').write_bytes(_make_unityfs_bundle([('CAB-DEADBEEF', sf_b_diff_pid, 4)]))
+
+            encode_calls = []
+            real_encode = subst.encode
+
+            def spy_encode(arr, fmt):
+                encode_calls.append(fmt)
+                return real_encode(arr, fmt)
+
+            with mock.patch.object(subst, 'encode', side_effect=spy_encode):
+                with self.assertRaises(subst.SubstError) as ctx_same:
+                    subst.pack_textures(
+                        data, tmp / 'out_same', files=[],
+                        bundles=['StreamingAssets/a.bundle', 'StreamingAssets/b_same.bundle'],
+                        fmt=subst.RGBA8, lz4=False,
+                    )
+            self.assertIn('StreamingAssets/a.bundle', str(ctx_same.exception))
+            self.assertIn('StreamingAssets/b_same.bundle', str(ctx_same.exception))
+            self.assertEqual(len(encode_calls), 1)  # failed before encoding the second texture
+
+            encode_calls.clear()
+            with mock.patch.object(subst, 'encode', side_effect=spy_encode):
+                with self.assertRaises(subst.SubstError) as ctx_case:
+                    subst.pack_textures(
+                        data, tmp / 'out_case', files=[],
+                        bundles=['StreamingAssets/a.bundle', 'StreamingAssets/b_case.bundle'],
+                        fmt=subst.RGBA8, lz4=False,
+                    )
+            self.assertIn('StreamingAssets/a.bundle', str(ctx_case.exception))
+            self.assertIn('StreamingAssets/b_case.bundle', str(ctx_case.exception))
+            self.assertIn('CAB-deadbeef', str(ctx_case.exception))
+            self.assertIn('CAB-DEADBEEF', str(ctx_case.exception))
+            self.assertEqual(len(encode_calls), 1)  # failed before encoding the second texture
+
+    def test_missing_and_truncated_streamed_ress_not_swallowed(self):
+        import types
+
+        # 1. Missing paired CAB-*.resS inside a UnityFS bundle (and not in data_dir) raises SubstError.
+        sf_miss = _make_serialized_file([
+            (42, 28, _make_tex2d_payload(
+                'hero_miss', 4, 4,
+                stream_path='archive:/CAB-miss/CAB-miss.resS',
+                stream_off=0,
+                stream_size=64,
+            )),
+        ])
+        b_miss = _make_unityfs_bundle([('CAB-miss', sf_miss, 4)])
+        # 2. Truncated paired CAB-*.resS inside a UnityFS bundle raises SubstError.
+        b_trunc = _make_unityfs_bundle([
+            ('CAB-miss', sf_miss, 4),
+            ('CAB-miss.resS', b'\x00' + b'\xaa' * 19, 0),
+        ])
+
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'Game_Data'
+            sa = data / 'StreamingAssets'
+            sa.mkdir(parents=True)
+            (sa / 'missing_ress.bundle').write_bytes(b_miss)
+            (sa / 'trunc_ress.bundle').write_bytes(b_trunc)
+
+            with self.assertRaisesRegex(subst.SubstError, 'missing streamed data'):
+                list(subst.iter_textures(data, files=[], bundles=['StreamingAssets/missing_ress.bundle']))
+            with self.assertRaisesRegex(subst.SubstError, 'truncated'):
+                list(subst.iter_textures(data, files=[], bundles=['StreamingAssets/trunc_ress.bundle']))
+
+            # 3. Direct texture_source_bytes fallback to data_dir: missing file -> SubstError; truncated -> SubstError;
+            #    exact bytes present -> returns exact bytes.
+            fake_tex = types.SimpleNamespace(
+                m_Name='fallback_tex',
+                m_StreamData=types.SimpleNamespace(path='sharedassets0.assets.resS', offset=16, size=64),
+                image_data=b'',
+                get_image_data=lambda: (_ for _ in ()).throw(FileNotFoundError('not in bundle')),
+            )
+            with self.assertRaisesRegex(subst.SubstError, 'missing streamed data'):
+                subst.texture_source_bytes(fake_tex, data_dir=data)
+
+            ress = data / 'sharedassets0.assets.resS'
+            ress.write_bytes(b'\x00' * 16 + b'\xab' * 30)  # only 30 of 64 bytes at offset 16
+            with self.assertRaisesRegex(subst.SubstError, 'truncated'):
+                subst.texture_source_bytes(fake_tex, data_dir=data)
+
+            want = bytes(range(64))
+            ress.write_bytes(b'\x00' * 16 + want)
+            self.assertEqual(subst.texture_source_bytes(fake_tex, data_dir=data), want)
+
+    def test_default_pack_rule_rejects_block_format_with_max_side_below_4(self):
+        item = subst.LoadedTexture(
+            file='CAB-deadbeef',
+            path_id=1,
+            asset=asset('tex', w=16, h=16, tf=4, kind=subst.INLINE, size=1024),
+            texture=None,
+            bundle='StreamingAssets/a.bundle',
+        )
+        with self.assertRaisesRegex(subst.SubstError, 'max_side'):
+            subst._default_pack_rule(item, fmt=None, max_side=2)
+        with self.assertRaisesRegex(subst.SubstError, 'max_side'):
+            subst._default_pack_rule(item, fmt=subst.DXT1, max_side=3)
+        # Non-block formats remain valid with max_side < 4.
+        self.assertEqual(subst._default_pack_rule(item, fmt=subst.RGBA8, max_side=2), (subst.RGBA8, 2, 2, 1, False))
+
 
 if __name__ == '__main__':
     unittest.main()
