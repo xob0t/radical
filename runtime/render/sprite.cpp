@@ -1281,6 +1281,109 @@ void SpriteMask::compute_local_bounds(Vector3& center, Vector3& extents) const {
     }
 }
 
+// --- SortingGroup ---------------------------------------------------------------------------
+
+namespace {
+
+struct SortingGroupRegistry {
+    platform::Mutex mutex;
+    std::vector<SortingGroup*> by_index;
+    std::vector<int32_t> free_slots;
+    std::atomic<uint32_t> live_count{0};
+
+    void add(SortingGroup* sg) {
+        std::lock_guard<platform::Mutex> lock(mutex);
+        int32_t slot = -1;
+        if (!free_slots.empty()) {
+            slot = free_slots.back();
+            free_slots.pop_back();
+            by_index[size_t(slot)] = sg;
+        } else {
+            slot = int32_t(by_index.size());
+            by_index.push_back(sg);
+        }
+        sg->group_index = slot;
+        live_count.fetch_add(1u, std::memory_order_release);
+    }
+
+    void remove(SortingGroup* sg) {
+        std::lock_guard<platform::Mutex> lock(mutex);
+        const int32_t slot = sg->group_index;
+        if (slot < 0) return;
+        if (size_t(slot) < by_index.size() && by_index[size_t(slot)] == sg) {
+            by_index[size_t(slot)] = nullptr;
+            free_slots.push_back(slot);
+        }
+        sg->group_index = -1;
+        live_count.fetch_sub(1u, std::memory_order_release);
+    }
+
+    SortingGroup* at(int32_t index) {
+        std::lock_guard<platform::Mutex> lock(mutex);
+        if (index < 0 || size_t(index) >= by_index.size()) return nullptr;
+        SortingGroup* sg = by_index[size_t(index)];
+        return (sg && !sg->is_destroyed()) ? sg : nullptr;
+    }
+
+    void collect_active(std::vector<SortingGroup*>& out) {
+        out.clear();
+        if (live_count.load(std::memory_order_acquire) == 0u) return;
+        std::lock_guard<platform::Mutex> lock(mutex);
+        for (SortingGroup* sg : by_index) {
+            if (!sg || sg->is_destroyed() || sg->persistent_asset || !sg->enabled) continue;
+            GameObject* go = sg->game_object;
+            if (!go || go->is_destroyed() || go->persistent_asset || !go->active_in_hierarchy()) continue;
+            out.push_back(sg);
+        }
+    }
+};
+
+SortingGroupRegistry& sorting_group_registry() {
+    static auto* reg = new SortingGroupRegistry();
+    return *reg;
+}
+
+}  // namespace
+
+SortingGroup::SortingGroup() : Behaviour(ClassID::SortingGroup, DeferRegister{}) {
+    sorting_group_registry().add(this);
+    register_object();
+}
+
+void SortingGroup::on_retire() {
+    sorting_group_registry().remove(this);
+    Component::on_retire();
+}
+
+SortingGroup::~SortingGroup() {
+    begin_destroy();
+    if (!retired_) sorting_group_registry().remove(this);
+}
+
+SortingGroup* sorting_group_by_index(int32_t index) { return sorting_group_registry().at(index); }
+
+SortingGroup* find_enclosing_sorting_group(const GameObject* go, const Object* skip) {
+    if (!go || !has_live_sorting_groups()) return nullptr;
+    for (Transform* t = go->transform(); t; t = t->parent) {
+        GameObject* cur_go = t->game_object;
+        if (!cur_go || cur_go->is_destroyed()) continue;
+        for (Component* c : cur_go->components) {
+            if (!c || c == skip || c->is_destroyed()) continue;
+            if (c->class_id == ClassID::SortingGroup) {
+                auto* sg = static_cast<SortingGroup*>(c);
+                if (sg->enabled && cur_go->active_in_hierarchy()) return sg;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool has_live_sorting_groups() noexcept {
+    return sorting_group_registry().live_count.load(std::memory_order_acquire) != 0u;
+}
+
+void collect_active_sorting_groups(std::vector<SortingGroup*>& out) { sorting_group_registry().collect_active(out); }
+
 // --- default sprite material ----------------------------------------------------------------
 
 namespace {
@@ -1542,17 +1645,10 @@ int64_t sorting_key(int32_t layer_id, int32_t order) {
     return (int64_t(assets::sorting_layer_order(uint32_t(layer_id))) << 32) + int64_t(order);
 }
 
-// The nearest SortingGroup at or above `go` (instance id), 0 for none. SortingGroup isn't modeled: its serialized
-// components are placeholders that remember class 210.
+// The nearest active+enabled SortingGroup at or above `go` (instance id), 0 for none.
 int32_t sorting_group_of(const GameObject* go) {
-    for (Transform* t = go ? go->transform() : nullptr; t; t = t->parent) {
-        if (!t->game_object) continue;
-        for (Component* c : t->game_object->components)
-            if (c && c->class_id == ClassID::Placeholder && static_cast<Placeholder*>(c)->serialized_class_id == 210 &&
-                !c->is_destroyed())
-                return c->instance_id;
-    }
-    return 0;
+    SortingGroup* sg = find_enclosing_sorting_group(go);
+    return sg ? sg->instance_id : 0;
 }
 
 // What the mask masks with: its sprite, or the SpriteRenderer beside it (Mask Source: Supported Renderers).
@@ -8217,6 +8313,44 @@ const ser::Field kSpriteMaskFields[] = {
 };
 SER_TABLE(kSpriteMaskTable, "SpriteMask", kSpriteMaskFields);
 
+struct SortingGroupData {
+    u::PPtr game_object;
+    bool enabled = true;
+    int32_t sorting_layer_id = 0;
+    int32_t sorting_layer = 0;
+    int32_t sorting_order = 0;
+    bool sort_at_root = false;
+    bool sort_3d_as_2d = false;
+};
+const ser::Field kSortingGroupFields[] = {
+    SER_STRUCT(SortingGroupData, "m_GameObject", game_object, &u::PPtr::kFields),
+    SER_FLD(SortingGroupData, "m_Enabled", Bool, enabled),
+    SER_FLD(SortingGroupData, "m_SortingLayerID", I32, sorting_layer_id),
+    SER_FLD(SortingGroupData, "m_SortingLayer", I32, sorting_layer),
+    SER_FLD(SortingGroupData, "m_SortingOrder", I32, sorting_order),
+    SER_FLD(SortingGroupData, "m_SortAtRoot", Bool, sort_at_root),
+    SER_FLD(SortingGroupData, "m_Sort3DAs2D", Bool, sort_3d_as_2d),
+};
+SER_TABLE(kSortingGroupTable, "SortingGroup", kSortingGroupFields);
+
+int32_t resolve_serialized_sorting_layer_id(int32_t layer_id, int32_t layer_val) {
+    if (layer_id != 0 || layer_val == 0) return layer_id;
+    const auto& layers = assets::settings().sorting_layers;
+    if (layers.empty()) return 0;
+    int32_t default_order = 0;
+    for (const assets::SortingLayer& sl : layers) {
+        if (sl.unique_id == 0) {
+            default_order = sl.order;
+            break;
+        }
+    }
+    const int32_t target_order = default_order + layer_val;
+    for (const assets::SortingLayer& sl : layers) {
+        if (sl.order == target_order) return int32_t(sl.unique_id);
+    }
+    return 0;
+}
+
 #undef RENDERER_FIELD_ENTRIES
 #undef RENDERER_DATA_MEMBERS
 #undef SER_TABLE
@@ -8511,6 +8645,23 @@ Object* load_sprite_mask(ser::ObjectHandle h) {
     return sm;
 }
 
+Object* load_sorting_group(ser::ObjectHandle h) {
+    SortingGroupData d;
+    if (!assets::db().load_into(h, kSortingGroupTable, &d)) return nullptr;
+
+    auto* sg = new SortingGroup();
+    sg->managed_class = assets::engine_class(int32_t(ClassID::SortingGroup));
+    assets::adopt(h, sg);
+
+    sg->enabled = d.enabled;
+    sg->sorting_layer_id = resolve_serialized_sorting_layer_id(d.sorting_layer_id, d.sorting_layer);
+    sg->sorting_order = d.sorting_order;
+    sg->sort_at_root = d.sort_at_root;
+    sg->sort_3d_as_2d = d.sort_3d_as_2d;
+    assets::attach_game_object(h, d.game_object);
+    return sg;
+}
+
 }  // namespace
 
 void copy_renderer_fields(const Renderer* src, Renderer* dst) {
@@ -8641,6 +8792,23 @@ Component* clone_sprite_mask(const Component* src_c) {
     return dst;
 }
 
+Component* make_sorting_group() {
+    auto* sg = new SortingGroup();
+    sg->managed_class = assets::engine_class(int32_t(ClassID::SortingGroup));
+    return sg;
+}
+
+Component* clone_sorting_group(const Component* src_c) {
+    auto* src = static_cast<const SortingGroup*>(src_c);
+    auto* dst = static_cast<SortingGroup*>(make_sorting_group());
+    dst->enabled = src->enabled;
+    dst->sorting_layer_id = src->sorting_layer_id;
+    dst->sorting_order = src->sorting_order;
+    dst->sort_at_root = src->sort_at_root;
+    dst->sort_3d_as_2d = src->sort_3d_as_2d;
+    return dst;
+}
+
 const bool g_registered = []() {
     assets::register_factory(ClassID::Sprite, load_sprite);
     assets::register_factory(ClassID::SpriteRenderer, load_sprite_renderer);
@@ -8649,6 +8817,7 @@ const bool g_registered = []() {
     assets::register_factory(ClassID::SkinnedMeshRenderer, load_skinned_mesh_renderer);
     assets::register_factory(ClassID::SpriteMask, load_sprite_mask);
     assets::register_factory(ClassID::SpriteShapeRenderer, load_sprite_shape_renderer);
+    assets::register_factory(ClassID::SortingGroup, load_sorting_group);
     player::register_component_maker("UnityEngine.SpriteRenderer", make_sprite_renderer, clone_sprite_renderer);
     player::register_component_maker("UnityEngine.MeshFilter", make_mesh_filter, clone_mesh_filter);
     player::register_component_maker("UnityEngine.MeshRenderer", make_mesh_renderer, clone_mesh_renderer);
@@ -8657,6 +8826,7 @@ const bool g_registered = []() {
     player::register_component_maker("UnityEngine.SpriteMask", make_sprite_mask, clone_sprite_mask);
     player::register_component_maker("UnityEngine.U2D.SpriteShapeRenderer", make_sprite_shape_renderer,
                                      clone_sprite_shape_renderer);
+    player::register_component_maker("UnityEngine.Rendering.SortingGroup", make_sorting_group, clone_sorting_group);
     return true;
 }();
 

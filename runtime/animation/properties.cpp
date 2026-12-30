@@ -120,6 +120,11 @@ const bool g_registered = [] {
     PROP_RPROP(25, "m_SortingOrder", float(R(c)->sorting_order), R(c)->sorting_order = int32_t(v < 0 ? v - 0.5f : v + 0.5f));
     PROP_RPROP(25, "m_SortingLayerID", float(R(c)->sorting_layer_id), R(c)->sorting_layer_id = int32_t(v));
     PROP_RPROP(25, "m_MaskInteraction", float(R(c)->mask_interaction), R(c)->mask_interaction = int32_t(v + 0.5f));
+    // SortingGroup (210).
+    PROP_RPROP(210, "m_SortingOrder", float(static_cast<render::SortingGroup*>(c)->sorting_order),
+               static_cast<render::SortingGroup*>(c)->sorting_order = int32_t(v < 0 ? v - 0.5f : v + 0.5f));
+    PROP_RPROP(210, "m_SortingLayerID", float(static_cast<render::SortingGroup*>(c)->sorting_layer_id),
+               static_cast<render::SortingGroup*>(c)->sorting_layer_id = int32_t(v));
     // SpriteMask (331).
     FIELD(331, "m_MaskAlphaCutoff", SpriteMask, alpha_cutoff);
     // Tilemap (1839735485).

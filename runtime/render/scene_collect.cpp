@@ -301,17 +301,25 @@ struct SceneCull {
     std::vector<FullSortItem>& full_sort;
     TransformWorldCache& tcache;
     std::vector<Renderer*>& active_buf;
+    std::vector<SortGroupNode>& sort_groups;
+    std::unordered_map<const Transform*, int32_t>& sg_by_transform;
+    std::vector<SortingGroup*>& active_sgs;
     const uint32_t sl_gen = assets::sorting_layers_generation();
     const uint64_t gy_epoch = cull_graveyard_epoch();
     const uint64_t sb_epoch = g_sprite_bounds_epoch.load(std::memory_order_relaxed);
     bool all_keys_packed = use_fast;
+    bool has_active_sorting_groups = false;
     bool has_opaque_static_batch = false;
     uint8_t kind_mask = 0;
     uint32_t last_sl_id = 0;
     int32_t last_sl_order = assets::sorting_layer_order(0);
+    const Transform* last_sg_tf = nullptr;
+    int32_t last_sg_idx = -1;
 
     float distance_of(const Vector3& wp, bool transparent = true) const;
     int32_t sorting_layer_order_cached(uint32_t id);
+    void init_sorting_groups();
+    int32_t resolve_renderer_sorting_group(const Transform* t);
     void unpack_keys_to_full();
     void push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
                        int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie,
@@ -353,6 +361,116 @@ int32_t SceneCull::sorting_layer_order_cached(uint32_t id) {
     return last_sl_order;
 }
 
+void SceneCull::init_sorting_groups() {
+    has_active_sorting_groups = false;
+    last_sg_tf = nullptr;
+    last_sg_idx = -1;
+    sort_groups.clear();
+    sg_by_transform.clear();
+    if (!has_live_sorting_groups()) return;
+
+    active_sgs.clear();
+    collect_active_sorting_groups(active_sgs);
+    if (active_sgs.empty()) return;
+
+    // Resolve one active SortingGroup per Transform (if multiple exist on one GameObject,
+    // honor GameObject::components order to match find_enclosing_sorting_group).
+    sg_by_transform.reserve(active_sgs.size() * 2);
+    std::vector<SortingGroup*> unique_sgs;
+    unique_sgs.reserve(active_sgs.size());
+    for (SortingGroup* sg : active_sgs) {
+        GameObject* go = sg->game_object;
+        Transform* t = go ? go->transform() : nullptr;
+        if (!t) continue;
+        auto it = sg_by_transform.find(t);
+        if (it != sg_by_transform.end()) {
+            const SortingGroup* existing = unique_sgs[size_t(it->second)];
+            for (const Component* c : go->components) {
+                if (c == existing) break;
+                if (c == sg) {
+                    unique_sgs[size_t(it->second)] = sg;
+                    break;
+                }
+            }
+            continue;
+        }
+        const int32_t idx = int32_t(unique_sgs.size());
+        sg_by_transform.emplace(t, idx);
+        unique_sgs.push_back(sg);
+    }
+    if (unique_sgs.empty()) return;
+
+    has_active_sorting_groups = true;
+    all_keys_packed = false;
+    const size_t n = unique_sgs.size();
+    sort_groups.resize(n);
+
+    for (size_t i = 0; i < n; ++i) {
+        SortingGroup* sg = unique_sgs[i];
+        SortGroupNode& node = sort_groups[i];
+        node.sorting_layer_order = sorting_layer_order_cached(uint32_t(sg->sorting_layer_id));
+        node.sorting_order = sg->sorting_order;
+        Vector3 wp{0, 0, 0};
+        Transform* t = sg->game_object ? sg->game_object->transform() : nullptr;
+        if (t) {
+            if (use_fast && !t->parent && t->class_id != ClassID::RectTransform) {
+                wp = t->local_position;
+            } else {
+                const Matrix4& wm = tcache.world_at(tcache.resolve_idx(t));
+                wp = {wm.m[12], wm.m[13], wm.m[14]};
+            }
+        }
+        float d = distance_of(wp, /*transparent=*/true);
+        if (std::isnan(d)) d = std::numeric_limits<float>::infinity();
+        node.dist = d;
+        node.tie = sg->creation;
+        node.parent_idx = -1;
+        if (!sg->sort_at_root && t) {
+            for (Transform* p = t->parent; p; p = p->parent) {
+                if (auto it = sg_by_transform.find(p); it != sg_by_transform.end()) {
+                    node.parent_idx = it->second;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        int32_t cur = int32_t(i);
+        uint16_t depth = 0;
+        while (sort_groups[size_t(cur)].parent_idx >= 0 && depth < n) {
+            cur = sort_groups[size_t(cur)].parent_idx;
+            ++depth;
+        }
+        sort_groups[i].depth = depth;
+        sort_groups[i].root_idx = cur;
+    }
+}
+
+int32_t SceneCull::resolve_renderer_sorting_group(const Transform* t) {
+    if (!t) return -1;
+    if (t == last_sg_tf) return last_sg_idx;
+    if (auto it = sg_by_transform.find(t); it != sg_by_transform.end()) {
+        last_sg_tf = t;
+        last_sg_idx = it->second;
+        return it->second;
+    }
+    const Transform* trail[64];
+    size_t trail_n = 0;
+    int32_t result = -1;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (auto it = sg_by_transform.find(cur); it != sg_by_transform.end()) {
+            result = it->second;
+            break;
+        }
+        if (trail_n < 64) trail[trail_n++] = cur;
+    }
+    for (size_t i = 0; i < trail_n; ++i) sg_by_transform.emplace(trail[i], result);
+    last_sg_tf = t;
+    last_sg_idx = result;
+    return result;
+}
+
 void SceneCull::unpack_keys_to_full() {
     full_sort.clear();
     full_sort.reserve(sort_keys.size() + 1);
@@ -381,7 +499,13 @@ void SceneCull::push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_i
         all_keys_packed = false;
         unpack_keys_to_full();
     }
-    full_sort.push_back({idx, sl_order, sort_order, queue, shader_id, material_id, geom_id, dist, tie, transparent});
+    int32_t group_idx = -1;
+    if (has_active_sorting_groups && transparent && kind != Drawable::CanvasC) {
+        const auto* r = static_cast<const Renderer*>(obj);
+        group_idx = resolve_renderer_sorting_group(r && r->game_object ? r->game_object->transform() : nullptr);
+    }
+    full_sort.push_back(
+        {idx, sl_order, sort_order, queue, shader_id, material_id, geom_id, dist, tie, group_idx, transparent});
 }
 
 void SceneCull::cull_sprites() {
@@ -1377,7 +1501,18 @@ void SceneCull::cull_tilemaps() {
 void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>& list) {
     const size_t n = raw_items.size();
     std::vector<uint32_t>* perm_ptr = &perm_out;
-    if (use_fast && all_keys_packed) {
+    if (has_active_sorting_groups) {
+        auto cmp = [&](const FullSortItem& a, const FullSortItem& b) {
+            return full_sort_item_less_grouped(a, b, sort_groups);
+        };
+        if (use_fast) {
+            sort_incremental(full_sort, *perm_ptr, cmp);
+        } else {
+            std::sort(full_sort.begin(), full_sort.end(), cmp);
+            perm_ptr->resize(n);
+            for (size_t k = 0; k < n; k++) (*perm_ptr)[k] = full_sort[k].idx;
+        }
+    } else if (use_fast && all_keys_packed) {
         sort_incremental(sort_keys, *perm_ptr, sort_key_less);
     } else if (use_fast) {
         sort_incremental(full_sort, *perm_ptr, full_sort_item_less);
@@ -1785,8 +1920,18 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     tcache.begin_pass(share_tcache, particle_bounds_stamp, /*allow_reset_or_sweep=*/use_shared);
 
     static std::vector<Renderer*> scratch_renderers;
+    static std::vector<SortGroupNode> scratch_sort_groups;
+    static std::unordered_map<const Transform*, int32_t> scratch_sg_by_transform;
+    static std::vector<SortingGroup*> scratch_active_sgs;
     std::vector<Renderer*> own_renderers;
+    std::vector<SortGroupNode> own_sort_groups;
+    std::unordered_map<const Transform*, int32_t> own_sg_by_transform;
+    std::vector<SortingGroup*> own_active_sgs;
     std::vector<Renderer*>& active_buf = use_shared ? scratch_renderers : own_renderers;
+    std::vector<SortGroupNode>& sort_groups = use_shared ? scratch_sort_groups : own_sort_groups;
+    std::unordered_map<const Transform*, int32_t>& sg_by_transform =
+        use_shared ? scratch_sg_by_transform : own_sg_by_transform;
+    std::vector<SortingGroup*>& active_sgs = use_shared ? scratch_active_sgs : own_active_sgs;
     SceneCull cull{cam,
                    mask,
                    use_fast,
@@ -1805,11 +1950,15 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                    sort_keys,
                    full_sort,
                    tcache,
-                   active_buf};
+                   active_buf,
+                   sort_groups,
+                   sg_by_transform,
+                   active_sgs};
 
     const uint64_t cull_tgen = transform_change_generation();
     const uint64_t cull_ui_tgen = ui_transform_change_generation();
     const uint32_t cull_pass_stamp = tcache.pass_stamp;
+    cull.init_sorting_groups();
     if (have_sprites) cull.cull_sprites();
     if (have_meshes) cull.cull_meshes();
     if (have_shapes) cull.cull_shapes();

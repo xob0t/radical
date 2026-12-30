@@ -692,6 +692,33 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
+// UnityEngine.Rendering.SortingGroup (ClassID 210): groups descendant renderers into an atomic sorting unit
+// ordered at the group's (sortingLayerID, sortingOrder, world-position distance) while sorting children internally.
+class SortingGroup final : public Behaviour {
+public:
+    SortingGroup();
+    ~SortingGroup() override;
+    void on_retire() override;
+
+    int32_t sorting_layer_id = 0;
+    int32_t sorting_order = 0;
+    bool sort_at_root = false;
+    bool sort_3d_as_2d = false;
+    // 0-based slot in the global SortingGroup index table (-1 once retired).
+    int32_t group_index = -1;
+
+    int32_t sorting_group_id() const noexcept { return group_index >= 0 ? (group_index + 1) : 0; }
+};
+
+// SortingGroup lookup and active-group enumeration (implemented in render/sprite.cpp).
+SortingGroup* sorting_group_by_index(int32_t index);
+// Nearest active+enabled SortingGroup at or above `go` (skipping `skip` if non-null), or nullptr.
+SortingGroup* find_enclosing_sorting_group(const GameObject* go, const Object* skip = nullptr);
+// O(1) lock-free check used by SceneCull so scenes without SortingGroups pay zero overhead.
+bool has_live_sorting_groups() noexcept;
+// Collects all active+enabled non-persistent scene SortingGroups into `out`.
+void collect_active_sorting_groups(std::vector<SortingGroup*>& out);
+
 // SpriteMask stencil rules (render_camera_scene_components): the stencil's top four bits are SpriteMask's
 // (kSpriteMaskBits; uGUI's Mask keeps the low four). Masks with the same sorting range in the same SortingGroup
 // share a range entry. Cameras with at most 4 distinct visible ranges take the static fast path: each range gets
@@ -963,4 +990,5 @@ RADICAL_OBJECT_CAST_CLASS_ID(render::MeshRenderer, ClassID::MeshRenderer);
 RADICAL_OBJECT_CAST_CLASS_ID(render::SkinnedMeshRenderer, ClassID::SkinnedMeshRenderer);
 RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteShapeRenderer, ClassID::SpriteShapeRenderer);
 RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteMask, ClassID::SpriteMask);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SortingGroup, ClassID::SortingGroup);
 }  // namespace radical

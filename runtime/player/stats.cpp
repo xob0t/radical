@@ -604,6 +604,9 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
         case ClassID::CanvasGroup:
             h.add(sizeof(render::CanvasGroup));
             break;
+        case ClassID::SortingGroup:
+            h.add(sizeof(render::SortingGroup));
+            break;
         case ClassID::ParticleSystem: {
             const auto* ps = static_cast<const particles::ParticleSystem*>(o);
             h.add(sizeof(particles::ParticleSystem));

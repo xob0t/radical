@@ -2811,7 +2811,8 @@ enum ComponentBucket : uint8_t {
     kBucketPlayableDirector = 33,
     kBucketBoxCollider = 34,
     kBucketSkinnedMeshRenderer = 35,
-    kBucketFallback = 36,
+    kBucketSortingGroup = 36,
+    kBucketFallback = 37,
 };
 static_assert(kBucketFallback < 64, "ComponentBucket must fit in uint64_t");
 
@@ -2847,6 +2848,7 @@ constexpr NativeBucketEntry kNativeComponentBuckets[] = {
     {ClassID::ParticleSystem, kBucketParticleSystem},
     {ClassID::ParticleSystemRenderer, kBucketParticleSystemRenderer},
     {ClassID::SpriteMask, kBucketSpriteMask},
+    {ClassID::SortingGroup, kBucketSortingGroup},
     {ClassID::Grid, kBucketGrid},
     {ClassID::Tilemap, kBucketTilemap},
     {ClassID::TilemapRenderer, kBucketTilemapRenderer},
@@ -3993,8 +3995,17 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                         const char* cname = class_id_name(src_c->class_id);
                         if (cname && cname[0]) {
                             const auto& makers = component_makers();
-                            auto mit = makers.find(std::string("UnityEngine.") + cname);
-                            if (mit != makers.end()) entry = &mit->second;
+                            static const char* const kPrefixes[] = {
+                                "UnityEngine.", "UnityEngine.Rendering.", "UnityEngine.U2D.",
+                                "UnityEngine.Tilemaps.", "UnityEngine.AI.",
+                            };
+                            for (const char* prefix : kPrefixes) {
+                                auto mit = makers.find(std::string(prefix) + cname);
+                                if (mit != makers.end()) {
+                                    entry = &mit->second;
+                                    break;
+                                }
+                            }
                         }
                     }
                     if (entry) {

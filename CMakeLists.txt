@@ -826,6 +826,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(sprite_shape_cache SOURCES tests/render/sprite_shape_cache_test.cpp RUNTIME)
   # Scene renderer sorting (opaque/transparent, sortingLayer, sortingOrder, sortingFudge, creation tie-breaker) and SpriteMask interaction.
   radical_add_test(scene_sort SOURCES tests/render/scene_sort_test.cpp RUNTIME BUILD_DIR GPU)
+  # SortingGroup deserialization (Unity 2020 & Unity 6 schemas), icall/Behaviour parity, cloning, and grouped sort comparator.
+  radical_add_test(sorting_group SOURCES tests/render/sorting_group_test.cpp RUNTIME BUILD_DIR)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
