@@ -3856,8 +3856,10 @@ void test_virtual_worker_stream_resync() {
                   (long long)m.position(victim), 19 * kBlock);
 
             hold_bytes->hold.store(false);
-            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= 4096; }),
-                  "virtual resync (blocked moderate): delayed reseek finished");
+            // The test renders without pacing. Allow for the two skipped blocks, the resumed
+            // block, the next demotion ramp and resampler lookahead before advancing the clock.
+            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= 4 * kBlock + 2; }),
+                  "virtual resync (blocked moderate): delayed reseek ready through the next fade");
             check(victim.stream->first_frame() == 17 * kBlock,
                   "virtual resync (blocked moderate): worker seeked to initial promotion target (%lld == %d)",
                   (long long)victim.stream->first_frame(), 17 * kBlock);
