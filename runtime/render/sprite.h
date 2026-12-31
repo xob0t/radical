@@ -2,6 +2,7 @@
 // serialized loaders, scene-component camera rendering, and SortingLayer helpers.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -15,6 +16,11 @@
 #include "gfx/device.h"
 
 namespace radical::render {
+
+namespace detail {
+extern std::atomic<uint64_t> g_sprite_quiet_slab_gen;
+extern std::atomic<uint64_t> g_mesh_quiet_slab_gen;
+}  // namespace detail
 
 class Sprite final : public Object {
 public:
@@ -247,7 +253,7 @@ public:
     void forget_property_block_textures(const std::vector<const Texture*>& sorted);
 
     void set_custom_bounds(Vector3 center, Vector3 extents);
-    void reset_custom_bounds() { has_custom_bounds = false; }
+    void reset_custom_bounds();
     bool get_custom_bounds(Vector3& center, Vector3& extents) const;
     void copy_rare_from(const Renderer& src);
     void add_renderer_memory(HeapBytes& h) const;
@@ -305,13 +311,65 @@ public:
         bool has_extents = false;
         uint8_t flip_bits = 0;
         uint8_t quiet_streak = 0;
+        uint8_t quiet_slab_flags = 0;  // bit 0: in_quiet_slab, bit 1: quiet_slab_banned
         uint16_t quiet_last_frame = 0;
+        static constexpr uint8_t kInQuietSlab = 1u << 0;
+        static constexpr uint8_t kQuietSlabBanned = 1u << 1;
+        bool in_quiet_slab() const noexcept { return (quiet_slab_flags & kInQuietSlab) != 0; }
+        bool quiet_slab_banned() const noexcept { return (quiet_slab_flags & kQuietSlabBanned) != 0; }
+        void set_in_quiet_slab(bool on) noexcept {
+            if (on) quiet_slab_flags |= kInQuietSlab;
+            else quiet_slab_flags &= uint8_t(~kInQuietSlab);
+        }
+        void set_quiet_slab_banned() noexcept { quiet_slab_flags |= kQuietSlabBanned; }
         // Cold fields touched only on cache miss or Sliced/Tiled mode.
         Vector2 cached_size{0, 0};
         Vector3 lc{0, 0, 0};
         Vector3 le{0, 0, 0};
     };
     mutable CullCache cull_cache;
+
+    void note_bounds_changed() const noexcept {
+        cull_cache.quiet_tgen = 0;
+        cull_cache.quiet_streak = 0;
+        if (cull_cache.sprite != nullptr || cull_cache.in_quiet_slab()) {
+            cull_cache.set_quiet_slab_banned();
+        }
+        if (cull_cache.in_quiet_slab()) {
+            cull_cache.set_in_quiet_slab(false);
+            detail::g_sprite_quiet_slab_gen.fetch_add(1, std::memory_order_release);
+        }
+    }
+    void set_sprite(Sprite* next) noexcept {
+        if (sprite != next) {
+            sprite = next;
+            note_bounds_changed();
+        }
+    }
+    void set_flip_x(bool v) noexcept {
+        if (flip_x != v) {
+            flip_x = v;
+            note_bounds_changed();
+        }
+    }
+    void set_flip_y(bool v) noexcept {
+        if (flip_y != v) {
+            flip_y = v;
+            note_bounds_changed();
+        }
+    }
+    void set_draw_mode(int32_t v) noexcept {
+        if (draw_mode != v) {
+            draw_mode = v;
+            note_bounds_changed();
+        }
+    }
+    void set_size(Vector2 v) noexcept {
+        if (size.x != v.x || size.y != v.y) {
+            size = v;
+            if (draw_mode != 0) note_bounds_changed();
+        }
+    }
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
@@ -402,10 +460,20 @@ public:
         uint32_t sl_gen = 0;
         int32_t sl_order = 0;
         bool has_local = false;
+        bool in_quiet_slab = false;
         Vector3 lc{0, 0, 0};
         Vector3 le{0, 0, 0};
     };
     mutable CullCache cull_cache;
+
+    void note_bounds_changed() const noexcept {
+        cull_cache.quiet_tgen = 0;
+        cull_cache.quiet_streak = 0;
+        if (cull_cache.in_quiet_slab) {
+            cull_cache.in_quiet_slab = false;
+            detail::g_mesh_quiet_slab_gen.fetch_add(1, std::memory_order_release);
+        }
+    }
 
     const MeshFilter* cached_mesh_filter() const;
     Mesh* active_mesh() const;

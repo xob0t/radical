@@ -784,6 +784,7 @@ void release_camera_depth_rt_for_device_change();
 }
 
 void set_device_for_test(gfx::Device* dev) {
+    detail::clear_quiet_bounds_slabs();
     release_camera_depth_rt_for_device_change();
     {
         auto& st = imm_vb_state();
