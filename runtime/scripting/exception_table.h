@@ -67,6 +67,12 @@ public:
 
     const std::vector<ExceptionRecord>& records() const { return records_; }
 
+    void clear() {
+        records_.clear();
+        index_.clear();
+        key_buf_.clear();
+    }
+
 private:
     void build_key(const void* method, const std::string& where, const std::string& text, const std::string& trace) {
         key_buf_.clear();
