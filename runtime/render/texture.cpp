@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <unordered_set>
 
@@ -429,15 +430,48 @@ void Texture2D::load_source() {
     serialize::ObjectHandle h = lookup.handle;
     serialize::unity::Texture2D t;
     if (!db.load(h, t)) return;
-    // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
-    // falls through to the asset's own data. The hasher checks its own texels in fixed-size chunks on unbound data.
+    // A port's substitution pack lists it: its stored texels (render/texture_subst.h). Refused/mismatched entries
+    // fall through to the asset's own data; transient pack read/decode failures leave source_loaded=false to retry.
     auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
-    if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded)
+    const texture_subst::Load sub = texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own);
+    if (sub == texture_subst::Load::Loaded) return;
+    if (sub == texture_subst::Load::Failed) {
+        source_loaded = false;
+        dirty = true;
         return;
+    }
     load_source_pixels(db, t);
 }
 
 namespace {
+constexpr size_t kStreamDecodeScratchMinBytes = 256 * 1024;
+constexpr int64_t kStreamDecodeLowHeapMargin = int64_t(8) << 20;
+
+bool stream_decode_scratch_always() {
+    const char* v = std::getenv("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS");
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
+std::unique_ptr<gfx::DeviceImage> try_alloc_stream_scratch(gfx::Device* dev, size_t need, bool& tried_scratch) {
+    if (!dev || need == 0) return nullptr;
+    int64_t free_heap = texture_subst::c_heap_free_bytes();
+    bool low_heap = (need >= kStreamDecodeScratchMinBytes && free_heap >= 0 &&
+                     uint64_t(free_heap) < uint64_t(need) + uint64_t(kStreamDecodeLowHeapMargin));
+    if (low_heap && (texture_subst::prefetched_bytes() + texture_subst::staged_bytes()) > 0) {
+        const size_t dropped = texture_subst::drop_prefetched(nullptr);
+        if (dropped > 0) {
+            free_heap = texture_subst::c_heap_free_bytes();
+            low_heap = (free_heap >= 0 &&
+                        uint64_t(free_heap) < uint64_t(need) + uint64_t(kStreamDecodeLowHeapMargin));
+        }
+    }
+    if (!low_heap && !stream_decode_scratch_always()) return nullptr;
+    tried_scratch = true;
+    auto scratch = dev->alloc_texture_decode_scratch(need);
+    if (scratch && (!scratch->mutable_data() || scratch->size() < need)) scratch.reset();
+    return scratch;
+}
+
 bool mem_log_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("RADICAL_MEM_LOG");
@@ -472,6 +506,13 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
         dirty = true;
         return false;
     }
+    if (cached == texture_subst::Load::Failed) {
+        // Listed and matched in a bound pack, but reading/decoding stored bytes failed transiently (OOM/I/O).
+        // Do not fall back to uncompressed source decode; retry on a later frame.
+        if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
+        dirty = true;
+        return true;
+    }
     serialize::unity::Texture2D t;
     if (!db.load(h, t)) {
         source_loaded = true;
@@ -480,11 +521,19 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
         return true;
     }
     auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
-    if (cached == texture_subst::Load::NotListed &&
-        texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded) {
-        source_loaded = true;
-        dirty = true;
-        return false;  // caller uploads the substituted texels through upload_stored(dev)
+    if (cached == texture_subst::Load::NotListed) {
+        const texture_subst::Load sub = texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own);
+        if (sub == texture_subst::Load::Loaded) {
+            source_loaded = true;
+            dirty = true;
+            return false;  // caller uploads the substituted texels through upload_stored(dev)
+        }
+        if (sub == texture_subst::Load::Failed) {
+            // Listed and matched pack entry failed transiently (OOM/I/O); do not fall back to uncompressed decode.
+            if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
+            dirty = true;
+            return true;
+        }
     }
     gfx::Format pixel_fmt = gfx::Format::Unknown;
     bool expand = false;
@@ -546,19 +595,57 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
                 if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
                 return true;  // source_loaded stays false so a later draw/frame retries
             }
-            std::vector<uint8_t> decoded;
+            const size_t decoded_bytes = bc::decoded_size(pixel_fmt, sw, sh, level - src_level);
             bool read_failed = false;
             auto read_blocks = [&](uint64_t off, void* dst, size_t len) {
                 if (read_data(skip_bytes + off, dst, len)) return true;
                 read_failed = true;
                 return false;
             };
-            if (!bc::decode_stream(pixel_fmt, sw, sh, src_bytes, read_blocks, decoded, level - src_level)) {
+            bool tried_scratch = false;
+            std::unique_ptr<gfx::DeviceImage> scratch = try_alloc_stream_scratch(dev, decoded_bytes, tried_scratch);
+            std::vector<uint8_t> decoded;
+            bool ok = false;
+            bool oom = false;
+            if (scratch) {
+                try {
+                    ok = bc::decode_stream_into(pixel_fmt, sw, sh, src_bytes, read_blocks, scratch->mutable_data(),
+                                                scratch->size(), level - src_level);
+                } catch (const std::bad_alloc&) {
+                    oom = true;
+                }
+            } else {
+                try {
+                    ok = bc::decode_stream(pixel_fmt, sw, sh, src_bytes, read_blocks, decoded, level - src_level);
+                } catch (const std::bad_alloc&) {
+                    std::vector<uint8_t>().swap(decoded);
+                    oom = true;
+                }
+                if (oom) {
+                    texture_subst::drop_prefetched(nullptr);
+                    if (!tried_scratch && decoded_bytes > 0) {
+                        scratch = dev->alloc_texture_decode_scratch(decoded_bytes);
+                        if (scratch && (!scratch->mutable_data() || scratch->size() < decoded_bytes)) scratch.reset();
+                    }
+                    if (scratch) {
+                        oom = false;
+                        read_failed = false;
+                        try {
+                            ok = bc::decode_stream_into(pixel_fmt, sw, sh, src_bytes, read_blocks,
+                                                        scratch->mutable_data(), scratch->size(), level - src_level);
+                        } catch (const std::bad_alloc&) {
+                            oom = true;
+                        }
+                    }
+                }
+            }
+            if (oom || !ok) {
+                scratch.reset();
                 tex.reset();
-                if (read_failed) {
-                    RWARN("texture", "%s: failed to read %dx%d format %d blocks; releasing partial texture",
-                          name.c_str(), sw, sh, int(pixel_fmt));
-                    upload_failed_frame = player::state.frame_count;
+                if (oom || read_failed) {
+                    RWARN("texture", "%s: %s %dx%d format %d blocks; releasing partial texture", name.c_str(),
+                          oom ? "out of memory decoding" : "failed to read", sw, sh, int(pixel_fmt));
+                    if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
                     return true;  // source_loaded stays false and dirty stays true so a later frame retries
                 }
                 RERROR("texture", "%s: %dx%d format %d failed to decode", name.c_str(), t.width, t.height,
@@ -573,7 +660,9 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
             RLOG("texture", "%s: %dx%d format %d drawn as %dx%d RGBA8, decoded on the CPU (%s)", name.c_str(), width,
                  height, int(pixel_fmt), d.width, d.height,
                  level ? "over the device's size limit" : "the device can't sample it");
-            dev->update_texture(tex.get(), 0, decoded.data());
+            dev->update_texture(tex.get(), 0, scratch ? scratch->data() : decoded.data());
+            scratch.reset();
+            std::vector<uint8_t>().swap(decoded);
             log_if_spilled("Texture2D(stream-bc)", name, dev, tex.get(), false, readable, upload_origin);
             pixel_format = gfx::Format::RGBA8;
             pixels_have_mips = false;
@@ -608,14 +697,75 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
     uint64_t mip_off = skip_bytes;
     for (int m = 0; m < upload_levels; m++) {
         const int mw = side(t.width, level + m), mh = side(t.height, level + m);
-        if (!fmt::decode_mip_stream(t.texture_format, mw, mh, mip_off, read_data, mip_buf)) {
-            RWARN("texture", "%s: failed to read mip %d (%dx%d); releasing partial texture", name.c_str(), level + m,
-                  mw, mh);
+        const size_t need = fmt::decoded_mip_size(t.texture_format, mw, mh);
+        if (need == 0) {
+            RWARN("texture", "%s: invalid mip %d (%dx%d); releasing partial texture", name.c_str(), level + m, mw, mh);
             tex.reset();
-            upload_failed_frame = player::state.frame_count;
-            return true;  // source_loaded stays false and dirty stays true so a later frame retries
+            if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
+            return true;
         }
-        dev->update_texture(tex.get(), m, mip_buf.data());
+        bool tried_scratch = false;
+        std::unique_ptr<gfx::DeviceImage> scratch = try_alloc_stream_scratch(dev, need, tried_scratch);
+        bool uploaded = false;
+        if (scratch) {
+            std::vector<uint8_t>().swap(mip_buf);
+            if (!fmt::decode_mip_stream_into(t.texture_format, mw, mh, mip_off, read_data, scratch->mutable_data(),
+                                             scratch->size())) {
+                RWARN("texture", "%s: failed to read mip %d (%dx%d) into device scratch; releasing partial texture",
+                      name.c_str(), level + m, mw, mh);
+                scratch.reset();
+                tex.reset();
+                if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
+                return true;
+            }
+            dev->update_texture(tex.get(), m, scratch->data());
+            scratch.reset();
+            uploaded = true;
+        }
+        if (!uploaded) {
+            bool oom = false;
+            bool ok = false;
+            try {
+                ok = fmt::decode_mip_stream(t.texture_format, mw, mh, mip_off, read_data, mip_buf);
+            } catch (const std::bad_alloc&) {
+                std::vector<uint8_t>().swap(mip_buf);
+                oom = true;
+            }
+            if (oom) {
+                texture_subst::drop_prefetched(nullptr);
+                if (!tried_scratch) {
+                    scratch = dev->alloc_texture_decode_scratch(need);
+                    if (scratch && (!scratch->mutable_data() || scratch->size() < need)) scratch.reset();
+                }
+                if (scratch) {
+                    if (!fmt::decode_mip_stream_into(t.texture_format, mw, mh, mip_off, read_data,
+                                                     scratch->mutable_data(), scratch->size())) {
+                        RWARN("texture", "%s: failed to read mip %d (%dx%d) into device scratch after OOM; releasing partial texture",
+                              name.c_str(), level + m, mw, mh);
+                        scratch.reset();
+                        tex.reset();
+                        if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
+                        return true;
+                    }
+                    dev->update_texture(tex.get(), m, scratch->data());
+                    scratch.reset();
+                } else {
+                    RWARN("texture", "%s: out of memory reading mip %d (%dx%d, %zu bytes); releasing partial texture",
+                          name.c_str(), level + m, mw, mh, need);
+                    tex.reset();
+                    if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
+                    return true;
+                }
+            } else if (!ok) {
+                RWARN("texture", "%s: failed to read mip %d (%dx%d); releasing partial texture", name.c_str(), level + m,
+                      mw, mh);
+                tex.reset();
+                if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
+                return true;  // source_loaded stays false and dirty stays true so a later frame retries
+            } else {
+                dev->update_texture(tex.get(), m, mip_buf.data());
+            }
+        }
         mip_off += fmt::mip_size(t.texture_format, mw, mh);
     }
     log_if_spilled("Texture2D(stream)", name, dev, tex.get(), false, readable, upload_origin);
@@ -641,9 +791,12 @@ bool Texture2D::is_readable() {
         if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t)) {
             source_loaded = true;
             auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
-            if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) !=
-                texture_subst::Load::Loaded)
+            const texture_subst::Load sub = texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own);
+            if (sub == texture_subst::Load::Failed) {
+                source_loaded = false;
+            } else if (sub != texture_subst::Load::Loaded) {
                 load_source_pixels(db, t);
+            }
         }
     }
     return readable;
@@ -1019,7 +1172,12 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool
             if (!optional_prewarm && upload_failed_frame == player::state.frame_count) return tex.get();
             if (stream_upload(dev, fast_memory_only, no_reclaim)) return tex.get();
         } else {
+            if (!optional_prewarm && upload_failed_frame == player::state.frame_count) return tex.get();
             load_source();
+            if (!source_loaded) {
+                if (!optional_prewarm) upload_failed_frame = player::state.frame_count;
+                return tex.get();
+            }
         }
     }
     if (!dirty) return tex.get();
@@ -1362,8 +1520,14 @@ gfx::Texture* Cubemap::gpu() {
         int cur_w = std::max(1, width >> src_mip);
         int cur_h = cur_w;
         const uint64_t offset = face * face_bytes + fmt::mip_offset(t.texture_format, width, height, src_mip);
-        if (!fmt::decode_mip_stream(t.texture_format, cur_w, cur_h, offset, read, pixels)) return false;
-        if (cpu_shrink > 0 && !fmt::box_downsample_unorm(pixels, cur_w, cur_h, cpu_channels, cpu_shrink)) return false;
+        try {
+            if (!fmt::decode_mip_stream(t.texture_format, cur_w, cur_h, offset, read, pixels)) return false;
+            if (cpu_shrink > 0 && !fmt::box_downsample_unorm(pixels, cur_w, cur_h, cpu_channels, cpu_shrink))
+                return false;
+        } catch (const std::bad_alloc&) {
+            std::vector<uint8_t>().swap(pixels);
+            return false;
+        }
         return true;
     });
     if (!tex) upload_failed_frame = player::state.frame_count;

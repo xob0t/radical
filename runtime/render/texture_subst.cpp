@@ -2,6 +2,7 @@
 #include "render/texture_subst.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -9,8 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <atomic>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 #include <lz4.h>
@@ -388,7 +389,13 @@ texture_pack::ReadResult read_stored_bytes(State& s, uint32_t container, uint64_
         if (!s.seq_buf.empty() && s.seq_buf_container == container && offset >= s.seq_buf_offset &&
             size <= s.seq_buf.size() && (offset - s.seq_buf_offset) <= s.seq_buf.size() - size) {
             const uint8_t* p = s.seq_buf.data() + size_t(offset - s.seq_buf_offset);
-            out.assign(p, p + size_t(size));
+            try {
+                out.assign(p, p + size_t(size));
+            } catch (const std::bad_alloc&) {
+                out.clear();
+                why = "no memory for its " + std::to_string((unsigned long long)size) + " bytes";
+                return texture_pack::ReadResult::NoMemory;
+            }
             return texture_pack::ReadResult::Ok;
         }
         // Locate this entry in the remaining sorted plan and coalesce consecutive nearby entries.
@@ -421,10 +428,17 @@ texture_pack::ReadResult read_stored_bytes(State& s, uint32_t container, uint64_
                     did_io = true;
                     s.seq_buf_container = container;
                     s.seq_buf_offset = offset;
-                    out.assign(s.seq_buf.data(), s.seq_buf.data() + size_t(size));
+                    try {
+                        out.assign(s.seq_buf.data(), s.seq_buf.data() + size_t(size));
+                    } catch (const std::bad_alloc&) {
+                        out.clear();
+                        std::vector<uint8_t>().swap(s.seq_buf);
+                        why = "no memory for its " + std::to_string((unsigned long long)size) + " bytes";
+                        return texture_pack::ReadResult::NoMemory;
+                    }
                     return texture_pack::ReadResult::Ok;
                 }
-                s.seq_buf.clear();
+                std::vector<uint8_t>().swap(s.seq_buf);
             }
         }
     }
@@ -480,7 +494,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
         RERROR("texture-subst", "%s (%s %lld): readable; its own data is read", asset.name.c_str(), file.c_str(),
                (long long)path_id);
         g->failed++;
-        return Load::Failed;
+        return Load::Refused;
     }
     std::string differs = mismatch(t, stream_name, asset);
     if (differs.empty() && !g->bound) {
@@ -501,7 +515,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
                "read", asset.name.c_str(), file.c_str(), (long long)path_id, differs.c_str());
         g->stale++;
         g->failed++;
-        return Load::Failed;
+        return Load::Mismatch;
     }
     return load_stored(tex, i, t);
 }
@@ -559,29 +573,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         tex.readable = false;
         return Load::Loaded;
     }
-    std::string why;
-    bool did_io = false;
-    if (!checked &&
-        read_stored_bytes(*g, t.container, t.offset, t.stored_size, stored, why, did_io) !=
-            texture_pack::ReadResult::Ok) {
-        RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(), why.c_str());
-        g->failed++;
-        return Load::Failed;
-    }
-    const double t1 = platform::now();
-    if (!checked && did_io) serialize::add_this_thread_io_ns(uint64_t((t1 - t0) * 1e9));
-    const bool do_verify = !checked && g->verify_stored;
-    uint8_t digest[32];
-    if (do_verify) {
-        sha256(stored.data(), stored.size(), digest);
-        g->stored_hashes++;
-    }
-    const double t2 = platform::now();
-    if (do_verify && std::memcmp(digest, t.sha256, 32) != 0) {
-        RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", t.asset_name.c_str(), hex(digest, 32).c_str());
-        g->failed++;
-        return Load::Failed;
-    }
+
     gfx::Device* dev = device();
     const int max_side = dev ? std::max(1, dev->max_texture_side()) : 0;
     gfx::Format f = device_format(t.format);
@@ -601,61 +593,252 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
     const bool can_use_decode_scratch =
         dev && ((t.layout == kLayoutGxmSwizzled && direct_gxm) || (t.layout == kLayoutLinear && !needs_cpu_expand));
 
-    std::vector<uint8_t> texels;
-    std::unique_ptr<gfx::DeviceImage> scratch_image;
-    if (kind == State::Kind::Texels) {
-        texels = std::move(stored);  // decoded ahead (stage_stored)
-    } else if (t.codec == kCodecLz4) {
-        int64_t free_heap = query_c_heap_free_bytes();
-        bool low_heap = (t.texel_bytes >= kDecodeScratchMinBytes && free_heap >= 0 &&
-                         free_heap < int64_t(t.texel_bytes) + kDecodeLowHeapMargin);
-        if (low_heap && (prefetched_bytes() + staged_bytes()) > 0) {
+    int64_t free_heap = query_c_heap_free_bytes();
+    const uint64_t heap_need = (!checked && t.codec == kCodecLz4)
+                                   ? (t.texel_bytes <= UINT64_MAX - t.stored_size ? t.texel_bytes + t.stored_size
+                                                                                   : UINT64_MAX)
+                                   : t.texel_bytes;
+    auto check_low_heap = [&](int64_t fh) {
+        if (t.texel_bytes < kDecodeScratchMinBytes || fh < 0) return false;
+        const uint64_t limit = heap_need <= UINT64_MAX - uint64_t(kDecodeLowHeapMargin)
+                                   ? heap_need + uint64_t(kDecodeLowHeapMargin)
+                                   : UINT64_MAX;
+        return uint64_t(fh) < limit;
+    };
+    bool low_heap = (kind == State::Kind::Stored) && check_low_heap(free_heap);
+    if (low_heap) {
+        if (!checked && !g->seq_buf.empty()) std::vector<uint8_t>().swap(g->seq_buf);
+        if ((prefetched_bytes() + staged_bytes()) > 0) {
             const size_t dropped = drop_prefetched(nullptr);
             if (dropped > 0) {
                 RLOG("texture-subst", "%s: C heap low (%.1f MiB free) before %.2f MiB decode; dropped %.2f MiB read-ahead",
                      t.asset_name.c_str(), free_heap / 1048576.0, t.texel_bytes / 1048576.0, dropped / 1048576.0);
                 free_heap = query_c_heap_free_bytes();
-                low_heap = (free_heap >= 0 && free_heap < int64_t(t.texel_bytes) + kDecodeLowHeapMargin);
+                low_heap = check_low_heap(free_heap);
             }
         }
-        const bool force_scratch = decode_scratch_always();
-        const bool want_scratch = low_heap || (force_scratch && t.texel_bytes > 0);
-        if (want_scratch && can_use_decode_scratch) {
-            scratch_image = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
-            if (scratch_image && (!scratch_image->mutable_data() || scratch_image->size() < size_t(t.texel_bytes))) {
-                scratch_image.reset();
+    }
+    const bool force_scratch = decode_scratch_always();
+    const bool want_scratch = (kind == State::Kind::Stored) && (low_heap || (force_scratch && t.texel_bytes > 0));
+
+    std::vector<uint8_t> texels;
+    std::unique_ptr<gfx::DeviceImage> scratch_image;
+    bool tried_scratch_alloc = false;
+    double t1 = t0;
+    double t2 = t0;
+
+    enum class ScratchRead { NotUsed, Ok, Failed };
+    auto try_single_block_scratch_load = [&]() -> ScratchRead {
+        if (!can_use_decode_scratch) return ScratchRead::NotUsed;
+        if (t.codec == kCodecLz4) {
+            if (t.texel_bytes == 0 || t.stored_size == 0 || t.stored_size > uint64_t(INT_MAX) ||
+                t.texel_bytes > uint64_t(INT_MAX) || t.texel_bytes > uint64_t(SIZE_MAX) - t.stored_size)
+                return ScratchRead::NotUsed;
+            const size_t total = size_t(t.texel_bytes + t.stored_size);
+            tried_scratch_alloc = true;
+            std::unique_ptr<gfx::DeviceImage> img = dev->alloc_texture_decode_scratch(total);
+            if (!img || !img->mutable_data() || img->size() < total) return ScratchRead::NotUsed;
+            uint8_t* tail = img->mutable_data() + size_t(t.texel_bytes);
+            std::string scratch_why;
+            const double r0 = platform::now();
+            if (g->folder.read_into(g->containers[t.container], t.offset, t.stored_size, tail, scratch_why) !=
+                texture_pack::ReadResult::Ok) {
+                RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(),
+                       scratch_why.c_str());
+                g->failed++;
+                return ScratchRead::Failed;
             }
-        }
-        if (scratch_image) {
-            const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()),
-                                              reinterpret_cast<char*>(scratch_image->mutable_data()),
-                                              int(stored.size()), int(t.texel_bytes));
+            g->container_reads++;
+            t1 = platform::now();
+            serialize::add_this_thread_io_ns(uint64_t((t1 - r0) * 1e9));
+            if (g->verify_stored) {
+                uint8_t digest[32];
+                sha256(tail, size_t(t.stored_size), digest);
+                g->stored_hashes++;
+                t2 = platform::now();
+                if (std::memcmp(digest, t.sha256, 32) != 0) {
+                    RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", t.asset_name.c_str(),
+                           hex(digest, 32).c_str());
+                    g->failed++;
+                    return ScratchRead::Failed;
+                }
+            } else {
+                t2 = t1;
+            }
+            const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(tail),
+                                              reinterpret_cast<char*>(img->mutable_data()),
+                                              int(t.stored_size), int(t.texel_bytes));
             if (n < 0 || uint64_t(n) != t.texel_bytes) {
                 RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
                        (unsigned long long)t.texel_bytes);
                 g->failed++;
-                return Load::Failed;
+                return ScratchRead::Failed;
             }
-            scratch_image->truncate(size_t(t.texel_bytes));
-            std::vector<uint8_t>().swap(stored);
+            img->truncate(size_t(t.texel_bytes));
+            scratch_image = std::move(img);
             RLOG("texture-subst", "%s: decoded %.2f MiB via device scratch (C heap free %.1f MiB)",
                  t.asset_name.c_str(), t.texel_bytes / 1048576.0,
                  free_heap >= 0 ? free_heap / 1048576.0 : -1.0);
-        } else {
-            texels.resize(size_t(t.texel_bytes));
-            const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()),
-                                              reinterpret_cast<char*>(texels.data()), int(stored.size()),
-                                              int(texels.size()));
-            if (n < 0 || uint64_t(n) != t.texel_bytes) {
-                RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
-                       (unsigned long long)t.texel_bytes);
+            return ScratchRead::Ok;
+        }
+        if (t.codec == kCodecNone) {
+            if (t.texel_bytes == 0 || t.stored_size != t.texel_bytes || t.texel_bytes > uint64_t(SIZE_MAX))
+                return ScratchRead::NotUsed;
+            tried_scratch_alloc = true;
+            std::unique_ptr<gfx::DeviceImage> img = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
+            if (!img || !img->mutable_data() || img->size() < size_t(t.texel_bytes)) return ScratchRead::NotUsed;
+            std::string scratch_why;
+            const double r0 = platform::now();
+            if (g->folder.read_into(g->containers[t.container], t.offset, t.stored_size, img->mutable_data(),
+                                    scratch_why) != texture_pack::ReadResult::Ok) {
+                RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(),
+                       scratch_why.c_str());
+                g->failed++;
+                return ScratchRead::Failed;
+            }
+            g->container_reads++;
+            t1 = platform::now();
+            serialize::add_this_thread_io_ns(uint64_t((t1 - r0) * 1e9));
+            if (g->verify_stored) {
+                uint8_t digest[32];
+                sha256(img->mutable_data(), size_t(t.stored_size), digest);
+                g->stored_hashes++;
+                t2 = platform::now();
+                if (std::memcmp(digest, t.sha256, 32) != 0) {
+                    RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", t.asset_name.c_str(),
+                           hex(digest, 32).c_str());
+                    g->failed++;
+                    return ScratchRead::Failed;
+                }
+            } else {
+                t2 = t1;
+            }
+            img->truncate(size_t(t.texel_bytes));
+            scratch_image = std::move(img);
+            RLOG("texture-subst", "%s: read %.2f MiB via device scratch (C heap free %.1f MiB)",
+                 t.asset_name.c_str(), t.texel_bytes / 1048576.0,
+                 free_heap >= 0 ? free_heap / 1048576.0 : -1.0);
+            return ScratchRead::Ok;
+        }
+        return ScratchRead::NotUsed;
+    };
+
+    if (!checked && want_scratch && can_use_decode_scratch) {
+        const ScratchRead sr = try_single_block_scratch_load();
+        if (sr == ScratchRead::Failed) return Load::Failed;
+    }
+
+    if (!scratch_image) {
+        std::string why;
+        bool did_io = false;
+        if (!checked) {
+            const texture_pack::ReadResult rr =
+                read_stored_bytes(*g, t.container, t.offset, t.stored_size, stored, why, did_io);
+            if (rr == texture_pack::ReadResult::NoMemory) {
+                std::vector<uint8_t>().swap(g->seq_buf);
+                drop_prefetched(nullptr);
+                free_heap = query_c_heap_free_bytes();
+                if (can_use_decode_scratch && !tried_scratch_alloc) {
+                    const ScratchRead sr = try_single_block_scratch_load();
+                    if (sr == ScratchRead::Failed) return Load::Failed;
+                }
+                if (!scratch_image) {
+                    RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(), why.c_str());
+                    g->failed++;
+                    return Load::Failed;
+                }
+            } else if (rr != texture_pack::ReadResult::Ok) {
+                RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(), why.c_str());
                 g->failed++;
                 return Load::Failed;
             }
-            std::vector<uint8_t>().swap(stored);
         }
-    } else {
-        texels = std::move(stored);
+        if (!scratch_image) {
+            t1 = platform::now();
+            if (!checked && did_io) serialize::add_this_thread_io_ns(uint64_t((t1 - t0) * 1e9));
+            const bool do_verify = !checked && g->verify_stored;
+            uint8_t digest[32];
+            if (do_verify) {
+                sha256(stored.data(), stored.size(), digest);
+                g->stored_hashes++;
+            }
+            t2 = platform::now();
+            if (do_verify && std::memcmp(digest, t.sha256, 32) != 0) {
+                RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", t.asset_name.c_str(),
+                       hex(digest, 32).c_str());
+                g->failed++;
+                return Load::Failed;
+            }
+            if (kind == State::Kind::Texels) {
+                texels = std::move(stored);  // decoded ahead (stage_stored)
+            } else if (t.codec == kCodecLz4) {
+                if (want_scratch && can_use_decode_scratch && !tried_scratch_alloc) {
+                    tried_scratch_alloc = true;
+                    scratch_image = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
+                    if (scratch_image &&
+                        (!scratch_image->mutable_data() || scratch_image->size() < size_t(t.texel_bytes))) {
+                        scratch_image.reset();
+                    }
+                }
+                if (!scratch_image) {
+                    bool oom = false;
+                    try {
+                        texels.resize(size_t(t.texel_bytes));
+                    } catch (const std::bad_alloc&) {
+                        std::vector<uint8_t>().swap(texels);
+                        oom = true;
+                    }
+                    if (oom) {
+                        std::vector<uint8_t>().swap(g->seq_buf);
+                        drop_prefetched(nullptr);
+                        free_heap = query_c_heap_free_bytes();
+                        if (can_use_decode_scratch && !tried_scratch_alloc) {
+                            tried_scratch_alloc = true;
+                            scratch_image = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
+                            if (scratch_image &&
+                                (!scratch_image->mutable_data() || scratch_image->size() < size_t(t.texel_bytes))) {
+                                scratch_image.reset();
+                            }
+                        }
+                        if (!scratch_image) {
+                            RERROR("texture-subst", "%s: out of memory allocating %llu texel bytes",
+                                   t.asset_name.c_str(), (unsigned long long)t.texel_bytes);
+                            g->failed++;
+                            return Load::Failed;
+                        }
+                    }
+                }
+                if (scratch_image) {
+                    const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()),
+                                                      reinterpret_cast<char*>(scratch_image->mutable_data()),
+                                                      int(stored.size()), int(t.texel_bytes));
+                    if (n < 0 || uint64_t(n) != t.texel_bytes) {
+                        RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
+                               (unsigned long long)t.texel_bytes);
+                        g->failed++;
+                        return Load::Failed;
+                    }
+                    scratch_image->truncate(size_t(t.texel_bytes));
+                    std::vector<uint8_t>().swap(stored);
+                    RLOG("texture-subst", "%s: decoded %.2f MiB via device scratch (C heap free %.1f MiB)",
+                         t.asset_name.c_str(), t.texel_bytes / 1048576.0,
+                         free_heap >= 0 ? free_heap / 1048576.0 : -1.0);
+                } else {
+                    const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()),
+                                                      reinterpret_cast<char*>(texels.data()), int(stored.size()),
+                                                      int(texels.size()));
+                    if (n < 0 || uint64_t(n) != t.texel_bytes) {
+                        RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
+                               (unsigned long long)t.texel_bytes);
+                        g->failed++;
+                        return Load::Failed;
+                    }
+                    std::vector<uint8_t>().swap(stored);
+                }
+            } else {
+                texels = std::move(stored);
+            }
+        }
     }
     std::unique_ptr<gfx::DeviceImage> direct_image;
     bool direct_image_linear = false;
@@ -1035,6 +1218,7 @@ void log_run_end() {
 bool verify_stored_enabled() { return g && g->verify_stored; }
 uint64_t stored_hashes_for_test() { return g ? g->stored_hashes.load() : 0; }
 uint64_t container_reads_for_test() { return g ? g->container_reads.load() : 0; }
+int64_t c_heap_free_bytes() { return query_c_heap_free_bytes(); }
 void set_c_heap_probe_for_test(int64_t (*probe)()) {
     g_c_heap_probe.store(probe ? probe : &platform::c_heap_free_bytes, std::memory_order_relaxed);
 }

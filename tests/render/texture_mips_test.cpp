@@ -1,14 +1,19 @@
 // render/formats.h: what a texture over the device's size limit reads and keeps. fit_level picks the first mip that
 // fits, mip_offset finds where it starts in the serialized chain (none for crunched chains), and decode() of data the
 // caller gives up moves block formats into its output instead of copying them (and still expands the others).
+#include <algorithm>
+#include <climits>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
+#include "render/bc_decode.h"
 #include "render/formats.h"
 #include "test_runner.h"
 
 using namespace radical;
 namespace fmt = radical::render::fmt;
+namespace bc = radical::render::bc;
 
 namespace {
 
@@ -128,6 +133,115 @@ RADICAL_TEST_MAIN() {
         check(!fmt::box_downsample_unorm(okbuf, w, h, 3, 1) && !fmt::box_downsample_unorm(okbuf, w, h, 4, -1) &&
                   w == 2 && h == 2,
               "box_downsample_unorm: invalid channels or negative steps fail cleanly");
+    }
+
+    // decoded_mip_size: passthrough formats, expand formats, invalid/crunched/overflow rejection.
+    {
+        check(fmt::decoded_mip_size(fmt::tex::DXT1, 4, 4) == 8, "decoded_mip_size: DXT1 4x4 == 8");
+        check(fmt::decoded_mip_size(fmt::tex::DXT1, 5, 5) == 32, "decoded_mip_size: DXT1 5x5 == 32");
+        check(fmt::decoded_mip_size(fmt::tex::DXT5, 8, 8) == 64, "decoded_mip_size: DXT5 8x8 == 64");
+        check(fmt::decoded_mip_size(fmt::tex::RGBA32, 4, 2) == 32, "decoded_mip_size: RGBA32 4x2 == 32");
+        check(fmt::decoded_mip_size(fmt::tex::Alpha8, 7, 5) == 35, "decoded_mip_size: Alpha8 7x5 == 35");
+        check(fmt::decoded_mip_size(fmt::tex::RGB24, 4, 2) == 32 && fmt::mip_size(fmt::tex::RGB24, 4, 2) == 24,
+              "decoded_mip_size: RGB24 expands to RGBA8 (32 bytes vs 24 source bytes)");
+        check(fmt::decoded_mip_size(fmt::tex::ARGB32, 4, 2) == 32, "decoded_mip_size: ARGB32 4x2 == 32");
+        check(fmt::decoded_mip_size(fmt::tex::RGB565, 4, 2) == 32, "decoded_mip_size: RGB565 4x2 == 32");
+        check(fmt::decoded_mip_size(fmt::tex::RGBA4444, 4, 2) == 32, "decoded_mip_size: RGBA4444 4x2 == 32");
+        check(fmt::decoded_mip_size(fmt::tex::R16, 4, 2) == 32, "decoded_mip_size: R16 4x2 == 32");
+        check(fmt::decoded_mip_size(fmt::tex::RGBA32, 0, 4) == 0 && fmt::decoded_mip_size(fmt::tex::RGBA32, 4, 0) == 0 &&
+                  fmt::decoded_mip_size(fmt::tex::RGBA32, -4, 4) == 0,
+              "decoded_mip_size: non-positive dimensions return 0");
+        check(fmt::decoded_mip_size(28, 8, 8) == 0 && fmt::decoded_mip_size(29, 8, 8) == 0 &&
+                  fmt::decoded_mip_size(999, 8, 8) == 0,
+              "decoded_mip_size: crunched and unknown formats return 0");
+        check(fmt::decoded_mip_size(fmt::tex::RGBAFloat, INT_MAX, INT_MAX) == 0 &&
+                  fmt::decoded_mip_size(fmt::tex::RGBAHalf, INT_MAX, INT_MAX) == 0,
+              "decoded_mip_size: overflowing dimensions return 0");
+    }
+
+    // decode_mip_stream_into: passthrough (DXT5, RGBA32, Alpha8) + multi-chunk expanded (RGB24, ARGB32) + rejections.
+    {
+        auto verify_into = [](int32_t tf, int w, int h, const char* label) {
+            const size_t src_n = fmt::mip_size(tf, w, h);
+            const size_t dst_n = fmt::decoded_mip_size(tf, w, h);
+            if (src_n == 0 || dst_n == 0 || src_n > (1u << 20)) {
+                check(false, label);
+                return;
+            }
+            const uint64_t base_off = 37;
+            std::vector<uint8_t> blob(size_t(base_off) + src_n + 19, 0xCC);
+            uint8_t* p = blob.data() + size_t(base_off);
+            for (size_t i = 0; i < src_n; ++i) p[i] = uint8_t((i * 73u + 19u) & 0xFFu);
+            int read_calls = 0;
+            fmt::DataReader reader = [&](uint64_t off, void* dst, size_t len) {
+                read_calls++;
+                if (off > blob.size() || len > blob.size() - off) return false;
+                if (len) std::memcpy(dst, blob.data() + off, len);
+                return true;
+            };
+            std::vector<uint8_t> ref;
+            const bool ok_ref = fmt::decode_mip_stream(tf, w, h, base_off, reader, ref);
+            std::vector<uint8_t> into(dst_n + 8, 0xAA);
+            const bool ok_into = fmt::decode_mip_stream_into(tf, w, h, base_off, reader, into.data(), dst_n);
+            const bool sentinel_ok = std::all_of(into.begin() + ptrdiff_t(dst_n), into.end(),
+                                                 [](uint8_t b) { return b == 0xAA; });
+            check(ok_ref && ok_into && ref.size() == dst_n &&
+                      std::memcmp(ref.data(), into.data(), dst_n) == 0 && sentinel_ok,
+                  label);
+
+            // Undersized buffer & null destination must reject without calling reader.
+            read_calls = 0;
+            check(!fmt::decode_mip_stream_into(tf, w, h, base_off, reader, into.data(), dst_n - 1) &&
+                      !fmt::decode_mip_stream_into(tf, w, h, base_off, reader, nullptr, dst_n) && read_calls == 0,
+                  "decode_mip_stream_into: rejects undersized or null destination without reading");
+        };
+        verify_into(fmt::tex::DXT5, 16, 12, "decode_mip_stream_into: DXT5 passthrough parity");
+        verify_into(fmt::tex::RGBA32, 9, 7, "decode_mip_stream_into: RGBA32 passthrough parity");
+        verify_into(fmt::tex::Alpha8, 17, 13, "decode_mip_stream_into: Alpha8 passthrough parity");
+        // 64x32 = 2048 pixels > 1024-pixel internal chunk to exercise multi-chunk expansion.
+        verify_into(fmt::tex::RGB24, 64, 32, "decode_mip_stream_into: RGB24 multi-chunk expand parity");
+        verify_into(fmt::tex::ARGB32, 64, 32, "decode_mip_stream_into: ARGB32 multi-chunk expand parity");
+
+        // Overflowing dimensions & reader failure reject cleanly.
+        fmt::DataReader fail_reader = [](uint64_t, void*, size_t) { return false; };
+        uint8_t tiny[16] = {};
+        check(!fmt::decode_mip_stream_into(fmt::tex::RGBAFloat, INT_MAX, INT_MAX, 0, fail_reader, tiny, sizeof tiny),
+              "decode_mip_stream_into: rejects overflowing dimensions");
+        check(!fmt::decode_mip_stream_into(fmt::tex::RGBA32, 2, 2, 0, fail_reader, tiny, sizeof tiny),
+              "decode_mip_stream_into: propagates reader failure");
+    }
+
+    // bc::decoded_size & bc::decode_stream_into parity + rejection.
+    {
+        // 8x8 BC1 (4 blocks = 32 bytes): solid red RGB565 (0xF800) in every block.
+        std::vector<uint8_t> blocks(32, 0);
+        for (int b = 0; b < 4; ++b) {
+            blocks[size_t(b) * 8 + 0] = 0x00;
+            blocks[size_t(b) * 8 + 1] = 0xF8;
+        }
+        bc::BlockReader reader = [&](uint64_t off, void* dst, size_t len) {
+            if (off > blocks.size() || len > blocks.size() - off) return false;
+            std::memcpy(dst, blocks.data() + off, len);
+            return true;
+        };
+        const size_t full_n = bc::decoded_size(gfx::Format::BC1, 8, 8, 0);
+        const size_t half_n = bc::decoded_size(gfx::Format::BC1, 8, 8, 1);
+        check(full_n == 8u * 8u * 4u && half_n == 4u * 4u * 4u, "bc::decoded_size: full and shifted sizes");
+        std::vector<uint8_t> ref_full, ref_half;
+        std::vector<uint8_t> into_full(full_n, 0), into_half(half_n, 0);
+        check(bc::decode_stream(gfx::Format::BC1, 8, 8, blocks.size(), reader, ref_full, 0) &&
+                  bc::decode_stream_into(gfx::Format::BC1, 8, 8, blocks.size(), reader, into_full.data(),
+                                         into_full.size(), 0) &&
+                  ref_full == into_full,
+              "bc::decode_stream_into: shift=0 exact parity");
+        check(bc::decode_stream(gfx::Format::BC1, 8, 8, blocks.size(), reader, ref_half, 1) &&
+                  bc::decode_stream_into(gfx::Format::BC1, 8, 8, blocks.size(), reader, into_half.data(),
+                                         into_half.size(), 1) &&
+                  ref_half == into_half,
+              "bc::decode_stream_into: shift=1 exact parity");
+        check(!bc::decode_stream_into(gfx::Format::BC1, 8, 8, blocks.size(), reader, into_full.data(), full_n - 1, 0) &&
+                  !bc::decode_stream_into(gfx::Format::BC1, 8, 8, blocks.size(), reader, nullptr, full_n, 0),
+              "bc::decode_stream_into: rejects undersized or null destination");
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");

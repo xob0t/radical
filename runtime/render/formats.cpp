@@ -263,17 +263,37 @@ gfx::Format to_device(int32_t gf) {
 
 namespace {
 
+bool mul_size_checked(size_t a, size_t b, size_t& out) {
+    if (a != 0 && b > SIZE_MAX / a) return false;
+    out = a * b;
+    return true;
+}
+
+bool mul3_size_checked(size_t a, size_t b, size_t c, size_t& out) {
+    size_t ab = 0;
+    return mul_size_checked(a, b, ab) && mul_size_checked(ab, c, out);
+}
+
 size_t src_mip_size(int32_t tf, int w, int h) {
+    if (w <= 0 || h <= 0) return 0;
+    size_t n = 0;
     switch (tf) {
-        case tex::DXT1: case tex::BC4: return size_t((w + 3) / 4) * ((h + 3) / 4) * 8;
-        case tex::DXT5: case tex::BC5: case tex::BC6H: case tex::BC7: return size_t((w + 3) / 4) * ((h + 3) / 4) * 16;
-        case tex::Alpha8: case tex::R8: return size_t(w) * h;
+        case tex::DXT1: case tex::BC4:
+            return mul3_size_checked((size_t(w) + 3u) / 4u, (size_t(h) + 3u) / 4u, 8u, n) ? n : 0;
+        case tex::DXT5: case tex::BC5: case tex::BC6H: case tex::BC7:
+            return mul3_size_checked((size_t(w) + 3u) / 4u, (size_t(h) + 3u) / 4u, 16u, n) ? n : 0;
+        case tex::Alpha8: case tex::R8:
+            return mul_size_checked(size_t(w), size_t(h), n) ? n : 0;
         case tex::ARGB4444: case tex::RGBA4444: case tex::RGB565: case tex::R16: case tex::RG16: case tex::RHalf:
-            return size_t(w) * h * 2;
-        case tex::RGB24: return size_t(w) * h * 3;
-        case tex::RGBA32: case tex::ARGB32: case tex::BGRA32: case tex::RGHalf: case tex::RFloat: return size_t(w) * h * 4;
-        case tex::RGBAHalf: case tex::RGFloat: return size_t(w) * h * 8;
-        case tex::RGBAFloat: return size_t(w) * h * 16;
+            return mul3_size_checked(size_t(w), size_t(h), 2u, n) ? n : 0;
+        case tex::RGB24:
+            return mul3_size_checked(size_t(w), size_t(h), 3u, n) ? n : 0;
+        case tex::RGBA32: case tex::ARGB32: case tex::BGRA32: case tex::RGHalf: case tex::RFloat:
+            return mul3_size_checked(size_t(w), size_t(h), 4u, n) ? n : 0;
+        case tex::RGBAHalf: case tex::RGFloat:
+            return mul3_size_checked(size_t(w), size_t(h), 8u, n) ? n : 0;
+        case tex::RGBAFloat:
+            return mul3_size_checked(size_t(w), size_t(h), 16u, n) ? n : 0;
     }
     return 0;
 }
@@ -362,6 +382,16 @@ size_t mip_size(int32_t tf, int width, int height) {
     return src_mip_size(tf, width, height);
 }
 
+size_t decoded_mip_size(int32_t tf, int width, int height) {
+    gfx::Format f;
+    bool expand = false;
+    if (width <= 0 || height <= 0 || !device_format(tf, f, expand)) return 0;
+    if (!expand) return src_mip_size(tf, width, height);
+    if (expand_src_bpp(tf) == 0 || src_mip_size(tf, width, height) == 0) return 0;
+    size_t n = 0;
+    return mul3_size_checked(size_t(width), size_t(height), 4u, n) ? n : 0;
+}
+
 int fit_level(int width, int height, int max_side) {
     max_side = std::max(1, max_side);
     int level = 0;
@@ -429,30 +459,34 @@ bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, si
     return !out.empty();
 }
 
-bool decode_mip_stream(int32_t tf, int width, int height, uint64_t base_offset, const DataReader& read_data,
-                       std::vector<uint8_t>& out) {
+bool decode_mip_stream_into(int32_t tf, int width, int height, uint64_t base_offset, const DataReader& read_data,
+                            uint8_t* dst, size_t dst_bytes) {
     gfx::Format f;
     bool expand = false;
-    if (!read_data || width <= 0 || height <= 0 || !device_format(tf, f, expand)) return false;
-    const size_t n = src_mip_size(tf, width, height);
-    if (n == 0) return false;
-    if (!expand) {
-        out.resize(n);
-        return read_data(base_offset, out.data(), n);
-    }
+    if (!read_data || !dst || width <= 0 || height <= 0 || !device_format(tf, f, expand)) return false;
+    const size_t need = decoded_mip_size(tf, width, height);
+    if (need == 0 || dst_bytes < need) return false;
+    if (!expand) return read_data(base_offset, dst, need);
     const size_t bpp = expand_src_bpp(tf);
     if (bpp == 0) return false;
     const size_t px = size_t(width) * size_t(height);
-    out.resize(px * 4);
-    constexpr size_t kChunkPixels = 16384;  // <= 64 KiB raw scratch
-    std::vector<uint8_t> chunk(std::min(px, kChunkPixels) * bpp);
+    constexpr size_t kChunkPixels = 1024;  // <= 4 KiB stack scratch, zero C-heap allocation
+    uint8_t chunk[kChunkPixels * 4];
     for (size_t done = 0; done < px;) {
         const size_t take = std::min(kChunkPixels, px - done);
-        if (!read_data(base_offset + uint64_t(done) * bpp, chunk.data(), take * bpp)) return false;
-        expand_pixels(tf, chunk.data(), out.data() + done * 4, take);
+        if (!read_data(base_offset + uint64_t(done) * bpp, chunk, take * bpp)) return false;
+        expand_pixels(tf, chunk, dst + done * 4, take);
         done += take;
     }
     return true;
+}
+
+bool decode_mip_stream(int32_t tf, int width, int height, uint64_t base_offset, const DataReader& read_data,
+                       std::vector<uint8_t>& out) {
+    const size_t need = decoded_mip_size(tf, width, height);
+    if (need == 0 || !read_data) return false;
+    out.resize(need);
+    return decode_mip_stream_into(tf, width, height, base_offset, read_data, out.data(), out.size());
 }
 
 bool decode_stream(int32_t tf, int width, int height, int mips, uint64_t base_offset, uint64_t available_bytes,

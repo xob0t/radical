@@ -12,11 +12,15 @@
 
 #include <lz4.h>
 
+#include "assets/assets.h"
 #include "core/sha256.h"
 #include "gfx/device.h"
 #include "gfx/gxm/gxm_image.h"
+#include "player/player.h"
+#include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack_file.h"
 #include "render/texture_subst.h"
 #include "render/texture_subst_manifest.h"
 #include "serialize/asset_db.h"
@@ -450,32 +454,32 @@ RADICAL_TEST_MAIN() {
         expect(load(1, asset(1, "a"), kOwn, &r_unb) == Load::Loaded && r_unb == 1 &&
                    texture_subst::stored_hashes_for_test() == 0,
                "unbound + VERIFY=0 still checks own texels but skips stored-byte SHA-256");
-        expect(load(1, asset(1, "a"), {9, 9, 9}) == Load::Failed,
+        expect(load(1, asset(1, "a"), {9, 9, 9}) == Load::Mismatch,
                "unbound + VERIFY=0 still rejects mismatched own texels");
         radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
         expect(texture_subst::open_for_data(data.generic_string(), ""), "unbound pack reopens with default verify");
     }
-    expect(load(1, asset(1, "a"), {9, 9, 9}) == Load::Failed,
+    expect(load(1, asset(1, "a"), {9, 9, 9}) == Load::Mismatch,
            "unbound: an asset whose texels changed (same name, size, format and range) is refused");
-    expect(load(1, asset(1, "a"), {}) == Load::Failed, "unbound: own texels that can't be read are refused");
+    expect(load(1, asset(1, "a"), {}) == Load::Mismatch, "unbound: own texels that can't be read are refused");
     expect(load(2, asset(2, kLongName), kOwn) == Load::Loaded, "a 339-byte name is stored and matched whole");
-    expect(load(2, asset(2, kLongName.substr(0, 255)), kOwn) == Load::Failed, "a name cut to 255 bytes doesn't match");
+    expect(load(2, asset(2, kLongName.substr(0, 255)), kOwn) == Load::Mismatch, "a name cut to 255 bytes doesn't match");
     auto readable = asset(1, "a");
     readable.is_readable = true;
-    expect(load(1, readable, kOwn) == Load::Failed, "a readable asset the port didn't approve is never substituted");
+    expect(load(1, readable, kOwn) == Load::Refused, "a readable asset the port didn't approve is never substituted");
     expect(!texture_subst::approved_readable("sharedassets0.assets", 1, readable), "and isn't approved");
     bool readable_after = true;
     expect(load(4, inline_asset(kOwn.size()), kOwn, nullptr, nullptr, &readable_after) == Load::Loaded &&
                texture_subst::approved_readable("sharedassets0.assets", 4, inline_asset(kOwn.size())) && !readable_after,
            "a readable asset the port approved is substituted, and only then made not readable");
     readable_after = false;
-    expect(load(4, inline_asset(kOwn.size()), {9, 9, 9}, nullptr, nullptr, &readable_after) == Load::Failed &&
+    expect(load(4, inline_asset(kOwn.size()), {9, 9, 9}, nullptr, nullptr, &readable_after) == Load::Mismatch &&
                readable_after,
            "an approved readable asset whose substitution is refused (its texels' SHA-256) stays readable");
-    expect(load(4, inline_asset(kOwn.size(), false), kOwn) == Load::Failed &&
+    expect(load(4, inline_asset(kOwn.size(), false), kOwn) == Load::Mismatch &&
                !texture_subst::approved_readable("sharedassets0.assets", 4, inline_asset(kOwn.size(), false)),
            "an approved entry whose asset isn't readable is another build's asset");
-    expect(load(4, inline_asset(0), kOwn) == Load::Failed, "unbound: inline texels cut to 0 bytes are refused");
+    expect(load(4, inline_asset(0), kOwn) == Load::Mismatch, "unbound: inline texels cut to 0 bytes are refused");
     expect(load(3, asset(3, "c"), kOwn) == Load::NotListed, "an asset the pack doesn't list");
 
     // Bound: the stager's marker names this manifest. Own texels aren't read (the stager left them out),
@@ -540,7 +544,7 @@ RADICAL_TEST_MAIN() {
         radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
         expect(texture_subst::open_for_data(data.generic_string(), ""), "restored bound pack opens");
     }
-    expect(load(4, inline_asset(3), {}) == Load::Failed, "bound: inline texels of another size are refused");
+    expect(load(4, inline_asset(3), {}) == Load::Mismatch, "bound: inline texels of another size are refused");
     expect(!texture_subst::open_for_data(data.generic_string(), "none"), "required data refuses no pack");
     write_text(data / texture_subst::kRequiredName, std::string(64, 'a'));
     expect(!texture_subst::open_for_data(data.generic_string(), ""), "a pack that isn't the required one is refused");
@@ -1503,28 +1507,28 @@ RADICAL_TEST_MAIN() {
         expect(bundle_load("CAB-deadbeef", 42,
                            make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-other.resS", 128,
                                              kOwn.size()),
-                           kOwn) == Load::Failed,
+                           kOwn) == Load::Mismatch,
                "bundle mismatch: wrong archive:/ stream basename refused");
         expect(bundle_load("CAB-deadbeef", 42,
                            make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/", 128, kOwn.size()), kOwn) ==
-                   Load::Failed,
+                   Load::Mismatch,
                "bundle mismatch: degenerate trailing-slash archive:/ refused");
         expect(bundle_load("CAB-deadbeef", 42,
                            make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 129,
                                              kOwn.size()),
-                           kOwn) == Load::Failed,
+                           kOwn) == Load::Mismatch,
                "bundle mismatch: wrong stream offset refused");
         expect(bundle_load("CAB-deadbeef", 42,
                            make_bundle_asset("bundle_tex", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 128,
                                              kOwn.size() + 1),
-                           kOwn) == Load::Failed,
+                           kOwn) == Load::Mismatch,
                "bundle mismatch: wrong stream size refused");
         expect(bundle_load("CAB-deadbeef", 42,
                            make_bundle_asset("wrong_name", "archive:/CAB-deadbeef/CAB-deadbeef.resS", 128,
                                              kOwn.size()),
-                           kOwn) == Load::Failed,
+                           kOwn) == Load::Mismatch,
                "bundle mismatch: wrong asset name refused");
-        expect(bundle_load("CAB-deadbeef", 42, ba, {9, 9, 9}) == Load::Failed,
+        expect(bundle_load("CAB-deadbeef", 42, ba, {9, 9, 9}) == Load::Mismatch,
                "bundle mismatch: wrong source SHA-256 refused");
         expect(!texture_subst::approved_readable(
                    "CAB-deadbeef", 43,
@@ -1585,9 +1589,12 @@ RADICAL_TEST_MAIN() {
         public:
             bool fail_scratch = false;
             bool support_paletted = true;
+            bool support_bc7 = true;
             int scratch_alloc_calls = 0;
+            int create_texture_calls = 0;
             int upload_image_calls = 0;
             int update_texture_calls = 0;
+            std::vector<size_t> scratch_alloc_sizes;
             std::vector<std::vector<uint8_t>> uploaded_images;
             std::vector<std::pair<int, std::vector<uint8_t>>> updated_mips;
 
@@ -1615,11 +1622,13 @@ RADICAL_TEST_MAIN() {
                 return input == DeviceImageInput::GxmSwizzled;
             }
             bool texture_supported(const gfx::TextureDesc& d) const override {
+                if (d.format == gfx::Format::BC7) return support_bc7;
                 if (gfx::is_paletted(d.format)) return support_paletted && !d.render_target && d.mips == 1;
                 return d.format != gfx::Format::Unknown;
             }
             std::unique_ptr<gfx::DeviceImage> alloc_texture_decode_scratch(size_t bytes) override {
                 scratch_alloc_calls++;
+                scratch_alloc_sizes.push_back(bytes);
                 if (fail_scratch || !bytes) return nullptr;
                 return std::make_unique<TrackedDeviceImage>(std::vector<uint8_t>(bytes, 0));
             }
@@ -1635,6 +1644,7 @@ RADICAL_TEST_MAIN() {
                 return true;
             }
             std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
+                create_texture_calls++;
                 auto t = std::make_unique<gfx::Texture>();
                 t->desc = desc;
                 return t;
@@ -1794,6 +1804,21 @@ RADICAL_TEST_MAIN() {
             e.codec = texture_subst::kCodecLz4;
             entries.push_back(std::move(e));
         }
+        // Entry 54: 512x256 Linear RGBA8, 1 mip (512 KiB >= 512 KiB), uncompressed (kCodecNone).
+        {
+            Entry e;
+            e.id = 54;
+            e.name = "big_raw_rgba8";
+            e.fmt = texture_subst::kRGBA8;
+            e.layout = texture_subst::kLayoutLinear;
+            e.sw = 512;
+            e.sh = 256;
+            e.mips = 1;
+            e.linear = make_pattern(size_t(512) * 256 * 4, 53);
+            e.stored = e.linear;
+            e.codec = texture_subst::kCodecNone;
+            entries.push_back(std::move(e));
+        }
 
         std::vector<uint8_t> container;
         for (Entry& e : entries) {
@@ -1928,6 +1953,7 @@ RADICAL_TEST_MAIN() {
             const Entry& swiz_dxt5 = entries[41];  // id 51
             const Entry& small_dxt5 = entries[42]; // id 52
             const Entry& lin_p8 = entries[43];     // id 53
+            const Entry& raw_rgba8 = entries[44];  // id 54
 
             // 2a. Ample C-heap (64 MiB): uses normal heap decode (0 scratch calls).
             g_fake_heap_free = int64_t(64) << 20;
@@ -2088,9 +2114,769 @@ RADICAL_TEST_MAIN() {
                        "low heap P8 supported: uploads exact P8 payload and frees scratch immediately");
             }
 
+            // 2h. Single-block [decoded|stored] LZ4 & raw (kCodecNone) zero-C-heap paths, SHA-256 verify, and NoMemory retry.
+            {
+                // Verify LZ4 low-heap allocates a single [decoded|stored] block and survives injected read_at alloc failure.
+                g_fake_heap_free = int64_t(4) << 20;
+                scratch_dev.updated_mips.clear();
+                scratch_dev.scratch_alloc_sizes.clear();
+                texture_pack::inject_read_alloc_failures(1);
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded,
+                           "single-block LZ4: loads under low heap even with read_at alloc failure injected");
+                    expect(scratch_dev.scratch_alloc_sizes.size() == 1 &&
+                               scratch_dev.scratch_alloc_sizes[0] == lin_dxt5.linear.size() + lin_dxt5.stored.size(),
+                           "single-block LZ4: allocates single [decoded|stored] scratch block");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0,
+                           "single-block LZ4: gpu upload succeeds and releases scratch");
+                }
+                texture_pack::inject_read_alloc_failures(0);
+
+                // Verify raw (kCodecNone) low-heap allocates single texel_bytes scratch block and bypasses read_at.
+                scratch_dev.updated_mips.clear();
+                scratch_dev.scratch_alloc_sizes.clear();
+                texture_pack::inject_read_alloc_failures(1);
+                {
+                    auto* t = new Texture2D();
+                    t->width = raw_rgba8.sw;
+                    t->height = raw_rgba8.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", raw_rgba8.id, make_entry_asset(raw_rgba8),
+                                               nullptr) == Load::Loaded,
+                           "single-block raw: loads under low heap with read_at alloc failure injected");
+                    expect(scratch_dev.scratch_alloc_sizes.size() == 1 &&
+                               scratch_dev.scratch_alloc_sizes[0] == raw_rgba8.linear.size() &&
+                               t->staged_image != nullptr && t->staged_image_linear && t->pixels.empty(),
+                           "single-block raw: allocates single scratch block of texel_bytes");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0 && scratch_dev.updated_mips.size() == 1 &&
+                               scratch_dev.updated_mips[0].second == raw_rgba8.linear,
+                           "single-block raw: uploads exact pixels and frees scratch immediately");
+                }
+                texture_pack::inject_read_alloc_failures(0);
+
+                // Verify ReadResult::NoMemory retry under HIGH C-heap (race) drops read-ahead and retries via single-block scratch.
+                g_fake_heap_free = int64_t(64) << 20;
+                scratch_dev.updated_mips.clear();
+                scratch_dev.scratch_alloc_sizes.clear();
+                {
+                    const uint64_t gen = serialize::prefetch::generation().load();
+                    const long small_idx = texture_subst::find_listed("sharedassets0.assets", 2, nullptr);
+                    expect(small_idx >= 0 && texture_subst::prefetch_stored(small_idx, gen) &&
+                               texture_subst::prefetched_bytes() > 0,
+                           "NoMemory retry setup: prefetched_bytes > 0");
+                    texture_pack::inject_read_alloc_failures(1);
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded,
+                           "NoMemory retry: recovers via single-block device scratch when read_at returns NoMemory");
+                    expect(texture_subst::prefetched_bytes() == 0 && scratch_dev.scratch_alloc_sizes.size() == 1 &&
+                               scratch_dev.scratch_alloc_sizes[0] == lin_dxt5.linear.size() + lin_dxt5.stored.size(),
+                           "NoMemory retry: drops prefetched and allocates [decoded|stored] scratch");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0,
+                           "NoMemory retry: gpu upload succeeds and releases scratch");
+                    std::vector<uint8_t> got;
+                    for (int m = 0; m < int(lin_dxt5.mips); m++) {
+                        const auto& mb = scratch_dev.updated_mips[size_t(m)].second;
+                        got.insert(got.end(), mb.begin(), mb.end());
+                    }
+                    expect(got == lin_dxt5.linear, "NoMemory retry: decoded pixels are byte-identical");
+                }
+
+                // Verify SequentialReadScope is bypassed on low-heap single-block scratch loads.
+                g_fake_heap_free = int64_t(4) << 20;
+                scratch_dev.scratch_alloc_sizes.clear();
+                {
+                    std::vector<texture_subst::ReadSpan> spans = {
+                        {0, lin_dxt5.off, lin_dxt5.stored.size()},
+                        {0, swiz_dxt5.off, swiz_dxt5.stored.size()},
+                    };
+                    texture_subst::SequentialReadScope scope(std::move(spans));
+                    texture_pack::inject_read_alloc_failures(2);
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded &&
+                               scratch_dev.scratch_alloc_sizes.size() == 1,
+                           "low-heap single-block scratch bypasses SequentialReadScope C-heap coalescing");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0, "low-heap seq bypass: uploads cleanly");
+                    texture_pack::inject_read_alloc_failures(0);
+                }
+
+                // Verify SHA-256 verification on single-block LZ4 tail and raw scratch paths + corruption rejection.
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "1");
+                expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
+                       "oom/scratch pack reopens with VERIFY=1");
+                g_fake_heap_free = int64_t(4) << 20;
+                {
+                    auto* t1 = new Texture2D();
+                    t1->width = lin_dxt5.sw;
+                    t1->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t1, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded &&
+                               texture_subst::stored_hashes_for_test() == 1,
+                           "single-block LZ4 + VERIFY=1 verifies stored tail SHA-256");
+                    expect(t1->gpu() != nullptr && g_live_test_images == 0, "single-block LZ4 + VERIFY=1 uploads");
+
+                    auto* t2 = new Texture2D();
+                    t2->width = raw_rgba8.sw;
+                    t2->height = raw_rgba8.sh;
+                    expect(texture_subst::load(*t2, "sharedassets0.assets", raw_rgba8.id, make_entry_asset(raw_rgba8),
+                                               nullptr) == Load::Loaded &&
+                               texture_subst::stored_hashes_for_test() == 2,
+                           "single-block raw + VERIFY=1 verifies stored SHA-256");
+                    expect(t2->gpu() != nullptr && g_live_test_images == 0, "single-block raw + VERIFY=1 uploads");
+                }
+                texture_subst::close();
+
+                // Corrupt 1 byte in lin_dxt5's stored bytes and verify single-block path rejects it with Load::Failed.
+                const fs::path oom_bin = oom_pack / "textures.bin";
+                std::vector<uint8_t> bad_container = container;
+                bad_container[size_t(lin_dxt5.off)] ^= 0xFF;
+                std::ofstream(oom_bin, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(bad_container.data()), std::streamsize(bad_container.size()));
+                expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
+                       "corrupted oom/scratch pack opens with VERIFY=1");
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Failed &&
+                               g_live_test_images == 0,
+                           "single-block LZ4 + VERIFY=1 rejects corrupted tail SHA-256 and frees scratch");
+                }
+                texture_subst::close();
+                std::ofstream(oom_bin, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(container.data()), std::streamsize(container.size()));
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
+                expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
+                       "restored oom/scratch pack reopens");
+            }
+
             texture_subst::set_c_heap_probe_for_test(nullptr);
         }
 
+        render::set_device_for_test(nullptr);
+        texture_subst::close();
+    }
+
+    // PackFolder::read_into unit tests: valid reads, multi-chunk (>128 KiB) with ReadGate/ReadTimes, 0-byte reads,
+    // null dst, invalid container, out-of-bounds/overflow, and immunity to injected alloc failures.
+    {
+        const fs::path pf_dir = root / "PackFolderReadInto";
+        fs::create_directories(pf_dir);
+        constexpr size_t kContSize = 300 * 1024 + 17;  // > 2 * kReadChunk (128 KiB)
+        std::vector<uint8_t> data_bytes(kContSize);
+        for (size_t i = 0; i < kContSize; ++i) data_bytes[i] = uint8_t((i * 131u + 7u) & 0xFFu);
+        std::ofstream(pf_dir / "c0.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(data_bytes.data()), std::streamsize(data_bytes.size()));
+
+        texture_pack::PackFolder folder;
+        std::string why;
+        expect(folder.open(pf_dir.generic_string(), why), "read_into: PackFolder opens");
+        const int cid = folder.open_container("c0.bin", data_bytes.size(), why);
+        expect(cid == 0, "read_into: container opens");
+
+        // Multi-chunk read with gate & timing.
+        struct CountGate final : public texture_pack::ReadGate {
+            mutable int enters = 0, leaves = 0;
+            void enter() const override { enters++; }
+            void leave() const override { leaves++; }
+        } gate;
+        texture_pack::ReadTimes times;
+        const uint64_t off = 1023;
+        const size_t len = 260 * 1024;
+        std::vector<uint8_t> dst(len + 16, 0xCC);
+        texture_pack::inject_read_alloc_failures(1);
+        const auto rr = folder.read_into(cid, off, len, dst.data(), why, &gate, &times);
+        expect(rr == texture_pack::ReadResult::Ok &&
+                   std::memcmp(dst.data(), data_bytes.data() + off, len) == 0 &&
+                   std::all_of(dst.begin() + ptrdiff_t(len), dst.end(), [](uint8_t b) { return b == 0xCC; }) &&
+                   gate.enters >= 3 && gate.enters == gate.leaves && times.read >= 0.0,
+               "read_into: multi-chunk read succeeds with gate/times and ignores injected alloc failures");
+        // Confirm injected alloc failure was NOT consumed by read_into (still triggers on read_at).
+        std::vector<uint8_t> tmp_at;
+        expect(folder.read_at(cid, 0, 16, tmp_at, why) == texture_pack::ReadResult::NoMemory,
+               "read_into: zero heap allocation leaves injected read_at failure untouched");
+
+        // 0-byte reads (including at exact EOF and with dst == nullptr).
+        expect(folder.read_into(cid, 0, 0, nullptr, why) == texture_pack::ReadResult::Ok &&
+                   folder.read_into(cid, data_bytes.size(), 0, nullptr, why) == texture_pack::ReadResult::Ok,
+               "read_into: 0-byte read at 0 and EOF succeeds even with dst == nullptr");
+
+        // Rejections: null dst with bytes > 0, bad container, past EOF, overflow.
+        expect(folder.read_into(cid, 0, 1, nullptr, why) == texture_pack::ReadResult::Invalid,
+               "read_into: rejects null dst when bytes > 0");
+        expect(folder.read_into(-1, 0, 1, dst.data(), why) == texture_pack::ReadResult::Invalid &&
+                   folder.read_into(1, 0, 1, dst.data(), why) == texture_pack::ReadResult::Invalid,
+               "read_into: rejects invalid container index");
+        expect(folder.read_into(cid, data_bytes.size() + 1, 0, nullptr, why) == texture_pack::ReadResult::Invalid &&
+                   folder.read_into(cid, data_bytes.size() - 4, 5, dst.data(), why) ==
+                       texture_pack::ReadResult::Invalid &&
+                   folder.read_into(cid, UINT64_MAX - 2, 10, dst.data(), why) == texture_pack::ReadResult::Invalid &&
+                   folder.read_into(cid, 0, UINT64_MAX, dst.data(), why) == texture_pack::ReadResult::Invalid,
+               "read_into: rejects out-of-bounds and overflowing ranges");
+        folder.close();
+    }
+
+    // Texture2D::stream_upload tests:
+    //  1. Un-packed native Texture2D uses device scratch via fmt::decode_mip_stream_into (RGBA32 + RGB24 expand)
+    //     under low C-heap and RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS=1, releasing scratch immediately.
+    //  2. Listed & matched Texture2D in a substitution pack does NOT fall back to uncompressed BC7 decode on
+    //     texture_subst::Load::Failed (both via load_bound_header and via texture_subst::load), throttles retry on
+    //     the same frame, recovers on the next frame, while Load::Mismatch still falls back to the asset's own data.
+    {
+        auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(uint8_t(x >> 24));
+            v.push_back(uint8_t(x >> 16));
+            v.push_back(uint8_t(x >> 8));
+            v.push_back(uint8_t(x));
+        };
+        auto push_le16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(uint8_t(x));
+            v.push_back(uint8_t(x >> 8));
+        };
+        auto push_le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(uint8_t(x));
+            v.push_back(uint8_t(x >> 8));
+            v.push_back(uint8_t(x >> 16));
+            v.push_back(uint8_t(x >> 24));
+        };
+        auto push_le64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+            push_le32(v, uint32_t(x));
+            push_le32(v, uint32_t(x >> 32));
+        };
+        auto push_rtts_str = [&](std::vector<uint8_t>& v, const std::string& s) {
+            push_le32(v, uint32_t(s.size()));
+            v.insert(v.end(), s.begin(), s.end());
+        };
+        auto push_unity_str = [&](std::vector<uint8_t>& v, const std::string& s) {
+            push_le32(v, uint32_t(s.size()));
+            v.insert(v.end(), s.begin(), s.end());
+            while (v.size() % 4) v.push_back(0);
+        };
+
+        struct NodeSpec {
+            uint8_t level;
+            const char* type;
+            const char* name;
+            int32_t byte_size;
+            uint32_t meta_flag;
+        };
+        const std::vector<NodeSpec> bs_nodes = {
+            {0, "BuildSettings", "Base", -1, 0},
+            {1, "vector", "scenes", -1, 0},
+            {2, "Array", "Array", -1, 0},
+            {3, "int", "size", 4, 0},
+            {3, "string", "data", -1, 0},
+            {4, "Array", "Array", -1, 0x4000},
+            {5, "int", "size", 4, 0},
+            {5, "char", "data", 1, 0},
+        };
+        const std::vector<NodeSpec> tex_nodes = {
+            {0, "Texture2D", "Base", -1, 0},
+            {1, "string", "m_Name", -1, 0x8000},
+            {2, "Array", "Array", -1, 0x4001},
+            {3, "int", "size", 4, 1},
+            {3, "char", "data", 1, 1},
+            {1, "int", "m_Width", 4, 0},
+            {1, "int", "m_Height", 4, 0},
+            {1, "unsigned int", "m_CompleteImageSize", 4, 0},
+            {1, "int", "m_TextureFormat", 4, 0},
+            {1, "int", "m_MipCount", 4, 0},
+            {1, "bool", "m_IsReadable", 1, 0x4000},
+            {1, "int", "m_ImageCount", 4, 0},
+            {1, "int", "m_TextureDimension", 4, 0},
+            {1, "GLTextureSettings", "m_TextureSettings", -1, 0},
+            {2, "int", "m_FilterMode", 4, 0},
+            {2, "int", "m_Aniso", 4, 0},
+            {2, "float", "m_MipBias", 4, 0},
+            {2, "int", "m_WrapU", 4, 0},
+            {2, "int", "m_WrapV", 4, 0},
+            {1, "TypelessData", "image data", -1, 0x4000},
+            {2, "int", "size", 4, 0},
+            {2, "UInt8", "data", 1, 0},
+            {1, "StreamingInfo", "m_StreamData", -1, 0},
+            {2, "UInt64", "offset", 8, 0},
+            {2, "unsigned int", "size", 4, 0},
+            {2, "string", "path", -1, 0x8000},
+            {3, "Array", "Array", -1, 0x4001},
+            {4, "int", "size", 4, 1},
+            {4, "char", "data", 1, 1},
+        };
+        std::vector<std::string> strs = {""};
+        auto sid = [&](const std::string& s) -> uint32_t {
+            for (size_t i = 0; i < strs.size(); ++i)
+                if (strs[i] == s) return uint32_t(i);
+            strs.push_back(s);
+            return uint32_t(strs.size() - 1);
+        };
+        sid("Texture2D");
+        sid("BuildSettings");
+        for (const auto& n : tex_nodes) {
+            sid(n.type);
+            sid(n.name);
+        }
+        for (const auto& n : bs_nodes) {
+            sid(n.type);
+            sid(n.name);
+        }
+        std::vector<uint8_t> schema_bytes;
+        schema_bytes.insert(schema_bytes.end(), {'R', 'T', 'T', 'S'});
+        push_le32(schema_bytes, 1);
+        push_rtts_str(schema_bytes, "6000.0.60f1");
+        push_rtts_str(schema_bytes, "scratch upload test schema");
+        push_le32(schema_bytes, uint32_t(strs.size()));
+        for (const auto& s : strs) push_rtts_str(schema_bytes, s);
+        push_le32(schema_bytes, 0);
+        push_le32(schema_bytes, 2);
+        auto emit_class = [&](int32_t cid, const char* cname, const std::vector<NodeSpec>& nodes) {
+            push_le32(schema_bytes, uint32_t(cid));
+            push_le32(schema_bytes, sid(cname));
+            push_le32(schema_bytes, sid(""));
+            push_le32(schema_bytes, 0);
+            push_le64(schema_bytes, 0);
+            push_le32(schema_bytes, uint32_t(nodes.size()));
+            for (const auto& n : nodes) {
+                schema_bytes.push_back(n.level);
+                schema_bytes.push_back(0);
+                push_le16(schema_bytes, 1);
+                push_le32(schema_bytes, sid(n.type));
+                push_le32(schema_bytes, sid(n.name));
+                push_le32(schema_bytes, uint32_t(n.byte_size));
+                push_le32(schema_bytes, n.meta_flag);
+            }
+        };
+        emit_class(28, "Texture2D", tex_nodes);
+        emit_class(141, "BuildSettings", bs_nodes);
+
+        auto make_tex_obj = [&](const std::string& name, int tw, int th, int32_t tf, int mips,
+                                const std::string& spath, uint64_t soff, uint32_t ssz) {
+            std::vector<uint8_t> b;
+            push_unity_str(b, name);
+            push_le32(b, uint32_t(tw));
+            push_le32(b, uint32_t(th));
+            push_le32(b, ssz);
+            push_le32(b, uint32_t(tf));
+            push_le32(b, uint32_t(mips));
+            b.push_back(0);  // is_readable = false
+            while (b.size() % 4) b.push_back(0);
+            push_le32(b, 1);
+            push_le32(b, 2);
+            push_le32(b, 1);
+            push_le32(b, 1);
+            push_le32(b, 0);
+            push_le32(b, 1);
+            push_le32(b, 1);
+            push_le32(b, 0);  // empty inline image data
+            push_le64(b, soff);
+            push_le32(b, ssz);
+            push_unity_str(b, spath);
+            return b;
+        };
+
+        // Stream blob contents:
+        //   - path_id 101: native 512x256 RGBA32 (512 KiB)
+        //   - path_id 102: native 512x256 RGB24 (384 KiB src -> 512 KiB expanded RGBA8)
+        //   - path_id 103: BC7 16x16 (256 bytes, listed in bound subst pack; device reports BC7 unsupported)
+        //   - path_id 104: BC7 16x16 (256 bytes, listed in unbound subst pack with mismatched source bytes)
+        std::vector<uint8_t> rgba_src(512u * 256u * 4u);
+        for (size_t i = 0; i < rgba_src.size(); ++i) rgba_src[i] = uint8_t((i * 17u + 3u) & 0xFFu);
+        std::vector<uint8_t> rgb24_src(512u * 256u * 3u);
+        std::vector<uint8_t> rgb24_want(512u * 256u * 4u);
+        for (size_t p = 0; p < 512u * 256u; ++p) {
+            rgb24_src[p * 3 + 0] = uint8_t((p * 7u + 1u) & 0xFFu);
+            rgb24_src[p * 3 + 1] = uint8_t((p * 13u + 2u) & 0xFFu);
+            rgb24_src[p * 3 + 2] = uint8_t((p * 29u + 5u) & 0xFFu);
+            rgb24_want[p * 4 + 0] = rgb24_src[p * 3 + 0];
+            rgb24_want[p * 4 + 1] = rgb24_src[p * 3 + 1];
+            rgb24_want[p * 4 + 2] = rgb24_src[p * 3 + 2];
+            rgb24_want[p * 4 + 3] = 255;
+        }
+        // Valid 16x16 BC7 blocks (16 blocks * 16 bytes = 256 bytes): mode 6 solid colour blocks.
+        std::vector<uint8_t> bc7_src(16u * 16u, 0);
+        for (size_t blk = 0; blk < 16; ++blk) bc7_src[blk * 16] = 0x40;
+
+        std::vector<uint8_t> res_s;
+        const uint64_t off_101 = res_s.size();
+        res_s.insert(res_s.end(), rgba_src.begin(), rgba_src.end());
+        const uint64_t off_102 = res_s.size();
+        res_s.insert(res_s.end(), rgb24_src.begin(), rgb24_src.end());
+        const uint64_t off_103 = res_s.size();
+        res_s.insert(res_s.end(), bc7_src.begin(), bc7_src.end());
+        const uint64_t off_104 = res_s.size();
+        res_s.insert(res_s.end(), bc7_src.begin(), bc7_src.end());
+
+        struct ObjSpec {
+            int64_t path_id;
+            int32_t class_id;
+            std::vector<uint8_t> payload;
+        };
+        auto build_sf = [&](const std::vector<ObjSpec>& list) {
+            std::vector<uint8_t> meta;
+            const char* ver = "6000.0.60f1";
+            meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+            push_le32(meta, 5);
+            meta.push_back(0);
+            push_le32(meta, uint32_t(list.size()));
+            for (const auto& o : list) {
+                push_le32(meta, uint32_t(o.class_id));
+                meta.push_back(0);
+                meta.push_back(0xFF);
+                meta.push_back(0xFF);
+                for (int k = 0; k < 16; ++k) meta.push_back(0);
+            }
+            push_le32(meta, uint32_t(list.size()));
+            while (meta.size() % 4) meta.push_back(0);
+            uint32_t rel_off = 0;
+            std::vector<uint8_t> payload_blob;
+            for (size_t i = 0; i < list.size(); ++i) {
+                push_le64(meta, uint64_t(list[i].path_id));
+                push_le32(meta, rel_off);
+                push_le32(meta, uint32_t(list[i].payload.size()));
+                push_le32(meta, uint32_t(i));
+                payload_blob.insert(payload_blob.end(), list[i].payload.begin(), list[i].payload.end());
+                rel_off += uint32_t(list[i].payload.size());
+            }
+            push_le32(meta, 0);
+            push_le32(meta, 0);
+            meta.push_back(0);
+            const uint32_t data_offset = (20u + uint32_t(meta.size()) + 15u) & ~15u;
+            const uint32_t file_size = data_offset + uint32_t(payload_blob.size());
+            std::vector<uint8_t> out;
+            push_be32(out, uint32_t(meta.size()));
+            push_be32(out, file_size);
+            push_be32(out, 17);
+            push_be32(out, data_offset);
+            for (int k = 0; k < 4; ++k) out.push_back(0);
+            out.insert(out.end(), meta.begin(), meta.end());
+            out.resize(data_offset, 0);
+            out.insert(out.end(), payload_blob.begin(), payload_blob.end());
+            return out;
+        };
+
+        std::vector<uint8_t> bs_payload;
+        push_le32(bs_payload, 1);
+        push_unity_str(bs_payload, "Assets/Scene0.unity");
+        const std::vector<uint8_t> ggm_bytes = build_sf({{1, 141, bs_payload}});
+        const std::vector<uint8_t> sf_bytes = build_sf({
+            {101, 28, make_tex_obj("native_rgba32", 512, 256, fmt::tex::RGBA32, 1, "sharedassets0.assets.resS", off_101,
+                                   uint32_t(rgba_src.size()))},
+            {102, 28, make_tex_obj("native_rgb24", 512, 256, fmt::tex::RGB24, 1, "sharedassets0.assets.resS", off_102,
+                                   uint32_t(rgb24_src.size()))},
+            {103, 28, make_tex_obj("packed_bc7", 16, 16, fmt::tex::BC7, 1, "sharedassets0.assets.resS", off_103,
+                                   uint32_t(bc7_src.size()))},
+            {104, 28, make_tex_obj("mismatch_bc7", 16, 16, fmt::tex::BC7, 1, "sharedassets0.assets.resS", off_104,
+                                   uint32_t(bc7_src.size()))},
+        });
+
+        const fs::path stream_data = root / "StreamUpload_Data";
+        const fs::path schema_dir = root / "StreamUpload_Schemas";
+        fs::create_directories(stream_data);
+        fs::create_directories(schema_dir);
+        std::ofstream(schema_dir / "6000.0.60f1.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(schema_bytes.data()), std::streamsize(schema_bytes.size()));
+        std::ofstream(stream_data / "globalgamemanagers", std::ios::binary)
+            .write(reinterpret_cast<const char*>(ggm_bytes.data()), std::streamsize(ggm_bytes.size()));
+        std::ofstream(stream_data / "sharedassets0.assets", std::ios::binary)
+            .write(reinterpret_cast<const char*>(sf_bytes.data()), std::streamsize(sf_bytes.size()));
+        std::ofstream(stream_data / "sharedassets0.assets.resS", std::ios::binary)
+            .write(reinterpret_cast<const char*>(res_s.data()), std::streamsize(res_s.size()));
+
+        // Build a substitution pack listing path_id 103 (matched BC7 -> stored 16x16 DXT5) and path_id 104 (mismatched source hash).
+        const fs::path spack_dir = stream_data / "radical-textures";
+        fs::create_directories(spack_dir);
+        const std::vector<uint8_t> stored_dxt5(16u * 16u, 0x5A);  // 16x16 DXT5 = 256 bytes
+        std::vector<uint8_t> spack_cont;
+        spack_cont.insert(spack_cont.end(), stored_dxt5.begin(), stored_dxt5.end());
+        spack_cont.insert(spack_cont.end(), stored_dxt5.begin(), stored_dxt5.end());
+        uint8_t own_103[32], own_104_bad[32], dxt5_sha[32];
+        sha256(bc7_src.data(), bc7_src.size(), own_103);
+        std::memset(own_104_bad, 0xEE, 32);
+        sha256(stored_dxt5.data(), stored_dxt5.size(), dxt5_sha);
+
+        W sw;
+        sw.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
+        sw.le(1, 4);
+        sw.le(0, 4);
+        sw.str("stream upload test");
+        sw.le(1, 4);
+        sw.le(2, 4);
+        sw.le(2, 4);
+        sw.str("textures.bin");
+        sw.le(spack_cont.size(), 8);
+        sw.str("sharedassets0.assets");
+        sw.str("sharedassets0.assets.resS");
+        auto write_rec = [&](int64_t id, const char* nm, uint64_t src_off, const uint8_t* src_sha, uint64_t c_off) {
+            sw.le(0, 4);
+            sw.le(uint64_t(id), 8);
+            sw.str(nm);
+            sw.le(16, 4);
+            sw.le(16, 4);
+            sw.le(uint32_t(fmt::tex::BC7), 4);
+            sw.le(1, 4);
+            sw.le(uint32_t(bc7_src.size()), 4);
+            sw.le(texture_subst::kStream, 1);
+            sw.le(0, 1);
+            sw.le(0, 2);
+            sw.le(1, 4);
+            sw.le(src_off, 8);
+            sw.le(bc7_src.size(), 8);
+            sw.raw(src_sha, 32);
+            sw.le(texture_subst::kDXT5, 1);
+            sw.le(texture_subst::kCodecNone, 1);
+            sw.le(1, 1);
+            sw.le(texture_subst::kLayoutLinear, 1);
+            sw.le(16, 2);
+            sw.le(16, 2);
+            sw.le(0, 4);
+            sw.le(c_off, 8);
+            sw.le(stored_dxt5.size(), 8);
+            sw.raw(dxt5_sha, 32);
+        };
+        write_rec(103, "packed_bc7", off_103, own_103, 0);
+        write_rec(104, "mismatch_bc7", off_104, own_104_bad, stored_dxt5.size());
+        std::ofstream(spack_dir / "textures.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(spack_cont.data()), std::streamsize(spack_cont.size()));
+        std::ofstream(spack_dir / "manifest.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(sw.b.data()), std::streamsize(sw.b.size()));
+        uint8_t spack_digest[32];
+        sha256(sw.b.data(), sw.b.size(), spack_digest);
+
+        static int g_stream_live_scratch = 0;
+        class StreamScratchImg final : public gfx::DeviceImage {
+        public:
+            explicit StreamScratchImg(std::vector<uint8_t> buf) : buf_(std::move(buf)) {
+                data_ = buf_.data();
+                size_ = buf_.size();
+                g_stream_live_scratch++;
+            }
+            ~StreamScratchImg() override { g_stream_live_scratch--; }
+
+        private:
+            std::vector<uint8_t> buf_;
+        };
+        class StreamMockDevice final : public gfx::Device {
+        public:
+            bool fail_scratch = false;
+            bool support_bc7 = false;
+            int create_texture_calls = 0;
+            std::vector<size_t> scratch_alloc_sizes;
+            std::vector<gfx::TextureDesc> created;
+            std::vector<std::vector<uint8_t>> updated;
+
+            bool texture_supported(const gfx::TextureDesc& d) const override {
+                if (d.format == gfx::Format::BC7) return support_bc7;
+                return d.format != gfx::Format::Unknown;
+            }
+            std::unique_ptr<gfx::DeviceImage> alloc_texture_decode_scratch(size_t bytes) override {
+                scratch_alloc_sizes.push_back(bytes);
+                if (fail_scratch || !bytes) return nullptr;
+                return std::make_unique<StreamScratchImg>(std::vector<uint8_t>(bytes, 0));
+            }
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
+                create_texture_calls++;
+                created.push_back(desc);
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = desc;
+                return t;
+            }
+            void update_texture(gfx::Texture* t, int mip, const void* data, size_t) override {
+                if (!t || !data) return;
+                const int mw = std::max(1, t->desc.width >> mip);
+                const int mh = std::max(1, t->desc.height >> mip);
+                const size_t n = gfx::image_size(t->desc.format, mw, mh);
+                const auto* p = static_cast<const uint8_t*>(data);
+                updated.emplace_back(p, p + n);
+            }
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*, gfx::BufferUsage) override {
+                return nullptr;
+            }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return false; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                return nullptr;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall&) override {}
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        expect(assets::open(stream_data.generic_string(), schema_dir.generic_string()),
+               "stream upload test: assets::open succeeds");
+        serialize::SerializedFile* sf = assets::db().file("sharedassets0.assets");
+        expect(sf != nullptr, "stream upload test: sharedassets0.assets opens");
+
+        StreamMockDevice sdev;
+        render::set_device_for_test(&sdev);
+        static int64_t g_stream_fake_heap = -1;
+        texture_subst::set_c_heap_probe_for_test([]() -> int64_t { return g_stream_fake_heap; });
+
+        if (sf) {
+            // 1a. Native RGBA32 (512 KiB) under low C-heap uses device scratch via fmt::decode_mip_stream_into.
+            texture_subst::close();
+            g_stream_fake_heap = int64_t(4) << 20;
+            sdev.scratch_alloc_sizes.clear();
+            sdev.updated.clear();
+            {
+                auto* t = new Texture2D();
+                t->name = "native_rgba32";
+                t->width = 512;
+                t->height = 256;
+                t->texture_format = fmt::tex::RGBA32;
+                t->mip_count = 1;
+                t->readable = false;
+                t->source = {sf, 101};
+                expect(t->gpu() != nullptr && g_stream_live_scratch == 0,
+                       "stream_upload RGBA32 low-heap: uploads and releases scratch immediately");
+                expect(sdev.scratch_alloc_sizes.size() == 1 && sdev.scratch_alloc_sizes[0] == rgba_src.size() &&
+                           sdev.updated.size() == 1 && sdev.updated[0] == rgba_src,
+                       "stream_upload RGBA32 low-heap: allocates device scratch and uploads exact bytes");
+            }
+
+            // 1b. Native RGB24 (384 KiB src -> 512 KiB decoded RGBA8) with SCRATCH_ALWAYS=1 uses device scratch.
+            g_stream_fake_heap = -1;
+            radical::test::set_env("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS", "1");
+            sdev.scratch_alloc_sizes.clear();
+            sdev.updated.clear();
+            {
+                auto* t = new Texture2D();
+                t->name = "native_rgb24";
+                t->width = 512;
+                t->height = 256;
+                t->texture_format = fmt::tex::RGB24;
+                t->mip_count = 1;
+                t->readable = false;
+                t->source = {sf, 102};
+                expect(t->gpu() != nullptr && g_stream_live_scratch == 0,
+                       "stream_upload RGB24 SCRATCH_ALWAYS=1: uploads and releases scratch immediately");
+                expect(sdev.scratch_alloc_sizes.size() == 1 && sdev.scratch_alloc_sizes[0] == rgb24_want.size() &&
+                           sdev.updated.size() == 1 && sdev.updated[0] == rgb24_want,
+                       "stream_upload RGB24 SCRATCH_ALWAYS=1: expands into device scratch and uploads exact RGBA8");
+            }
+            radical::test::set_env("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS", "");
+
+            // 2a. Bound pack Load::Failed (both without and with bound_header) does NOT fall back to uncompressed BC7 decode!
+            write_text(stream_data / texture_subst::kRequiredName, hex(spack_digest, 32) + "\n");
+            expect(texture_subst::open_for_data(stream_data.generic_string(), ""),
+                   "stream upload test: bound substitution pack opens");
+            g_stream_fake_heap = int64_t(64) << 20;
+            sdev.fail_scratch = true;
+            sdev.create_texture_calls = 0;
+            sdev.updated.clear();
+            player::state.frame_count = 42;
+            {
+                auto* t = new Texture2D();
+                t->name = "packed_bc7";
+                t->width = 16;
+                t->height = 16;
+                t->texture_format = fmt::tex::BC7;
+                t->mip_count = 1;
+                t->readable = false;
+                t->source = {sf, 103};
+                texture_pack::inject_read_alloc_failures(1);
+                expect(t->gpu() == nullptr, "Load::Failed: gpu() returns nullptr without fallback");
+                expect(sdev.create_texture_calls == 0 && !t->source_loaded && t->dirty && t->upload_failed_frame == 42,
+                       "Load::Failed: no uncompressed BC7 fallback texture created; stays dirty & throttled for frame 42");
+                // Same frame: throttled (no new read/alloc attempt).
+                sdev.fail_scratch = false;
+                expect(t->gpu() == nullptr && sdev.create_texture_calls == 0,
+                       "Load::Failed: same-frame retry is throttled by upload_failed_frame");
+                // Next frame: retries and loads cleanly from substitution pack as DXT5 (BC3).
+                player::state.frame_count = 43;
+                expect(t->gpu() != nullptr && sdev.create_texture_calls == 1 &&
+                           sdev.created.back().format == gfx::Format::BC3 && sdev.updated.size() == 1 &&
+                           sdev.updated[0] == stored_dxt5 && t->source_loaded && !t->dirty,
+                       "Load::Failed: next frame recovers cleanly from substitution pack");
+            }
+            // Same test with cached bound_header (load_bound_header returning Load::Failed).
+            sdev.fail_scratch = true;
+            sdev.create_texture_calls = 0;
+            sdev.updated.clear();
+            player::state.frame_count = 50;
+            {
+                serialize::unity::Texture2D hdr;
+                hdr.name = "packed_bc7";
+                hdr.width = 16;
+                hdr.height = 16;
+                hdr.texture_format = fmt::tex::BC7;
+                hdr.mip_count = 1;
+                hdr.complete_image_size = uint32_t(bc7_src.size());
+                hdr.is_readable = false;
+                hdr.stream_data.path = "sharedassets0.assets.resS";
+                hdr.stream_data.offset = off_103;
+                hdr.stream_data.size = uint32_t(bc7_src.size());
+                auto* t = new Texture2D();
+                t->name = "packed_bc7";
+                t->width = 16;
+                t->height = 16;
+                t->texture_format = fmt::tex::BC7;
+                t->mip_count = 1;
+                t->readable = false;
+                t->source = {sf, 103};
+                texture_subst::remember_bound_header(*t, hdr);
+                texture_pack::inject_read_alloc_failures(1);
+                expect(t->gpu() == nullptr && sdev.create_texture_calls == 0 && !t->source_loaded && t->dirty &&
+                           t->upload_failed_frame == 50,
+                       "load_bound_header Load::Failed: no uncompressed fallback; stays dirty & throttled");
+                sdev.fail_scratch = false;
+                player::state.frame_count = 51;
+                expect(t->gpu() != nullptr && sdev.created.back().format == gfx::Format::BC3 && t->source_loaded,
+                       "load_bound_header Load::Failed: recovers cleanly on next frame");
+            }
+
+            // 2b. Unbound pack Load::Mismatch STILL falls back to the asset's own data (BC7 -> CPU RGBA8),
+            //     and uses device scratch via bc::decode_stream_into when SCRATCH_ALWAYS=1.
+            texture_subst::close();
+            fs::remove(stream_data / texture_subst::kRequiredName);
+            expect(texture_subst::open_for_data(stream_data.generic_string(), ""),
+                   "stream upload test: unbound substitution pack opens");
+            sdev.create_texture_calls = 0;
+            sdev.created.clear();
+            sdev.scratch_alloc_sizes.clear();
+            radical::test::set_env("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS", "1");
+            player::state.frame_count = 60;
+            {
+                auto* t = new Texture2D();
+                t->name = "mismatch_bc7";
+                t->width = 16;
+                t->height = 16;
+                t->texture_format = fmt::tex::BC7;
+                t->mip_count = 1;
+                t->readable = false;
+                t->source = {sf, 104};
+                expect(t->gpu() != nullptr && sdev.create_texture_calls == 1 &&
+                           sdev.created[0].format == gfx::Format::RGBA8 && t->source_loaded && !t->dirty &&
+                           sdev.scratch_alloc_sizes.size() == 1 &&
+                           sdev.scratch_alloc_sizes[0] == 16u * 16u * 4u && g_stream_live_scratch == 0,
+                       "Load::Mismatch: preserves fallback (BC7 -> RGBA8) and uses device scratch via bc::decode_stream_into");
+            }
+            radical::test::set_env("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS", "");
+        }
+
+        texture_subst::set_c_heap_probe_for_test(nullptr);
         render::set_device_for_test(nullptr);
         texture_subst::close();
     }
