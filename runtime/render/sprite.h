@@ -18,6 +18,7 @@
 namespace radical::render {
 
 namespace detail {
+extern std::atomic<uint64_t> g_sprite_bounds_epoch;
 extern std::atomic<uint64_t> g_sprite_quiet_slab_gen;
 extern std::atomic<uint64_t> g_mesh_quiet_slab_gen;
 }  // namespace detail

@@ -3851,6 +3851,389 @@ RADICAL_TEST_MAIN(int argc, char** argv) {
                   "direct sampling preserves unsplit binding order when distinct paths alias the same slot");
         }
     }
+    // CullCompletely parallel gather_frame() + update_mode() hint:
+    // 1) Single visibility check per frame when offscreen (cull_completely_hint hits, including with
+    //    earlier moving on-screen Animator when offscreen Animators are kQuietTransform).
+    // 2) Immediate same-frame invalidation when an earlier Animator moves the target Transform
+    //    (both non-quiet and quiet), activates its GameObject, enables its Renderer, swaps its Sprite,
+    //    changes its SpriteRenderer size/flip, or widens/moves the Camera.
+    {
+        const int prev_sw = player::state.screen_width;
+        const int prev_sh = player::state.screen_height;
+        player::state.screen_width = 1000;
+        player::state.screen_height = 1000;
+
+        auto make_const_clip = [](std::vector<anim::Binding> binds, std::vector<float> consts,
+                                  std::vector<int32_t> pptr_ids = {}) {
+            auto clip = std::make_unique<AnimationClip>();
+            auto d = std::make_shared<anim::ClipData>();
+            d->loop_time = true;
+            d->stop = 1.f;
+            d->bindings = std::move(binds);
+            d->constants = std::move(consts);
+            if (!pptr_ids.empty()) {
+                d->pptrs.resize(pptr_ids.size());
+                d->pptr_ids = std::move(pptr_ids);
+                d->pptr_resolved.assign(d->pptr_ids.size(), 1);
+            }
+            clip->data = d;
+            clip->length = 1.f;
+            clip->loop_time = true;
+            return clip;
+        };
+        auto make_simple_ctrl = [](AnimationClip* clip) {
+            auto ctrl = std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorController);
+            ctrl->clips = {clip};
+            auto cd = std::make_shared<anim::ControllerData>();
+            cd->needs_hold_tracking = false;
+            auto& l0 = cd->layers.emplace_back();
+            l0.state_machine = 0;
+            l0.default_weight = 1.f;
+            auto& sm = cd->state_machines.emplace_back();
+            auto& st = sm.states.emplace_back();
+            st.name_hash = hash("Run");
+            st.full_path_hash = hash("Base.Run");
+            st.blend_tree_index = {0};
+            st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+            ctrl->data = cd;
+            return ctrl;
+        };
+
+        auto* sp_small = new render::Sprite();
+        sp_small->pixels_per_unit = 100.f;
+        sp_small->rect = {0, 0, 100, 100};
+        sp_small->pivot_norm = {0.5f, 0.5f};
+        sp_small->recompute_bounds();
+
+        auto* sp_big = new render::Sprite();
+        sp_big->pixels_per_unit = 100.f;
+        sp_big->rect = {0, 0, 2000, 200};  // half-extent 10
+        sp_big->pivot_norm = {0.5f, 0.5f};
+        sp_big->recompute_bounds();
+
+        auto* sp_pivot = new render::Sprite();
+        sp_pivot->pixels_per_unit = 100.f;
+        sp_pivot->rect = {0, 0, 400, 100};  // center.x = +2, extents.x = 2
+        sp_pivot->pivot_norm = {0.0f, 0.5f};
+        sp_pivot->recompute_bounds();
+
+        // Target clip: moves child "Probe" to x = 7.0 when evaluated.
+        auto target_clip = make_const_clip(
+            {{hash("Probe"), anim::kTransformPosition, 4, 0, false, false, 3, 0}},
+            {7.f, 0.f, 0.f});
+        auto target_ctrl = make_simple_ctrl(target_clip.get());
+
+        // Part A: 6 offscreen CullCompletely SpriteRenderer Animators hit cull_completely_hint
+        // with exactly 1 visibility check per Animator per frame (both stationary and with an
+        // earlier moving on-screen Animator when offscreen Animators are kQuietTransform).
+        {
+            anim::set_parallel_anim_for_test(1);
+            auto* cam_go = object("CCCam");
+            cam_go->transform()->set_local_position({0.f, 0.f, -10.f});
+            auto* cam = new Camera();
+            cam->orthographic = true;
+            cam->orthographic_size = 5.f;
+            cam->aspect = 1.f;
+            cam->near_clip = 0.1f;
+            cam->far_clip = 100.f;
+            cam->culling_mask = 0xffffffffu;
+            cam_go->add_component(cam);
+
+            // Earlier on-screen moving Animator (will be enabled in the second sub-check).
+            auto mover_clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = true;
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                d->bindings.push_back({hash("M"), anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                d->segs.push_back({0.f, 0.f, 0.f, 5.f, 0.f});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->segs.push_back({0.f, 0.f, 0.f, 0.f, 0.f});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->segs.push_back({0.f, 0.f, 0.f, 0.f, 0.f});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->streamed_count = 3;
+                d->continuous_streamed_count = 3;
+                mover_clip->data = d;
+                mover_clip->length = 1.f;
+                mover_clip->loop_time = true;
+            }
+            auto mover_ctrl = make_simple_ctrl(mover_clip.get());
+            auto* mover_go = object("CCMover");
+            object("M", mover_go->transform());
+            auto* mover_a = new Animator();
+            mover_a->controller = mover_ctrl.get();
+            mover_a->culling_mode = 0;
+            mover_a->enabled = false;
+            mover_go->add_component(mover_a);
+
+            std::vector<GameObject*> gos;
+            std::vector<Transform*> probes;
+            for (int i = 0; i < 6; ++i) {
+                auto* go = object("CCOff_" + std::to_string(i));
+                go->transform()->set_local_position({50.f + float(i) * 2.f, 0.f, 0.f});
+                auto* p = object("Probe", go->transform());
+                auto* sr = new render::SpriteRenderer();
+                sr->enabled = true;
+                sr->sprite = sp_small;
+                go->add_component(sr);
+                auto* a = new Animator();
+                a->controller = target_ctrl.get();
+                a->culling_mode = 2;
+                go->add_component(a);
+                gos.push_back(go);
+                probes.push_back(p->transform());
+            }
+
+            // Frame 1 binds + populates RendererBoundCache.
+            anim::update(dt, dt, 1.f);
+            // Frame 2: steady-state parallel gather + update_mode.
+            anim::reset_culling_cache_stats();
+            anim::update(dt, dt, 1.f);
+            const auto st = anim::culling_cache_stats();
+            bool all_culled = true;
+            for (Transform* p : probes) all_culled &= (p->local_position.x == 0.f);
+            check(all_culled && st.cull_completely_hint_hits == 6 && st.bounds_cache_hits == 6 &&
+                      st.bounds_recomputes == 0,
+                  "CullCompletely parallel hint: single visibility check per offscreen Animator per frame");
+
+            // Mark all 6 offscreen transforms quiet, enable the earlier moving Animator ->
+            // moving Animator bumps tgen, yet all 6 quiet offscreen Animators STILL hit cull_completely_hint!
+            for (GameObject* go : gos) {
+                go->transform()->world_cache_flags_ |= Transform::kTcacheWorldValid;
+                go->transform()->mark_quiet_transform();
+            }
+            player::set_behaviour_enabled(mover_a, true);
+            anim::update(dt, dt, 1.f);  // binds mover_a and records quiet_tgen on the 6 offscreen caches
+            anim::reset_culling_cache_stats();
+            anim::update(dt, dt, 1.f);
+            const auto st_q = anim::culling_cache_stats();
+            check(st_q.cull_completely_hint_hits == 6 && st_q.bounds_quiet_hits == 6 &&
+                      st_q.bounds_recomputes == 0,
+                  "CullCompletely parallel hint: quiet offscreen Animators still hit hint despite earlier mover");
+
+            for (GameObject* go : gos) player::destroy_immediate(go);
+            player::destroy_immediate(mover_go);
+            player::destroy_immediate(cam_go);
+            flush_graveyard();
+        }
+
+        // Part B: Same-frame invalidation of cull_completely_hint under all earlier-Animator mutation modes.
+        enum class MutMode {
+            MoveTarget,
+            MoveQuietTarget,
+            ActivateGO,
+            EnableRenderer,
+            SwapSprite,
+            GrowSize,
+            FlipX,
+            WidenCamera,
+            MoveCamera,
+            MoveCameraQuietAfterIntermediate
+        };
+        auto run_invalidation = [&](bool parallel, MutMode mode) -> bool {
+            anim::set_parallel_anim_for_test(parallel ? 1 : 0);
+            auto* cam_go = object("CCInvCam");
+            cam_go->transform()->set_local_position({0.f, 0.f, -10.f});
+            auto* cam = new Camera();
+            cam->orthographic = true;
+            cam->orthographic_size = 5.f;
+            cam->aspect = 1.f;
+            cam->near_clip = 0.1f;
+            cam->far_clip = 100.f;
+            cam->culling_mask = 0xffffffffu;
+            cam_go->add_component(cam);
+
+            // Root holding driver Animator (created first -> runs before target Animator) and Target child.
+            auto* root = object("CCInvRoot");
+            auto* target = object("Target", root->transform());
+            auto* probe = object("Probe", target->transform());
+            auto* sr = new render::SpriteRenderer();
+            sr->enabled = (mode != MutMode::EnableRenderer);
+            sr->sprite = (mode == MutMode::SwapSprite) ? nullptr
+                       : (mode == MutMode::FlipX) ? sp_pivot
+                       : sp_small;
+            if (mode == MutMode::GrowSize) {
+                sr->draw_mode = 1;
+                sr->size = {1.f, 1.f};
+            }
+            target->add_component(sr);
+
+            // Position Target offscreen (or onscreen if disabled/inactive/null-sprite).
+            if (mode == MutMode::ActivateGO || mode == MutMode::EnableRenderer) {
+                target->transform()->set_local_position({0.f, 0.f, 0.f});
+            } else if (mode == MutMode::FlipX) {
+                target->transform()->set_local_position({6.f, 0.f, 0.f});  // unflipped [6,10], flipped [2,6]
+            } else if (mode == MutMode::SwapSprite || mode == MutMode::GrowSize || mode == MutMode::WidenCamera) {
+                target->transform()->set_local_position({10.f, 0.f, 0.f});
+            } else {
+                target->transform()->set_local_position({12.f, 0.f, 0.f});
+            }
+
+            std::unique_ptr<AnimationClip> driver_clip;
+            GameObject* driver_host = root;
+            switch (mode) {
+                case MutMode::MoveTarget:
+                case MutMode::MoveQuietTarget:
+                    driver_clip = make_const_clip(
+                        {{hash("Target"), anim::kTransformPosition, 4, 0, false, false, 3, 0}},
+                        {0.f, 0.f, 0.f});
+                    break;
+                case MutMode::ActivateGO:
+                    driver_clip = make_const_clip(
+                        {{hash("Target"), anim::crc32("m_IsActive"), int(ClassID::GameObject), 0, false, false, 1, 0}},
+                        {1.f});
+                    break;
+                case MutMode::EnableRenderer:
+                    driver_clip = make_const_clip(
+                        {{hash("Target"), anim::crc32("m_Enabled"), int(ClassID::SpriteRenderer), 0, false, false, 1, 0}},
+                        {1.f});
+                    break;
+                case MutMode::SwapSprite:
+                    driver_clip = make_const_clip(
+                        {{hash("Target"), 0, int(ClassID::SpriteRenderer), anim::kCustomSpriteRenderer, true, false, 1, 0}},
+                        {0.f}, {sp_big->instance_id});
+                    break;
+                case MutMode::GrowSize:
+                    driver_clip = make_const_clip(
+                        {{hash("Target"), anim::crc32("m_Size.x"), int(ClassID::SpriteRenderer), 0, false, false, 1, 0}},
+                        {14.f});
+                    break;
+                case MutMode::FlipX:
+                    driver_clip = make_const_clip(
+                        {{hash("Target"), anim::crc32("m_FlipX"), int(ClassID::SpriteRenderer), 0, false, false, 1, 0}},
+                        {1.f});
+                    break;
+                case MutMode::WidenCamera:
+                    driver_host = cam_go;
+                    driver_clip = make_const_clip(
+                        {{0, anim::crc32("orthographic size"), int(ClassID::Camera), 0, false, false, 1, 0}},
+                        {15.f});
+                    break;
+                case MutMode::MoveCamera:
+                case MutMode::MoveCameraQuietAfterIntermediate:
+                    driver_host = cam_go;
+                    driver_clip = make_const_clip(
+                        {{0, anim::kTransformPosition, 4, 0, false, false, 3, 0}},
+                        {12.f, 0.f, -10.f});
+                    break;
+            }
+            auto driver_ctrl = make_simple_ctrl(driver_clip.get());
+            auto* driver_a = new Animator();
+            driver_a->controller = driver_ctrl.get();
+            driver_a->culling_mode = 0;
+            driver_a->enabled = false;  // stays off during prime frame
+            driver_host->add_component(driver_a);
+
+            // Optional intermediate offscreen non-quiet Animator created BETWEEN driver_a and target_a:
+            // on the camera-move frame, mid_a invalidates its hint, calls animator_visible(), rebuilds
+            // s_culling, and re-arms Transform::kAnimatorCameraValid on the camera before target_a runs.
+            GameObject* mid_go = nullptr;
+            if (mode == MutMode::MoveCameraQuietAfterIntermediate) {
+                mid_go = object("CCInvMid");
+                mid_go->transform()->set_local_position({80.f, 0.f, 0.f});
+                auto* mid_sr = new render::SpriteRenderer();
+                mid_sr->enabled = true;
+                mid_sr->sprite = sp_small;
+                mid_go->add_component(mid_sr);
+                auto* mid_a = new Animator();
+                mid_a->controller = target_ctrl.get();
+                mid_a->culling_mode = 2;
+                mid_go->add_component(mid_a);
+            }
+
+            // Target CullCompletely Animator (created AFTER driver_a and mid_a so they commit first!).
+            auto* target_a = new Animator();
+            target_a->controller = target_ctrl.get();
+            target_a->culling_mode = 2;
+            target->add_component(target_a);
+
+            // Extra dummy offscreen CullCompletely Animator to ensure parallel >= kMinParallelJobs.
+            auto* dummy = object("CCInvDummy");
+            dummy->transform()->set_local_position({100.f, 0.f, 0.f});
+            auto* dummy_sr = new render::SpriteRenderer();
+            dummy_sr->sprite = sp_small;
+            dummy->add_component(dummy_sr);
+            auto* dummy_a = new Animator();
+            dummy_a->controller = target_ctrl.get();
+            dummy_a->culling_mode = 2;
+            dummy->add_component(dummy_a);
+
+            // Prime frame: bind target_a while offscreen (for ActivateGO, bind once while active+offscreen, then deactivate).
+            if (mode == MutMode::ActivateGO) {
+                target->transform()->set_local_position({12.f, 0.f, 0.f});
+                anim::update(dt, dt, 1.f);
+                target->transform()->set_local_position({0.f, 0.f, 0.f});
+                player::set_active(target, false);
+                // Put renderer on a separate child "Vis" toggled by driver_a while target_a stays active!
+                player::set_active(target, true);
+                auto* vis = object("Vis", target->transform());
+                sr->enabled = false;
+                auto* vis_sr = new render::SpriteRenderer();
+                vis_sr->enabled = true;
+                vis_sr->sprite = sp_small;
+                vis->add_component(vis_sr);
+                player::set_active(vis, false);
+                // Rebuild driver_clip to activate "Target/Vis" and rebind target_a to include vis_sr.
+                driver_clip = make_const_clip(
+                    {{hash("Target/Vis"), anim::crc32("m_IsActive"), int(ClassID::GameObject), 0, false, false, 1, 0}},
+                    {1.f});
+                driver_ctrl = make_simple_ctrl(driver_clip.get());
+                driver_a->controller = driver_ctrl.get();
+                anim::rebind(target_a);
+                anim::update(dt, dt, 1.f);
+            } else {
+                anim::update(dt, dt, 1.f);
+                if (mode == MutMode::MoveQuietTarget || mode == MutMode::MoveCameraQuietAfterIntermediate) {
+                    target->transform()->world_cache_flags_ |= Transform::kTcacheWorldValid;
+                    target->transform()->mark_quiet_transform();
+                    anim::update(dt, dt, 1.f);
+                }
+            }
+            const bool culled_before = (probe->transform()->local_position.x == 0.f);
+
+            // Enable driver_a and run ONE frame: driver_a makes Target visible BEFORE target_a's turn ->
+            // target_a MUST invalidate cull_completely_hint and write Probe.x == 7.0 on this exact frame!
+            player::set_behaviour_enabled(driver_a, true);
+            anim::update(dt, dt, 1.f);
+            const bool animated_same_frame = std::fabs(probe->transform()->local_position.x - 7.f) < 1e-3f;
+
+            if (mid_go) player::destroy_immediate(mid_go);
+            player::destroy_immediate(dummy);
+            player::destroy_immediate(root);
+            player::destroy_immediate(cam_go);
+            flush_graveyard();
+            return culled_before && animated_same_frame;
+        };
+
+        const std::pair<MutMode, const char*> cases[] = {
+            {MutMode::MoveTarget, "cull_completely_hint invalidates on same-frame Transform move"},
+            {MutMode::MoveQuietTarget, "cull_completely_hint invalidates on same-frame quiet Transform move"},
+            {MutMode::ActivateGO, "cull_completely_hint invalidates on same-frame GameObject.SetActive(true)"},
+            {MutMode::EnableRenderer, "cull_completely_hint invalidates on same-frame Renderer.enabled=true"},
+            {MutMode::SwapSprite, "cull_completely_hint invalidates on same-frame SpriteRenderer.sprite swap"},
+            {MutMode::GrowSize, "cull_completely_hint invalidates on same-frame SpriteRenderer.size growth"},
+            {MutMode::FlipX, "cull_completely_hint invalidates on same-frame SpriteRenderer.flipX"},
+            {MutMode::WidenCamera, "cull_completely_hint invalidates on same-frame Camera.orthographicSize widen"},
+            {MutMode::MoveCamera, "cull_completely_hint invalidates on same-frame Camera Transform move"},
+            {MutMode::MoveCameraQuietAfterIntermediate,
+             "cull_completely_hint invalidates quiet target on same-frame Camera move after intermediate rebuild"},
+        };
+        for (const auto& [mode, label] : cases) {
+            const bool ser = run_invalidation(false, mode);
+            const bool par = run_invalidation(true, mode);
+            check(ser && par, label);
+        }
+
+        retire_object(sp_pivot);
+        retire_object(sp_big);
+        retire_object(sp_small);
+        flush_graveyard();
+        player::state.screen_width = prev_sw;
+        player::state.screen_height = prev_sh;
+    }
+
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) benchmark();
     if (argc > 1 && std::strcmp(argv[1], "--bench-paused") == 0) benchmark_paused();
     anim::set_parallel_anim_for_test(-1);

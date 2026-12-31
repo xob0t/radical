@@ -278,10 +278,14 @@ void reset_skip_write_stats();
 void log_skip_write_summary();
 
 struct CullingCacheStats {
-    uint64_t list_rebuilds = 0;     // full player::cameras() list rebuilds
-    uint64_t camera_chain_walks = 0;  // rearming camera subtree invalidation after a move
-    uint64_t frustum_rebuilds = 0;  // build_culling_cam() frustum extractions
-    uint64_t cache_hits = 0;        // animator_visible() calls reusing cached camera list
+    uint64_t list_rebuilds = 0;            // full player::cameras() list rebuilds
+    uint64_t camera_chain_walks = 0;       // rearming camera subtree invalidation after a move
+    uint64_t frustum_rebuilds = 0;         // build_culling_cam() frustum extractions
+    uint64_t cache_hits = 0;               // animator_visible() calls reusing cached camera list
+    uint64_t bounds_cache_hits = 0;        // renderer_visible() reused cached world bounds
+    uint64_t bounds_quiet_hits = 0;        // renderer_visible() O(1) quiet-transform hits
+    uint64_t bounds_recomputes = 0;        // renderer_visible() compute_world_bounds() calls
+    uint64_t cull_completely_hint_hits = 0;  // update_mode() skipped evaluate() via cull_completely_hint
 };
 CullingCacheStats culling_cache_stats();
 void reset_culling_cache_stats();

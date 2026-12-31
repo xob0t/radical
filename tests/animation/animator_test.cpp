@@ -5251,14 +5251,14 @@ RADICAL_TEST_MAIN() {
 
             // 2) Move off-screen (write=false) and sample Move (animates ChildX to 10.0): updates hold=10,
             //    must clear wrote_is_def even though scene write is culled.
-            wd_anim->game_object->transform()->local_position = {100.0f, 0.0f, 0.0f};
+            wd_anim->game_object->transform()->set_local_position({100.0f, 0.0f, 0.0f});
             anim::play(wd_anim, int32_t(h("Move")), 0, 0.0f, false);
             anim::update_one(wd_anim, 0.1f);
             expect(near(child_x->transform()->local_position.x, 3.0f),
                    "fast-eval: CullUpdateTransforms skips scene write while off-screen");
 
             // 3) Return on-screen in Idle (WriteDefaults=true, unanimated): must restore hold=3.0 (not skip via stale wrote_is_def).
-            wd_anim->game_object->transform()->local_position = {0.0f, 0.0f, 0.0f};
+            wd_anim->game_object->transform()->set_local_position({0.0f, 0.0f, 0.0f});
             anim::play(wd_anim, int32_t(h("Idle")), 0, 0.0f, false);
             anim::update_one(wd_anim, 0.1f);
 
@@ -11218,6 +11218,491 @@ RADICAL_TEST_MAIN() {
 
     test_audiosource_light_and_playback_time();
     test_recorder_playback_icalls();
+
+    // SpriteRenderer bounds caching + kQuietTransform O(1) fast path + CullingCam custom matrix caching.
+    {
+        const int prev_sw = player::state.screen_width;
+        const int prev_sh = player::state.screen_height;
+        player::state.screen_width = 1000;
+        player::state.screen_height = 1000;  // aspect = 1.0 -> ortho_size=5 sees [-5, 5] in X and Y
+
+        auto* cam_go = make_go("SRCacheCam", nullptr);
+        cam_go->transform()->set_local_position({0.0f, 0.0f, -10.0f});
+        auto* cam = new Camera();
+        cam->orthographic = true;
+        cam->orthographic_size = 5.0f;
+        cam->aspect = 1.0f;
+        cam->near_clip = 0.1f;
+        cam->far_clip = 100.0f;
+        cam->culling_mask = 0xffffffffu;
+        cam_go->add_component(cam);
+
+        auto* sp_small = new render::Sprite();
+        sp_small->pixels_per_unit = 100.0f;
+        sp_small->rect = {0, 0, 100, 100};  // 1x1 world units, half-extent 0.5
+        sp_small->pivot_norm = {0.5f, 0.5f};
+        sp_small->recompute_bounds();
+
+        auto* sp_big = new render::Sprite();
+        sp_big->pixels_per_unit = 100.0f;
+        sp_big->rect = {0, 0, 1200, 200};  // 12x2 world units, half-extent 6.0 in X
+        sp_big->pivot_norm = {0.5f, 0.5f};
+        sp_big->recompute_bounds();
+
+        auto* sp_pivot = new render::Sprite();
+        sp_pivot->pixels_per_unit = 100.0f;
+        sp_pivot->rect = {0, 0, 400, 100};  // 4x1 world units, pivot at left edge -> center.x = +2, extents.x = 2
+        sp_pivot->pivot_norm = {0.0f, 0.5f};
+        sp_pivot->recompute_bounds();
+
+        auto* sp_other = new render::Sprite();
+        sp_other->pixels_per_unit = 100.0f;
+        sp_other->rect = {0, 0, 100, 100};
+        sp_other->pivot_norm = {0.5f, 0.5f};
+        sp_other->recompute_bounds();
+
+        auto clip_d = std::make_shared<anim::ClipData>();
+        clip_d->bindings = {pos_binding("ch")};
+        add_streamed_curve(*clip_d, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+        add_streamed_curve(*clip_d, {{0.0f, 0.0f}}, false);
+        add_streamed_curve(*clip_d, {{0.0f, 0.0f}}, false);
+        clip_d->normalize_streamed_sentinels();
+        auto* clip = make_clip("SRCacheClip", 1.0f, true, clip_d);
+        anim::StateMachine sm;
+        sm.states = {state("Run", 0)};
+        auto* ctrl_sr = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(ctrl_sr);
+
+        auto* parent_go = make_go("SRParent", nullptr);
+        auto* sr_go = make_go("SRTarget", parent_go->transform());
+        sr_go->transform()->set_local_position({20.0f, 0.0f, 0.0f});  // offscreen
+        auto* ch_go = make_go("ch", sr_go->transform());
+        auto* sr = new render::SpriteRenderer();
+        sr->enabled = true;
+        sr->sprite = sp_small;
+        sr_go->add_component(sr);
+        auto* an = new Animator();
+        an->culling_mode = 2;  // CullCompletely
+        an->controller = ctrl_sr;
+        sr_go->add_component(an);
+        an->ensure_initialized();
+
+        auto* unrelated_go = make_go("UnrelatedMover", nullptr);
+        auto* other_quiet_go = make_go("OtherQuiet", nullptr);
+        other_quiet_go->transform()->world_cache_flags_ |= Transform::kTcacheWorldValid;
+        other_quiet_go->transform()->mark_quiet_transform();
+
+        // Warm-up bind + initial cache populate.
+        anim::reset_culling_cache_stats();
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats s0 = anim::culling_cache_stats();
+        expect(near(ch_go->transform()->local_position.x, 0.0f) && s0.bounds_recomputes == 1,
+               "SpriteRenderer cache: initial offscreen check computes bounds once");
+
+        // Unchanged across 3 frames -> hits cache every frame, zero recomputes.
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats s1 = anim::culling_cache_stats();
+        expect(s1.bounds_recomputes == s0.bounds_recomputes && s1.bounds_cache_hits >= s0.bounds_cache_hits + 3,
+               "SpriteRenderer cache: hits cache across unchanged frames without recompute");
+
+        // Mark sr_go quiet (as SceneCull does), then move an UNRELATED transform -> hits O(1) quiet fast path!
+        sr_go->transform()->world_cache_flags_ |= Transform::kTcacheWorldValid;
+        expect(sr_go->transform()->mark_quiet_transform(), "SpriteRenderer cache: mark_quiet_transform succeeds");
+        // First unrelated move verifies chain once and records quiet_tgen.
+        unrelated_go->transform()->set_local_position({1.0f, 0.0f, 0.0f});
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats sq0 = anim::culling_cache_stats();
+        // Next unrelated move must hit O(1) bounds_quiet_hits!
+        unrelated_go->transform()->set_local_position({2.0f, 0.0f, 0.0f});
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats sq1 = anim::culling_cache_stats();
+        expect(sq1.bounds_recomputes == sq0.bounds_recomputes && sq1.bounds_quiet_hits == sq0.bounds_quiet_hits + 1,
+               "SpriteRenderer cache: O(1) quiet_transform hit skips chain walk when unrelated transform moves");
+
+        // Moving ANOTHER quiet transform bumps quiet_transform_generation(), verifies chain once without recompute,
+        // and re-arms quiet_tgen for the following frame.
+        other_quiet_go->transform()->set_local_position({3.0f, 0.0f, 0.0f});
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats sq2 = anim::culling_cache_stats();
+        unrelated_go->transform()->set_local_position({4.0f, 0.0f, 0.0f});
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats sq3 = anim::culling_cache_stats();
+        expect(sq2.bounds_recomputes == sq1.bounds_recomputes && sq3.bounds_recomputes == sq1.bounds_recomputes &&
+                   sq3.bounds_quiet_hits == sq2.bounds_quiet_hits + 1,
+               "SpriteRenderer cache: other quiet transform invalidation verifies once without recompute and re-arms");
+
+        // Parent move clears kQuietTransform and moves sr_go into view -> recomputes and advances immediately!
+        parent_go->transform()->set_local_position({-20.0f, 0.0f, 0.0f});
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats spm = anim::culling_cache_stats();
+        expect(ch_go->transform()->local_position.x > 0.5f && spm.bounds_recomputes == sq3.bounds_recomputes + 1,
+               "SpriteRenderer cache: parent move invalidates quiet cache, recomputes, and becomes visible");
+
+        // Own transform move back offscreen -> recomputes and culls immediately!
+        const float x_after_pm = ch_go->transform()->local_position.x;
+        sr_go->transform()->set_local_position({30.0f, 0.0f, 0.0f});  // world x = 10, outside [-5, 5]
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats som = anim::culling_cache_stats();
+        expect(near(ch_go->transform()->local_position.x, x_after_pm) &&
+                   som.bounds_recomputes == spm.bounds_recomputes + 1,
+               "SpriteRenderer cache: own Transform move invalidates cache and culls immediately");
+
+        // Sprite swap to wide sprite (center=10, half-extent=6 -> [4, 16] intersects [-5, 5]) -> becomes visible!
+        sr->set_sprite(sp_big);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats ssw = anim::culling_cache_stats();
+        expect(ch_go->transform()->local_position.x > x_after_pm + 0.5f &&
+                   ssw.bounds_recomputes == som.bounds_recomputes + 1,
+               "SpriteRenderer cache: Sprite swap invalidates cache and updates visibility");
+
+        // Swap back to small sprite -> culls again.
+        const float x_after_sw = ch_go->transform()->local_position.x;
+        sr->set_sprite(sp_small);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats ssw2 = anim::culling_cache_stats();
+        expect(near(ch_go->transform()->local_position.x, x_after_sw) &&
+                   ssw2.bounds_recomputes == ssw.bounds_recomputes + 1,
+               "SpriteRenderer cache: Sprite swap back to small sprite culls");
+
+        // Unrelated Sprite::override_geometry bumps g_sprite_bounds_epoch, but sp_small's bounds_ver is unchanged
+        // -> must NOT recompute sr's world bounds!
+        const Vector2 uv_verts[4] = {{0, 0}, {100, 0}, {100, 100}, {0, 100}};
+        const uint16_t uv_tris[6] = {0, 1, 2, 0, 2, 3};
+        expect(sp_other->override_geometry(uv_verts, 4, uv_tris, 6), "SpriteRenderer cache: unrelated override_geometry");
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats s_unrel_og = anim::culling_cache_stats();
+        expect(s_unrel_og.bounds_recomputes == ssw2.bounds_recomputes &&
+                   s_unrel_og.bounds_cache_hits >= ssw2.bounds_cache_hits + 1,
+               "SpriteRenderer cache: unrelated Sprite::override_geometry hits cache via bounds_ver");
+
+        // Override geometry on a wide-rect sprite: start tiny [550..650] (offscreen at x=10), then expand to
+        // [0..1200] (half-extent 6.0 -> world [4, 16] intersects [-5, 5]) -> invalidates cache and becomes visible!
+        auto* sp_og = new render::Sprite();
+        sp_og->pixels_per_unit = 100.0f;
+        sp_og->rect = {0, 0, 1200, 200};
+        sp_og->pivot_norm = {0.5f, 0.5f};
+        const Vector2 tiny_verts[4] = {{550, 50}, {650, 50}, {650, 150}, {550, 150}};
+        const Vector2 big_verts[4] = {{0, 0}, {1200, 0}, {1200, 200}, {0, 200}};
+        expect(sp_og->override_geometry(tiny_verts, 4, uv_tris, 6), "SpriteRenderer cache: sp_og tiny override_geometry");
+        sr->set_sprite(sp_og);
+        anim::update(0.1f, 0.1f, 1.0f);  // caches tiny offscreen bounds
+        const anim::CullingCacheStats s_og0 = anim::culling_cache_stats();
+        expect(near(ch_go->transform()->local_position.x, x_after_sw),
+               "SpriteRenderer cache: tiny override_geometry stays offscreen");
+        expect(sp_og->override_geometry(big_verts, 4, uv_tris, 6), "SpriteRenderer cache: sp_og wide override_geometry");
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats s_og = anim::culling_cache_stats();
+        expect(ch_go->transform()->local_position.x > x_after_sw + 0.5f &&
+                   s_og.bounds_recomputes == s_og0.bounds_recomputes + 1,
+               "SpriteRenderer cache: Sprite::override_geometry invalidates cache and updates visibility");
+        sr->set_sprite(sp_small);
+        retire_object(sp_og);
+
+        // draw_mode / size / flip_x / flip_y invalidation.
+        // Place at world x = 6.0 (just outside [-5, 5]).
+        parent_go->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+        sr_go->transform()->set_local_position({6.0f, 0.0f, 0.0f});
+        sr->set_sprite(sp_pivot);  // pivot_norm=(0,0.5), width=4 -> center.x=+2 -> world [6, 10], offscreen!
+        sr->set_draw_mode(0);
+        sr->set_flip_x(false);
+        sr->set_flip_y(false);
+        const float x_before_flip = ch_go->transform()->local_position.x;
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_before_flip),
+               "SpriteRenderer cache: off-pivot sprite at x=6 unflipped is offscreen");
+        // flip_x flips center.x from +2 to -2 -> world [2, 6] intersects [-5, 5] -> visible!
+        sr->set_flip_x(true);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(ch_go->transform()->local_position.x > x_before_flip + 0.5f,
+               "SpriteRenderer cache: flip_x invalidates cache and brings sprite into view");
+        sr->set_flip_x(false);
+        // Move to y=6, pivot_norm=(0.5, 0) -> center.y=+2 -> unflipped [6, 10] offscreen; flip_y -> [2, 6] visible!
+        sp_pivot->rect = {0, 0, 100, 400};
+        sp_pivot->pivot_norm = {0.5f, 0.0f};
+        sp_pivot->recompute_bounds();
+        sr_go->transform()->set_local_position({0.0f, 6.0f, 0.0f});
+        const float x_before_flipy = ch_go->transform()->local_position.x;
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_before_flipy),
+               "SpriteRenderer cache: off-pivot sprite at y=6 unflipped is offscreen");
+        sr->set_flip_y(true);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(ch_go->transform()->local_position.x > x_before_flipy + 0.5f,
+               "SpriteRenderer cache: flip_y invalidates cache and brings sprite into view");
+
+        // draw_mode=1 (Sliced) + size invalidation at x=10, y=0.
+        sr->set_flip_y(false);
+        sr_go->transform()->set_local_position({10.0f, 0.0f, 0.0f});
+        sr->set_sprite(sp_small);
+        sp_small->positions.clear();
+        sp_small->rect = {0, 0, 100, 100};
+        sp_small->pivot_norm = {0.5f, 0.5f};
+        sp_small->recompute_bounds();
+        sr->set_draw_mode(0);
+        sr->set_size({12.0f, 2.0f});  // ignored in Simple mode
+        const float x_before_dm = ch_go->transform()->local_position.x;
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_before_dm),
+               "SpriteRenderer cache: size ignored in draw_mode=0 (offscreen)");
+        sr->set_draw_mode(1);  // Sliced: size.x=12 -> world [4, 16] intersects [-5, 5] -> visible!
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(ch_go->transform()->local_position.x > x_before_dm + 0.5f,
+               "SpriteRenderer cache: draw_mode=1 invalidates cache and uses size");
+        const float x_after_dm = ch_go->transform()->local_position.x;
+        sr->set_size({1.0f, 1.0f});  // world [9.5, 10.5] -> offscreen again!
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_after_dm),
+               "SpriteRenderer cache: size change in draw_mode=1 invalidates cache and culls");
+
+        // has_custom_bounds invalidation (and dynamic update + reset).
+        sr->set_draw_mode(0);
+        sr->set_custom_bounds({0.0f, 0.0f, 0.0f}, {6.0f, 1.0f, 0.1f});  // world [4, 16] -> visible!
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(ch_go->transform()->local_position.x > x_after_dm + 0.5f,
+               "SpriteRenderer cache: set_custom_bounds bypasses stale cache and becomes visible");
+        const float x_after_cb = ch_go->transform()->local_position.x;
+        sr->set_custom_bounds({0.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.1f});  // shrink while still custom -> offscreen!
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_after_cb),
+               "SpriteRenderer cache: updated custom bounds take effect immediately");
+        sr->reset_custom_bounds();
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats s_rcb0 = anim::culling_cache_stats();
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats s_rcb1 = anim::culling_cache_stats();
+        expect(s_rcb1.bounds_recomputes == s_rcb0.bounds_recomputes &&
+                   s_rcb1.bounds_cache_hits >= s_rcb0.bounds_cache_hits + 1,
+               "SpriteRenderer cache: reset_custom_bounds resumes caching");
+
+        // Sprite retirement invalidates cache (large sprite retired -> point bounds at x=10 -> offscreen!).
+        auto* sp_retire = new render::Sprite();
+        sp_retire->pixels_per_unit = 100.0f;
+        sp_retire->rect = {0, 0, 1200, 200};
+        sp_retire->pivot_norm = {0.5f, 0.5f};
+        sp_retire->recompute_bounds();
+        sr->set_sprite(sp_retire);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const float x_before_ret = ch_go->transform()->local_position.x;
+        expect(x_before_ret > x_after_cb + 0.5f, "SpriteRenderer cache: sp_retire visible before retire");
+        retire_object(sp_retire);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_before_ret),
+               "SpriteRenderer cache: Sprite retirement invalidates cache and culls");
+
+        // sprite == nullptr caching (point at transform position).
+        sr->set_sprite(nullptr);
+        sr_go->transform()->set_local_position({10.0f, 0.0f, 0.0f});  // offscreen point
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats sn0 = anim::culling_cache_stats();
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats sn1 = anim::culling_cache_stats();
+        expect(near(ch_go->transform()->local_position.x, x_before_ret) &&
+                   sn1.bounds_recomputes == sn0.bounds_recomputes &&
+                   sn1.bounds_cache_hits >= sn0.bounds_cache_hits + 1,
+               "SpriteRenderer cache: sprite==nullptr caches offscreen point across frames");
+        // Move sprite==nullptr into frustum -> point (0,0,0) IS visible (zero_bounds_uncullable is false for SR).
+        sr_go->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(ch_go->transform()->local_position.x > x_before_ret + 0.5f,
+               "SpriteRenderer cache: sprite==nullptr point moves into frustum and becomes visible");
+
+        // SpriteRenderer disable / GameObject deactivate culls immediately.
+        const float x_before_dis = ch_go->transform()->local_position.x;
+        sr->enabled = false;
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_before_dis),
+               "SpriteRenderer cache: disabled SpriteRenderer culls");
+        sr->enabled = true;
+        player::set_active(sr_go, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go->transform()->local_position.x, x_before_dis),
+               "SpriteRenderer cache: deactivated GameObject culls");
+        player::set_active(sr_go, true);
+
+        // CullingCam custom projection & custom world-to-camera matrix caching.
+        // Add a second offscreen CullCompletely Animator so per-animator rebuild bugs stand out loudly.
+        auto* sr_go2 = make_go("SRTarget2", nullptr);
+        sr_go2->transform()->set_local_position({12.0f, 0.0f, 0.0f});
+        auto* ch_go2 = make_go("ch", sr_go2->transform());
+        auto* sr2 = new render::SpriteRenderer();
+        sr2->enabled = true;
+        sr2->sprite = sp_small;
+        sr_go2->add_component(sr2);
+        auto* an2 = new Animator();
+        an2->culling_mode = 2;
+        an2->controller = ctrl_sr;
+        sr_go2->add_component(an2);
+        an2->ensure_initialized();
+
+        sr_go->transform()->set_local_position({12.0f, 0.0f, 0.0f});
+        sr->set_sprite(sp_small);
+        // Custom ortho projection covering X in [-5, 5], Y in [-5, 5]: m[0] = 1/5 = 0.2, m[5] = 0.2.
+        auto make_ortho_proj = [](float half_w, float half_h) {
+            render::Matrix4 m = render::Matrix4::identity();
+            m.at(0, 0) = 1.0f / half_w;
+            m.at(1, 1) = 1.0f / half_h;
+            m.at(2, 2) = -0.02f;
+            return m;
+        };
+        cam->has_custom_projection = true;
+        cam->custom_projection = make_ortho_proj(5.0f, 5.0f);
+        anim::reset_culling_cache_stats();
+        const float x2_start = ch_go2->transform()->local_position.x;
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cp0 = anim::culling_cache_stats();
+        // Run 3 more frames with 2 Animators -> frustum_rebuilds must stay flat (no per-animator or per-frame rebuild!).
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cp1 = anim::culling_cache_stats();
+        expect(near(ch_go2->transform()->local_position.x, x2_start) && cp0.frustum_rebuilds == 1 &&
+                   cp1.frustum_rebuilds == 1,
+               "CullingCam custom projection: frustum rebuilt once across frames and multiple animators");
+
+        // Mutate custom_projection to half_w=20 (sees [-20, 20]) -> rebuilds once and makes x=12 visible!
+        cam->custom_projection = make_ortho_proj(20.0f, 5.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cp2 = anim::culling_cache_stats();
+        expect(ch_go2->transform()->local_position.x > x2_start + 0.5f && cp2.frustum_rebuilds == 2,
+               "CullingCam custom projection: mutating custom_projection rebuilds once and updates visibility");
+
+        // NaN in custom_projection rebuilds once and fails open safely without thrashing across frames/animators,
+        // then restoring a finite matrix rebuilds once and culls again.
+        cam->custom_projection = make_ortho_proj(5.0f, 5.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const float x2_before_nan = ch_go2->transform()->local_position.x;
+        const anim::CullingCacheStats cp_nan0 = anim::culling_cache_stats();
+        cam->custom_projection.m[0] = std::numeric_limits<float>::quiet_NaN();
+        anim::update(0.1f, 0.1f, 1.0f);
+        const float x2_nan1 = ch_go2->transform()->local_position.x;
+        const anim::CullingCacheStats cp_nan1 = anim::culling_cache_stats();
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cp_nan2 = anim::culling_cache_stats();
+        expect(x2_nan1 > x2_before_nan + 0.5f && ch_go2->transform()->local_position.x > x2_nan1 + 0.5f &&
+                   cp_nan1.frustum_rebuilds == cp_nan0.frustum_rebuilds + 1 &&
+                   cp_nan2.frustum_rebuilds == cp_nan1.frustum_rebuilds,
+               "CullingCam custom projection: NaN matrix fails open safely without thrashing frustum rebuilds");
+        cam->custom_projection = make_ortho_proj(5.0f, 5.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const float x2_after_finite = ch_go2->transform()->local_position.x;
+        const anim::CullingCacheStats cp_nan3 = anim::culling_cache_stats();
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(ch_go2->transform()->local_position.x, x2_after_finite) &&
+                   cp_nan3.frustum_rebuilds == cp_nan2.frustum_rebuilds + 1,
+               "CullingCam custom projection: restoring finite matrix resumes culling");
+
+        // Custom world-to-camera matrix: cached across frames and unaffected by cam->transform() moves.
+        cam->has_custom_world_to_camera = true;
+        cam->custom_world_to_camera = render::Matrix4::identity();
+        cam->custom_world_to_camera.at(2, 2) = -1.0f;  // view centered at x=0, sees [-5, 5]
+        anim::reset_culling_cache_stats();
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cw0 = anim::culling_cache_stats();
+        cam_go->transform()->set_local_position({12.0f, 0.0f, -10.0f});  // ignored while custom view active
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cw1 = anim::culling_cache_stats();
+        expect(near(ch_go2->transform()->local_position.x, x2_after_finite) && cw0.frustum_rebuilds == 1 &&
+                   cw1.frustum_rebuilds == 1,
+               "CullingCam custom worldToCamera: cached across frames and camera transform moves");
+
+        // Translate custom worldToCamera to look at x=12 (tx = -12) -> rebuilds once and becomes visible!
+        cam->custom_world_to_camera.at(0, 3) = -12.0f;
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cw2 = anim::culling_cache_stats();
+        expect(ch_go2->transform()->local_position.x > x2_after_finite + 0.5f && cw2.frustum_rebuilds == 2,
+               "CullingCam custom worldToCamera: mutating matrix rebuilds once and updates visibility");
+
+        // Turning off has_custom_world_to_camera switches back to cam->transform() (which is at x=12 -> still visible,
+        // then moving cam->transform() to x=0 culls it).
+        cam->has_custom_world_to_camera = false;
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cw3 = anim::culling_cache_stats();
+        cam_go->transform()->set_local_position({0.0f, 0.0f, -10.0f});
+        const float x2_before_restore = ch_go2->transform()->local_position.x;
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(cw3.frustum_rebuilds == 3 && near(ch_go2->transform()->local_position.x, x2_before_restore),
+               "CullingCam custom worldToCamera: disabling custom matrix restores Transform tracking");
+
+        // CullCompletely + AnimatorOverrideController: parameter_plan() still runs while offscreen
+        // so removing the last parameter curve via an override releases the parameter to its default.
+        {
+            const int32_t out_hash = int32_t(h("OutParam"));
+            auto cd_param = std::make_shared<anim::ClipData>();
+            {
+                anim::Binding b;
+                b.path = 0;
+                b.attribute = uint32_t(out_hash);
+                b.type_id = int(ClassID::Animator);
+                b.custom_type = 0;
+                b.curves = 1;
+                b.first_curve = 0;
+                cd_param->bindings = {b};
+                cd_param->constants = {5.0f};
+            }
+            auto cd_empty = std::make_shared<anim::ClipData>();
+            AnimationClip* clip_param = make_clip("CCParamDrive", 1.0f, true, cd_param);
+            AnimationClip* clip_empty = make_clip("CCParamEmpty", 1.0f, true, cd_empty);
+            anim::StateMachine sm;
+            sm.states = {state("Drive", 0)};
+            auto* base_c = make_ctrl({clip_param}, {{uint32_t(out_hash), anim::kParamFloat, 2.0f}},
+                                     {sm}, {anim::Layer{}});
+
+            auto* aoc = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            aoc->base_controller = base_c;
+
+            GameObject* ov_go = make_go("CCOverrideGO", nullptr);
+            ov_go->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* ov_sr = new render::SpriteRenderer();
+            ov_sr->enabled = true;
+            ov_sr->sprite = sp_small;
+            ov_go->add_component(ov_sr);
+            auto* ov_a = new Animator();
+            ov_a->culling_mode = 2;
+            ov_a->controller = aoc;
+            ov_go->add_component(ov_a);
+            ov_a->ensure_initialized();
+
+            // Onscreen update drives OutParam to 5.0.
+            anim::update(0.1f, 0.1f, 1.0f);
+            const float driven = anim::get_float(ov_a, out_hash);
+            // Move offscreen, remove the curve via override, update while CullCompletely offscreen,
+            // then restore the override before querying get_float(). If parameter_plan() ran during
+            // the offscreen update, OutParam was released to its authored default (2.0).
+            ov_go->transform()->set_local_position({50.0f, 0.0f, 0.0f});
+            anim::update(0.1f, 0.1f, 1.0f);
+            aoc->overrides.set_override(clip_param, clip_empty);
+            anim::update(0.1f, 0.1f, 1.0f);
+            aoc->overrides.set_override(clip_param, nullptr);
+            const float after_offscreen_release = anim::get_float(ov_a, out_hash);
+            expect(near(driven, 5.0f) && near(after_offscreen_release, 2.0f),
+                   "CullCompletely offscreen AnimatorOverrideController runs parameter_plan and releases removed curve");
+
+            player::destroy_immediate(ov_go);
+            retire_object(aoc);
+            retire_object(base_c);
+            retire_object(clip_empty);
+            retire_object(clip_param);
+        }
+
+        player::state.screen_width = prev_sw;
+        player::state.screen_height = prev_sh;
+        player::destroy_immediate(sr_go2);
+        player::destroy_immediate(other_quiet_go);
+        player::destroy_immediate(unrelated_go);
+        player::destroy_immediate(parent_go);
+        player::destroy_immediate(cam_go);
+        retire_object(ctrl_sr);
+        retire_object(clip);
+        retire_object(sp_other);
+        retire_object(sp_pivot);
+        retire_object(sp_big);
+        retire_object(sp_small);
+        flush_graveyard();
+    }
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;
