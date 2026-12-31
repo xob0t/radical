@@ -16,6 +16,15 @@ import conformance as conf
 
 
 class FixtureReuse(unittest.TestCase):
+    def test_sources_digest_follows_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "Probe.cs").write_text("class Probe {}\n")
+            with patch.object(conf, "UNITY_SRC", src), patch.object(conf, "UNITY_VERSION", "6000.3.23f1"):
+                first = conf.sources_digest()
+                with patch.dict(conf.MANIFEST["dependencies"], {"com.unity.extra": "1.0.0"}):
+                    self.assertNotEqual(first, conf.sources_digest())
+
     def test_key_follows_pack_compiler_inputs_and_variant_flags(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(conf, "ROOT", Path(tmp)), \
                 patch.object(subprocess, "check_output", return_value=b"bridge.cpp\0"):

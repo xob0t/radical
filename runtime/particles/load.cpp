@@ -12,6 +12,7 @@
 #include "core/log.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
@@ -1294,10 +1295,13 @@ void on_system_added(Component* c) {
         if (existing && !existing->is_destroyed() && existing->class_id == ClassID::ParticleSystemRenderer) return;
     // Unity's AddComponent<ParticleSystem>() natively creates a paired ParticleSystemRenderer even though
     // ParticleSystem only declares [RequireComponent(typeof(Transform))] in managed metadata.
-    if (Il2CppClass* pr_cls = assets::engine_class(int32_t(ClassID::ParticleSystemRenderer))) {
-        player::add_component(go, pr_cls);
-    } else {
+    // assets::engine_class falls back to managed::classes.object when a type is stripped, so check explicitly.
+    Il2CppClass* pr_cls = assets::engine_class(int32_t(ClassID::ParticleSystemRenderer));
+    if (!pr_cls || pr_cls == managed::classes.object || !player::add_component(go, pr_cls)) {
         Component* pr = make_renderer();
+        if (Il2CppClass* r_cls = assets::engine_class(int32_t(ClassID::Renderer));
+            r_cls && r_cls != managed::classes.object)
+            pr->managed_class = r_cls;
         go->add_component(pr);
     }
 }

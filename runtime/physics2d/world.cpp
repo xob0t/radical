@@ -4300,7 +4300,8 @@ void fill_collision_into(std::vector<ContactPoint>& contacts, Vector2& velocity_
         const CollisionContactRef& ref = g_coll_refs[j];
         b2Contact* ct = ref.ct;
         saw_contact = true;
-        if (ct->IsEnabled()) any_enabled = true;
+        const bool contact_enabled = ct->IsEnabled();
+        if (contact_enabled) any_enabled = true;
         const bool a_first = ref.ca->instance_id == p.a;
         if (!presolve_velocity) {
             auto pv = g_presolve.find(ct);
@@ -4328,6 +4329,7 @@ void fill_collision_into(std::vector<ContactPoint>& contacts, Vector2& velocity_
             cp.separation = wm.separations[i];
             cp.normal_impulse = m->points[i].normalImpulse;
             cp.tangent_impulse = m->points[i].tangentImpulse;
+            cp.enabled = contact_enabled;
             contacts.push_back(cp);
         }
     }

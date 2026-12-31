@@ -527,7 +527,7 @@ Il2CppObject* make_collision(const Event& e, int side, bool reuse) {
             put(p, l.cp_other_collider, self);
             put(p, l.cp_rigidbody, other_body);
             put(p, l.cp_other_rigidbody, self_body);
-            put(p, l.cp_enabled, int32_t(e.enabled ? 1 : 0));
+            put(p, l.cp_enabled, int32_t(cp.enabled ? 1 : 0));
         }
     }
     return obj;

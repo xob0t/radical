@@ -36,6 +36,10 @@
 #include "test_assert.h"
 #include "test_runner.h"
 
+namespace radical::assets {
+void reset_engine_class_cache_for_test();
+}  // namespace radical::assets
+
 namespace {
 
 using namespace radical;
@@ -132,6 +136,7 @@ FakeClass g_ue_mono_behaviour;
 FakeClass g_ue_scriptable_object;
 FakeClass g_ue_camera;
 FakeClass g_ue_audio_listener;
+FakeClass g_ue_renderer;
 FakeClass g_ue_particle_system;
 FakeClass g_ue_particle_system_renderer;
 FakeClass g_ue_require_component;
@@ -251,10 +256,11 @@ void install_fake_runtime() {
                    &g_ue_object);
     register_class(g_ue_camera, "UnityEngine", "Camera", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
     register_class(g_ue_audio_listener, "UnityEngine", "AudioListener", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+    register_class(g_ue_renderer, "UnityEngine", "Renderer", "UnityEngine.CoreModule.dll", &g_ue_component);
     register_class(g_ue_particle_system, "UnityEngine", "ParticleSystem", "UnityEngine.CoreModule.dll",
                    &g_ue_component);
     register_class(g_ue_particle_system_renderer, "UnityEngine", "ParticleSystemRenderer",
-                   "UnityEngine.CoreModule.dll", &g_ue_component);
+                   "UnityEngine.CoreModule.dll", &g_ue_renderer);
 
     register_class(g_ue_require_component, "UnityEngine", "RequireComponent", "UnityEngine.CoreModule.dll",
                    &g_sys_object);
@@ -1268,6 +1274,9 @@ void test_require_component() {
         GameObject* go = make_go("ParticleHost");
         Component* ps = player::add_component(go, as_il2cpp(&g_ue_particle_system));
         expect(ps != nullptr && ps->class_id == ClassID::ParticleSystem, "AddComponent<ParticleSystem> succeeds");
+        Component* psr = player::get_component(go, as_il2cpp(&g_ue_particle_system_renderer));
+        expect(psr != nullptr && psr->class_id == ClassID::ParticleSystemRenderer,
+               "GetComponent<ParticleSystemRenderer> finds auto-added renderer");
         int psr_count = 0;
         for (Component* c : go->components)
             if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystemRenderer) psr_count++;
@@ -1279,6 +1288,23 @@ void test_require_component() {
         expect(ps2 != nullptr && psr_count_after == 1,
                "adding a second ParticleSystem reuses the existing ParticleSystemRenderer");
         player::destroy_immediate(go);
+    }
+
+    // Stripped ParticleSystemRenderer fallback: even when UnityEngine.ParticleSystemRenderer is absent
+    // (engine_class falls back to UnityEngine.Object), AddComponent<ParticleSystem> still creates the native renderer
+    // and assigns Renderer as its managed_class so GetComponent<Renderer>() finds it.
+    {
+        const char* saved_name = g_ue_particle_system_renderer.name;
+        g_ue_particle_system_renderer.name = "ParticleSystemRenderer_Stripped";
+        assets::reset_engine_class_cache_for_test();
+        GameObject* go = make_go("ParticleStrippedHost");
+        Component* ps = player::add_component(go, as_il2cpp(&g_ue_particle_system));
+        Component* renderer = player::get_component(go, as_il2cpp(&g_ue_renderer));
+        expect(ps != nullptr && renderer != nullptr && renderer->class_id == ClassID::ParticleSystemRenderer,
+               "stripped ParticleSystemRenderer still auto-adds native renderer discoverable via Renderer");
+        player::destroy_immediate(go);
+        g_ue_particle_system_renderer.name = saved_name;
+        assets::reset_engine_class_cache_for_test();
     }
 
     flush_graveyard();
@@ -1334,10 +1360,13 @@ void test_graveyard_deferral() {
         expect_eq(graveyard_size(), size_t(0), "flush_graveyard reclaims all retired subtree objects");
     }
 
-    // Scene unload teardown: disable_children_first runs OnDisable bottom-up, then OnDestroy top-down.
+    // Scene unload teardown: disable_children_first runs OnDisable bottom-up (reverse-preorder, preserving
+    // component order per GameObject), then OnDestroy top-down.
     {
         GameObject* root = make_go("UnloadRoot");
-        GameObject* child = make_go("UnloadChild", root->transform());
+        GameObject* child_a = make_go("UnloadChildA", root->transform());
+        GameObject* grand_a = make_go("UnloadGrandA", child_a->transform());
+        GameObject* child_b = make_go("UnloadChildB", root->transform());
         g_nested_destroy_target = nullptr;
         auto attach_obs = [&](GameObject* go) {
             MonoBehaviour* mb = player::create_script(go, as_il2cpp(&g_destroy_observer));
@@ -1347,13 +1376,15 @@ void test_graveyard_deferral() {
             return mb;
         };
         attach_obs(root);
-        attach_obs(child);
+        attach_obs(child_a);
+        attach_obs(grand_a);
+        attach_obs(child_b);
 
         g_events.clear();
         player::destroy_immediate(root, false, /*disable_children_first=*/true);
         const std::vector<std::string> want = {
-            "OnDisable:UnloadChild", "OnDisable:UnloadRoot",
-            "OnDestroy:UnloadRoot", "OnDestroy:UnloadChild"};
+            "OnDisable:UnloadChildB", "OnDisable:UnloadGrandA", "OnDisable:UnloadChildA", "OnDisable:UnloadRoot",
+            "OnDestroy:UnloadRoot", "OnDestroy:UnloadChildA", "OnDestroy:UnloadGrandA", "OnDestroy:UnloadChildB"};
         expect(g_events == want,
                "destroy_immediate(disable_children_first=true) runs OnDisable bottom-up and OnDestroy top-down");
         flush_graveyard();

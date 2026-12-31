@@ -121,8 +121,9 @@ SHARED = ("Runner.cs", "Conf.cs", "ConformanceProbeAttribute.cs", "Probe.cs",
 
 
 def sources_digest():
-    """Hash the active project and any shared sources by path and bytes."""
+    """Hash the active project, package manifest and any shared sources by path and bytes."""
     h = hashlib.sha256()
+    h.update(b"manifest\0" + json.dumps(MANIFEST, sort_keys=True).encode() + b"\0")
     for f in sorted(p for p in UNITY_SRC.rglob("*") if p.is_file()):
         h.update(f.relative_to(UNITY_SRC).as_posix().encode() + b"\0")
         h.update(f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
