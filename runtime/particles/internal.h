@@ -79,6 +79,10 @@ bool make_frame(const ParticleSystem* ps, Frame& f);
 // Lightweight render-only frame: populates only what append_quads / renderer_world_bounds read
 // (skips space_rot_inv, inv_space_scale, local_to_sim, world_to_sim, shape_scale, and unused emitter transforms).
 bool make_render_frame(const ParticleSystem* ps, int32_t render_alignment, Frame& f);
+// Refreshes the Sprites-mode TextureSheetModule cache (aspect & pivot bounds) when sprites/textures change.
+void ensure_sprite_sheet_cache(const TextureSheetModule& ts);
+// Returns conservative local vertex max-abs extents for a Mesh-mode ParticleSystemRenderer, or false if unavailable.
+bool renderer_mesh_max_abs(const ParticleSystemRenderer* r, Vector3& out_max_abs);
 Vector3 world_to_sim_point(const Frame& f, Vector3 wp);
 Vector3 safe_inv(Vector3 s);
 // Releases cached mesh emission sampling tables for a retired/destroyed Mesh (called by particles::forget_mesh).

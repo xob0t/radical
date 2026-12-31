@@ -44,14 +44,21 @@ using ModuleRef = Il2CppObject*;
 ParticleSystem* sys(intptr_t self) { return object_cast<ParticleSystem>(self); }
 ParticleSystem* sys(const ModuleRef* m) { return m && *m ? sys(managed::cached_ptr(*m)) : nullptr; }
 
-ParticleSystem* prepare_write(ParticleSystem* ps) {
+ParticleSystem* prepare_write(ParticleSystem* ps, bool flush = true) {
     if (ps && !ps->deactivation_depth) reconcile(ps);
+    if (ps && flush && ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     return ps;
 }
 
 template <class T>
 ParticleSystem* for_write(T self) {
     return prepare_write(sys(self));
+}
+
+inline ParticleSystem* for_inspect(intptr_t self) {
+    ParticleSystem* ps = sys(self);
+    if (ps && ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
+    return ps;
 }
 
 // Find a nested module struct under UnityEngine.ParticleSystem (e.g. "ShapeModule", "MainModule").
@@ -560,34 +567,34 @@ void from_managed_gradient(const ManagedMinMaxGradient* in, MinMaxGradient& g) {
 // --- ParticleSystem -------------------------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isPlaying_Injected(System.IntPtr)", bool, ps_is_playing, (intptr_t self)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     return ps && ((ps->playing && !ps->paused) || play_on_awake_pending(ps));
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isEmitting_Injected(System.IntPtr)", bool, ps_is_emitting,
               (intptr_t self)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     return ps && ((ps->playing && ps->emitting && !ps->paused) || play_on_awake_pending(ps));
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isStopped_Injected(System.IntPtr)", bool, ps_is_stopped, (intptr_t self)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     return !ps || (!ps->playing && !ps->paused && !play_on_awake_pending(ps));
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isPaused_Injected(System.IntPtr)", bool, ps_is_paused, (intptr_t self)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     return ps && ps->paused;
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_particleCount_Injected(System.IntPtr)", int32_t, ps_particle_count,
               (intptr_t self)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     return ps ? ps->particle_count() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_time_Injected(System.IntPtr)", float, ps_get_time, (intptr_t self)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     return ps ? ps->time : 0.0f;
 }
 
@@ -598,7 +605,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::set_time_Injected(System.IntPtr,Syste
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_totalTime_Injected(System.IntPtr)", float, ps_get_total_time,
               (intptr_t self)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     return ps ? ps->total_time : 0.0f;
 }
 
@@ -667,7 +674,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Bo
 RADICAL_ICALL("UnityEngine.ParticleSystem::Stop_Injected(System.IntPtr,System.Boolean,UnityEngine.ParticleSystemStopBehavior)",
               void, ps_stop, (intptr_t self, bool with_children, int32_t behavior)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        prepare_write(ps);
+        prepare_write(ps, behavior != 0);
         stop(ps, behavior);
     }
 }
@@ -682,7 +689,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Pause_Injected(System.IntPtr,System.B
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::Clear_Injected(System.IntPtr,System.Boolean)", void, ps_clear,
               (intptr_t self, bool with_children)) {
-    for (ParticleSystem* ps : hierarchy(for_write(self), with_children)) clear(ps);
+    for (ParticleSystem* ps : hierarchy(prepare_write(sys(self), false), with_children)) clear(ps);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::IsAlive_Injected(System.IntPtr,System.Boolean)", bool, ps_is_alive,
@@ -698,7 +705,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::IsAlive_Injected(System.IntPtr,System
 RADICAL_ICALL("UnityEngine.ParticleSystem::Simulate_Injected(System.IntPtr,System.Single,System.Boolean,System.Boolean,System.Boolean)",
               void, ps_simulate, (intptr_t self, float t, bool with_children, bool restart, bool fixed_time_step)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        prepare_write(ps);
+        prepare_write(ps, !restart);
         simulate(ps, t, restart, fixed_time_step);
     }
 }
@@ -766,7 +773,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticleCurrentColor_Injected(Syst
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)",
               int32_t, ps_get_particles, (intptr_t self, BlittableArrayWrapper* w, int32_t size, int32_t offset)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_inspect(self);
     if (!ps || !w || !w->data || w->size <= 0) return 0;
     const int32_t live = ps->particle_count();
     offset = std::clamp(offset, 0, live);
@@ -846,6 +853,8 @@ RADICAL_DIRECT_VOID2("UnityEngine.ParticleSystem::Stop(System.Boolean,UnityEngin
 RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Pause(System.Boolean)", ps_pause_direct, ps_pause, bool)
 RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Clear(System.Boolean)", ps_clear_direct, ps_clear, bool)
 RADICAL_DIRECT_CALL1("UnityEngine.ParticleSystem::IsAlive(System.Boolean)", bool, ps_is_alive_direct, ps_is_alive, bool)
+RADICAL_DIRECT_GET("UnityEngine.ParticleSystem::get_proceduralSimulationSupported()", bool,
+                   ps_procedural_supported_direct, ps_procedural_supported)
 RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Emit_Internal(System.Int32)", ps_emit_direct, ps_emit, int32_t)
 
 // --- MainModule -----------------------------------------------------------------------------------------------------
@@ -986,6 +995,16 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_maxParticles_Injected(
 RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_prewarm_Injected(UnityEngine.ParticleSystem/MainModule&,System.Boolean)",
               void, main_set_prewarm_injected, (ModuleRef* m, bool value)) {
     main_set_prewarm(m, value);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_cullingMode_Injected(UnityEngine.ParticleSystem/MainModule&)",
+              int32_t, main_get_culling_mode_injected, (ModuleRef* m)) {
+    return main_get_cullingMode(m);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_cullingMode_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystemCullingMode)",
+              void, main_set_culling_mode_injected, (ModuleRef* m, int32_t value)) {
+    main_set_cullingMode(m, value);
 }
 
 #define PS_MAIN_CURVE_2020(prop, field, slot_base)                                                                  \
@@ -2406,9 +2425,12 @@ RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::BakeMesh_Injected(System.IntP
     bake_mesh(object_cast<ParticleSystemRenderer>(self), object_cast<Camera>(camera), options,
               object_cast<render::Mesh>(mesh));
 }
-// BakeTrailsMesh: trails aren't simulated, so an empty mesh.
+// BakeTrailsMesh: trails aren't simulated, so an empty mesh (flush pending catchup first for consistency).
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::BakeTrailsMesh_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.ParticleSystemBakeMeshOptions)",
               void, psr_bake_trails_mesh, (intptr_t self, intptr_t mesh, intptr_t camera, int32_t options)) {
+    if (auto* r = object_cast<ParticleSystemRenderer>(self)) {
+        if (ParticleSystem* ps = system_of(r); ps && ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
+    }
     if (auto* m = object_cast<render::Mesh>(mesh)) m->clear(false);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_mesh_Injected(System.IntPtr)", intptr_t, psr_get_mesh,
