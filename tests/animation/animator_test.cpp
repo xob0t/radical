@@ -11568,19 +11568,30 @@ RADICAL_TEST_MAIN() {
         expect(ch_go2->transform()->local_position.x > x2_start + 0.5f && cp2.frustum_rebuilds == 2,
                "CullingCam custom projection: mutating custom_projection rebuilds once and updates visibility");
 
-        // NaN in custom_projection forces rebuild and fails open safely, then restoring finite matrix culls again.
+        // NaN in custom_projection rebuilds once and fails open safely without thrashing across frames/animators,
+        // then restoring a finite matrix rebuilds once and culls again.
         cam->custom_projection = make_ortho_proj(5.0f, 5.0f);
         anim::update(0.1f, 0.1f, 1.0f);
         const float x2_before_nan = ch_go2->transform()->local_position.x;
+        const anim::CullingCacheStats cp_nan0 = anim::culling_cache_stats();
         cam->custom_projection.m[0] = std::numeric_limits<float>::quiet_NaN();
         anim::update(0.1f, 0.1f, 1.0f);
-        expect(ch_go2->transform()->local_position.x > x2_before_nan + 0.5f,
-               "CullingCam custom projection: NaN matrix fails open safely");
+        const float x2_nan1 = ch_go2->transform()->local_position.x;
+        const anim::CullingCacheStats cp_nan1 = anim::culling_cache_stats();
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats cp_nan2 = anim::culling_cache_stats();
+        expect(x2_nan1 > x2_before_nan + 0.5f && ch_go2->transform()->local_position.x > x2_nan1 + 0.5f &&
+                   cp_nan1.frustum_rebuilds == cp_nan0.frustum_rebuilds + 1 &&
+                   cp_nan2.frustum_rebuilds == cp_nan1.frustum_rebuilds,
+               "CullingCam custom projection: NaN matrix fails open safely without thrashing frustum rebuilds");
         cam->custom_projection = make_ortho_proj(5.0f, 5.0f);
         anim::update(0.1f, 0.1f, 1.0f);
         const float x2_after_finite = ch_go2->transform()->local_position.x;
+        const anim::CullingCacheStats cp_nan3 = anim::culling_cache_stats();
         anim::update(0.1f, 0.1f, 1.0f);
-        expect(near(ch_go2->transform()->local_position.x, x2_after_finite),
+        expect(near(ch_go2->transform()->local_position.x, x2_after_finite) &&
+                   cp_nan3.frustum_rebuilds == cp_nan2.frustum_rebuilds + 1,
                "CullingCam custom projection: restoring finite matrix resumes culling");
 
         // Custom world-to-camera matrix: cached across frames and unaffected by cam->transform() moves.
@@ -11615,6 +11626,67 @@ RADICAL_TEST_MAIN() {
         anim::update(0.1f, 0.1f, 1.0f);
         expect(cw3.frustum_rebuilds == 3 && near(ch_go2->transform()->local_position.x, x2_before_restore),
                "CullingCam custom worldToCamera: disabling custom matrix restores Transform tracking");
+
+        // CullCompletely + AnimatorOverrideController: parameter_plan() still runs while offscreen
+        // so removing the last parameter curve via an override releases the parameter to its default.
+        {
+            const int32_t out_hash = int32_t(h("OutParam"));
+            auto cd_param = std::make_shared<anim::ClipData>();
+            {
+                anim::Binding b;
+                b.path = 0;
+                b.attribute = uint32_t(out_hash);
+                b.type_id = int(ClassID::Animator);
+                b.custom_type = 0;
+                b.curves = 1;
+                b.first_curve = 0;
+                cd_param->bindings = {b};
+                cd_param->constants = {5.0f};
+            }
+            auto cd_empty = std::make_shared<anim::ClipData>();
+            AnimationClip* clip_param = make_clip("CCParamDrive", 1.0f, true, cd_param);
+            AnimationClip* clip_empty = make_clip("CCParamEmpty", 1.0f, true, cd_empty);
+            anim::StateMachine sm;
+            sm.states = {state("Drive", 0)};
+            auto* base_c = make_ctrl({clip_param}, {{uint32_t(out_hash), anim::kParamFloat, 2.0f}},
+                                     {sm}, {anim::Layer{}});
+
+            auto* aoc = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            aoc->base_controller = base_c;
+
+            GameObject* ov_go = make_go("CCOverrideGO", nullptr);
+            ov_go->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* ov_sr = new render::SpriteRenderer();
+            ov_sr->enabled = true;
+            ov_sr->sprite = sp_small;
+            ov_go->add_component(ov_sr);
+            auto* ov_a = new Animator();
+            ov_a->culling_mode = 2;
+            ov_a->controller = aoc;
+            ov_go->add_component(ov_a);
+            ov_a->ensure_initialized();
+
+            // Onscreen update drives OutParam to 5.0.
+            anim::update(0.1f, 0.1f, 1.0f);
+            const float driven = anim::get_float(ov_a, out_hash);
+            // Move offscreen, remove the curve via override, update while CullCompletely offscreen,
+            // then restore the override before querying get_float(). If parameter_plan() ran during
+            // the offscreen update, OutParam was released to its authored default (2.0).
+            ov_go->transform()->set_local_position({50.0f, 0.0f, 0.0f});
+            anim::update(0.1f, 0.1f, 1.0f);
+            aoc->overrides.set_override(clip_param, clip_empty);
+            anim::update(0.1f, 0.1f, 1.0f);
+            aoc->overrides.set_override(clip_param, nullptr);
+            const float after_offscreen_release = anim::get_float(ov_a, out_hash);
+            expect(near(driven, 5.0f) && near(after_offscreen_release, 2.0f),
+                   "CullCompletely offscreen AnimatorOverrideController runs parameter_plan and releases removed curve");
+
+            player::destroy_immediate(ov_go);
+            retire_object(aoc);
+            retire_object(base_c);
+            retire_object(clip_empty);
+            retire_object(clip_param);
+        }
 
         player::state.screen_width = prev_sw;
         player::state.screen_height = prev_sh;

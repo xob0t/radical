@@ -850,6 +850,7 @@ struct CullingCache {
     bool has_unattached = false;
     uint64_t cam_gen = ~uint64_t(0);
     uint64_t cull_retire = 0;
+    uint64_t frustum_epoch = 0;
     uint64_t last_tgen = ~uint64_t(0);
     uint64_t last_ui_tgen = ~uint64_t(0);
     uint64_t last_canvas_gen = ~uint64_t(0);
@@ -874,10 +875,7 @@ inline bool culling_cam_active(const Camera* cam) {
 }
 
 inline bool matrix4_exact_eq(const render::Matrix4& a, const render::Matrix4& b) {
-    for (int i = 0; i < 16; ++i) {
-        if (!(a.m[i] == b.m[i])) return false;
-    }
-    return true;
+    return std::memcmp(a.m, b.m, sizeof a.m) == 0;
 }
 
 inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool check_transforms) {
@@ -1084,14 +1082,12 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                 render::Sprite* raw_sp = sr->sprite;
                 render::Sprite* sp = (raw_sp && !raw_sp->is_destroyed()) ? raw_sp : nullptr;
                 const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
-                const bool sprite_ok =
-                    (bc->sprite == sp) &&
+                if (bc->valid && bc->obj == o && bc->cull_retire_epoch == cur_cull_retire &&
+                    !bc->has_custom_bounds && bc->sprite == sp &&
                     (!sp || (sp->creation == bc->sprite_meta.creation &&
                              (bc->sprite_bounds_epoch == cur_sb_epoch ||
-                              sp->bounds_ver == bc->sprite_meta.bounds_ver)));
-                if (bc->valid && bc->obj == o && bc->cull_retire_epoch == cur_cull_retire &&
-                    !bc->has_custom_bounds && sprite_ok && bc->aux_id == sr->draw_mode &&
-                    bc->flip_bits == flip_bits &&
+                              sp->bounds_ver == bc->sprite_meta.bounds_ver))) &&
+                    bc->aux_id == sr->draw_mode && bc->flip_bits == flip_bits &&
                     (sr->draw_mode == 0 || (bc->lc.x == sr->size.x && bc->lc.y == sr->size.y))) {
                     if (!bc->tf) {
                         if (!sr->game_object->transform()) {
@@ -1123,13 +1119,13 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                     bc->ui_tgen = cur_ui_tgen;
                     bc->tf_chain_hash = tf ? cam_chain_transform_version(tf) : 0;
                     bc->sprite_bounds_epoch = cur_sb_epoch;
-                    bc->sprite_meta.creation = sp ? sp->creation : 0;
-                    bc->sprite_meta.bounds_ver = sp ? sp->bounds_ver : 0;
+                    bc->sprite_meta = {sp ? sp->creation : 0, sp ? sp->bounds_ver : 0};
                     bc->tf_creation = tf ? tf->creation : 0;
                     bc->quiet_tgen = (tf && (tf->has_changed_flags_ & Transform::kQuietTransform)) ? cur_qtgen : 0;
                     bc->aux_id = sr->draw_mode;
                     bc->flip_bits = flip_bits;
                     bc->has_custom_bounds = false;
+                    bc->mesh_is_dynamic = false;
                     bc->lc.x = sr->size.x;
                     bc->lc.y = sr->size.y;
                     bc->c = c;
@@ -1143,12 +1139,12 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
         } else if (o->class_id == ClassID::MeshRenderer) {
             auto* mr = static_cast<const render::MeshRenderer*>(o);
             if (!mr->has_custom_bounds) {
-                const bool mesh_ok =
-                    bc->mesh_cull_epoch == cur_mc_epoch && bc->mf_class_gen == cur_mf_cgen &&
+                if (bc->valid && bc->obj == o && bc->cull_retire_epoch == cur_cull_retire &&
+                    !bc->has_custom_bounds && bc->mesh_cull_epoch == cur_mc_epoch &&
+                    bc->mf_class_gen == cur_mf_cgen &&
                     (!bc->mesh_is_dynamic ||
-                     (bc->mesh && !bc->mesh->is_destroyed() && bc->mesh->revision() == bc->mesh_rev));
-                if (bc->valid && bc->obj == o && bc->cull_retire_epoch == cur_cull_retire && mesh_ok &&
-                    !bc->has_custom_bounds && bc->first_submesh == mr->first_submesh &&
+                     (bc->mesh && !bc->mesh->is_destroyed() && bc->mesh->revision() == bc->mesh_rev)) &&
+                    bc->first_submesh == mr->first_submesh &&
                     bc->batch_count == mr->batch_count && bc->aux_id == mr->batch_root_id) {
                     if (!bc->tf) {
                         if (mr->batch_count != 0 || !mr->game_object->transform()) {
@@ -1309,6 +1305,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                                   cache->screen_w != sw_i || cache->screen_h != sh_i ||
                                   (cache->needs_verify && cache->has_unattached);
         bool built_camera = false;
+        bool rebuilt_active_cams = false;
         auto rebuild = [&](Camera* cam, CullingCam& cc) {
             build_culling_cam(cam, sw, sh, cc);
             built_camera = true;
@@ -1342,6 +1339,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                 rebuild(cam, cc);
                 cache->active_cams.push_back(cc);
             }
+            rebuilt_active_cams = true;
             cache->valid = true;
             cache->needs_verify = false;
             cache->last_tgen = cur_tgen;
@@ -1374,6 +1372,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                         rebuild(cam, cc);
                         cache->active_cams.push_back(cc);
                     }
+                    rebuilt_active_cams = true;
                 } else {
                     for (CullingCam& cc : cache->active_cams) {
                         if (!culling_cam_matches(cc, cc.cam, true)) rebuild(cc.cam, cc);
@@ -1390,6 +1389,9 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             cache->last_tgen = cur_tgen;
             cache->last_ui_tgen = cur_ui_tgen;
             cache->last_canvas_gen = cur_canvas_gen;
+        }
+        if (built_camera || rebuilt_active_cams) {
+            ++cache->frustum_epoch;
         }
         // Only the persistent cache publishes this hint. Arm it after *all* cameras
         // were checked, since two cameras can share one moved Transform. An unrelated
@@ -2004,6 +2006,7 @@ struct FrameJob {
     bool defer_human_hint = false;
     bool cull_hint_all_quiet = false;
     uint32_t cull_hint_qtgen = 0;
+    uint64_t cull_hint_frustum_epoch = 0;
     uint64_t cull_hint_tgen = 0;
     uint64_t cull_hint_ui_tgen = 0;
     uint64_t cull_hint_retire = 0;
@@ -2077,6 +2080,7 @@ struct FrameArena {
             job.cull_visual_hint = false;
             job.cull_completely_hint = false;
             job.cull_hint_all_quiet = false;
+            job.cull_hint_frustum_epoch = 0;
         }
         for (auto& w : ws) {
             w.references.clear();
@@ -4824,6 +4828,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         j.state_ver = rt->state_version;
         j.culling_mode = a->culling_mode;
         j.cull_hint_all_quiet = all_quiet;
+        j.cull_hint_frustum_epoch = culling ? culling->frustum_epoch : 0;
         j.cull_hint_qtgen = quiet_transform_generation();
         j.cull_hint_tgen = transform_change_generation();
         j.cull_hint_ui_tgen = ui_transform_change_generation();
@@ -4841,11 +4846,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         j.cull_hint_ffield_ep = anim_write_epoch(AnimWriteDomain::FloatField);
     };
 
-    // Fast path for already-bound CullCompletely Animators: avoid EvaluatingScope, parameter_plan,
-    // and ensure_bound overhead when off-screen, and record cull_completely_hint during gather_frame()
-    // so update_mode() does not re-run animator_visible() on the same frame.
+    // Fast path for non-override, already-bound CullCompletely Animators: avoid EvaluatingScope,
+    // parameter_plan, and ensure_bound overhead when off-screen, and record cull_completely_hint
+    // during gather_frame() so update_mode() does not re-run animator_visible() on the same frame.
     bool already_visible = false;
-    if (a->culling_mode == 2 && rt->bound && !rt->revalidate && !rt->pending_timeline_release) {
+    if (a->culling_mode == 2 && rt->bound && !rt->revalidate && !rt->pending_timeline_release &&
+        !(rt->compiled_plan && (rt->compiled_plan->is_override || a->controller != rt->compiled_plan->owner))) {
         bool all_quiet = false;
         if (!animator_visible(*rt, culling, flush_epoch, job ? &all_quiet : nullptr)) {
             if (job) {
@@ -5786,6 +5792,7 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
         job.cull_visual_hint = false;
         job.cull_completely_hint = false;
         job.cull_hint_all_quiet = false;
+        job.cull_hint_frustum_epoch = 0;
         job.sample_cost = 0;
         job.dirty_slot_count = 0;
         job.worker_skipped_slots = 0;
@@ -5983,6 +5990,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     bool any_callback_ran = false;
     uint64_t first_cb_order = UINT64_MAX;
     uint64_t cam_clean_tgen = ~uint64_t(0);
+    uint64_t cam_clean_frustum_epoch = 0;
     bool cam_clean_cached = false;
     auto cameras_transforms_clean = [&]() -> bool {
         if (!s_culling.valid || s_culling.needs_verify) return false;
@@ -6051,18 +6059,28 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                             return false;
                         }
                         const uint64_t cur_tgen = transform_change_generation();
-                        if (j.cull_hint_tgen == cur_tgen) return true;
+                        if (j.cull_hint_tgen == cur_tgen) {
+                            return j.cull_hint_frustum_epoch == 0 ||
+                                   j.cull_hint_frustum_epoch == s_culling.frustum_epoch;
+                        }
                         if (!j.cull_hint_all_quiet || j.cull_hint_qtgen == 0 ||
                             j.cull_hint_qtgen != quiet_transform_generation())
                             return false;
-                        if (cam_clean_tgen != cur_tgen) {
+                        if (!s_culling.valid || s_culling.needs_verify ||
+                            j.cull_hint_frustum_epoch == 0 ||
+                            j.cull_hint_frustum_epoch != s_culling.frustum_epoch)
+                            return false;
+                        if (cam_clean_tgen != cur_tgen || cam_clean_frustum_epoch != s_culling.frustum_epoch) {
                             cam_clean_cached = cameras_transforms_clean();
                             cam_clean_tgen = cur_tgen;
+                            cam_clean_frustum_epoch = s_culling.frustum_epoch;
                         }
                         return cam_clean_cached;
                     };
                     if (!ready && job && job->cull_completely_hint && a->culling_mode == 2 &&
                         rt->bound && !rt->revalidate && !rt->evaluating && !rt->pending_timeline_release &&
+                        !(rt->compiled_plan &&
+                          (rt->compiled_plan->is_override || a->controller != rt->compiled_plan->owner)) &&
                         job->controller == a->controller && job->state_ver == rt->state_version &&
                         job->avatar == a->avatar_id && job->rig == a->human.get() &&
                         (!a->avatar_id || rig_ready(a, flush_epoch)) &&
@@ -6070,7 +6088,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                         rt->paused.valid = false;
                         ++rt->state_version;
                         rt->prebound_only = false;
-                        if (a->human) a->human->begin_pose();
+                        if (a->avatar_id && a->human) a->human->begin_pose();
                         rt->delta_rotation = {0, 0, 0, 1};
                         ++g_culling_stats.cull_completely_hint_hits;
                     } else {

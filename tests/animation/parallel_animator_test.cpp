@@ -4019,8 +4019,19 @@ RADICAL_TEST_MAIN(int argc, char** argv) {
             flush_graveyard();
         }
 
-        // Part B: Same-frame invalidation of cull_completely_hint under all 7 earlier-Animator mutation modes.
-        enum class MutMode { MoveTarget, MoveQuietTarget, ActivateGO, EnableRenderer, SwapSprite, GrowSize, FlipX, WidenCamera, MoveCamera };
+        // Part B: Same-frame invalidation of cull_completely_hint under all earlier-Animator mutation modes.
+        enum class MutMode {
+            MoveTarget,
+            MoveQuietTarget,
+            ActivateGO,
+            EnableRenderer,
+            SwapSprite,
+            GrowSize,
+            FlipX,
+            WidenCamera,
+            MoveCamera,
+            MoveCameraQuietAfterIntermediate
+        };
         auto run_invalidation = [&](bool parallel, MutMode mode) -> bool {
             anim::set_parallel_anim_for_test(parallel ? 1 : 0);
             auto* cam_go = object("CCInvCam");
@@ -4101,6 +4112,7 @@ RADICAL_TEST_MAIN(int argc, char** argv) {
                         {15.f});
                     break;
                 case MutMode::MoveCamera:
+                case MutMode::MoveCameraQuietAfterIntermediate:
                     driver_host = cam_go;
                     driver_clip = make_const_clip(
                         {{0, anim::kTransformPosition, 4, 0, false, false, 3, 0}},
@@ -4114,7 +4126,24 @@ RADICAL_TEST_MAIN(int argc, char** argv) {
             driver_a->enabled = false;  // stays off during prime frame
             driver_host->add_component(driver_a);
 
-            // Target CullCompletely Animator (created AFTER driver_a so driver_a commits first!).
+            // Optional intermediate offscreen non-quiet Animator created BETWEEN driver_a and target_a:
+            // on the camera-move frame, mid_a invalidates its hint, calls animator_visible(), rebuilds
+            // s_culling, and re-arms Transform::kAnimatorCameraValid on the camera before target_a runs.
+            GameObject* mid_go = nullptr;
+            if (mode == MutMode::MoveCameraQuietAfterIntermediate) {
+                mid_go = object("CCInvMid");
+                mid_go->transform()->set_local_position({80.f, 0.f, 0.f});
+                auto* mid_sr = new render::SpriteRenderer();
+                mid_sr->enabled = true;
+                mid_sr->sprite = sp_small;
+                mid_go->add_component(mid_sr);
+                auto* mid_a = new Animator();
+                mid_a->controller = target_ctrl.get();
+                mid_a->culling_mode = 2;
+                mid_go->add_component(mid_a);
+            }
+
+            // Target CullCompletely Animator (created AFTER driver_a and mid_a so they commit first!).
             auto* target_a = new Animator();
             target_a->controller = target_ctrl.get();
             target_a->culling_mode = 2;
@@ -4156,7 +4185,7 @@ RADICAL_TEST_MAIN(int argc, char** argv) {
                 anim::update(dt, dt, 1.f);
             } else {
                 anim::update(dt, dt, 1.f);
-                if (mode == MutMode::MoveQuietTarget) {
+                if (mode == MutMode::MoveQuietTarget || mode == MutMode::MoveCameraQuietAfterIntermediate) {
                     target->transform()->world_cache_flags_ |= Transform::kTcacheWorldValid;
                     target->transform()->mark_quiet_transform();
                     anim::update(dt, dt, 1.f);
@@ -4170,6 +4199,7 @@ RADICAL_TEST_MAIN(int argc, char** argv) {
             anim::update(dt, dt, 1.f);
             const bool animated_same_frame = std::fabs(probe->transform()->local_position.x - 7.f) < 1e-3f;
 
+            if (mid_go) player::destroy_immediate(mid_go);
             player::destroy_immediate(dummy);
             player::destroy_immediate(root);
             player::destroy_immediate(cam_go);
@@ -4187,6 +4217,8 @@ RADICAL_TEST_MAIN(int argc, char** argv) {
             {MutMode::FlipX, "cull_completely_hint invalidates on same-frame SpriteRenderer.flipX"},
             {MutMode::WidenCamera, "cull_completely_hint invalidates on same-frame Camera.orthographicSize widen"},
             {MutMode::MoveCamera, "cull_completely_hint invalidates on same-frame Camera Transform move"},
+            {MutMode::MoveCameraQuietAfterIntermediate,
+             "cull_completely_hint invalidates quiet target on same-frame Camera move after intermediate rebuild"},
         };
         for (const auto& [mode, label] : cases) {
             const bool ser = run_invalidation(false, mode);
