@@ -1,6 +1,7 @@
 #include "text/font.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -24,19 +25,118 @@ namespace radical::text {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
+namespace {
+std::atomic<size_t> g_reloadable_faces{0};
+
+uint64_t current_frame_number() {
+    return player::state.frame_count > 0 ? uint64_t(player::state.frame_count) : 0;
+}
+}  // namespace
+
 Font::Font() : Object(ClassID::Font, DeferRegister{}) { register_object(); }
 
-Font::~Font() { begin_destroy(); }
+Font::~Font() {
+    drop_face_count();
+    begin_destroy();
+}
+
+void Font::drop_face_count() {
+    if (face_counted_) {
+        face_counted_ = false;
+        g_reloadable_faces.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
 
 void Font::on_retire() {
     glyphs_.clear();
     shelves_.clear();
     face_.reset();
+    drop_face_count();
+    face_tried_ = false;
     data_file = nullptr;
     ref_file = nullptr;
     std::vector<uint8_t>().swap(data_bytes);
     assets::note_possible_retired_bundle_release();
 }
+
+HeapBytes Font::native_bytes() const {
+    HeapBytes h;
+    h.add(sizeof(Font));
+    if (face_) h.add(face_->memory_bytes());
+    h.add(vector_heap_bytes(data_bytes));
+    h.add(vector_heap_bytes(character_rects_));
+    h.add(vector_heap_bytes(character_rect_index_));
+    h.add(vector_heap_bytes(kerning_values));
+    h.add(vector_heap_bytes(font_names));
+    for (const std::string& s : font_names) h.add(string_heap_bytes(s));
+    h.add(vector_heap_bytes(fallback_refs));
+    h.add(vector_heap_bytes(fallback_ids_));
+    h.add(unordered_heap_bytes(glyphs_));
+    h.add(vector_heap_bytes(shelves_));
+    return h;
+}
+
+bool Font::is_face_reloadable() const {
+    if (!face_ || !data_bytes.empty() || data_blob.size == 0 || !data_file) return false;
+    if (assets::is_open() && assets::db().is_file_closing(data_file)) return false;
+    return true;
+}
+
+size_t Font::release_face() {
+    if (!is_face_reloadable()) return 0;
+    const size_t bytes = face_->raw_bytes();
+    face_.reset();
+    face_tried_ = false;
+    drop_face_count();
+    return bytes;
+}
+
+size_t Font::evict_idle_faces(uint64_t current_frame, uint64_t idle_frames, size_t min_bytes) {
+    if (g_reloadable_faces.load(std::memory_order_relaxed) == 0) return 0;
+    size_t freed = 0;
+    size_t count = 0;
+    ObjectSnapshot snap = objects_of_class_raw(ClassID::Font);
+    for (Object* o : snap) {
+        if (!o || o->is_destroyed() || o->destroying) continue;
+        auto* f = static_cast<Font*>(o);
+        if (!f->is_face_reloadable()) continue;
+        if (f->face_->raw_bytes() < min_bytes) continue;
+        if (current_frame < f->face_last_use_frame_ || current_frame - f->face_last_use_frame_ < idle_frames) continue;
+        const size_t b = f->release_face();
+        if (b > 0) {
+            freed += b;
+            count++;
+        }
+    }
+    if (freed > 0) {
+        RLOG("text", "evicted %zu idle font face%s (%.2f MiB / %.1f KiB)", count, count == 1 ? "" : "s",
+             double(freed) / (1024.0 * 1024.0), double(freed) / 1024.0);
+    }
+    return freed;
+}
+
+size_t Font::evict_all_reloadable_faces() {
+    if (g_reloadable_faces.load(std::memory_order_relaxed) == 0) return 0;
+    size_t freed = 0;
+    size_t count = 0;
+    ObjectSnapshot snap = objects_of_class_raw(ClassID::Font);
+    for (Object* o : snap) {
+        if (!o || o->is_destroyed() || o->destroying) continue;
+        auto* f = static_cast<Font*>(o);
+        const size_t b = f->release_face();
+        if (b > 0) {
+            freed += b;
+            count++;
+        }
+    }
+    if (freed > 0) {
+        RLOG("text", "evicted %zu reloadable font face%s (%.2f MiB / %.1f KiB)", count, count == 1 ? "" : "s",
+             double(freed) / (1024.0 * 1024.0), double(freed) / 1024.0);
+    }
+    return freed;
+}
+
+size_t Font::reloadable_face_count_for_test() { return g_reloadable_faces.load(std::memory_order_relaxed); }
 
 void Font::resolve_refs() {
     if (refs_resolved_) return;
@@ -119,17 +219,42 @@ std::vector<Font*> Font::fallbacks() {
 }
 
 FontFace* Font::face() {
-    if (face_tried_) return face_.get();
+    if (face_) {
+        face_last_use_frame_ = current_frame_number();
+        return face_.get();
+    }
+    if (face_tried_) return nullptr;
     face_tried_ = true;
     std::vector<uint8_t> bytes;
+    bool from_blob = false;
     if (!data_bytes.empty()) {
         bytes = data_bytes;
     } else if (data_blob.size > 0 && data_file) {
-        if (!assets::db().read_blob(const_cast<ser::SerializedFile*>(data_file), data_blob, bytes)) bytes.clear();
+        bool ok = false;
+        if (assets::is_open()) {
+            ok = assets::db().read_blob(const_cast<ser::SerializedFile*>(data_file), data_blob, bytes);
+        } else {
+            bytes.resize(size_t(data_blob.size));
+            ok = const_cast<ser::SerializedFile*>(data_file)->read_range(data_blob.file_offset, bytes.data(),
+                                                                         bytes.size());
+        }
+        if (ok) from_blob = true;
+        else bytes.clear();
     }
     if (bytes.empty()) return nullptr;
     face_ = FontFace::parse(std::move(bytes));
-    if (!face_) RWARN("text", "Font '%s': its font data isn't a TrueType or OpenType font this reads", name.c_str());
+    if (!face_) {
+        RWARN("text", "Font '%s': its font data isn't a TrueType or OpenType font this reads", name.c_str());
+        return nullptr;
+    }
+    cached_metrics_ = face_->metrics();
+    has_cached_metrics_ = true;
+    face_has_kerning_ = face_->has_kerning();
+    face_last_use_frame_ = current_frame_number();
+    if (from_blob && !face_counted_) {
+        face_counted_ = true;
+        g_reloadable_faces.fetch_add(1, std::memory_order_relaxed);
+    }
     return face_.get();
 }
 
@@ -144,19 +269,28 @@ void Font::line_metrics(int size, float& asc, float& desc, float& line_height, f
         // height when descent is populated (< 0), or when a dynamic font's FontFace confirms descender == 0.
         bool has_valid_descent = descent < 0.0f;
         if (!has_valid_descent && descent == 0.0f && has_font_data()) {
-            if (FontFace* f = face(); f && f->metrics().descender == 0) has_valid_descent = true;
+            if (has_cached_metrics_) {
+                if (cached_metrics_.descender == 0) has_valid_descent = true;
+            } else if (FontFace* f = face(); f && f->metrics().descender == 0) {
+                has_valid_descent = true;
+            }
         }
         const float span = asc - desc;
         line_height = (has_valid_descent && span > 0.0f) ? span : line_advance;
         return;
     }
-    if (FontFace* f = face()) {
-        const FaceMetrics& m = f->metrics();
-        const float k = float(size) / float(m.units_per_em);
-        asc = m.ascender * k;
-        desc = m.descender * k;
+    const FaceMetrics* m = nullptr;
+    if (has_cached_metrics_) {
+        m = &cached_metrics_;
+    } else if (FontFace* f = face()) {
+        m = &f->metrics();
+    }
+    if (m) {
+        const float k = float(size) / float(m->units_per_em);
+        asc = m->ascender * k;
+        desc = m->descender * k;
         const float span = asc - desc;
-        const float step = float(m.ascender - m.descender + m.line_gap) * k;
+        const float step = float(m->ascender - m->descender + m->line_gap) * k;
         line_height = span > 0.0f ? span : (step > 0.0f ? step : float(size));
         line_advance = step > 0.0f ? step : line_height;
         return;
@@ -442,7 +576,7 @@ Font::Glyph* Font::find_or_render(uint32_t cp, int size, int style) {
 bool Font::measure(uint32_t cp, int size, int style, GlyphQuad& out) {
     out = GlyphQuad{};
     if (!dynamic()) return glyph(cp, size, style, out);
-    if (!face()) return false;
+    if (!has_cached_metrics_ && !face()) return false;
     const Glyph* g = entry(cp, size, style);
     out.found = g->found;
     out.advance = g->advance;
@@ -497,7 +631,7 @@ bool Font::glyph(uint32_t cp, int size, int style, GlyphQuad& out) {
         }
         return true;
     }
-    if (!face()) return false;
+    if (!has_cached_metrics_ && !face()) return false;
     const Glyph* g = find_or_render(cp, size, style);
     if (!g) return false;
     quad_of(*g, out);
@@ -511,8 +645,9 @@ float Font::kerning(uint32_t left, uint32_t right, int size) {
                                    [](const KerningPair& p, uint32_t v) { return p.pair < v; });
         return it != kerning_values.end() && it->pair == pair ? it->value : 0.0f;
     }
+    if (has_cached_metrics_ && !face_has_kerning_) return 0.0f;
     FontFace* f = face();
-    if (!f) return 0;
+    if (!f || !f->has_kerning()) return 0;
     const uint32_t a = f->glyph_index(left), b = f->glyph_index(right);
     if (!a || !b) return 0;
     const int units = f->kerning(a, b);
@@ -523,7 +658,7 @@ float Font::kerning(uint32_t left, uint32_t right, int size) {
 }
 
 void Font::request(std::u16string_view chars, int size, int style) {
-    if (!dynamic() || !face()) return;
+    if (!dynamic() || (!has_cached_metrics_ && !face())) return;
     if (size <= 0) size = base_size();
     for (size_t i = 0; i < chars.size(); i++) {
         uint32_t c = chars[i];

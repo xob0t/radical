@@ -24,11 +24,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "core/object.h"
 #include "serialize/classes.h"
 #include "serialize/program.h"
 #include "text/layout.h"
 #include "text/raster.h"
+#include "text/sfnt.h"
 
 namespace radical::serialize {
 class SerializedFile;
@@ -117,7 +119,22 @@ public:
     // Bumped whenever texture coordinates change (the texture grew or was rebuilt).
     uint64_t atlas_generation() const { return generation_; }
 
-    // TEST-ONLY: glyphs held, and the texture's size.
+    // Heap bytes this Font owns directly (including parsed FontFace if resident, excluding the separate Texture2D).
+    HeapBytes native_bytes() const;
+
+    // True when `face_` is loaded and backed by an open SerializedFile blob (not runtime `data_bytes`),
+    // so dropping it frees the raw font buffer and subsequent uncached glyph requests reload it on demand.
+    bool is_face_reloadable() const;
+    // Drops `face_` if reloadable, returning raw font bytes freed (0 if not loaded or not reloadable).
+    size_t release_face();
+    // Evicts reloadable faces >= `min_bytes` that have been idle for at least `idle_frames` frames.
+    static size_t evict_idle_faces(uint64_t current_frame, uint64_t idle_frames = 60, size_t min_bytes = 256u << 10);
+    // Evicts all reloadable faces unconditionally (e.g. during UnloadUnusedAssets / before LoadScene).
+    static size_t evict_all_reloadable_faces();
+
+    // TEST-ONLY: glyphs held, loaded face state, and the texture's size.
+    bool has_loaded_face_for_test() const { return face_ != nullptr; }
+    static size_t reloadable_face_count_for_test();
     size_t glyph_count_for_test() const { return glyphs_.size(); }
     size_t placed_count_for_test() const {
         size_t n = 0;
@@ -157,6 +174,7 @@ private:
 
     void resolve_refs();
     void for_each_ref_impl(void (*fn)(int32_t, void*), void* ctx) const;
+    void drop_face_count();
     bool refs_resolved_ = false;
     int32_t material_id_ = 0, texture_id_ = 0;
     std::vector<int32_t> fallback_ids_;
@@ -168,6 +186,11 @@ private:
     std::vector<RectIndex> character_rect_index_;  // sorted by codepoint (stable_sort) for rect_of()
     std::unique_ptr<FontFace> face_;
     bool face_tried_ = false;
+    FaceMetrics cached_metrics_;
+    bool has_cached_metrics_ = false;
+    bool face_has_kerning_ = false;
+    bool face_counted_ = false;
+    uint64_t face_last_use_frame_ = 0;
     std::unordered_map<uint64_t, Glyph> glyphs_;
     struct Shelf {
         int y, height, x;

@@ -8,9 +8,12 @@
 // bounds-checked: the data is the game's, not ours to trust.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
+
+#include "core/heap_bytes.h"
 
 namespace radical::text {
 
@@ -43,6 +46,9 @@ public:
     const FaceMetrics& metrics() const { return metrics_; }
     uint32_t glyph_count() const { return num_glyphs_; }
     bool is_cff() const { return cff_ != 0; }
+    bool has_kerning() const { return kern_count_ > 0; }
+    size_t raw_bytes() const { return data_.size(); }
+    HeapBytes memory_bytes() const;
     // The glyph for a Unicode code point, or 0 (.notdef) when the font has none.
     uint32_t glyph_index(uint32_t codepoint) const;
     // Advance width in font units.
