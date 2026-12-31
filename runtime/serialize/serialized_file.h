@@ -7,6 +7,7 @@
 // follows at data_offset and is read on demand, so opening a 50 MB file only reads its metadata.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -115,6 +116,8 @@ public:
     int32_t target_platform() const { return platform_; }
     bool has_type_trees() const { return enable_type_tree_; }
     const std::string& user_information() const { return user_info_; }
+    bool is_closing() const noexcept { return closing_.load(std::memory_order_acquire); }
+    void mark_closing() noexcept { closing_.store(true, std::memory_order_release); }
 
     const std::vector<SerializedType>& types() const { return types_; }
     const std::vector<SerializedType>& ref_types() const { return ref_types_; }
@@ -209,6 +212,7 @@ private:
     std::vector<External> externals_;
     bool objects_sorted_ = true;
     bool objects_released_ = false;
+    std::atomic<bool> closing_{false};
     size_t object_table_offset_ = 0;
     size_t object_table_bytes_ = 0;
     std::vector<uint32_t> sorted_indices_;  // populated only when objects_ is not strictly sorted by path_id

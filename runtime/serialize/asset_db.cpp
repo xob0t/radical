@@ -293,6 +293,7 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
                 }
             }
             for (const auto& sf : closing_files) {
+                sf->mark_closing();
                 evict_file_caches(sf.get());
                 external_cache_.erase(sf.get());
             }
@@ -344,6 +345,7 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
         for (auto it = files_.begin(); it != files_.end();) {
             if (owned_files.count(it->second.get())) {
                 SerializedFile* raw = it->second.get();
+                if (close_files) raw->mark_closing();
                 const std::string key = it->first;
                 const std::string base = to_lower(base_name(key));
                 rb->files.push_back(std::move(it->second));

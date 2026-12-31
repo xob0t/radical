@@ -668,10 +668,132 @@ void test_reloadable_eviction_and_accounting() {
     check(Font::reloadable_face_count_for_test() == 0, "final reloadable face counter is 0");
 }
 
+void test_oom_font_face_eviction() {
+    const std::vector<uint8_t> reloadable_ttf = make_custom_ttf(false, 800, -200, 100, 64u << 10);
+    const std::vector<uint8_t> runtime_ttf = make_custom_ttf(false, 800, -200, 100, 48u << 10);
+    const std::vector<uint8_t> closing_ttf = make_custom_ttf(false, 800, -200, 0, 32u << 10);
+
+    // 20 reloadable fonts (>16 stack batch size in try_evict_reloadable_for_oom) in a mounted bundle.
+    constexpr int kNumFonts = 20;
+    std::vector<ObjSpec> objs;
+    for (int i = 0; i < kNumFonts; i++) {
+        objs.push_back(
+            {100 + i, 128, make_dynamic_font_payload("OomFont" + std::to_string(i), 0.0f, 16.0f, 0.0f, 0.0f, reloadable_ttf)});
+    }
+    const std::vector<uint8_t> oom_sf_bytes = build_serialized_file(objs);
+    const std::vector<uint8_t> oom_bundle_bytes = build_uncompressed_bundle("CAB-oom-fonts", oom_sf_bytes);
+    auto oom_bundle = serialize::Bundle::open(std::make_shared<serialize::MemoryFile>(oom_bundle_bytes), nullptr);
+    check(oom_bundle != nullptr && assets::db().mount_bundle(oom_bundle), "OOM font test: reloadable bundle mounts");
+    serialize::SerializedFile* sf =
+        oom_bundle ? assets::db().file_in_bundle(oom_bundle.get(), "CAB-oom-fonts") : nullptr;
+    check(sf != nullptr, "OOM font test: CAB-oom-fonts opens");
+    if (!sf) return;
+
+    std::vector<Font*> reloadable_fonts;
+    for (int i = 0; i < kNumFonts; i++) {
+        auto* f = fast_object_cast<Font>(assets::load(assets::db().find(sf, 100 + i)));
+        check(f != nullptr, "OOM font test: reloadable font %d loads", i);
+        if (!f) return;
+        f->hide_flags = 32;
+        GlyphQuad q;
+        check(f->glyph('A', 20, 0, q) && q.found && f->has_loaded_face_for_test() && f->is_face_reloadable(),
+              "OOM font test: reloadable font %d loads face_", i);
+        reloadable_fonts.push_back(f);
+    }
+
+    // Non-reloadable runtime data_bytes font must be skipped by try_evict_reloadable_for_oom().
+    auto* runtime_font = new Font();
+    runtime_font->name = "OomRuntimeFont";
+    runtime_font->data_bytes = runtime_ttf;
+    GlyphQuad rq;
+    check(runtime_font->glyph('A', 20, 0, rq) && rq.found && runtime_font->has_loaded_face_for_test() &&
+              !runtime_font->is_face_reloadable(),
+          "OOM font test: runtime data_bytes font loads face_");
+
+    // Closing bundle font must also be skipped by try_evict_reloadable_for_oom().
+    const std::vector<uint8_t> bundle_sf_bytes = build_serialized_file({
+        {77, 128, make_dynamic_font_payload("OomClosingBundleFont", 0.0f, 16.0f, 0.0f, 0.0f, closing_ttf)},
+    });
+    const std::vector<uint8_t> bundle_bytes = build_uncompressed_bundle("CAB-oom-closing", bundle_sf_bytes);
+    auto bundle = serialize::Bundle::open(std::make_shared<serialize::MemoryFile>(bundle_bytes), nullptr);
+    check(bundle != nullptr && assets::db().mount_bundle(bundle), "OOM font test: closing bundle mounts");
+    serialize::SerializedFile* bsf = bundle ? assets::db().file_in_bundle(bundle.get(), "CAB-oom-closing") : nullptr;
+    Font* closing_font = bsf ? fast_object_cast<Font>(assets::load(assets::db().find(bsf, 77))) : nullptr;
+    check(closing_font != nullptr, "OOM font test: closing bundle font loads");
+    if (closing_font) {
+        GlyphQuad bq;
+        check(closing_font->glyph('A', 20, 0, bq) && bq.found && closing_font->has_loaded_face_for_test(),
+              "OOM font test: closing bundle font loads face_");
+        assets::db().pin_file(bsf);
+        assets::db().unmount_bundle(bundle, /*close_files=*/true);
+        check(bsf->is_closing() && !closing_font->is_face_reloadable(),
+              "OOM font test: unmounted pinned bundle marks SerializedFile closing");
+    }
+
+    const size_t expected_before = size_t(kNumFonts) + (closing_font ? 1u : 0u);
+    check(Font::reloadable_face_count_for_test() == expected_before,
+          "OOM font test: reloadable face count == %llu before OOM eviction", (unsigned long long)expected_before);
+
+    // Invoke non-blocking, zero-allocation OOM eviction.
+    const size_t freed = Font::try_evict_reloadable_for_oom();
+    const size_t expected_freed = size_t(kNumFonts) * reloadable_ttf.size();
+    check(freed == expected_freed,
+          "try_evict_reloadable_for_oom frees exact bytes for all %d reloadable fonts (%llu == %llu)", kNumFonts,
+          (unsigned long long)freed, (unsigned long long)expected_freed);
+    for (int i = 0; i < kNumFonts; i++) {
+        check(!reloadable_fonts[size_t(i)]->has_loaded_face_for_test(),
+              "OOM font test: reloadable font %d face_ is evicted", i);
+    }
+    check(runtime_font->has_loaded_face_for_test(),
+          "OOM font test: runtime data_bytes font survives try_evict_reloadable_for_oom()");
+    if (closing_font) {
+        check(closing_font->has_loaded_face_for_test(),
+              "OOM font test: closing bundle font survives try_evict_reloadable_for_oom()");
+    }
+    check(Font::reloadable_face_count_for_test() == (closing_font ? 1u : 0u),
+          "OOM font test: reloadable face counter decremented accurately");
+    check(Font::try_evict_reloadable_for_oom() == 0,
+          "try_evict_reloadable_for_oom returns 0 cleanly when nothing evictable remains");
+
+    // Steady-state cached glyph works without reloading face_; uncached glyph transparently reloads face_.
+    GlyphQuad qa_cached, qb_reload;
+    check(reloadable_fonts[0]->glyph('A', 20, 0, qa_cached) && qa_cached.found &&
+              !reloadable_fonts[0]->has_loaded_face_for_test(),
+          "OOM font test: cached glyph 'A' works without reloading face_");
+    check(reloadable_fonts[0]->glyph('B', 20, 0, qb_reload) && qb_reload.found && !qb_reload.empty() &&
+              reloadable_fonts[0]->has_loaded_face_for_test(),
+          "OOM font test: uncached glyph 'B' transparently reloads face_ after OOM eviction");
+    check(Font::try_evict_reloadable_for_oom() == reloadable_ttf.size() &&
+              !reloadable_fonts[0]->has_loaded_face_for_test(),
+          "OOM font test: reloaded font can be evicted by OOM again");
+
+    // Cleanup.
+    if (closing_font) {
+        if (render::Texture2D* t = closing_font->texture()) player::destroy_immediate(t);
+        assets::forget_object(closing_font);
+        retire_object(closing_font);
+        flush_graveyard();
+        assets::db().unpin_file(bsf);
+        std::unordered_set<const serialize::SerializedFile*> empty_refs;
+        assets::db().reclaim_retired_bundles(empty_refs);
+    }
+    if (render::Texture2D* t = runtime_font->texture()) player::destroy_immediate(t);
+    player::destroy_immediate(runtime_font);
+    for (Font* f : reloadable_fonts) {
+        f->hide_flags = 0;
+        if (render::Texture2D* t = f->texture()) player::destroy_immediate(t);
+    }
+    player::unload_unused_assets("font-oom-eviction-cleanup");
+    flush_graveyard();
+    assets::db().unmount_bundle(oom_bundle, /*close_files=*/true);
+    check(Font::reloadable_face_count_for_test() == 0, "OOM font test: final reloadable face counter is 0");
+}
+
 }  // namespace
 
 int main() {
     test_font_face_introspection();
     test_reloadable_eviction_and_accounting();
+    test_oom_font_face_eviction();
     return test::summary("font_face_eviction");
 }

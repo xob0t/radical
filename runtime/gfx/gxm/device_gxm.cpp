@@ -700,6 +700,7 @@ public:
         return input == DeviceImageInput::GxmSwizzled;
     }
     bool upload_device_image(Texture* t, const DeviceImage& image) override;
+    std::unique_ptr<DeviceImage> alloc_texture_decode_scratch(size_t bytes) override;
     static std::unique_ptr<DeviceImage> device_image(const TextureDesc& d, const uint8_t* chain, size_t chain_bytes,
                                                      DeviceImageInput input);
     void copy_bench();  // RADICAL_GXM_COPY_BENCH=1: CPU and DMA copy rates into device memory, logged at init
@@ -2686,6 +2687,47 @@ private:
     GxmStagedImage() = default;
     SceUID uid_ = -1;
 };
+
+// Temporary CPU-readable/writable CDRAM scratch block for decoding large textures when C-heap headroom is low.
+// Not GPU-mapped (CPU writes LZ4 output and reads it during texture upload, then releases it immediately).
+class GxmDecodeScratch final : public DeviceImage {
+public:
+    static std::unique_ptr<GxmDecodeScratch> make(size_t size, size_t kernel_cdram_free) {
+        if (!size) return nullptr;
+        const size_t aligned = align_up(size, 256 * 1024);
+        if (aligned < size) return nullptr;
+        // Keep a small CDRAM reserve so temporary decode scratch never starves immediate GPU texture allocations.
+        constexpr size_t kScratchCdramFloor = size_t(2) << 20;
+        if (kernel_cdram_free != SIZE_MAX &&
+            (kernel_cdram_free < kScratchCdramFloor || kernel_cdram_free - kScratchCdramFloor < aligned))
+            return nullptr;
+        const SceUID uid = sceKernelAllocMemBlock("radical_tex_scratch", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+                                                  SceSize(aligned), nullptr);
+        if (uid < 0) return nullptr;
+        void* base = nullptr;
+        if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
+            sceKernelFreeMemBlock(uid);
+            return nullptr;
+        }
+        auto img = std::unique_ptr<GxmDecodeScratch>(new GxmDecodeScratch());
+        img->uid_ = uid;
+        img->data_ = static_cast<uint8_t*>(base);
+        img->size_ = size;
+        return img;
+    }
+    ~GxmDecodeScratch() override {
+        if (uid_ >= 0) sceKernelFreeMemBlock(uid_);
+    }
+
+private:
+    GxmDecodeScratch() = default;
+    SceUID uid_ = -1;
+};
+
+std::unique_ptr<DeviceImage> GxmDevice::alloc_texture_decode_scratch(size_t bytes) {
+    if (lost_ || !bytes) return nullptr;
+    return GxmDecodeScratch::make(bytes, query_kernel_cdram_free());
+}
 
 // A swizzled texture's levels as create_texture lays them out (gxm_image.h). Linear ones are copied row by row into
 // their padded stride as they are (update_texture), which is already a plain copy: they have no image.

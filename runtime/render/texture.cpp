@@ -255,6 +255,7 @@ void Texture2D::on_retire() {
     }
     forget_texture(this);
     tex.reset();
+    clear_stored();
     source = {};
     last_used_frame = 0;
     cold_evicted = false;
@@ -1148,8 +1149,9 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
     // with their own mip chain, uploaded as they are. A device whose largest side is smaller starts at the first mip
     // that fits, if the chain has it.
     auto side = [](int s, int l) { return std::max(1, s >> l); };
-    if (staged_image) {
-        // The device's memory image, staged ahead (texture_subst.h): the texture as it was made for, copied in whole.
+    if (staged_image && !staged_image_linear) {
+        // The device's memory image, staged ahead or decoded into device scratch (texture_subst.h): the texture as it
+        // was made for, copied in whole.
         gfx::TextureDesc d;
         d.width = stored_width;
         d.height = stored_height;
@@ -1162,7 +1164,13 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
             tex = dev->create_texture(d, nullptr);
         if (!tex) {
             if (!fast_memory_only && !no_reclaim) {
-                upload_failed_frame = player::state.frame_count;  // tried again from the next frame, image kept
+                upload_failed_frame = player::state.frame_count;
+                if (source && !readable) {
+                    // Release temporary device/scratch image so it does not stay resident across frames.
+                    clear_stored();
+                    source_loaded = false;
+                    dirty = true;
+                }
             } else {
                 // Optional prewarm: the image goes; a use reads the texels again.
                 clear_stored();
@@ -1174,6 +1182,7 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
         if (dev->upload_device_image(tex.get(), *staged_image)) {
             dirty = false;
             staged_image.reset();  // the stored size stays: sampled_size
+            staged_image_linear = false;
             log_if_spilled("Texture2D(subst)", name, dev, tex.get(), true, readable, upload_origin);
             return tex.get();
         }
@@ -1190,6 +1199,8 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
         dirty = false;
         return nullptr;
     }
+    const uint8_t* src_data = staged_image ? staged_image->data() : pixels.data();
+    size_t src_size = staged_image ? staged_image->size() : pixels.size();
     const int level = std::min(fmt::fit_level(stored_width, stored_height, std::max(1, dev->max_texture_side())),
                                std::max(0, stored_mips - 1));
     size_t pos = 0;
@@ -1204,22 +1215,30 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
         std::vector<uint8_t> rgba, level_rgba;
         for (int m = 0; m < d.mips; m++) {
             const size_t n = gfx::image_size(d.format, side(d.width, m), side(d.height, m));
-            if (pos + n > pixels.size() || !bc::decode(d.format, side(d.width, m), side(d.height, m), pixels.data() + pos, n,
-                                                       level_rgba))
+            if (pos + n > src_size || !bc::decode(d.format, side(d.width, m), side(d.height, m), src_data + pos, n,
+                                                  level_rgba))
                 break;
             rgba.insert(rgba.end(), level_rgba.begin(), level_rgba.end());
             pos += n;
         }
+        staged_image.reset();
+        staged_image_linear = false;
         pixels = std::move(rgba);
+        src_data = pixels.data();
+        src_size = pixels.size();
         pixel_format = d.format = gfx::Format::RGBA8;
         pos = 0;
     }
     if (!dev->texture_supported(d) && gfx::is_paletted(d.format)) {
         std::vector<uint8_t> rgba;
-        if (d.mips == 1 && pos <= pixels.size() &&
-            texture_subst::expand_paletted_to_rgba8(d.format, d.width, d.height, pixels.data() + pos, pixels.size() - pos,
+        if (d.mips == 1 && pos <= src_size &&
+            texture_subst::expand_paletted_to_rgba8(d.format, d.width, d.height, src_data + pos, src_size - pos,
                                                     rgba)) {
+            staged_image.reset();
+            staged_image_linear = false;
             pixels = std::move(rgba);
+            src_data = pixels.data();
+            src_size = pixels.size();
             pixel_format = d.format = gfx::Format::RGBA8;
             pos = 0;
         }
@@ -1227,6 +1246,9 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
     if (!dev->texture_supported(d)) {
         RERROR("texture", "%s: stored %dx%d format %d isn't a texture the device takes", name.c_str(), d.width, d.height,
                int(d.format));
+        staged_image.reset();
+        staged_image_linear = false;
+        std::vector<uint8_t>().swap(pixels);
         dirty = false;
         return tex.get();
     }
@@ -1238,6 +1260,11 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
     if (!tex) {
         if (!fast_memory_only && !no_reclaim) {
             upload_failed_frame = player::state.frame_count;
+            if (staged_image && source && !readable) {
+                clear_stored();
+                source_loaded = false;
+                dirty = true;
+            }
         } else if (source && !readable) {
             // Optional prewarm failed: drop the staged substitution texels so C-heap stays free.
             std::vector<uint8_t>().swap(pixels);
@@ -1252,12 +1279,15 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
     dirty = false;
     for (int m = 0; m < d.mips; m++) {
         const size_t n = gfx::image_size(d.format, side(d.width, m), side(d.height, m));
-        if (pos + n > pixels.size()) break;
-        dev->update_texture(tex.get(), m, pixels.data() + pos);
+        if (pos + n > src_size) break;
+        dev->update_texture(tex.get(), m, src_data + pos);
         pos += n;
     }
     // Nothing on the CPU reads these texels: they aren't the asset's pixels, and a substituted texture isn't readable
     // (a readable asset is substituted only when its port approved it, and is then created not readable).
+    // Release any temporary linear decode scratch immediately so it never stays resident.
+    staged_image.reset();
+    staged_image_linear = false;
     std::vector<uint8_t>().swap(pixels);
     log_if_spilled("Texture2D(subst)", name, dev, tex.get(), true, readable, upload_origin);
     return tex.get();

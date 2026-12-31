@@ -139,6 +139,7 @@
 #include "serialize/block_cache.h"
 #include "serialize/bundle.h"
 #include "serialize/prefetch.h"
+#include "text/font.h"
 
 using namespace radical;
 
@@ -1465,6 +1466,18 @@ void on_new_failed() {
     // 4. UnityFS bundle decompressed block LRU caches (try_lock, std::free only).
     if (const size_t freed = serialize::Bundle::try_release_all_for_oom(); freed > 0) {
         RLOG_NOWAIT("native", "operator new low on C heap: dropped UnityFS bundle block cache (%u KiB) and retrying",
+                    unsigned(freed >> 10));
+        return;
+    }
+    // 5. Texture substitution read-ahead / staged buffers (try_lock, stack batch, std::free / kernel free only).
+    if (const size_t freed = render::texture_subst::try_drop_prefetched_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "operator new low on C heap: dropped texture substitution prefetch/stage (%u KiB) and retrying",
+                    unsigned(freed >> 10));
+        return;
+    }
+    // 6. Reloadable FontFace raw font buffers (try_lock, intrusive list, stack batch, std::free only).
+    if (const size_t freed = text::Font::try_evict_reloadable_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "operator new low on C heap: evicted reloadable font faces (%u KiB) and retrying",
                     unsigned(freed >> 10));
         return;
     }

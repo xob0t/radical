@@ -1564,6 +1564,536 @@ int main() {
         texture_subst::close();
     }
 
+    // OOM read-ahead eviction (try_drop_prefetched_for_oom) + low-C-heap decode scratch fallback (Linear & GxmSwizzled).
+    {
+        static int g_live_test_images = 0;
+        class TrackedDeviceImage final : public gfx::DeviceImage {
+        public:
+            explicit TrackedDeviceImage(std::vector<uint8_t> buf) : buf_(std::move(buf)) {
+                data_ = buf_.data();
+                size_ = buf_.size();
+                g_live_test_images++;
+            }
+            ~TrackedDeviceImage() override { g_live_test_images--; }
+
+        private:
+            std::vector<uint8_t> buf_;
+        };
+
+        class MockScratchDevice final : public gfx::Device {
+        public:
+            bool fail_scratch = false;
+            bool support_paletted = true;
+            int scratch_alloc_calls = 0;
+            int upload_image_calls = 0;
+            int update_texture_calls = 0;
+            std::vector<std::vector<uint8_t>> uploaded_images;
+            std::vector<std::pair<int, std::vector<uint8_t>>> updated_mips;
+
+            static std::unique_ptr<gfx::DeviceImage> make_staged_image(const gfx::TextureDesc& d, const uint8_t* chain,
+                                                                       size_t chain_bytes, DeviceImageInput input) {
+                const int w = std::max(1, d.width), h = std::max(1, d.height), mips = std::max(1, d.mips);
+                const bool blk = gfx::is_block(d.format);
+                const size_t eb = gfx::format_bytes(d.format);
+                const size_t bytes = gfx::gxm::swizzled_image_bytes(w, h, mips, blk, eb);
+                if (!bytes || chain_bytes < bytes) return nullptr;
+                std::vector<uint8_t> buf(bytes);
+                if (input == DeviceImageInput::GxmSwizzled) {
+                    if (!blk || !gfx::gxm::write_preswizzled_image(buf.data(), buf.size(), w, h, mips, true, eb, chain,
+                                                                   chain_bytes))
+                        return nullptr;
+                } else {
+                    if (!gfx::gxm::write_swizzled_image(buf.data(), buf.size(), w, h, mips, blk, eb, chain, chain_bytes))
+                        return nullptr;
+                }
+                return std::make_unique<TrackedDeviceImage>(std::move(buf));
+            }
+
+            DeviceImageFn device_image_fn() const override { return &make_staged_image; }
+            bool accepts_device_image_input(DeviceImageInput input) const override {
+                return input == DeviceImageInput::GxmSwizzled;
+            }
+            bool texture_supported(const gfx::TextureDesc& d) const override {
+                if (gfx::is_paletted(d.format)) return support_paletted && !d.render_target && d.mips == 1;
+                return d.format != gfx::Format::Unknown;
+            }
+            std::unique_ptr<gfx::DeviceImage> alloc_texture_decode_scratch(size_t bytes) override {
+                scratch_alloc_calls++;
+                if (fail_scratch || !bytes) return nullptr;
+                return std::make_unique<TrackedDeviceImage>(std::vector<uint8_t>(bytes, 0));
+            }
+            bool upload_device_image(gfx::Texture* t, const gfx::DeviceImage& image) override {
+                upload_image_calls++;
+                if (!t || !image.data()) return false;
+                const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
+                const bool blk = gfx::is_block(t->desc.format);
+                const int levels = gfx::gxm::chain_levels(w, h, std::max(1, t->desc.mips));
+                const size_t expected = gfx::gxm::chain_bytes(w, h, levels, blk, gfx::format_bytes(t->desc.format));
+                if (image.size() != expected) return false;
+                uploaded_images.emplace_back(image.data(), image.data() + image.size());
+                return true;
+            }
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = desc;
+                return t;
+            }
+            void update_texture(gfx::Texture* t, int mip, const void* data, size_t) override {
+                update_texture_calls++;
+                if (!t || !data) return;
+                const int mw = std::max(1, t->desc.width >> mip);
+                const int mh = std::max(1, t->desc.height >> mip);
+                const size_t n = gfx::image_size(t->desc.format, mw, mh);
+                const auto* p = static_cast<const uint8_t*>(data);
+                updated_mips.emplace_back(mip, std::vector<uint8_t>(p, p + n));
+            }
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*, gfx::BufferUsage) override {
+                return nullptr;
+            }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return false; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                return nullptr;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall&) override {}
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        // Build a synthetic pack with:
+        //   - 40 small stored entries (path IDs 1..40) to test multi-batch (>32) OOM eviction + Busy skipping;
+        //   - 2 large (>= 512 KiB) LZ4-compressed DXT5 mipmapped textures: Linear (50) & GxmSwizzled (51);
+        //   - 1 small (< 512 KiB) LZ4-compressed Linear DXT5 texture (52);
+        //   - 1 large (>= 512 KiB) LZ4-compressed Linear P8 paletted texture (53).
+        struct Entry {
+            int64_t id;
+            std::string name;
+            uint8_t fmt;
+            uint8_t layout;
+            uint16_t sw, sh;
+            uint8_t mips;
+            std::vector<uint8_t> linear;
+            std::vector<uint8_t> gxm_want;
+            std::vector<uint8_t> stored;
+            uint8_t codec = texture_subst::kCodecNone;
+            uint64_t off = 0;
+        };
+        auto lz4_compress = [](const std::vector<uint8_t>& raw) {
+            std::vector<uint8_t> comp(size_t(LZ4_compressBound(int(raw.size()))));
+            const int n = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),
+                                               reinterpret_cast<char*>(comp.data()), int(raw.size()), int(comp.size()));
+            expect(n > 0 && size_t(n) < raw.size(), "scratch test: LZ4 compresses structured payload");
+            comp.resize(size_t(std::max(0, n)));
+            return comp;
+        };
+        auto make_pattern = [](size_t n, uint32_t seed) {
+            std::vector<uint8_t> v(n);
+            for (size_t i = 0; i < n; i++) {
+                // Repeating 4 KiB periodic pattern so LZ4 compresses cleanly while every block has distinct bytes.
+                const size_t p = i & 4095u;
+                v[i] = uint8_t(((p / 16u) * 29u + (p % 16u) * 13u + seed) & 0xFFu);
+            }
+            return v;
+        };
+
+        std::vector<Entry> entries;
+        for (int k = 1; k <= 40; k++) {
+            Entry e;
+            e.id = k;
+            e.name = "small_" + std::to_string(k);
+            e.fmt = texture_subst::kRGBA8;
+            e.layout = texture_subst::kLayoutLinear;
+            e.sw = 8;
+            e.sh = 8;
+            e.mips = 1;
+            e.linear.assign(8 * 8 * 4, uint8_t(k));
+            e.stored = e.linear;
+            e.codec = texture_subst::kCodecNone;
+            entries.push_back(std::move(e));
+        }
+        // Entry 50: 1024x512 Linear DXT5, 11 mips (~683 KiB >= 512 KiB), LZ4.
+        {
+            Entry e;
+            e.id = 50;
+            e.name = "big_linear_dxt5";
+            e.fmt = texture_subst::kDXT5;
+            e.layout = texture_subst::kLayoutLinear;
+            e.sw = 1024;
+            e.sh = 512;
+            e.mips = 11;
+            e.linear = make_pattern(size_t(texture_subst::chain_bytes(e.fmt, e.sw, e.sh, e.mips)), 11);
+            e.stored = lz4_compress(e.linear);
+            e.codec = texture_subst::kCodecLz4;
+            entries.push_back(std::move(e));
+        }
+        // Entry 51: 1024x512 GxmSwizzled DXT5, 11 mips (~683 KiB >= 512 KiB), LZ4 (includes trailing PC mips).
+        {
+            Entry e;
+            e.id = 51;
+            e.name = "big_swiz_dxt5";
+            e.fmt = texture_subst::kDXT5;
+            e.layout = texture_subst::kLayoutGxmSwizzled;
+            e.sw = 1024;
+            e.sh = 512;
+            e.mips = 11;
+            e.linear = make_pattern(size_t(texture_subst::chain_bytes(e.fmt, e.sw, e.sh, e.mips)), 23);
+            expect(gfx::gxm::swizzled_image(e.sw, e.sh, e.mips, true, 16, e.linear.data(), e.linear.size(), e.gxm_want),
+                   "scratch test: swizzle big DXT5");
+            std::vector<uint8_t> full = e.gxm_want;
+            if (e.linear.size() > e.gxm_want.size())
+                full.insert(full.end(), e.linear.begin() + ptrdiff_t(e.gxm_want.size()), e.linear.end());
+            e.stored = lz4_compress(full);
+            e.codec = texture_subst::kCodecLz4;
+            entries.push_back(std::move(e));
+        }
+        // Entry 52: 64x64 Linear DXT5, 1 mip (4 KiB < 512 KiB), LZ4.
+        {
+            Entry e;
+            e.id = 52;
+            e.name = "small_lz4_dxt5";
+            e.fmt = texture_subst::kDXT5;
+            e.layout = texture_subst::kLayoutLinear;
+            e.sw = 64;
+            e.sh = 64;
+            e.mips = 1;
+            e.linear = make_pattern(size_t(texture_subst::chain_bytes(e.fmt, e.sw, e.sh, e.mips)), 37);
+            e.stored = lz4_compress(e.linear);
+            e.codec = texture_subst::kCodecLz4;
+            entries.push_back(std::move(e));
+        }
+        // Entry 53: 1024x512 Linear P8 paletted, 1 mip (~513 KiB >= 512 KiB), LZ4.
+        std::vector<uint8_t> p8_want_rgba;
+        {
+            Entry e;
+            e.id = 53;
+            e.name = "big_linear_p8";
+            e.fmt = texture_subst::kP8_ABGR;
+            e.layout = texture_subst::kLayoutLinear;
+            e.sw = 1024;
+            e.sh = 512;
+            e.mips = 1;
+            make_paletted_case(gfx::Format::P8, e.sw, e.sh, e.linear, p8_want_rgba);
+            e.stored = lz4_compress(e.linear);
+            e.codec = texture_subst::kCodecLz4;
+            entries.push_back(std::move(e));
+        }
+
+        std::vector<uint8_t> container;
+        for (Entry& e : entries) {
+            e.off = container.size();
+            container.insert(container.end(), e.stored.begin(), e.stored.end());
+        }
+        const fs::path oom_data = root / "OomScratch_Data";
+        const fs::path oom_pack = oom_data / "radical-textures";
+        fs::create_directories(oom_pack);
+        uint8_t own[32];
+        sha256(kOwn.data(), kOwn.size(), own);
+        W ow;
+        ow.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
+        ow.le(1, 4);
+        ow.le(0, 4);
+        ow.str("oom scratch build");
+        ow.le(1, 4);
+        ow.le(2, 4);
+        ow.le(entries.size(), 4);
+        ow.str("textures.bin");
+        ow.le(container.size(), 8);
+        ow.str("sharedassets0.assets");
+        ow.str("sharedassets0.assets.resS");
+        for (const Entry& e : entries) {
+            ow.le(0, 4);
+            ow.le(uint64_t(e.id), 8);
+            ow.str(e.name);
+            ow.le(e.sw, 4);
+            ow.le(e.sh, 4);
+            ow.le(4, 4);
+            ow.le(e.mips, 4);
+            ow.le(uint32_t(e.linear.size()), 4);
+            ow.le(texture_subst::kStream, 1);
+            ow.le(0, 1);
+            ow.le(0, 2);
+            ow.le(1, 4);
+            ow.le(uint64_t(e.id) * 100, 8);
+            ow.le(kOwn.size(), 8);
+            ow.raw(own, 32);
+            ow.le(e.fmt, 1);
+            ow.le(e.codec, 1);
+            ow.le(e.mips, 1);
+            ow.le(e.layout, 1);
+            ow.le(e.sw, 2);
+            ow.le(e.sh, 2);
+            ow.le(0, 4);
+            ow.le(e.off, 8);
+            ow.le(e.stored.size(), 8);
+            uint8_t d[32];
+            sha256(e.stored.data(), e.stored.size(), d);
+            ow.raw(d, 32);
+        }
+        std::ofstream(oom_pack / "textures.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(container.data()), std::streamsize(container.size()));
+        std::ofstream(oom_pack / "manifest.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(ow.b.data()), std::streamsize(ow.b.size()));
+        uint8_t omd[32];
+        sha256(ow.b.data(), ow.b.size(), omd);
+        write_text(oom_data / texture_subst::kRequiredName, hex(omd, 32) + "\n");
+
+        auto make_entry_asset = [](const Entry& e) {
+            serialize::unity::Texture2D a = asset(e.id, e.name);
+            a.width = e.sw;
+            a.height = e.sh;
+            a.mip_count = e.mips;
+            a.complete_image_size = uint32_t(e.linear.size());
+            return a;
+        };
+
+        expect(texture_subst::open_for_data(oom_data.generic_string(), ""), "oom/scratch pack opens");
+        MockScratchDevice scratch_dev;
+        render::set_device_for_test(&scratch_dev);
+
+        // 1. Test try_drop_prefetched_for_oom(): Stored (>32 batch), Texels, Image, and Busy skip.
+        {
+            const uint64_t gen = serialize::prefetch::generation().load();
+            // Prefetch 40 small Stored entries (IDs 1..40).
+            for (int k = 1; k <= 40; k++) {
+                const long idx = texture_subst::find_listed("sharedassets0.assets", k, nullptr);
+                expect(idx >= 0 && texture_subst::prefetch_stored(idx, gen), "prefetch small stored entry");
+            }
+            // Mark entry 1 as Busy (simulating worker thread inside stage_held).
+            const long busy_idx = texture_subst::find_listed("sharedassets0.assets", 1, nullptr);
+            constexpr size_t kBusyReserve = 64 * 1024;
+            expect(texture_subst::mark_ahead_busy_for_test(busy_idx, kBusyReserve), "mark entry 1 Busy");
+
+            // Stage entry 50 as Kind::Texels (device_image_fn == nullptr).
+            texture_subst::use_device(nullptr);
+            const long lin_idx = texture_subst::find_listed("sharedassets0.assets", 50, nullptr);
+            bool stage_open = true;
+            expect(lin_idx >= 0 && texture_subst::prefetch_stored(lin_idx, gen, &stage_open) && stage_open,
+                   "stage entry 50 as Kind::Texels");
+
+            // Stage entry 51 as Kind::Image (MockScratchDevice::make_staged_image -> TrackedDeviceImage).
+            texture_subst::use_device(&scratch_dev);
+            const long swiz_idx = texture_subst::find_listed("sharedassets0.assets", 51, nullptr);
+            stage_open = true;
+            expect(swiz_idx >= 0 && texture_subst::prefetch_stored(swiz_idx, gen, &stage_open) && stage_open,
+                   "stage entry 51 as Kind::Image");
+            expect(g_live_test_images == 1, "OOM test: staged Kind::Image allocates 1 TrackedDeviceImage");
+
+            const size_t want_stored = 39u * (8u * 8u * 4u);
+            const size_t want_staged = entries[40].linear.size() + entries[41].gxm_want.size();
+            expect(texture_subst::prefetched_bytes() == want_stored,
+                   "OOM test: prefetched_bytes matches 39 Stored entries");
+            expect(texture_subst::staged_bytes() == want_staged + kBusyReserve,
+                   "OOM test: staged_bytes matches Texels + Image + Busy reservation");
+
+            const size_t freed = texture_subst::try_drop_prefetched_for_oom();
+            expect(freed == want_stored + want_staged,
+                   "try_drop_prefetched_for_oom frees exact Stored + Texels + Image bytes (including >32 batch)");
+            expect(texture_subst::prefetched_bytes() == 0, "try_drop_prefetched_for_oom zeroes prefetched_bytes");
+            expect(texture_subst::staged_bytes() == kBusyReserve,
+                   "try_drop_prefetched_for_oom preserves Busy entry's staged_bytes reservation");
+            expect(g_live_test_images == 0, "try_drop_prefetched_for_oom destroys TrackedDeviceImage outside lock");
+            expect(texture_subst::try_drop_prefetched_for_oom() == 0,
+                   "try_drop_prefetched_for_oom returns 0 cleanly when only Busy entry remains");
+
+            texture_subst::clear_ahead_busy_for_test(busy_idx, kBusyReserve);
+            expect(texture_subst::staged_bytes() == 0 && texture_subst::prefetched_bytes() == 0,
+                   "clearing Busy restores staged_bytes and prefetched_bytes to 0");
+            texture_subst::use_device(nullptr);
+        }
+
+        // 2. Test low-C-heap decode scratch fallback in load_stored() + Texture2D::gpu().
+        {
+            static int64_t g_fake_heap_free = -1;
+            auto fake_heap_probe = []() -> int64_t { return g_fake_heap_free; };
+            texture_subst::set_c_heap_probe_for_test(fake_heap_probe);
+
+            const Entry& lin_dxt5 = entries[40];   // id 50
+            const Entry& swiz_dxt5 = entries[41];  // id 51
+            const Entry& small_dxt5 = entries[42]; // id 52
+            const Entry& lin_p8 = entries[43];     // id 53
+
+            // 2a. Ample C-heap (64 MiB): uses normal heap decode (0 scratch calls).
+            g_fake_heap_free = int64_t(64) << 20;
+            {
+                auto* t = new Texture2D();
+                t->width = lin_dxt5.sw;
+                t->height = lin_dxt5.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                           nullptr) == Load::Loaded,
+                       "high heap: linear DXT5 loads");
+                expect(scratch_dev.scratch_alloc_calls == 0 && t->staged_image == nullptr && !t->staged_image_linear &&
+                           t->pixels == lin_dxt5.linear,
+                       "high heap: skips decode scratch and decodes into pixels");
+                expect(t->gpu() != nullptr && g_live_test_images == 0, "high heap: gpu upload succeeds");
+            }
+
+            // 2b. Tight C-heap (4 MiB < texel_bytes + 8 MiB): Linear DXT5 uses scratch, uploads exact mips, frees immediately.
+            g_fake_heap_free = int64_t(4) << 20;
+            scratch_dev.updated_mips.clear();
+            scratch_dev.update_texture_calls = 0;
+            scratch_dev.upload_image_calls = 0;
+            {
+                auto* t = new Texture2D();
+                t->width = lin_dxt5.sw;
+                t->height = lin_dxt5.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                           nullptr) == Load::Loaded,
+                       "low heap linear DXT5: loads");
+                expect(scratch_dev.scratch_alloc_calls == 1 && g_live_test_images == 1 && t->staged_image != nullptr &&
+                           t->staged_image_linear && t->pixels.empty(),
+                       "low heap linear DXT5: decodes into device scratch with empty C-heap pixels");
+                expect(t->gpu() != nullptr && t->staged_image == nullptr && !t->staged_image_linear &&
+                           g_live_test_images == 0,
+                       "low heap linear DXT5: gpu() uploads and immediately destroys scratch buffer");
+                expect(scratch_dev.upload_image_calls == 0 && int(scratch_dev.updated_mips.size()) == int(lin_dxt5.mips),
+                       "low heap linear DXT5: uploads every mip via update_texture");
+                std::vector<uint8_t> got;
+                for (int m = 0; m < int(lin_dxt5.mips); m++) {
+                    expect(scratch_dev.updated_mips[size_t(m)].first == m, "low heap linear DXT5: mip order");
+                    const auto& mb = scratch_dev.updated_mips[size_t(m)].second;
+                    got.insert(got.end(), mb.begin(), mb.end());
+                }
+                expect(got == lin_dxt5.linear, "low heap linear DXT5: uploaded bytes match exact original linear chain");
+            }
+
+            // 2c. Tight C-heap (4 MiB): GxmSwizzled DXT5 uses scratch, truncates to GXM levels, uploads via upload_device_image, frees immediately.
+            scratch_dev.uploaded_images.clear();
+            scratch_dev.update_texture_calls = 0;
+            scratch_dev.upload_image_calls = 0;
+            {
+                auto* t = new Texture2D();
+                t->width = swiz_dxt5.sw;
+                t->height = swiz_dxt5.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", swiz_dxt5.id, make_entry_asset(swiz_dxt5),
+                                           nullptr) == Load::Loaded,
+                       "low heap swizzled DXT5: loads");
+                expect(scratch_dev.scratch_alloc_calls == 2 && g_live_test_images == 1 && t->staged_image != nullptr &&
+                           !t->staged_image_linear && t->pixels.empty() &&
+                           t->staged_image->size() == swiz_dxt5.gxm_want.size(),
+                       "low heap swizzled DXT5: decodes into scratch and truncates to GXM swizzled chain size");
+                expect(t->gpu() != nullptr && t->staged_image == nullptr && g_live_test_images == 0,
+                       "low heap swizzled DXT5: gpu() uploads and immediately destroys scratch buffer");
+                expect(scratch_dev.upload_image_calls == 1 && scratch_dev.update_texture_calls == 0 &&
+                           scratch_dev.uploaded_images.size() == 1 &&
+                           scratch_dev.uploaded_images[0] == swiz_dxt5.gxm_want,
+                       "low heap swizzled DXT5: uploads exact GXM swizzled bytes via upload_device_image");
+            }
+
+            // 2d. Proactive drop_prefetched(nullptr) when C-heap is low before large decode.
+            {
+                const uint64_t gen = serialize::prefetch::generation().load();
+                const long small_idx = texture_subst::find_listed("sharedassets0.assets", 2, nullptr);
+                expect(small_idx >= 0 && texture_subst::prefetch_stored(small_idx, gen) &&
+                           texture_subst::prefetched_bytes() > 0,
+                       "proactive drop setup: prefetched_bytes > 0");
+                auto* t = new Texture2D();
+                t->width = lin_dxt5.sw;
+                t->height = lin_dxt5.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                           nullptr) == Load::Loaded,
+                       "proactive drop: large decode loads");
+                expect(texture_subst::prefetched_bytes() == 0,
+                       "proactive drop: stale read-ahead dropped before large low-heap decode");
+                expect(t->gpu() != nullptr && g_live_test_images == 0, "proactive drop: scratch freed after gpu()");
+            }
+
+            // 2e. RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS=1 forces scratch even when c_heap_free_bytes() == -1.
+            g_fake_heap_free = -1;
+            radical::test::set_env("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS", "1");
+            scratch_dev.updated_mips.clear();
+            {
+                const int before_calls = scratch_dev.scratch_alloc_calls;
+                auto* t = new Texture2D();
+                t->width = small_dxt5.sw;
+                t->height = small_dxt5.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", small_dxt5.id, make_entry_asset(small_dxt5),
+                                           nullptr) == Load::Loaded,
+                       "SCRATCH_ALWAYS=1: small LZ4 DXT5 loads");
+                expect(scratch_dev.scratch_alloc_calls == before_calls + 1 && g_live_test_images == 1 &&
+                           t->staged_image != nullptr && t->staged_image_linear,
+                       "SCRATCH_ALWAYS=1: forces scratch allocation");
+                expect(t->gpu() != nullptr && g_live_test_images == 0 && scratch_dev.updated_mips.size() == 1 &&
+                           scratch_dev.updated_mips[0].second == small_dxt5.linear,
+                       "SCRATCH_ALWAYS=1: uploads exact bytes and releases scratch immediately");
+            }
+            radical::test::set_env("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS", "");
+
+            // 2f. Scratch allocation returns nullptr (CDRAM low): falls back to normal heap decode cleanly.
+            g_fake_heap_free = int64_t(4) << 20;
+            scratch_dev.fail_scratch = true;
+            scratch_dev.updated_mips.clear();
+            {
+                const int before_calls = scratch_dev.scratch_alloc_calls;
+                auto* t = new Texture2D();
+                t->width = lin_dxt5.sw;
+                t->height = lin_dxt5.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                           nullptr) == Load::Loaded,
+                       "scratch fallback: loads via C-heap when alloc_texture_decode_scratch returns nullptr");
+                expect(scratch_dev.scratch_alloc_calls == before_calls + 1 && t->staged_image == nullptr &&
+                           t->pixels == lin_dxt5.linear && g_live_test_images == 0,
+                       "scratch fallback: falls back cleanly to heap pixels");
+                expect(t->gpu() != nullptr, "scratch fallback: gpu upload succeeds");
+            }
+            scratch_dev.fail_scratch = false;
+
+            // 2g. Paletted P8 under low C-heap: skips scratch when CPU expansion needed, uses scratch when supported.
+            scratch_dev.support_paletted = false;
+            scratch_dev.updated_mips.clear();
+            {
+                const int before_calls = scratch_dev.scratch_alloc_calls;
+                auto* t = new Texture2D();
+                t->width = lin_p8.sw;
+                t->height = lin_p8.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", lin_p8.id, make_entry_asset(lin_p8), nullptr) ==
+                           Load::Loaded,
+                       "low heap P8 unsupported: loads");
+                expect(scratch_dev.scratch_alloc_calls == before_calls && t->staged_image == nullptr &&
+                           t->pixel_format == gfx::Format::RGBA8 && t->pixels == p8_want_rgba,
+                       "low heap P8 unsupported: skips scratch and expands to RGBA8 on CPU");
+                expect(t->gpu() != nullptr && g_live_test_images == 0, "low heap P8 unsupported: gpu upload succeeds");
+            }
+            scratch_dev.support_paletted = true;
+            scratch_dev.updated_mips.clear();
+            {
+                const int before_calls = scratch_dev.scratch_alloc_calls;
+                auto* t = new Texture2D();
+                t->width = lin_p8.sw;
+                t->height = lin_p8.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", lin_p8.id, make_entry_asset(lin_p8), nullptr) ==
+                           Load::Loaded,
+                       "low heap P8 supported: loads");
+                expect(scratch_dev.scratch_alloc_calls == before_calls + 1 && g_live_test_images == 1 &&
+                           t->staged_image != nullptr && t->staged_image_linear && t->pixel_format == gfx::Format::P8,
+                       "low heap P8 supported: decodes raw P8 into scratch");
+                expect(t->gpu() != nullptr && g_live_test_images == 0 && scratch_dev.updated_mips.size() == 1 &&
+                           scratch_dev.updated_mips[0].second == lin_p8.linear,
+                       "low heap P8 supported: uploads exact P8 payload and frees scratch immediately");
+            }
+
+            texture_subst::set_c_heap_probe_for_test(nullptr);
+        }
+
+        render::set_device_for_test(nullptr);
+        texture_subst::close();
+    }
+
     if (g_failed) return 1;
     std::printf("texture_subst: all passed\n");
     return 0;
