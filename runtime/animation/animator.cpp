@@ -5341,9 +5341,9 @@ struct ActiveAnimatorTable {
             return;
         }
         a->active_slot = int32_t(entries.size());
-        // A callback can remove and reinsert an Animator already visited by the pass.
-        // Keep its key stable while the cursor is live so it cannot evaluate twice.
-        if (a->from_scene_file && g_in_update_mode < 0) a->update_seq = 0;
+        // Already-running controllers stay indexed through disable (wants_locked). A genuine
+        // insertion gets a fresh registration even if another controller activated it mid-pass.
+        if (a->from_scene_file) a->update_seq = 0;
         a->active_is_fixed = is_fixed;
         if (is_fixed) fixed_entries.fetch_add(1, std::memory_order_relaxed);
         entries.push_back(a);

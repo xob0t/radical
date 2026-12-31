@@ -231,7 +231,15 @@ void set_renderer_enabled(Renderer* r, bool enabled, bool from_animator) {
 void set_renderer_force_rendering_off(Renderer* r, bool off) {
     if (!r || r->force_rendering_off == off) return;
     r->force_rendering_off = off;
+    if (off) ++g_off_events;
     sync_active_renderer(r);
+}
+
+void set_renderer_shadow_casting_mode(Renderer* r, int32_t mode) {
+    if (!r || r->shadow_casting_mode == mode) return;
+    r->shadow_casting_mode = mode;
+    // A pre-render callback can hide an already culled item without disabling its shadow caster.
+    if (mode == 3) ++g_off_events;
 }
 
 void visibility_forget(Renderer* r) {

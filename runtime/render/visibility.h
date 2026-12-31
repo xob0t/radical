@@ -70,6 +70,7 @@ void visibility_game_object_off(GameObject* go);
 // keeps ActiveRendererTable membership in sync and runs the off-transition above when enabled turns off.
 void set_renderer_enabled(Renderer* r, bool enabled, bool from_animator = false);
 void set_renderer_force_rendering_off(Renderer* r, bool off);
+void set_renderer_shadow_casting_mode(Renderer* r, int32_t mode);
 // A renderer's memory goes: forget it without messages.
 void visibility_forget(Renderer* r);
 // Counts renderers turned off (disabled, deactivated, destroyed) since start-up: a cull's list is rechecked after

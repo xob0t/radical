@@ -20,6 +20,7 @@
 #include "render/shader.h"
 #include "render/skinning.h"
 #include "render/sprite.h"
+#include "render/visibility.h"
 #include "test_env.h"
 #include "gfx/d3d11/hlsl.h"
 
@@ -276,9 +277,11 @@ int run_main_tests() {
 
     const int32_t depth_id = property_id("_CameraDepthTexture");
     Texture* bound_tex = nullptr;
-    auto render_with_depth_blit = [&](const char* label) {
+    auto render_with_depth_blit = [&](const char* label, bool hide_before_draw = false) {
         bound_tex = nullptr;
         CameraHooks hooks;
+        if (hide_before_draw)
+            hooks.pre_render = [&](Camera*) { set_renderer_shadow_casting_mode(top_right_mr, 3); };
         hooks.image_effect_count = [](Camera*) { return 1; };
         hooks.image_effect = [&](Camera*, int, RenderTexture* src, RenderTexture*) {
             if (const PropValue* pv = global_properties().find(depth_id)) bound_tex = pv->texture();
@@ -308,7 +311,8 @@ int run_main_tests() {
     check_pixel(dev, post_out, 48, 48, 255, 128, 255, 4, "ShadowCastingMode.Off still writes into _CameraDepthTexture");
     check_pixel(dev, post_out, 48, 16, 255, 128, 255, 4, "queued mesh with shadows off writes color and depth");
 
-    top_right_mr->shadow_casting_mode = 3;
+    render_with_depth_blit("shadow_mode_in_pre_render", true);
+    check_pixel(dev, post_out, 48, 48, 0, 255, 255, 2, "ShadowsOnly in OnPreRender hides the culled mesh");
     queue_mesh(top_right_mesh, 0, bottom_right, &opaque_mat, 0, cam, nullptr, 3);
     render_with_depth_blit("shadow_mode_shadows_only");
     check_pixel(dev, post_out, 48, 48, 0, 255, 255, 2, "ShadowsOnly renderer leaves camera color and depth clear");

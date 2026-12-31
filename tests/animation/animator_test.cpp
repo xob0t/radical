@@ -3759,6 +3759,18 @@ int main() {
         expect(near(early_go->transform()->local_position.x, 11.0f),
                "active index: earlier-creation Animator evaluates on the following frame");
 
+        // A serialized controller registers when activated, even if it was loaded before the driver.
+        anim::set_controller(driver_a, drv_late_ctrl);
+        early_go->set_active_self(false);
+        step(1, 0.1f);
+        expect(!early_go->active_in_hierarchy(), "scene controller starts inactive");
+        early_a->from_scene_file = true;
+        early_go->transform()->set_local_position({0, 0, 0});
+        anim::set_controller(driver_a, simple_ctrl(act_clip("ActivateScene", "early_go")));
+        step(1, 0.1f);
+        expect(early_go->active_in_hierarchy() && near(early_go->transform()->local_position.x, 11.0f),
+               "active index: scene Animator registered mid-pass uses its new activation order");
+
         // 6. Retiring a detached Animator that still had was_active=true cleans up its index slot.
         retire_object(parent);  // unlinks child? parent unlink only affects parent's components
         retire_object(child);   // unlinks ca while ca->runtime->was_active == true
