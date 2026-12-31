@@ -2425,9 +2425,12 @@ RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::BakeMesh_Injected(System.IntP
     bake_mesh(object_cast<ParticleSystemRenderer>(self), object_cast<Camera>(camera), options,
               object_cast<render::Mesh>(mesh));
 }
-// BakeTrailsMesh: trails aren't simulated, so an empty mesh.
+// BakeTrailsMesh: trails aren't simulated, so an empty mesh (flush pending catchup first for consistency).
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::BakeTrailsMesh_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.ParticleSystemBakeMeshOptions)",
               void, psr_bake_trails_mesh, (intptr_t self, intptr_t mesh, intptr_t camera, int32_t options)) {
+    if (auto* r = object_cast<ParticleSystemRenderer>(self)) {
+        if (ParticleSystem* ps = system_of(r); ps && ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
+    }
     if (auto* m = object_cast<render::Mesh>(mesh)) m->clear(false);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_mesh_Injected(System.IntPtr)", intptr_t, psr_get_mesh,

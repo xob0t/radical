@@ -373,6 +373,11 @@ MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
         uv_bytes.size() == size_t(nv) * sizeof(Vector2))
         std::memcpy(t.uv.data(), uv_bytes.data(), uv_bytes.size());
     for (const Vector3& p : t.pos) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            t.has_z = true;
+            t.max_abs_x = t.max_abs_y = t.max_abs_z = std::numeric_limits<float>::infinity();
+            break;
+        }
         if (p.z != 0.0f) t.has_z = true;
         t.max_abs_x = std::max(t.max_abs_x, std::fabs(p.x));
         t.max_abs_y = std::max(t.max_abs_y, std::fabs(p.y));
@@ -591,72 +596,6 @@ inline const render::Sprite* live_sprite(int32_t id) {
     if (!id) return nullptr;
     Object* o = find_object(id);
     return (o && !o->is_destroyed() && o->class_id == ClassID::Sprite) ? static_cast<const render::Sprite*>(o) : nullptr;
-}
-
-void ensure_sprite_sheet_cache(const TextureSheetModule& ts) {
-    const uint64_t rep = object_retire_epoch();
-    const uint64_t tgen = render::texture_state_generation();
-    if (ts.cache_retire_epoch == rep && ts.cache_tex_gen == tgen && ts.cache_ids == ts.sprite_ids) return;
-    const bool had_prev = (ts.cache_retire_epoch != ~uint64_t(0));
-    bool changed = !had_prev || ts.cache_frames.size() != ts.sprite_ids.size();
-    ts.cache_retire_epoch = rep;
-    ts.cache_tex_gen = tgen;
-    ts.cache_ids = ts.sprite_ids;
-    ts.cache_frames.resize(ts.sprite_ids.size());
-    ts.cache_first_sprite = nullptr;
-    render::Texture* new_first_tex = nullptr;
-    int32_t new_first_tex_id = 0;
-    float ax_hi = 0.0f, ay_hi = 0.0f;
-    float min_px = 0.5f, max_px = 0.5f, min_py = 0.5f, max_py = 0.5f;
-    float ref_w = 0.0f;
-    bool any_missing = false;
-    for (size_t i = 0; i < ts.sprite_ids.size(); i++) {
-        ResolvedSpriteFrame rf;
-        if (const render::Sprite* sp = live_sprite(ts.sprite_ids[i])) {
-            if (i == 0) {
-                ts.cache_first_sprite = sp;
-                if (sp->texture && !sp->texture->is_destroyed()) {
-                    new_first_tex = sp->texture;
-                    new_first_tex_id = sp->texture->instance_id;
-                }
-            }
-            const Vector4 uv = sp->outer_uvs();
-            rf.u0 = uv.x; rf.v0 = uv.y; rf.u1 = uv.z; rf.v1 = uv.w;
-            // Unity's Sprites-mode TextureSheetAnimation uses each sprite's tight textureRect (when valid, else rect),
-            // scaled relative to the first live sprite's world width (width / ppu).
-            const Rect& sr = (sp->texture_rect.width > 0.0f && sp->texture_rect.height > 0.0f) ? sp->texture_rect : sp->rect;
-            if (sr.width > 0.0f && sr.height > 0.0f) {
-                const float ppu = sp->pixels_per_unit > 0.0f ? sp->pixels_per_unit : 100.0f;
-                const float sw = sr.width / ppu;
-                const float sh = sr.height / ppu;
-                if (ref_w <= 0.0f) ref_w = sw;
-                rf.aspect_x = sw / ref_w;
-                rf.aspect_y = sh / ref_w;
-            }
-            rf.px = sp->pivot_norm.x;
-            rf.py = sp->pivot_norm.y;
-            ax_hi = std::max(ax_hi, rf.aspect_x);
-            ay_hi = std::max(ay_hi, rf.aspect_y);
-            min_px = std::min(min_px, rf.px);
-            max_px = std::max(max_px, rf.px);
-            min_py = std::min(min_py, rf.py);
-            max_py = std::max(max_py, rf.py);
-        } else {
-            any_missing = true;
-        }
-        if (!changed && !(ts.cache_frames[i] == rf)) changed = true;
-        ts.cache_frames[i] = rf;
-    }
-    if (new_first_tex != ts.cache_first_tex || new_first_tex_id != ts.cache_first_tex_id) changed = true;
-    ts.cache_first_tex = new_first_tex;
-    ts.cache_first_tex_id = new_first_tex_id;
-    if (changed) ++ts.cache_content_version;
-    ts.cache_max_ax = any_missing ? std::max(1.0f, ax_hi) : (ax_hi > 0.0f ? ax_hi : 1.0f);
-    ts.cache_max_ay = any_missing ? std::max(1.0f, ay_hi) : (ay_hi > 0.0f ? ay_hi : 1.0f);
-    ts.cache_min_px = min_px;
-    ts.cache_max_px = max_px;
-    ts.cache_min_py = min_py;
-    ts.cache_max_py = max_py;
 }
 
 struct CameraBasis {
@@ -1001,6 +940,81 @@ void resolve_camera_view(const Camera* cur_cam, CameraBasis& out_basis, Particle
 void detach_persistent_vb(const ParticleSystemRenderer* r, bool flush = true);
 
 }  // namespace
+
+void ensure_sprite_sheet_cache(const TextureSheetModule& ts) {
+    const uint64_t rep = object_retire_epoch();
+    const uint64_t tgen = render::texture_state_generation();
+    if (ts.cache_retire_epoch == rep && ts.cache_tex_gen == tgen && ts.cache_ids == ts.sprite_ids) return;
+    const bool had_prev = (ts.cache_retire_epoch != ~uint64_t(0));
+    bool changed = !had_prev || ts.cache_frames.size() != ts.sprite_ids.size();
+    ts.cache_retire_epoch = rep;
+    ts.cache_tex_gen = tgen;
+    ts.cache_ids = ts.sprite_ids;
+    ts.cache_frames.resize(ts.sprite_ids.size());
+    ts.cache_first_sprite = nullptr;
+    render::Texture* new_first_tex = nullptr;
+    int32_t new_first_tex_id = 0;
+    float ax_hi = 0.0f, ay_hi = 0.0f;
+    float min_px = 0.5f, max_px = 0.5f, min_py = 0.5f, max_py = 0.5f;
+    float ref_w = 0.0f;
+    bool any_missing = false;
+    for (size_t i = 0; i < ts.sprite_ids.size(); i++) {
+        ResolvedSpriteFrame rf;
+        if (const render::Sprite* sp = live_sprite(ts.sprite_ids[i])) {
+            if (i == 0) {
+                ts.cache_first_sprite = sp;
+                if (sp->texture && !sp->texture->is_destroyed()) {
+                    new_first_tex = sp->texture;
+                    new_first_tex_id = sp->texture->instance_id;
+                }
+            }
+            const Vector4 uv = sp->outer_uvs();
+            rf.u0 = uv.x; rf.v0 = uv.y; rf.u1 = uv.z; rf.v1 = uv.w;
+            // Unity's Sprites-mode TextureSheetAnimation uses each sprite's tight textureRect (when valid, else rect),
+            // scaled relative to the first live sprite's world width (width / ppu).
+            const Rect& sr = (sp->texture_rect.width > 0.0f && sp->texture_rect.height > 0.0f) ? sp->texture_rect : sp->rect;
+            if (sr.width > 0.0f && sr.height > 0.0f) {
+                const float ppu = sp->pixels_per_unit > 0.0f ? sp->pixels_per_unit : 100.0f;
+                const float sw = sr.width / ppu;
+                const float sh = sr.height / ppu;
+                if (ref_w <= 0.0f) ref_w = sw;
+                rf.aspect_x = sw / ref_w;
+                rf.aspect_y = sh / ref_w;
+            }
+            rf.px = sp->pivot_norm.x;
+            rf.py = sp->pivot_norm.y;
+            ax_hi = std::max(ax_hi, rf.aspect_x);
+            ay_hi = std::max(ay_hi, rf.aspect_y);
+            min_px = std::min(min_px, rf.px);
+            max_px = std::max(max_px, rf.px);
+            min_py = std::min(min_py, rf.py);
+            max_py = std::max(max_py, rf.py);
+        } else {
+            any_missing = true;
+        }
+        if (!changed && !(ts.cache_frames[i] == rf)) changed = true;
+        ts.cache_frames[i] = rf;
+    }
+    if (new_first_tex != ts.cache_first_tex || new_first_tex_id != ts.cache_first_tex_id) changed = true;
+    ts.cache_first_tex = new_first_tex;
+    ts.cache_first_tex_id = new_first_tex_id;
+    if (changed) ++ts.cache_content_version;
+    ts.cache_max_ax = any_missing ? std::max(1.0f, ax_hi) : (ax_hi > 0.0f ? ax_hi : 1.0f);
+    ts.cache_max_ay = any_missing ? std::max(1.0f, ay_hi) : (ay_hi > 0.0f ? ay_hi : 1.0f);
+    ts.cache_min_px = min_px;
+    ts.cache_max_px = max_px;
+    ts.cache_min_py = min_py;
+    ts.cache_max_py = max_py;
+}
+
+bool renderer_mesh_max_abs(const ParticleSystemRenderer* r, Vector3& out_max_abs) {
+    if (!r || r->render_mode != 4) return false;
+    const MeshTemplate* mt = mesh_template(r);
+    if (!mt) return false;
+    if (!std::isfinite(mt->max_abs_x) || !std::isfinite(mt->max_abs_y) || !std::isfinite(mt->max_abs_z)) return false;
+    out_max_abs = {mt->max_abs_x, mt->max_abs_y, mt->max_abs_z};
+    return true;
+}
 
 int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, float speed, int32_t frames) {
     if (frames <= 1) return 0;
@@ -1411,7 +1425,8 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
 void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
     center = {0, 0, 0};
     extents = {0, 0, 0};
-    const ParticleSystem* ps = system_of(this);
+    ParticleSystem* ps = system_of(this);
+    if (ps && ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     if (!ps || ps->particles.empty()) return;
     Frame f;
     if (!make_render_frame(ps, 0, f)) return;
@@ -1435,7 +1450,8 @@ void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& exte
 void ParticleSystemRenderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
     center = {0, 0, 0};
     extents = {0, 0, 0};
-    const ParticleSystem* ps = system_of(this);
+    ParticleSystem* ps = system_of(this);
+    if (ps && ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     if (!ps || ps->particles.empty()) return;
     Frame f;
     if (!make_render_frame(ps, 0, f)) return;
@@ -3928,6 +3944,7 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
     // and bake them themselves).
     if (!r || r->is_destroyed() || r->render_mode == 5) return true;
     ParticleSystem* ps = system_of(r);
+    if (ps && ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     if (!ps || ps->particles.empty()) return true;
     const Transform* t = r->game_object ? r->game_object->transform() : nullptr;
     if (!t) return true;

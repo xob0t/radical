@@ -616,7 +616,12 @@ public:
     Vector3 last_world_pos{0, 0, 0};
     bool has_last_pos = false;
     Vector3 emitter_velocity{0, 0, 0};
-    mutable float cached_cull_radius = -1.0f;  // <0: dirty; +inf: uncullable; >=0: conservative local radius
+    struct CullBoundsCache {
+        float motion_radius = -1.0f;  // <0: dirty; +inf: uncullable; >=0: conservative shape + motion local radius
+        float max_size = 0.0f;        // conservative local max particle size
+        float max_speed = 0.0f;       // conservative local max particle speed (+inf if unbounded)
+    };
+    mutable CullBoundsCache cached_cull_bounds;
 
     std::vector<Particle> particles;  // live particles; capacity grows to max particles
     std::unique_ptr<ParticlePhysicsState> physics_state;

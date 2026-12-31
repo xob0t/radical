@@ -2926,7 +2926,7 @@ void ParticleSystem::on_retire() {
     physics_state.reset();
     has_nonzero_av = false;
     culled_elapsed_time = 0.0f;
-    cached_cull_radius = -1.0f;
+    cached_cull_bounds = {};
     sub_instances.clear();
     ++geometry_version;
     Component::on_retire();
@@ -3079,7 +3079,7 @@ SystemConfig& ParticleSystem::edit() {
     if (!config) config = std::make_shared<SystemConfig>();
     if (config.use_count() > 1) config = std::make_shared<SystemConfig>(*config);
     ++geometry_version;
-    cached_cull_radius = -1.0f;
+    cached_cull_bounds = {};
     return *config;
 }
 
@@ -3815,7 +3815,7 @@ EffectiveCullMode effective_cull_mode(const ParticleSystem* ps) {
     if ((c.collision && c.collision.raw()->enabled) || (c.trigger && c.trigger.raw()->enabled) ||
         (c.sub_emitters && c.sub_emitters.raw()->enabled))
         return EffectiveCullMode::AlwaysSimulate;
-    if (!m.looping && m.stop_action != 0) return EffectiveCullMode::AlwaysSimulate;
+    if ((!m.looping || !ps->emitting) && m.stop_action != 0) return EffectiveCullMode::AlwaysSimulate;
     switch (m.culling_mode) {
         case 0:  // Automatic: PauseAndCatchup only for deterministic looping local systems with no stop action.
             if (m.looping && m.stop_action == 0 && m.simulation_space == 0)
@@ -3952,53 +3952,119 @@ void build_cull_cameras(std::vector<CullCamera>& out) {
     }
 }
 
+inline bool finite_vec3(const Vector3& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+inline float safe_abs(float v) {
+    return std::isfinite(v) ? std::fabs(v) : std::numeric_limits<float>::infinity();
+}
+
+inline float safe_max(float a, float b) {
+    if (!std::isfinite(a) || !std::isfinite(b)) return std::numeric_limits<float>::infinity();
+    return a > b ? a : b;
+}
+
 float max_abs_curve(const MinMaxCurve& cv) {
+    constexpr float kInf = std::numeric_limits<float>::infinity();
     auto curve_max_abs = [](const Curve& cur) -> float {
-        float m = 0.0f;
-        for (const NativeKeyframe& k : cur.keys) m = std::max(m, std::fabs(k.value));
-        return m * 1.25f;  // margin for Hermite tangent overshoot between keyframes
+        if (!std::isfinite(cur.first_value) || !std::isfinite(cur.last_value)) return kInf;
+        float m = safe_max(safe_abs(cur.first_value), safe_abs(cur.last_value));
+        for (const NativeKeyframe& k : cur.keys) {
+            if (!std::isfinite(k.time) || !std::isfinite(k.value) || std::isnan(k.in_tangent) ||
+                std::isnan(k.out_tangent))
+                return kInf;
+            m = safe_max(m, std::fabs(k.value));
+        }
+        // Each cubic Hermite segment evaluates c0 + u*(c1 + u*(c2 + u*c3)) for u in [0, 1],
+        // so |c0| + |c1| + |c2| + |c3| is an exact upper bound over the entire segment (covering
+        // tangent overshoot even when endpoint key values are 0).
+        for (const Curve::Seg& s : cur.segs) {
+            if (!std::isfinite(s.t0) || !std::isfinite(s.inv_dt) || !std::isfinite(s.c0) || !std::isfinite(s.c1) ||
+                !std::isfinite(s.c2) || !std::isfinite(s.c3))
+                return kInf;
+            const float seg_bound = std::fabs(s.c0) + std::fabs(s.c1) + std::fabs(s.c2) + std::fabs(s.c3);
+            m = safe_max(m, seg_bound);
+        }
+        return m;
     };
     switch (cv.mode) {
-        case kConstant: return std::fabs(cv.scalar);
-        case kTwoConstants: return std::max(std::fabs(cv.scalar), std::fabs(cv.min_scalar));
-        case kCurve: return curve_max_abs(cv.max_curve()) * std::fabs(cv.scalar);
-        case kTwoCurves:
-            return std::max(curve_max_abs(cv.min_curve()), curve_max_abs(cv.max_curve())) * std::fabs(cv.scalar);
-        default: return std::max(std::fabs(cv.scalar), std::fabs(cv.min_scalar));
+        case kConstant:
+            return safe_abs(cv.scalar);
+        case kTwoConstants:
+            return safe_max(safe_abs(cv.scalar), safe_abs(cv.min_scalar));
+        case kCurve: {
+            const float sc = safe_abs(cv.scalar);
+            if (!std::isfinite(sc)) return kInf;
+            if (!cv.curves) return 0.0f;
+            const float cm = curve_max_abs(cv.max_curve());
+            if (!std::isfinite(cm)) return kInf;
+            return cm * sc;
+        }
+        case kTwoCurves: {
+            const float sc = safe_abs(cv.scalar);
+            if (!std::isfinite(sc)) return kInf;
+            if (!cv.curves) return 0.0f;
+            const float cm = safe_max(curve_max_abs(cv.min_curve()), curve_max_abs(cv.max_curve()));
+            if (!std::isfinite(cm)) return kInf;
+            return cm * sc;
+        }
+        default:
+            return safe_max(safe_abs(cv.scalar), safe_abs(cv.min_scalar));
     }
 }
 
-float conservative_local_radius(const ParticleSystem* ps) {
-    if (ps->cached_cull_radius >= 0.0f) return ps->cached_cull_radius;
+ParticleSystem::CullBoundsCache conservative_cull_bounds(const ParticleSystem* ps) {
+    if (ps->cached_cull_bounds.motion_radius >= 0.0f) return ps->cached_cull_bounds;
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    auto mark_uncullable = [&]() {
+        ps->cached_cull_bounds = {kInf, kInf, kInf};
+        return ps->cached_cull_bounds;
+    };
     const SystemConfig& c = ps->cfg();
     const MainModule& m = c.main;
     const ShapeModule& s = c.shape;
     if (s.enabled && (s.type == kMesh || s.type == kMeshRenderer || s.type == kSkinnedMeshRenderer ||
                       s.type == kSprite || s.type == kSpriteRenderer)) {
-        ps->cached_cull_radius = std::numeric_limits<float>::infinity();
-        return ps->cached_cull_radius;
+        return mark_uncullable();
     }
+
+    float inherit_speed = 0.0f;
+    if (c.inherit_velocity && c.inherit_velocity.raw()->enabled) {
+        // Dynamic emitter velocity (Transform / Rigidbody) is unbounded statically: never falsely cull.
+        if (m.emitter_velocity_mode != 2) return mark_uncullable();
+        if (!finite_vec3(m.custom_emitter_velocity)) return mark_uncullable();
+        const float iv_k = max_abs_curve(c.inherit_velocity.raw()->curve);
+        if (!std::isfinite(iv_k)) return mark_uncullable();
+        inherit_speed = length(m.custom_emitter_velocity) * iv_k;
+        if (!std::isfinite(inherit_speed)) return mark_uncullable();
+    }
+
     const float max_life = max_abs_curve(m.start_lifetime);
-    const float max_speed = max_abs_curve(m.start_speed);
+    const float max_speed = max_abs_curve(m.start_speed) + inherit_speed;
     float max_size = max_abs_curve(m.start_size);
     if (m.size3d) {
-        max_size = std::max({max_size, max_abs_curve(m.start_size_y), max_abs_curve(m.start_size_z)});
+        max_size = safe_max(max_size, safe_max(max_abs_curve(m.start_size_y), max_abs_curve(m.start_size_z)));
     }
     if (c.size && c.size.raw()->enabled) {
         const SizeModule& sm = *c.size.raw();
         float ms = max_abs_curve(sm.x);
-        if (sm.separate_axes) ms = std::max({ms, max_abs_curve(sm.y), max_abs_curve(sm.z)});
-        max_size *= std::max(1.0f, ms);
+        if (sm.separate_axes) ms = safe_max(ms, safe_max(max_abs_curve(sm.y), max_abs_curve(sm.z)));
+        max_size *= safe_max(1.0f, ms);
     }
     if (c.size_by_speed && c.size_by_speed.raw()->enabled) {
         const SizeBySpeedModule& sbs = *c.size_by_speed.raw();
         float ms = max_abs_curve(sbs.x);
-        if (sbs.separate_axes) ms = std::max({ms, max_abs_curve(sbs.y), max_abs_curve(sbs.z)});
-        max_size *= std::max(1.0f, ms);
+        if (sbs.separate_axes) ms = safe_max(ms, safe_max(max_abs_curve(sbs.y), max_abs_curve(sbs.z)));
+        max_size *= safe_max(1.0f, ms);
     }
+    if (!std::isfinite(max_life) || !std::isfinite(max_speed) || !std::isfinite(max_size)) return mark_uncullable();
 
     float shape_r = 0.0f;
     if (s.enabled) {
+        if (!finite_vec3(s.scale) || !finite_vec3(s.position) || !finite_vec3(s.rotation) ||
+            !std::isfinite(s.random_position))
+            return mark_uncullable();
         float base = 0.0f;
         switch (s.type) {
             case kSphere:
@@ -4008,16 +4074,16 @@ float conservative_local_radius(const ParticleSystem* ps) {
             case kCircle:
             case kCircleEdge:
             case kSingleSidedEdge:
-                base = std::fabs(s.radius.value);
+                base = safe_abs(s.radius.value);
                 break;
             case kDonut:
-                base = std::fabs(s.radius.value) + std::fabs(s.donut_radius);
+                base = safe_abs(s.radius.value) + safe_abs(s.donut_radius);
                 break;
             case kCone:
             case kConeShell:
             case kConeVolume:
             case kConeVolumeShell:
-                base = std::fabs(s.radius.value) + std::fabs(s.length);
+                base = safe_abs(s.radius.value) + safe_abs(s.length);
                 break;
             case kBox:
             case kBoxShell:
@@ -4026,24 +4092,28 @@ float conservative_local_radius(const ParticleSystem* ps) {
                 base = 0.867f;  // sqrt(3) / 2
                 break;
             default:
-                base = std::fabs(s.radius.value);
+                base = safe_abs(s.radius.value);
                 break;
         }
-        const float max_ss = std::max({std::fabs(s.scale.x), std::fabs(s.scale.y), std::fabs(s.scale.z)});
-        shape_r = base * max_ss + length(s.position) + std::max(0.0f, s.random_position);
+        const float max_ss = safe_max(safe_abs(s.scale.x), safe_max(safe_abs(s.scale.y), safe_abs(s.scale.z)));
+        shape_r = base * max_ss + length(s.position) + (s.random_position > 0.0f ? s.random_position : 0.0f);
+        if (!std::isfinite(shape_r)) return mark_uncullable();
     }
 
     float speed_mod_max = 1.0f;
     float vel_extra = 0.0f;
     float orb_extra = 0.0f;
+    float orb_omega = 0.0f;
     if (c.velocity && c.velocity.raw()->enabled) {
         const VelocityModule& v = *c.velocity.raw();
-        speed_mod_max = std::max(1.0f, max_abs_curve(v.speed_modifier));
+        speed_mod_max = safe_max(1.0f, max_abs_curve(v.speed_modifier));
         const float vx = max_abs_curve(v.x), vy = max_abs_curve(v.y), vz = max_abs_curve(v.z);
         vel_extra += std::sqrt(vx * vx + vy * vy + vz * vz);
         vel_extra += max_abs_curve(v.radial);
         const float ox = max_abs_curve(v.offset_x), oy = max_abs_curve(v.offset_y), oz = max_abs_curve(v.offset_z);
         orb_extra = 2.0f * std::sqrt(ox * ox + oy * oy + oz * oz);
+        const float wx = max_abs_curve(v.orbital_x), wy = max_abs_curve(v.orbital_y), wz = max_abs_curve(v.orbital_z);
+        orb_omega = std::sqrt(wx * wx + wy * wy + wz * wz);
     }
     float accel = 9.81f * max_abs_curve(m.gravity_modifier);
     if (c.force && c.force.raw()->enabled) {
@@ -4054,41 +4124,101 @@ float conservative_local_radius(const ParticleSystem* ps) {
     float noise_speed = 0.0f;
     if (c.noise && c.noise.raw()->enabled) {
         const NoiseModule& nm = *c.noise.raw();
-        const float ns = nm.separate_axes ? std::max(max_abs_curve(nm.strength), max_abs_curve(nm.strength_y))
+        const float ns = nm.separate_axes ? safe_max(max_abs_curve(nm.strength), max_abs_curve(nm.strength_y))
                                           : max_abs_curve(nm.strength);
         noise_speed = 1.415f * ns * max_abs_curve(nm.position_amount);
+    }
+    if (!std::isfinite(speed_mod_max) || !std::isfinite(vel_extra) || !std::isfinite(orb_extra) ||
+        !std::isfinite(orb_omega) || !std::isfinite(accel) || !std::isfinite(noise_speed)) {
+        return mark_uncullable();
     }
     const float motion_r =
         ((max_speed + vel_extra + noise_speed) * max_life + 0.5f * accel * max_life * max_life) * speed_mod_max +
         orb_extra;
-    const float visual_r = 0.87f * max_size;
-    const float r = (shape_r + motion_r + visual_r) * 1.15f + 0.5f;
-    ps->cached_cull_radius = (std::isfinite(r) && r <= 1e6f) ? r : std::numeric_limits<float>::infinity();
-    return ps->cached_cull_radius;
+    const float local_motion_r = shape_r + motion_r;
+    if (!std::isfinite(local_motion_r) || local_motion_r > 1e6f || max_size > 1e6f) return mark_uncullable();
+    const float max_speed_bound =
+        (max_speed + vel_extra + noise_speed + accel * max_life + orb_omega * local_motion_r) * speed_mod_max;
+    ps->cached_cull_bounds = {local_motion_r, max_size, std::isfinite(max_speed_bound) ? max_speed_bound : kInf};
+    return ps->cached_cull_bounds;
 }
 
 bool system_visible_for_culling(const ParticleSystem* ps, const Transform* t, const Vector3& emitter_pos,
                                 const std::vector<CullCamera>& cams) {
     if (cams.empty() || !ps || !ps->game_object || !t) return true;
+    if (!finite_vec3(emitter_pos)) return true;
     const ParticleSystemRenderer* psr = renderer_of(ps);
     // Renderer-less synthetic/script-driven systems are never culled; an attached disabled/None renderer is invisible.
     if (!psr) return true;
     if (!psr->enabled || psr->force_rendering_off || psr->render_mode == 5) return false;
     if (psr->render_mode != 4 && psr->min_particle_size > 0.0f) return true;
+    if (!finite_vec3(psr->pivot)) return true;
 
     const uint32_t layer_bit = 1u << (ps->game_object->layer & 31);
-    const float local_r = conservative_local_radius(ps);
-    if (!std::isfinite(local_r)) return true;
+    const ParticleSystem::CullBoundsCache cb = conservative_cull_bounds(ps);
+    if (!std::isfinite(cb.motion_radius) || !std::isfinite(cb.max_size)) return true;
 
     const SystemConfig& c = ps->cfg();
     const MainModule& m = c.main;
     const Vector3 sc = (m.scaling_mode == 0 || m.scaling_mode == 2) ? fast_transform_lossy_scale(t) : t->local_scale;
-    const float max_s = std::max({1.0f, std::fabs(sc.x), std::fabs(sc.y), std::fabs(sc.z)});
-    float world_r = local_r * max_s;
-    if (psr->render_mode == 1) {  // Stretched billboard can extend along velocity / lengthScale.
-        world_r = world_r * std::max(1.0f, std::fabs(psr->length_scale)) + std::fabs(psr->velocity_scale) * 2.0f;
+    if (!finite_vec3(sc)) return true;
+    float max_s = safe_max(1.0f, safe_max(safe_abs(sc.x), safe_max(safe_abs(sc.y), safe_abs(sc.z))));
+    if (m.simulation_space == 2 && m.custom_space_id) {
+        Object* co = find_object(m.custom_space_id);
+        if (co && !co->is_destroyed() &&
+            (co->class_id == ClassID::Transform || co->class_id == ClassID::RectTransform)) {
+            const Vector3 csc = fast_transform_lossy_scale(static_cast<const Transform*>(co));
+            if (!finite_vec3(csc)) return true;
+            max_s = safe_max(max_s, safe_max(safe_abs(csc.x), safe_max(safe_abs(csc.y), safe_abs(csc.z))));
+        }
     }
-    if (!std::isfinite(world_r)) return true;
+    if (!std::isfinite(max_s)) return true;
+
+    // Conservative visual reach per particle covering renderer pivot, Sprites-mode TextureSheetModule aspect/pivot,
+    // Stretched billboard lengthScale + velocityScale, and Mesh-mode local vertex extents.
+    float max_ax = 1.0f, max_ay = 1.0f;
+    float sprite_piv_x = 0.0f, sprite_piv_y = 0.0f;
+    if (c.texture_sheet && c.texture_sheet.raw()->enabled && c.texture_sheet.raw()->mode == 1 &&
+        !c.texture_sheet.raw()->sprite_ids.empty()) {
+        const TextureSheetModule& ts = *c.texture_sheet.raw();
+        ensure_sprite_sheet_cache(ts);
+        if (!std::isfinite(ts.cache_max_ax) || !std::isfinite(ts.cache_max_ay) || !std::isfinite(ts.cache_min_px) ||
+            !std::isfinite(ts.cache_max_px) || !std::isfinite(ts.cache_min_py) || !std::isfinite(ts.cache_max_py))
+            return true;
+        max_ax = ts.cache_max_ax;
+        max_ay = ts.cache_max_ay;
+        sprite_piv_x = safe_max(std::fabs(ts.cache_min_px - 0.5f), std::fabs(ts.cache_max_px - 0.5f));
+        sprite_piv_y = safe_max(std::fabs(ts.cache_min_py - 0.5f), std::fabs(ts.cache_max_py - 0.5f));
+    }
+
+    float visual_world_r = 0.0f;
+    if (psr->render_mode == 1) {  // Stretched billboard
+        if (!std::isfinite(psr->length_scale) || !std::isfinite(psr->velocity_scale)) return true;
+        const float abs_len = std::fabs(psr->length_scale);
+        const float abs_vel = std::fabs(psr->velocity_scale);
+        if (abs_vel > 0.0f && !std::isfinite(cb.max_speed)) return true;
+        const float size_w = cb.max_size * max_s;
+        const float speed_w = (abs_vel > 0.0f) ? (cb.max_speed * max_s) : 0.0f;
+        const float piv_w = size_w * length(psr->pivot);
+        const float hx = 0.5f * (size_w * max_ax * abs_len + speed_w * abs_vel) + size_w * max_ax * sprite_piv_x;
+        const float hy = 0.5f * size_w * max_ay + size_w * max_ay * sprite_piv_y;
+        visual_world_r = std::sqrt(hx * hx + hy * hy) + piv_w;
+    } else if (psr->render_mode == 4) {  // Mesh
+        Vector3 mesh_max_abs{0, 0, 0};
+        if (!renderer_mesh_max_abs(psr, mesh_max_abs)) return true;
+        const float reach_x = std::fabs(psr->pivot.x) + max_ax * (mesh_max_abs.x + sprite_piv_x);
+        const float reach_y = std::fabs(psr->pivot.y) + max_ay * (mesh_max_abs.y + sprite_piv_y);
+        const float reach_z = std::fabs(psr->pivot.z) + max_ax * mesh_max_abs.z;
+        visual_world_r = cb.max_size * max_s * std::sqrt(reach_x * reach_x + reach_y * reach_y + reach_z * reach_z);
+    } else {  // Billboard / HorizontalBillboard / VerticalBillboard
+        const float reach_x = std::fabs(psr->pivot.x) + max_ax * (0.5f + sprite_piv_x);
+        const float reach_y = std::fabs(psr->pivot.y) + max_ay * (0.5f + sprite_piv_y);
+        const float reach_z = std::fabs(psr->pivot.z);
+        visual_world_r = cb.max_size * max_s * std::sqrt(reach_x * reach_x + reach_y * reach_y + reach_z * reach_z);
+    }
+
+    const float world_r = (cb.motion_radius * max_s + visual_world_r) * 1.15f + 0.5f;
+    if (!std::isfinite(world_r) || world_r > 1e7f) return true;
     const Vector3 emit_ext{world_r, world_r, world_r};
 
     for (const CullCamera& cc : cams) {
@@ -4097,11 +4227,13 @@ bool system_visible_for_culling(const ParticleSystem* ps, const Transform* t, co
     }
     if (!ps->particles.empty()) {
         Vector3 live_c{0, 0, 0}, live_e{0, 0, 0};
-        if (renderer_world_bounds(psr, live_c, live_e, int64_t(player::state.frame_count))) {
-            for (const CullCamera& cc : cams) {
-                if (!(cc.culling_mask & layer_bit)) continue;
-                if (cc.intersects_aabb(live_c, live_e)) return true;
-            }
+        // Conservatively treat uncomputable or non-finite live particle bounds as visible (never falsely cull).
+        if (!renderer_world_bounds(psr, live_c, live_e, int64_t(player::state.frame_count))) return true;
+        if (!finite_vec3(live_c) || !finite_vec3(live_e) || live_e.x < 0.0f || live_e.y < 0.0f || live_e.z < 0.0f)
+            return true;
+        for (const CullCamera& cc : cams) {
+            if (!(cc.culling_mask & layer_bit)) continue;
+            if (cc.intersects_aabb(live_c, live_e)) return true;
         }
     }
     return false;
@@ -4414,7 +4546,27 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         const SystemConfig& cfg = ps->cfg();
         const MainModule& m = cfg.main;
         const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
-        if (!(d > 0)) continue;
+        if (!(d > 0)) {
+            if (ps->culled_elapsed_time > 0.0f) {
+                bool visible = true;
+                if (cull_on && !is_sub) {
+                    const EffectiveCullMode cm = effective_cull_mode(ps);
+                    if (cm != EffectiveCullMode::AlwaysSimulate) {
+                        if (!cameras_built) {
+                            build_cull_cameras(g_cull_cameras);
+                            cameras_built = true;
+                        }
+                        if (!g_cull_cameras.empty()) {
+                            const Transform* t0 = ps->game_object->transform();
+                            const Vector3 pos0 = t0 ? fast_transform_pos(t0) : Vector3{0, 0, 0};
+                            visible = system_visible_for_culling(ps, t0, pos0, g_cull_cameras);
+                        }
+                    }
+                }
+                if (visible) flush_culled_catchup_impl(ps, max_step);
+            }
+            continue;
+        }
         if (cfg.sub_emitters && cfg.sub_emitters.raw()->enabled) {
             for (const SubEmitter& e : cfg.sub_emitters.raw()->emitters) {
                 if (!e.system_id) continue;
@@ -4428,7 +4580,7 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         const Transform* t = ps->game_object->transform();
         const Vector3 pos = t ? fast_transform_pos(t) : Vector3{0, 0, 0};
 
-        if (cull_on) {
+        if (cull_on && !is_sub) {
             const EffectiveCullMode cm = effective_cull_mode(ps);
             if (cm != EffectiveCullMode::AlwaysSimulate) {
                 if (!cameras_built) {

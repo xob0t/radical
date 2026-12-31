@@ -8475,6 +8475,253 @@ RADICAL_TEST_MAIN() {
             set_particles_cull_for_test(-1);
         }
 
+        // 5b. BakeMesh (with disabled renderer, e.g. UIParticle) and Renderer bounds flush pending culled catchup.
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+            auto [g_ba, ps_ba, pr_ba] = make_cull_ps("bake_auto", {0, 0, 0}, 0);
+            auto [g_bc, ps_bc, pr_bc] = make_cull_ps("bake_catch", {0, 0, 0}, 1);
+            pr_ba->enabled = false;
+            pr_bc->enabled = false;
+            auto [g_bl, ps_bl, pr_bl] = make_cull_ps("bounds_local", {100, 0, 0}, 1);
+            auto [g_bw, ps_bw, pr_bw] = make_cull_ps("bounds_world", {100, 0, 0}, 1);
+            for (ParticleSystem* s : {ps_ba, ps_bc, ps_bl, ps_bw}) play(s);
+            for (int i = 0; i < 15; ++i) update(0.02f, 0.02f, 0.03f);
+            expect(ps_ba->particle_count() == 0 && ps_ba->culled_elapsed_time > 0.0f &&
+                       ps_bc->particle_count() == 0 && ps_bc->culled_elapsed_time > 0.0f &&
+                       ps_bl->particle_count() == 0 && ps_bl->culled_elapsed_time > 0.0f &&
+                       ps_bw->particle_count() == 0 && ps_bw->culled_elapsed_time > 0.0f,
+                   "BakeMesh / bounds test systems accumulated culled_elapsed_time before query");
+
+            auto* m_auto = new render::Mesh();
+            auto* m_catch = new render::Mesh();
+            const bool ok_a = bake_mesh(pr_ba, cull_cam, 3, m_auto);
+            const bool ok_c = bake_mesh(pr_bc, cull_cam, 3, m_catch);
+            expect(ok_a && ps_ba->culled_elapsed_time == 0.0f && ps_ba->particle_count() > 0 &&
+                       m_auto->vertex_count() > 0,
+                   "BakeMesh flushes culled_elapsed_time for disabled-renderer Automatic system");
+            expect(ok_c && ps_bc->culled_elapsed_time == 0.0f && ps_bc->particle_count() > 0 &&
+                       m_catch->vertex_count() > 0,
+                   "BakeMesh flushes culled_elapsed_time for disabled-renderer PauseAndCatchup system");
+
+            Vector3 lc{0, 0, 0}, le{0, 0, 0}, wc{0, 0, 0}, we{0, 0, 0};
+            pr_bl->compute_local_bounds(lc, le);
+            pr_bw->compute_world_bounds(wc, we);
+            expect(ps_bl->culled_elapsed_time == 0.0f && ps_bl->particle_count() > 0 &&
+                       (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f),
+                   "ParticleSystemRenderer::compute_local_bounds flushes culled catchup");
+            expect(ps_bw->culled_elapsed_time == 0.0f && ps_bw->particle_count() > 0 &&
+                       (we.x > 0.0f || we.y > 0.0f || we.z > 0.0f),
+                   "ParticleSystemRenderer::compute_world_bounds flushes culled catchup");
+
+            retire_object(m_auto);
+            retire_object(m_catch);
+            for (GameObject* g : {g_ba, g_bc, g_bl, g_bw}) retire_go_tree(g);
+        }
+
+        // 5c. NaN inputs and Hermite curves with 0-value endpoints + large tangents are never falsely culled.
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+            const float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+            auto [g_nc, ps_nc, pr_nc] = make_cull_ps("nan_curve", {25, 0, 0}, 1);
+            {
+                auto& sc = ps_nc->edit().main.start_speed;
+                sc.mode = kCurve;
+                sc.scalar = 1.0f;
+                sc.edit_max_curve().set_keys({NativeKeyframe{0.0f, 0.0f, 0.0f, 0.0f},
+                                              NativeKeyframe{1.0f, kNaN, 0.0f, 0.0f}});
+            }
+
+            auto [g_nsh, ps_nsh, pr_nsh] = make_cull_ps("nan_shape", {25, 0, 0}, 1);
+            {
+                auto& sh = ps_nsh->edit().shape;
+                sh.enabled = true;
+                sh.type = kSphere;
+                sh.radius.value = 1.0f;
+                sh.random_position = kNaN;
+            }
+
+            auto [g_nsp, ps_nsp, pr_nsp] = make_cull_ps("nan_speed", {25, 0, 0}, 1);
+            ps_nsp->edit().main.start_speed = MinMaxCurve(kNaN);
+
+            auto [g_herm, ps_herm, pr_herm] = make_cull_ps("hermite_overshoot", {25, 0, 0}, 1);
+            {
+                SystemConfig& hc = ps_herm->edit();
+                hc.main.start_lifetime = MinMaxCurve(1.0f);
+                hc.main.start_speed.mode = kCurve;
+                hc.main.start_speed.scalar = 1.0f;
+                hc.main.start_speed.edit_max_curve().set_keys(
+                    {NativeKeyframe{0.0f, 0.0f, 0.0f, 200.0f}, NativeKeyframe{1.0f, 0.0f, -200.0f, 0.0f}});
+            }
+
+            for (ParticleSystem* s : {ps_nc, ps_nsh, ps_nsp, ps_herm}) play(s);
+            for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);
+            expect(ps_nc->culled_elapsed_time == 0.0f && ps_nc->particle_count() > 0 &&
+                       ps_nsh->culled_elapsed_time == 0.0f && ps_nsh->particle_count() > 0 &&
+                       ps_nsp->culled_elapsed_time == 0.0f && ps_nsp->particle_count() > 0,
+                   "NaN in curve, shape random_position, or start_speed never falsely culls");
+            expect(ps_herm->culled_elapsed_time == 0.0f && ps_herm->particle_count() > 0,
+                   "Hermite curve with 0-value endpoints and large tangents is never falsely culled");
+
+            for (GameObject* g : {g_nc, g_nsh, g_nsp, g_herm}) retire_go_tree(g);
+        }
+
+        // 5d. Conservative bounds cover InheritVelocity, stretched velocity_scale, offset pivot, and Mesh mode.
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+
+            // Dynamic InheritVelocity (Transform mode) -> uncullable.
+            auto [g_ivd, ps_ivd, pr_ivd] = make_cull_ps("iv_dynamic", {30, 0, 0}, 1);
+            {
+                SystemConfig& c = ps_ivd->edit();
+                c.main.emitter_velocity_mode = 0;
+                auto& iv = c.inherit_velocity.ensure();
+                iv.enabled = true;
+                iv.curve = MinMaxCurve(1.0f);
+            }
+
+            // Custom InheritVelocity pointing toward camera: speed 20 * lifetime 2 = 40 > distance 25.
+            auto [g_ivc, ps_ivc, pr_ivc] = make_cull_ps("iv_custom", {30, 0, 0}, 1);
+            {
+                SystemConfig& c = ps_ivc->edit();
+                c.main.emitter_velocity_mode = 2;
+                c.main.custom_emitter_velocity = {-20.0f, 0.0f, 0.0f};
+                c.main.start_speed = MinMaxCurve(0.0f);
+                c.main.start_lifetime = MinMaxCurve(2.0f);
+                auto& iv = c.inherit_velocity.ensure();
+                iv.enabled = true;
+                iv.curve = MinMaxCurve(1.0f);
+            }
+
+            // Stretched billboard with high velocity_scale: motion_r = 1.0, stretched half-len = 0.5*10*6 = 30 > 20.
+            auto [g_str, ps_str, pr_str] = make_cull_ps("stretched_vel", {25, 0, 0}, 1);
+            {
+                SystemConfig& c = ps_str->edit();
+                c.main.start_lifetime = MinMaxCurve(0.1f);
+                c.main.start_speed = MinMaxCurve(10.0f);
+                c.main.start_size = MinMaxCurve(0.1f);
+                pr_str->render_mode = 1;
+                pr_str->length_scale = 0.0f;
+                pr_str->velocity_scale = 6.0f;
+            }
+
+            // Large offset pivot reaching into camera frustum from x=20.
+            auto [g_piv, ps_piv, pr_piv] = make_cull_ps("offset_pivot", {20, 0, 0}, 1);
+            {
+                SystemConfig& c = ps_piv->edit();
+                c.main.start_speed = MinMaxCurve(0.0f);
+                c.main.start_size = MinMaxCurve(1.0f);
+                pr_piv->pivot = {-20.0f, 0.0f, 0.0f};
+            }
+
+            // Large Mesh-mode particle reaching into camera frustum from x=20.
+            auto* big_mesh = new render::Mesh();
+            {
+                const Vector3 mp[4] = {{-20.0f, -1.0f, 0.0f}, {20.0f, -1.0f, 0.0f},
+                                       {-20.0f, 1.0f, 0.0f},  {20.0f, 1.0f, 0.0f}};
+                const uint32_t mi[6] = {0, 2, 1, 2, 3, 1};
+                big_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(mp), 4, true);
+                big_mesh->set_indices(-1, 0, mi, 6, true, 0);
+            }
+            auto [g_msh, ps_msh, pr_msh] = make_cull_ps("mesh_bounds", {20, 0, 0}, 1);
+            {
+                SystemConfig& c = ps_msh->edit();
+                c.main.start_speed = MinMaxCurve(0.0f);
+                c.main.start_size = MinMaxCurve(1.0f);
+                pr_msh->render_mode = 4;
+                pr_msh->mesh_id = big_mesh->instance_id;
+            }
+
+            // Mesh-mode without a mesh (uncomputable bounds) conservatively stays uncullable.
+            auto [g_msh0, ps_msh0, pr_msh0] = make_cull_ps("mesh_missing", {100, 0, 0}, 1);
+            pr_msh0->render_mode = 4;
+            pr_msh0->mesh_id = 0;
+
+            for (ParticleSystem* s : {ps_ivd, ps_ivc, ps_str, ps_piv, ps_msh, ps_msh0}) play(s);
+            for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);
+            expect(ps_ivd->culled_elapsed_time == 0.0f && ps_ivd->particle_count() > 0 &&
+                       ps_ivc->culled_elapsed_time == 0.0f && ps_ivc->particle_count() > 0,
+                   "InheritVelocity (dynamic & custom) systems are conservatively kept visible");
+            expect(ps_str->culled_elapsed_time == 0.0f && ps_str->particle_count() > 0,
+                   "Stretched billboard velocity_scale uses true speed bound instead of hardcoded 2.0");
+            expect(ps_piv->culled_elapsed_time == 0.0f && ps_piv->particle_count() > 0,
+                   "ParticleSystemRenderer.pivot offset is included in conservative culling bounds");
+            expect(ps_msh->culled_elapsed_time == 0.0f && ps_msh->particle_count() > 0 &&
+                       ps_msh0->culled_elapsed_time == 0.0f && ps_msh0->particle_count() > 0,
+                   "Mesh-mode vertex extents (and missing-mesh fallback) prevent false culling");
+
+            retire_object(big_mesh);
+            for (GameObject* g : {g_ivd, g_ivc, g_str, g_piv, g_msh, g_msh0}) retire_go_tree(g);
+        }
+
+        // 5e. Lifecycle edge cases: Time.timeScale==0 re-entry catchup, looping stop_action drain after StopEmitting,
+        //     and first-frame sub-emitter targeting.
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+
+            // Time.timeScale == 0 (dt == 0) re-entry flushes accumulated culled_elapsed_time only when visible.
+            auto [g_ts0, ps_ts0, pr_ts0] = make_cull_ps("timescale_zero", {100, 0, 0}, 1);
+            play(ps_ts0);
+            for (int i = 0; i < 15; ++i) update(0.02f, 0.02f, 0.03f);  // 0.3s off-screen
+            expect(near(ps_ts0->culled_elapsed_time, 0.3f) && ps_ts0->particle_count() == 0,
+                   "PauseAndCatchup accumulated 0.3s off-screen before timeScale==0");
+            update(0.0f, 0.02f, 0.03f);  // still off-screen at dt==0
+            expect(near(ps_ts0->culled_elapsed_time, 0.3f) && ps_ts0->particle_count() == 0,
+                   "dt==0 while still off-screen does not flush culled_elapsed_time");
+            g_ts0->transform()->set_local_position({0, 0, 0});  // re-enter camera while dt==0
+            update(0.0f, 0.02f, 0.03f);
+            expect(ps_ts0->culled_elapsed_time == 0.0f && near(ps_ts0->time, 0.3f) && ps_ts0->particle_count() > 0,
+                   "dt==0 re-entering camera frustum flushes accumulated culled_elapsed_time");
+            retire_go_tree(g_ts0);
+
+            // Looping system with stop_action=Disable stopped via Stop(StopEmitting) drains off-screen and disables.
+            auto [g_lsa, ps_lsa, pr_lsa] = make_cull_ps("loop_stop_action", {0, 0, 0}, 2);  // Pause
+            {
+                SystemConfig& c = ps_lsa->edit();
+                c.main.looping = true;
+                c.main.stop_action = 1;  // Disable
+                c.main.start_lifetime = MinMaxCurve(0.15f);
+            }
+            play(ps_lsa);
+            for (int i = 0; i < 5; ++i) update(0.02f, 0.02f, 0.03f);  // emit on-screen
+            expect(ps_lsa->particle_count() > 0 && g_lsa->active_self(), "looping stop_action system emitted on-screen");
+            g_lsa->transform()->set_local_position({100, 0, 0});  // move off-screen
+            reset_particle_update_stats();
+            update(0.02f, 0.02f, 0.03f);
+            expect(particle_update_stats().culled_pause >= 1,
+                   "looping stop_action system in Pause mode culls off-screen while still emitting");
+            stop(ps_lsa, 1);  // StopEmitting while off-screen
+            for (int i = 0; i < 15; ++i) update(0.02f, 0.02f, 0.03f);  // 0.3s > 0.15s lifetime
+            expect(ps_lsa->particle_count() == 0 && !ps_lsa->playing && !g_lsa->active_self(),
+                   "looping stop_action system stopped via StopEmitting drains off-screen and fires stop_action");
+            retire_go_tree(g_lsa);
+
+            // First-frame sub-emitter target registered in g_pending_sub_targets is never culled.
+            auto [g_par, ps_par, pr_par] = make_cull_ps("sub_parent", {0, 0, 0}, 0);
+            auto [g_sub, ps_sub, pr_sub] = make_cull_ps("sub_child_first", {100, 0, 0}, 2);  // Pause, off-screen
+            {
+                auto& se = ps_par->edit().sub_emitters.ensure();
+                se.enabled = true;
+                SubEmitter e{};
+                e.system_id = ps_sub->instance_id;
+                e.type = 0;  // Birth
+                e.probability = 1.0f;
+                se.emitters.push_back(e);
+            }
+            reset_particle_update_stats();
+            play(ps_par);
+            play(ps_sub);
+            update(0.05f, 0.05f, 0.05f);  // first frame: parent puts ps_sub into g_pending_sub_targets
+            expect(particle_update_stats().culled_pause == 0,
+                   "first-frame sub-emitter target in g_pending_sub_targets is not culled");
+            retire_go_tree(g_sub);
+            retire_go_tree(g_par);
+        }
+
         retire_go_tree(cull_cam_go);
 
         // 6. Parallel FrameWorkers stepping vs serial: bit-exact determinism across 18 mixed systems.
