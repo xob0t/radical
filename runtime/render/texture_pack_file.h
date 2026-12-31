@@ -75,6 +75,10 @@ public:
     // in the container's size as opened. Invalid for a range past it or a read that fails or ends short.
     ReadResult read_at(int c, uint64_t offset, uint64_t bytes, std::vector<uint8_t>& out, std::string& why,
                        const ReadGate* gate = nullptr, ReadTimes* times = nullptr) const;
+    // Reads `bytes` bytes at `offset` in container `c` directly into `dst[0..bytes)` without allocating.
+    // The range must lie in the container's size as opened, and `dst` must be non-null when `bytes > 0`.
+    ReadResult read_into(int c, uint64_t offset, uint64_t bytes, uint8_t* dst, std::string& why,
+                         const ReadGate* gate = nullptr, ReadTimes* times = nullptr) const;
 
 private:
     struct Container;

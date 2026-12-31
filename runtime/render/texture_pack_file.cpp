@@ -128,23 +128,23 @@ private:
     const ReadGate* gate_;
 };
 
-// `out` (sized already) filled from `offset` on, in pieces of kReadChunk, each one call through the
+// `dst[0..bytes)` filled from `offset` on, in pieces of kReadChunk, each one call through the
 // gate. times->read gets the pieces' time, and only theirs. `io_mu`, if given, serialises
 // concurrent positional reads on one handle (used on the Vita, where SceIofilemgr's reentrancy
 // for concurrent sceIoPread on one SceUID isn't documented; with yielding on it is uncontended).
-bool read_range(Handle h, uint64_t offset, std::vector<uint8_t>& out, const ReadGate* gate, ReadTimes* times, std::string& why,
-                platform::Mutex* io_mu = nullptr) {
+bool read_range(Handle h, uint64_t offset, uint8_t* dst, size_t bytes, const ReadGate* gate, ReadTimes* times,
+                std::string& why, platform::Mutex* io_mu = nullptr) {
     size_t got = 0;
-    while (got < out.size()) {
+    while (got < bytes) {
         long n;
         {
             GateCall call(gate, times);
             const double t0 = now_seconds();
             if (io_mu) {
                 std::lock_guard<platform::Mutex> lk(*io_mu);
-                n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+                n = read_piece(h, dst + got, std::min(bytes - got, kReadChunk), offset + got);
             } else {
-                n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+                n = read_piece(h, dst + got, std::min(bytes - got, kReadChunk), offset + got);
             }
             if (times) times->read += now_seconds() - t0;
         }
@@ -222,7 +222,7 @@ ReadResult read_handle(Handle h, uint64_t limit, std::vector<uint8_t>& out, std:
     uint64_t size = 0;
     if (regular_size(h, size, why) && size_ok(size, false, limit, why)) {
         if (!make_room(out, size, why)) r = ReadResult::NoMemory;
-        else if (read_range(h, 0, out, nullptr, nullptr, why)) r = ReadResult::Ok;
+        else if (read_range(h, 0, out.data(), out.size(), nullptr, nullptr, why)) r = ReadResult::Ok;
     }
     close_handle(h);
     if (r != ReadResult::Ok) out.clear();
@@ -482,6 +482,39 @@ int PackFolder::open_container(const std::string& name, uint64_t size, std::stri
 
 size_t PackFolder::containers() const { return containers_.size(); }
 
+ReadResult PackFolder::read_into(int c, uint64_t offset, uint64_t bytes, uint8_t* dst, std::string& why,
+                                 const ReadGate* gate, ReadTimes* times) const {
+    if (times) *times = ReadTimes();
+    if (c < 0 || size_t(c) >= containers_.size()) {
+        why = "no such container";
+        return ReadResult::Invalid;
+    }
+    const Container& k = *containers_[size_t(c)];
+    if (offset > k.size || bytes > k.size - offset) {
+        why = "bytes " + std::to_string((unsigned long long)offset) + " + " + std::to_string((unsigned long long)bytes) +
+              " are past its container " + k.name + "'s " + std::to_string((unsigned long long)k.size);
+        return ReadResult::Invalid;
+    }
+    if (bytes > uint64_t(SIZE_MAX)) {
+        why = "bytes " + std::to_string((unsigned long long)bytes) + " exceed addressable range";
+        return ReadResult::Invalid;
+    }
+    if (bytes > 0 && !dst) {
+        why = "null destination buffer";
+        return ReadResult::Invalid;
+    }
+#ifdef __vita__
+    platform::Mutex* io_mu = &k.io_mu;
+#else
+    platform::Mutex* io_mu = nullptr;
+#endif
+    if (!read_range(k.h, offset, dst, size_t(bytes), gate, times, why, io_mu)) {
+        why = k.name + ": " + why;
+        return ReadResult::Invalid;
+    }
+    return ReadResult::Ok;
+}
+
 ReadResult PackFolder::read_at(int c, uint64_t offset, uint64_t bytes, std::vector<uint8_t>& out, std::string& why,
                                const ReadGate* gate, ReadTimes* times) const {
     out.clear();
@@ -497,17 +530,9 @@ ReadResult PackFolder::read_at(int c, uint64_t offset, uint64_t bytes, std::vect
         return ReadResult::Invalid;
     }
     if (!make_room(out, bytes, why)) return ReadResult::NoMemory;
-#ifdef __vita__
-    platform::Mutex* io_mu = &k.io_mu;
-#else
-    platform::Mutex* io_mu = nullptr;
-#endif
-    if (!read_range(k.h, offset, out, gate, times, why, io_mu)) {
-        why = k.name + ": " + why;
-        out.clear();
-        return ReadResult::Invalid;
-    }
-    return ReadResult::Ok;
+    const ReadResult r = read_into(c, offset, bytes, out.data(), why, gate, times);
+    if (r != ReadResult::Ok) out.clear();
+    return r;
 }
 
 bool read_whole_file(const std::string& path, size_t limit, std::vector<uint8_t>& out, std::string& why) {

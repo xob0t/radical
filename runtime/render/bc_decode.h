@@ -26,9 +26,17 @@ using BlockReader = std::function<bool(uint64_t offset, void* dst, size_t len)>;
 bool decode(gfx::Format f, int width, int height, const uint8_t* blocks, size_t size, std::vector<uint8_t>& out,
             int shift = 0);
 
+// Decoded RGBA8 byte size for `width` x `height` shifted right by `shift`, or 0 on invalid/overflowing arguments.
+size_t decoded_size(gfx::Format f, int width, int height, int shift = 0);
+
 // Same as decode(), reading one row of 4x4 blocks at a time through `read_blocks` so the compressed blocks are never
 // buffered in memory alongside the decoded RGBA8 output.
 bool decode_stream(gfx::Format f, int width, int height, size_t size, const BlockReader& read_blocks,
                    std::vector<uint8_t>& out, int shift = 0);
+
+// Same as decode_stream(), writing RGBA8 output directly into caller-owned `dst[0..dst_bytes)` (`dst_bytes` >=
+// `decoded_size(f, width, height, shift)`).
+bool decode_stream_into(gfx::Format f, int width, int height, size_t size, const BlockReader& read_blocks,
+                        uint8_t* dst, size_t dst_bytes, int shift = 0);
 
 }  // namespace radical::render::bc

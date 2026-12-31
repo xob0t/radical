@@ -76,6 +76,9 @@ bool decode(int32_t texture_format, int width, int height, int mips, std::vector
 size_t mip_offset(int32_t texture_format, int width, int height, int first);
 // Serialized byte size of a single mip of size `width` x `height`, or 0 for crunched/unknown formats.
 size_t mip_size(int32_t texture_format, int width, int height);
+// Decoded device byte size of a single sequential mip of size `width` x `height` (expanded to RGBA8 for
+// expand formats, equal to mip_size for passthrough formats), or 0 for crunched/unknown/overflowing dimensions.
+size_t decoded_mip_size(int32_t texture_format, int width, int height);
 // Whether `texture_format` is a non-crunched format stored as sequential mips of known size.
 // Sets `out_format` to the device format (RGBA8 when `out_expand` is true) and `out_expand` to whether each pixel
 // expands to RGBA8. False for crunched and unknown formats.
@@ -84,6 +87,10 @@ bool mip_layout(int32_t texture_format, gfx::Format& out_format, bool& out_expan
 // Reads `len` bytes starting at `offset` into `dst`.
 using DataReader = std::function<bool(uint64_t offset, void* dst, size_t len)>;
 
+// Reads and decodes one sequential mip (`width` x `height`) starting at `base_offset` directly into caller-owned
+// `dst[0..dst_bytes)` without C-heap allocation (`dst_bytes` must be at least `decoded_mip_size(...)`).
+bool decode_mip_stream_into(int32_t texture_format, int width, int height, uint64_t base_offset,
+                            const DataReader& read_data, uint8_t* dst, size_t dst_bytes);
 // Reads and decodes one sequential mip (`width` x `height`) starting at `base_offset` into `out` (reusing `out`'s
 // capacity). Expand formats stream through a small fixed chunk buffer so raw and RGBA8 copies are never held together.
 bool decode_mip_stream(int32_t texture_format, int width, int height, uint64_t base_offset,

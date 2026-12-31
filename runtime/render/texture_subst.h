@@ -82,8 +82,9 @@ private:
 enum class Load {
     NotListed,  // no pack, or the pack doesn't list it: read the asset's own data
     Loaded,     // the texture holds the stored texels
-    Failed,     // listed, but refused: readable (and not approved), not the asset the pack was made from, or bytes that
-                // fail their checks
+    Refused,    // listed, but readable and not approved: read the asset's own data
+    Mismatch,   // listed, but not the asset the pack was made from: read the asset's own data
+    Failed,     // listed and matched, but reading/verifying/decoding the pack's stored bytes failed (OOM, I/O, corrupt)
 };
 
 // Reuse the factory's validation of an immutable non-readable asset in a bound pack. On
@@ -147,6 +148,8 @@ void log_run_end();
 bool verify_stored_enabled();
 uint64_t stored_hashes_for_test();
 uint64_t container_reads_for_test();
+// Query C-heap free bytes via the active probe (platform::c_heap_free_bytes, overridable in tests).
+int64_t c_heap_free_bytes();
 // Test-only override for the C-heap free-bytes probe (default: platform::c_heap_free_bytes).
 void set_c_heap_probe_for_test(int64_t (*probe)());
 // Test-only helpers to transition a held read-ahead entry into/out of Kind::Busy deterministically.
