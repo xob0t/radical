@@ -6733,7 +6733,7 @@ WorldMemoryStats world_memory_stats() {
 
         size_t shape_bytes = 0;
         size_t chain_vertex_bytes = 0;
-        int32_t fixture_count = 0;
+        int fixture_count = 0;
         for (const Collider2D* c : g_colliders) {
             if (!c || !c->host) continue;
             for (const b2Fixture* f : c->fixtures) {

@@ -766,11 +766,11 @@ HeapBytes step_cache_memory();
 // Read-only C-heap estimate for Box2D world internals + physics2d registries (for stats.cpp).
 struct WorldMemoryStats {
     HeapBytes heap;
-    int32_t bodies = 0;
-    int32_t fixtures = 0;
-    int32_t joints = 0;
-    int32_t contacts = 0;
-    int32_t proxies = 0;
+    int bodies = 0;
+    int fixtures = 0;
+    int joints = 0;
+    int contacts = 0;
+    int proxies = 0;
 };
 WorldMemoryStats world_memory_stats();
 

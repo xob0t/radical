@@ -5138,6 +5138,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         }  // forget batches: one sweep across renderers/UI/materials/animators/audio for all retired assets
         if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
     }
+    particles::prune_system_config_cache();
 
     stage_done(t_retire);
     if (!ran_gc) gc::collect_at_transition(where ? where : "UnloadUnusedAssets");

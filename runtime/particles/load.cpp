@@ -2278,7 +2278,10 @@ std::shared_ptr<SystemConfig> intern_system_config(SystemConfig&& cfg) {
         }
     }
 
-    auto result = std::make_shared<SystemConfig>(std::move(cfg));
+    // Allocate SystemConfig separately from the shared_ptr control block (not make_shared) so the ~800-byte
+    // SystemConfig slab is freed immediately when the last ParticleSystem drops its strong reference, even while
+    // the tiny control block waits in weak_ptr buckets until the next prune.
+    std::shared_ptr<SystemConfig> result(new SystemConfig(std::move(cfg)));
     result->interned = true;
     {
         std::lock_guard<platform::Mutex> lock(cache.mu);
