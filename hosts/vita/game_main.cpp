@@ -91,6 +91,7 @@
 #include <psp2/power.h>
 
 #include "../../runtime/dn2cpp/gc/vita_gc_profile.h"
+#include "../../runtime/dn2cpp/gc/vita_mem_arena.h"
 
 #include <atomic>
 #include <cctype>
@@ -409,11 +410,14 @@ GcEventProc GC_get_on_collection_event(void);
 void GC_set_on_collection_event(GcEventProc);
 void* GC_call_with_alloc_lock(GcFn, void*);
 size_t GC_get_total_bytes(void);
+void GC_set_free_space_divisor(unsigned long value);
+unsigned long GC_get_free_space_divisor(void);
 int GC_is_incremental_mode(void);
 unsigned long GC_get_time_limit(void);
 // runtime/dn2cpp/gc/vita_platform.inc: the stops that failed and were retried, and the time from each stop's start to its
 // last attempt (the failed attempts, which resume every thread, and the 1 ms waits between them).
 void radical_gc_retry_stats(unsigned long* retries, unsigned long long* us_total);
+void radical_gc_set_reclaim_callback(size_t (*fn)(void*), void* ctx);
 }
 // bdwgc's GCEventType (gc.h)
 enum {
@@ -446,6 +450,7 @@ SceInt64 g_gc_busy_us = 0, g_gc_whole_us = 0, g_gc_stop_us = 0;  // when each sp
 unsigned long g_gc_stop_retries0 = 0;  // radical_gc_retry_stats at the open stop's start
 unsigned long long g_gc_stop_retry_us0 = 0;
 GcTotals g_gc;
+std::atomic<uint32_t> g_gc_mark_end_count{0};  // incremented under GC_allocate_lock on kGcMarkEnd
 std::vector<float> g_gc_ms, g_gc_pause_ms;  // each whole collection's time, and each stop's
 // The main thread's, for frames.tsv and the end's line:
 GcTotals g_gc_row;          // the totals at the first frame's start, then each row's
@@ -484,6 +489,7 @@ void on_gc_event(int event) {
             break;
         case kGcMarkEnd:
             g_gc.collections++;
+            g_gc_mark_end_count.fetch_add(1, std::memory_order_release);
             break;
         case kGcReclaimStart:
             gc_span(g_gc_in_reclaim, true, now);
@@ -571,6 +577,88 @@ void log_gc_mode() {
         RLOG("gc", "GC: incremental (a collection marks in steps), time slice %ld ms", (long)GC_get_time_limit());
     else
         RLOG("gc", "GC: a collection stops the world for its whole mark");
+}
+
+// Adaptive Boehm GC free_space_divisor (RADICAL_VITA_GC_FREE_SPACE_DIVISOR):
+//   unset / "auto": adjusts based on kernel USER_RW free RAM via radical_vita_gc_free_space_divisor(),
+//                   checked safely on the main thread (outside GC_allocate_lock) at startup,
+//                   post-engine-init, whenever on_gc_event(kGcMarkEnd) advances g_gc_mark_end_count,
+//                   or every 30 frames.
+//   1..64         : pins GC_free_space_divisor at startup and skips adaptive updates.
+// Reads and writes of GC_free_space_divisor run under GC_call_with_alloc_lock().
+bool g_gc_divisor_adaptive = false;
+unsigned long g_gc_divisor_current = 0;
+uint32_t g_gc_divisor_last_mark_count = 0;
+
+void* gc_get_divisor_locked(void* out) {
+    *static_cast<unsigned long*>(out) = GC_get_free_space_divisor();
+    return nullptr;
+}
+
+void* gc_set_divisor_locked(void* arg) {
+    GC_set_free_space_divisor(*static_cast<const unsigned long*>(arg));
+    return nullptr;
+}
+
+unsigned long get_gc_free_space_divisor_locked() {
+    unsigned long value = 0;
+    GC_call_with_alloc_lock(gc_get_divisor_locked, &value);
+    return value;
+}
+
+void set_gc_free_space_divisor_locked(unsigned long target) {
+    GC_call_with_alloc_lock(gc_set_divisor_locked, &target);
+}
+
+void apply_adaptive_gc_divisor(bool log_always) {
+    const size_t free_user = vita_gc_free_kernel_bytes();
+    const unsigned long target = radical_vita_gc_free_space_divisor(free_user);
+    const unsigned long prev = g_gc_divisor_current;
+    if (target != prev || log_always) {
+        set_gc_free_space_divisor_locked(target);
+        g_gc_divisor_current = target;
+        if (log_always) {
+            RLOG("gc", "GC free_space_divisor: %lu (auto; kernel user free %.1f MiB)",
+                 target, mib(double(free_user)));
+        } else {
+            RLOG("gc", "GC free_space_divisor: %lu -> %lu (auto; kernel user free %.1f MiB)",
+                 prev, target, mib(double(free_user)));
+        }
+    }
+}
+
+void init_gc_free_space_divisor() {
+    g_gc_divisor_last_mark_count = g_gc_mark_end_count.load(std::memory_order_acquire);
+    g_gc_divisor_current = get_gc_free_space_divisor_locked();
+    const char* e = std::getenv("RADICAL_VITA_GC_FREE_SPACE_DIVISOR");
+    unsigned long v = 0;
+    const int parsed = radical_vita_parse_gc_divisor(e, &v);
+    if (parsed == RADICAL_VITA_GC_DIVISOR_AUTO) {
+        g_gc_divisor_adaptive = true;
+        apply_adaptive_gc_divisor(/*log_always=*/true);
+        return;
+    }
+    if (parsed != RADICAL_VITA_GC_DIVISOR_PINNED) {
+        RWARN("gc",
+              "RADICAL_VITA_GC_FREE_SPACE_DIVISOR=%s invalid (expected \"auto\" or integer in %lu..%lu); using auto",
+              e ? e : "", RADICAL_VITA_GC_DIVISOR_MIN, RADICAL_VITA_GC_DIVISOR_MAX);
+        g_gc_divisor_adaptive = true;
+        apply_adaptive_gc_divisor(/*log_always=*/true);
+        return;
+    }
+    g_gc_divisor_adaptive = false;
+    set_gc_free_space_divisor_locked(v);
+    g_gc_divisor_current = v;
+    RLOG("gc", "GC free_space_divisor: %lu (pinned via RADICAL_VITA_GC_FREE_SPACE_DIVISOR)", v);
+}
+
+void update_gc_divisor_for_free_ram(int frame, bool force = false) {
+    if (!g_gc_divisor_adaptive) return;
+    const uint32_t mark_count = g_gc_mark_end_count.load(std::memory_order_acquire);
+    const bool gc_advanced = (mark_count != g_gc_divisor_last_mark_count);
+    if (!force && !gc_advanced && (frame % 30) != 0) return;
+    g_gc_divisor_last_mark_count = mark_count;
+    apply_adaptive_gc_divisor(/*log_always=*/false);
 }
 
 // RADICAL_GC_PROFILE=1 or 2: each stop of the world timed in its phases (runtime/dn2cpp/gc/vita_gc_profile.h), logged
@@ -1107,6 +1195,7 @@ void add_heap_columns() {
     player::stats::set_host_frame_begin([](int frame) {
         note_frame_begun(frame);  // the stall watchdog's clock
         gfx::gxm::take_frame_figures();  // the GXM columns cover the frame's work, as work_ms does
+        update_gc_divisor_for_free_ram(frame);
         if (frame == 0) {
             g_gc_row = take_gc_totals();
             g_gc_alloc_row = g_gc_row.allocated;
@@ -1437,6 +1526,54 @@ void on_terminate() {
     __real_abort();
 }
 
+// Non-blocking, zero-allocation OOM cache evictions shared by operator new (on_new_failed) and
+// Boehm GC's mandatory memblock allocation failure callback (on_gc_mem_reclaim). Every evictor uses
+// try_lock() and only frees C-heap / kernel-backed buffers (empty TLSF pools return to the Vita
+// kernel via sceKernelFreeMemBlock) without waiting or allocating.
+size_t evict_one_cache_for_oom(const char* reason_prefix) {
+    // 1. Serialized-file block cache (try_lock, std::free only).
+    if (const size_t freed = serialize::BlockCache::try_release_shared_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "%s: dropped serialized-file block cache (%u KiB) and retrying",
+                    reason_prefix, unsigned(freed >> 10));
+        return freed;
+    }
+    // 2. Audio decode-once PCM cache (try_lock, stack batch, std::free only; empty TLSF pools return to kernel).
+    if (const size_t freed = audio::ClipAudio::try_evict_decoded_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "%s: evicted audio decode cache (%u KiB) and retrying",
+                    reason_prefix, unsigned(freed >> 10));
+        return freed;
+    }
+    // 3. Serialized prefetch read-ahead buffers (try_lock, std::free only).
+    if (const size_t freed = serialize::prefetch::try_clear_everywhere_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "%s: dropped serialized prefetch buffers (%u KiB) and retrying",
+                    reason_prefix, unsigned(freed >> 10));
+        return freed;
+    }
+    // 4. UnityFS bundle decompressed block LRU caches (try_lock, std::free only).
+    if (const size_t freed = serialize::Bundle::try_release_all_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "%s: dropped UnityFS bundle block cache (%u KiB) and retrying",
+                    reason_prefix, unsigned(freed >> 10));
+        return freed;
+    }
+    // 5. Texture substitution read-ahead / staged buffers (try_lock, stack batch, std::free / kernel free only).
+    if (const size_t freed = render::texture_subst::try_drop_prefetched_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "%s: dropped texture substitution prefetch/stage (%u KiB) and retrying",
+                    reason_prefix, unsigned(freed >> 10));
+        return freed;
+    }
+    // 6. Reloadable FontFace raw font buffers (try_lock, intrusive list, stack batch, std::free only).
+    if (const size_t freed = text::Font::try_evict_reloadable_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "%s: evicted reloadable font faces (%u KiB) and retrying",
+                    reason_prefix, unsigned(freed >> 10));
+        return freed;
+    }
+    return 0;
+}
+
+size_t on_gc_mem_reclaim(void*) {
+    return evict_one_cache_for_oom("GC heap low on kernel user RAM");
+}
+
 // operator new found no memory: try non-blocking, zero-allocation cache evictions first so transient caches
 // cannot push a mandatory allocation over the ceiling; if nothing can be freed, log where while the failing
 // call's stack is still there (std::terminate's backtrace, after the throw, can't get past the unwinder), then
@@ -1445,42 +1582,7 @@ void on_terminate() {
 // buffers, dropped and counted if the queue is full), so a thread holding up the writer can't block it.
 // The game host's mallinfo reads atomic counters without locking, even if GC stopped the lock owner.
 void on_new_failed() {
-    // 1. Serialized-file block cache (try_lock, std::free only).
-    if (const size_t freed = serialize::BlockCache::try_release_shared_for_oom(); freed > 0) {
-        RLOG_NOWAIT("native", "operator new low on C heap: dropped serialized-file block cache (%u KiB) and retrying",
-                    unsigned(freed >> 10));
-        return;
-    }
-    // 2. Audio decode-once PCM cache (try_lock, stack batch, std::free only; empty TLSF pools return to kernel).
-    if (const size_t freed = audio::ClipAudio::try_evict_decoded_for_oom(); freed > 0) {
-        RLOG_NOWAIT("native", "operator new low on C heap: evicted audio decode cache (%u KiB) and retrying",
-                    unsigned(freed >> 10));
-        return;
-    }
-    // 3. Serialized prefetch read-ahead buffers (try_lock, std::free only).
-    if (const size_t freed = serialize::prefetch::try_clear_everywhere_for_oom(); freed > 0) {
-        RLOG_NOWAIT("native", "operator new low on C heap: dropped serialized prefetch buffers (%u KiB) and retrying",
-                    unsigned(freed >> 10));
-        return;
-    }
-    // 4. UnityFS bundle decompressed block LRU caches (try_lock, std::free only).
-    if (const size_t freed = serialize::Bundle::try_release_all_for_oom(); freed > 0) {
-        RLOG_NOWAIT("native", "operator new low on C heap: dropped UnityFS bundle block cache (%u KiB) and retrying",
-                    unsigned(freed >> 10));
-        return;
-    }
-    // 5. Texture substitution read-ahead / staged buffers (try_lock, stack batch, std::free / kernel free only).
-    if (const size_t freed = render::texture_subst::try_drop_prefetched_for_oom(); freed > 0) {
-        RLOG_NOWAIT("native", "operator new low on C heap: dropped texture substitution prefetch/stage (%u KiB) and retrying",
-                    unsigned(freed >> 10));
-        return;
-    }
-    // 6. Reloadable FontFace raw font buffers (try_lock, intrusive list, stack batch, std::free only).
-    if (const size_t freed = text::Font::try_evict_reloadable_for_oom(); freed > 0) {
-        RLOG_NOWAIT("native", "operator new low on C heap: evicted reloadable font faces (%u KiB) and retrying",
-                    unsigned(freed >> 10));
-        return;
-    }
+    if (evict_one_cache_for_oom("operator new low on C heap") > 0) return;
     std::set_new_handler(nullptr);
     g_new_failed.store(true);
     char phase[256];
@@ -1902,6 +2004,7 @@ int run_game() {
     }
     RLOG("host", "il2cpp_init done in %.0f ms", (platform::now() - t0) * 1000);
     log_gc_mode();
+    init_gc_free_space_divisor();
     verify_roots();
     time_gc();
     start_resume_watch();
@@ -2011,6 +2114,7 @@ int run_game() {
         profile::Scope timed(profile::counter("host: engine init"));
         player::engine_managed_init();
     }
+    update_gc_divisor_for_free_ram(0, /*force=*/true);
     log_memory("engine init");
 
     int rc = 0;
@@ -2070,6 +2174,7 @@ void* managed_main(void* arg) {
     GC_stackbottom = static_cast<char*>(top);
     __stack_base__ = top;
     GC_set_abort_func(gc_abort);
+    radical_gc_set_reclaim_callback(on_gc_mem_reclaim, nullptr);
     std::set_terminate(on_terminate);
     std::set_new_handler(on_new_failed);
     g_rc = run_game();

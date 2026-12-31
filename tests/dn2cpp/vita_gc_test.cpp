@@ -175,7 +175,7 @@ void test_mem_arena() {
 
         DualPoolCtx dp;
         const size_t budget = radical_phycont_gc_budget(dp.phycont_remaining);
-        RadicalBlockPool pool = {DualPoolCtx::alloc_phy, DualPoolCtx::alloc_usr, &dp, budget, 0, 0, 0};
+        RadicalBlockPool pool = {DualPoolCtx::alloc_phy, DualPoolCtx::alloc_usr, &dp, budget, 0, 0, 0, nullptr, nullptr};
         RadicalMemArena a = {nullptr, nullptr};
         size_t r = 0;
 
@@ -203,7 +203,7 @@ void test_mem_arena() {
         // Early phycont exhaustion before budget (e.g. fragmentation) falls back to user and caches phycont_failed_min.
         DualPoolCtx dp_frag;
         dp_frag.phycont_remaining = 6u << 20;  // only 6 MiB physically contiguous left despite 12 MiB budget
-        RadicalBlockPool frag_pool = {DualPoolCtx::alloc_phy, DualPoolCtx::alloc_usr, &dp_frag, 12u << 20, 0, 0, 0};
+        RadicalBlockPool frag_pool = {DualPoolCtx::alloc_phy, DualPoolCtx::alloc_usr, &dp_frag, 12u << 20, 0, 0, 0, nullptr, nullptr};
         RadicalMemArena a_frag = {nullptr, nullptr};
         void* f1 = radical_arena_alloc(&a_frag, RADICAL_ARENA_CHUNK, radical_block_pool_alloc, &frag_pool, &r);
         void* f2 = radical_arena_alloc(&a_frag, RADICAL_ARENA_CHUNK, radical_block_pool_alloc, &frag_pool, &r);
@@ -221,11 +221,233 @@ void test_mem_arena() {
     }
 }
 
+void test_adaptive_gc_divisor() {
+    constexpr size_t MiB = 1u << 20;
+    expect(radical_vita_gc_free_space_divisor(0) == 8ul, "free_space_divisor(0) == 8");
+    expect(radical_vita_gc_free_space_divisor(24 * MiB - 1) == 8ul, "free_space_divisor(24 MiB - 1) == 8");
+    expect(radical_vita_gc_free_space_divisor(24 * MiB) == 6ul, "free_space_divisor(24 MiB) == 6");
+    expect(radical_vita_gc_free_space_divisor(48 * MiB - 1) == 6ul, "free_space_divisor(48 MiB - 1) == 6");
+    expect(radical_vita_gc_free_space_divisor(48 * MiB) == 3ul, "free_space_divisor(48 MiB) == 3");
+    expect(radical_vita_gc_free_space_divisor(200 * MiB) == 3ul, "free_space_divisor(200 MiB) == 3");
+
+    // Env parser (RADICAL_VITA_GC_FREE_SPACE_DIVISOR): auto, valid 1..64, out-of-range, whitespace, garbage.
+    unsigned long val = 999ul;
+    expect(radical_vita_parse_gc_divisor(nullptr, &val) == RADICAL_VITA_GC_DIVISOR_AUTO && val == 0ul,
+           "parse_gc_divisor(NULL) -> AUTO");
+    val = 999ul;
+    expect(radical_vita_parse_gc_divisor("", &val) == RADICAL_VITA_GC_DIVISOR_AUTO && val == 0ul,
+           "parse_gc_divisor(\"\") -> AUTO");
+    val = 999ul;
+    expect(radical_vita_parse_gc_divisor("auto", &val) == RADICAL_VITA_GC_DIVISOR_AUTO && val == 0ul,
+           "parse_gc_divisor(\"auto\") -> AUTO");
+
+    expect(radical_vita_parse_gc_divisor("1", &val) == RADICAL_VITA_GC_DIVISOR_PINNED && val == 1ul,
+           "parse_gc_divisor(\"1\") -> PINNED 1");
+    expect(radical_vita_parse_gc_divisor("3", &val) == RADICAL_VITA_GC_DIVISOR_PINNED && val == 3ul,
+           "parse_gc_divisor(\"3\") -> PINNED 3");
+    expect(radical_vita_parse_gc_divisor("64", &val) == RADICAL_VITA_GC_DIVISOR_PINNED && val == 64ul,
+           "parse_gc_divisor(\"64\") -> PINNED 64");
+
+    const char* const invalid_cases[] = {
+        "0", "00", "-1", "+3", " 3", "3 ", "\t3", "auto ", "AUTO",
+        "65", "1048576", "99999999999999999999999999999", "3abc", "garbage",
+    };
+    for (const char* s : invalid_cases) {
+        val = 999ul;
+        expect(radical_vita_parse_gc_divisor(s, &val) == RADICAL_VITA_GC_DIVISOR_INVALID && val == 0ul,
+               "parse_gc_divisor rejects invalid/out-of-range input");
+    }
+
+    // NULL out_divisor is allowed for all outcomes.
+    expect(radical_vita_parse_gc_divisor("auto", nullptr) == RADICAL_VITA_GC_DIVISOR_AUTO,
+           "parse_gc_divisor(\"auto\", NULL) -> AUTO");
+    expect(radical_vita_parse_gc_divisor("16", nullptr) == RADICAL_VITA_GC_DIVISOR_PINNED,
+           "parse_gc_divisor(\"16\", NULL) -> PINNED");
+    expect(radical_vita_parse_gc_divisor("65", nullptr) == RADICAL_VITA_GC_DIVISOR_INVALID,
+           "parse_gc_divisor(\"65\", NULL) -> INVALID");
+}
+
+void test_pool_oom_reclaim() {
+    struct ReclaimPoolCtx {
+        size_t phycont_remaining = 0;
+        size_t user_remaining = 0;
+        std::vector<size_t> phycont_reqs;
+        std::vector<size_t> user_reqs;
+        std::vector<size_t> reclaim_chunks;
+        size_t reclaim_calls = 0;
+        bool reclaim_infinite = false;
+        size_t reclaim_infinite_bytes = 64 * 1024;
+        std::vector<std::vector<char>> backing;
+
+        static void* alloc_phy(size_t sz, void* ctx) {
+            auto* self = static_cast<ReclaimPoolCtx*>(ctx);
+            self->phycont_reqs.push_back(sz);
+            if (sz > self->phycont_remaining) return nullptr;
+            self->phycont_remaining -= sz;
+            self->backing.emplace_back(sz, '\0');
+            return self->backing.back().data();
+        }
+
+        static void* alloc_usr(size_t sz, void* ctx) {
+            auto* self = static_cast<ReclaimPoolCtx*>(ctx);
+            self->user_reqs.push_back(sz);
+            if (sz > self->user_remaining) return nullptr;
+            self->user_remaining -= sz;
+            self->backing.emplace_back(sz, '\0');
+            return self->backing.back().data();
+        }
+
+        static size_t reclaim(void* ctx) {
+            auto* self = static_cast<ReclaimPoolCtx*>(ctx);
+            self->reclaim_calls++;
+            if (self->reclaim_infinite) return self->reclaim_infinite_bytes;
+            if (self->reclaim_chunks.empty()) return 0;
+            const size_t freed = self->reclaim_chunks.front();
+            self->reclaim_chunks.erase(self->reclaim_chunks.begin());
+            self->user_remaining += freed;
+            return freed;
+        }
+    };
+
+    // 1. Speculative 4 MiB chunk fails, exact small fallback succeeds -> reclaim called 0 times!
+    {
+        ReclaimPoolCtx ctx;
+        ctx.user_remaining = 256 * 1024;  // < 4 MiB chunk, but plenty for 64 KiB fallback
+        ctx.reclaim_chunks = {1u << 20};
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 0, 0, 0, 0,
+                                 ReclaimPoolCtx::reclaim, &ctx};
+        RadicalMemArena a = {nullptr, nullptr};
+        size_t r = 0;
+        void* p = radical_arena_alloc_pool(&a, 64 * 1024, &pool, &r);
+        expect(p != nullptr && r == 64 * 1024, "exact small fallback succeeds when 4 MiB chunk fails");
+        expect(ctx.reclaim_calls == 0, "speculative 4 MiB chunk failure must NOT invoke reclaim");
+        expect(ctx.user_reqs.size() == 2 && ctx.user_reqs[0] == RADICAL_ARENA_CHUNK &&
+                   ctx.user_reqs[1] == 64 * 1024,
+               "tried speculative 4 MiB then exact 64 KiB");
+    }
+
+    // 2. Mandatory exact small fallback fails -> reclaim called across multiple steps, frees memory, retry succeeds.
+    {
+        ReclaimPoolCtx ctx;
+        ctx.user_remaining = 32 * 1024;  // too small for both 4 MiB and 128 KiB
+        ctx.reclaim_chunks = {64 * 1024, 64 * 1024};  // 32 + 64 = 96 KiB (still fails), + 64 = 160 KiB (succeeds)
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 0, 0, 0, 0,
+                                 ReclaimPoolCtx::reclaim, &ctx};
+        RadicalMemArena a = {nullptr, nullptr};
+        size_t r = 0;
+        void* p = radical_arena_alloc_pool(&a, 128 * 1024, &pool, &r);
+        expect(p != nullptr && r == 128 * 1024, "mandatory small fallback succeeds after reclaim frees enough RAM");
+        expect(ctx.reclaim_calls == 2, "reclaim invoked only until exact small retry succeeds");
+        expect(ctx.user_reqs.size() == 4 && ctx.user_reqs[0] == RADICAL_ARENA_CHUNK &&
+                   ctx.user_reqs[1] == 128 * 1024 && ctx.user_reqs[2] == 128 * 1024 &&
+                   ctx.user_reqs[3] == 128 * 1024,
+               "retried exact 128 KiB after each reclaim step");
+    }
+
+    // 3. Mandatory large (>= 4 MiB) allocation fails -> reclaim called, frees memory, USER_RW retry succeeds (no phycont retry).
+    {
+        ReclaimPoolCtx ctx;
+        ctx.phycont_remaining = 0;  // phycont fails on first 4 MiB try
+        ctx.user_remaining = 2u << 20;
+        ctx.reclaim_chunks = {3u << 20};  // 2 + 3 = 5 MiB -> enough for 4 MiB mandatory block
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 8u << 20, 0, 0, 0,
+                                 ReclaimPoolCtx::reclaim, &ctx};
+        RadicalMemArena a = {nullptr, nullptr};
+        size_t r = 0;
+        void* p = radical_arena_alloc_pool(&a, RADICAL_ARENA_CHUNK, &pool, &r);
+        expect(p != nullptr && r == RADICAL_ARENA_CHUNK, "mandatory 4 MiB request succeeds after reclaim");
+        expect(ctx.reclaim_calls == 1, "mandatory 4 MiB failure invoked reclaim once");
+        expect(ctx.phycont_reqs.size() == 1, "reclaim retry uses USER_RW, not phycont");
+        expect(ctx.user_reqs.size() == 2 && ctx.user_reqs[0] == RADICAL_ARENA_CHUNK &&
+                   ctx.user_reqs[1] == RADICAL_ARENA_CHUNK,
+               "initial USER_RW failed, post-reclaim USER_RW succeeded");
+    }
+
+    // 4. reclaim returns 0 -> terminates immediately and returns NULL without extra alloc retries.
+    {
+        ReclaimPoolCtx ctx;
+        ctx.user_remaining = 0;
+        ctx.reclaim_chunks = {};  // returns 0 immediately
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 0, 0, 0, 0,
+                                 ReclaimPoolCtx::reclaim, &ctx};
+        RadicalMemArena a = {nullptr, nullptr};
+        size_t r = 999;
+        void* p = radical_arena_alloc_pool(&a, 64 * 1024, &pool, &r);
+        expect(p == nullptr && r == 999, "returns NULL and leaves out_bytes untouched when reclaim returns 0");
+        expect(ctx.reclaim_calls == 1, "reclaim returning 0 stops immediately after 1 call");
+        expect(ctx.user_reqs.size() == 2 && ctx.user_reqs[0] == RADICAL_ARENA_CHUNK &&
+                   ctx.user_reqs[1] == 64 * 1024,
+               "no extra alloc_user retry after reclaim returns 0");
+    }
+
+    // 5. reclaim returns > 0 every time but alloc never succeeds -> stops cleanly at RADICAL_BLOCK_POOL_MAX_RECLAIM_ATTEMPTS.
+    {
+        ReclaimPoolCtx ctx;
+        ctx.user_remaining = 0;
+        ctx.reclaim_infinite = true;
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 0, 0, 0, 0,
+                                 ReclaimPoolCtx::reclaim, &ctx};
+        RadicalMemArena a = {nullptr, nullptr};
+        size_t r = 0;
+        void* p = radical_arena_alloc_pool(&a, RADICAL_ARENA_CHUNK + 4096, &pool, &r);
+        expect(p == nullptr, "bounded reclaim loop returns NULL when alloc never succeeds");
+        expect(ctx.reclaim_calls == RADICAL_BLOCK_POOL_MAX_RECLAIM_ATTEMPTS,
+               "reclaim loop stops at RADICAL_BLOCK_POOL_MAX_RECLAIM_ATTEMPTS (16)");
+        expect(ctx.user_reqs.size() == 1 + RADICAL_BLOCK_POOL_MAX_RECLAIM_ATTEMPTS,
+               "alloc_user tried initially plus once per reclaim attempt");
+    }
+
+    // 6. reclaim == NULL -> preserves exact existing behavior (no retries, returns NULL cleanly).
+    {
+        ReclaimPoolCtx ctx;
+        ctx.user_remaining = 0;
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 0, 0, 0, 0,
+                                 nullptr, nullptr};
+        RadicalMemArena a = {nullptr, nullptr};
+        size_t r = 0;
+        void* p = radical_arena_alloc_pool(&a, 64 * 1024, &pool, &r);
+        expect(p == nullptr, "NULL reclaim returns NULL on OOM");
+        expect(ctx.user_reqs.size() == 2 && ctx.user_reqs[0] == RADICAL_ARENA_CHUNK &&
+                   ctx.user_reqs[1] == 64 * 1024,
+               "NULL reclaim preserves exact existing 4 MiB + fallback attempt sequence");
+    }
+
+    // 7. Invalid inputs on radical_arena_alloc_pool(): bytes == 0, SIZE_MAX overflow, pool == nullptr, arena == nullptr.
+    {
+        ReclaimPoolCtx ctx;
+        ctx.user_remaining = 8u << 20;
+        ctx.reclaim_chunks = {1u << 20};
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 0, 0, 0, 0,
+                                 ReclaimPoolCtx::reclaim, &ctx};
+        RadicalMemArena a = {nullptr, nullptr};
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        size_t r = 999;
+
+        expect(radical_arena_alloc_pool(&a, 0, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(0) returns NULL and leaves out_bytes untouched");
+        expect(radical_arena_alloc_pool(&a, max_sz, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(SIZE_MAX) returns NULL and leaves out_bytes untouched");
+        expect(radical_arena_alloc_pool(&a, max_sz - 4094, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(SIZE_MAX - 4094) returns NULL and leaves out_bytes untouched");
+        expect(radical_arena_alloc_pool(nullptr, 64 * 1024, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(NULL arena) returns NULL and leaves out_bytes untouched");
+        expect(ctx.phycont_reqs.empty() && ctx.user_reqs.empty() && ctx.reclaim_calls == 0,
+               "invalid sizes / NULL arena never invoke pool allocators or reclaim");
+
+        expect(radical_arena_alloc_pool(&a, 64 * 1024, nullptr, &r) == nullptr && r == 999,
+               "alloc_pool(small, NULL pool) returns NULL cleanly");
+        expect(radical_arena_alloc_pool(&a, RADICAL_ARENA_CHUNK, nullptr, &r) == nullptr && r == 999,
+               "alloc_pool(large, NULL pool) returns NULL cleanly");
+    }
+}
+
 }  // namespace
 
 RADICAL_TEST_MAIN() {
     test_world_stop();
     test_mem_arena();
+    test_adaptive_gc_divisor();
+    test_pool_oom_reclaim();
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;

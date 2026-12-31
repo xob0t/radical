@@ -717,6 +717,36 @@ static void *radical_alloc_user(size_t size, void *ctx)
     return radical_alloc_memblock("radical_gc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, 1);
 }
 
+static RadicalReclaimFn radical_user_reclaim_fn;
+static void *radical_user_reclaim_ctx;
+
+/* Non-blocking C-heap cache reclaim invoked on mandatory GC memblock allocation failure.
+ *
+ * Lock-order / deadlock-freedom proof:
+ *   - platform_get_mem() runs under bdwgc's allocation lock (GC_allocate_lock / GC_allocate_ml).
+ *   - While radical_gc_world_stopped() is true, a suspended mutator thread may hold TLSF's heap
+ *     lock (__malloc_lock) or a cache mutex, so we MUST NOT touch C-heap free or any cache lock.
+ *     Returning 0 skips reclaim immediately without waiting or taking any lock.
+ *   - When !radical_gc_world_stopped(), all other threads are running normally. Every cache
+ *     evictor registered by the host uses non-blocking try_lock() on its cache mutex, performs
+ *     zero heap allocations, and only calls std::free / sceKernelFreeMemBlock (returning empty
+ *     TLSF USER_RW pools to the Vita kernel). Neither the cache evictors nor TLSF ever acquire
+ *     GC_allocate_lock, so the lock order GC_allocate_lock -> try_lock(cache) -> TLSF lock is
+ *     strictly acyclic and deadlock-free. */
+static size_t radical_guarded_reclaim(void *ctx)
+{
+    RadicalReclaimFn fn;
+    void *user_ctx;
+    (void)ctx;
+    if (radical_gc_world_stopped())
+        return 0;
+    fn = radical_user_reclaim_fn;
+    user_ctx = radical_user_reclaim_ctx;
+    if (!fn)
+        return 0;
+    return fn(user_ctx);
+}
+
 static RadicalBlockPool radical_block_pool = {
     radical_alloc_phycont,
     radical_alloc_user,
@@ -724,8 +754,24 @@ static RadicalBlockPool radical_block_pool = {
     0,
     0,
     0,
-    0
+    0,
+    NULL,
+    NULL
 };
+
+/* Registers (or clears when fn == NULL) the host's non-blocking C-heap cache reclaim callback for
+ * mandatory GC memblock allocation failures. Safe to call before GC_init() (LOCK() is a no-op
+ * until GC_need_to_lock is set) or after GC_init() (synchronizes via GC_allocate_lock). */
+void radical_gc_set_reclaim_callback(size_t (*fn)(void *), void *ctx)
+{
+    DCL_LOCK_STATE;
+    LOCK();
+    radical_user_reclaim_fn = fn;
+    radical_user_reclaim_ctx = ctx;
+    radical_block_pool.reclaim = fn ? radical_guarded_reclaim : NULL;
+    radical_block_pool.reclaim_ctx = NULL;
+    UNLOCK();
+}
 
 static void radical_init_phycont_budget(void)
 {
@@ -750,5 +796,5 @@ void *platform_get_mem(size_t bytes)
      * sceKernelAllocMemBlock mappings (never recycled or unmapped), and SceSysmem
      * guarantees newly allocated user memblocks are zero-filled; skip a redundant memset. */
     radical_init_phycont_budget();
-    return radical_arena_alloc(&radical_arena, bytes, radical_block_pool_alloc, &radical_block_pool, NULL);
+    return radical_arena_alloc_pool(&radical_arena, bytes, &radical_block_pool, NULL);
 }
