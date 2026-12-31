@@ -1036,6 +1036,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     DEFINES _GLIBCXX_ASSERTIONS
     COMPILE_OPTIONS -fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all)
   radical_add_test(bc_decode SOURCES tests/render/bc_decode_test.cpp runtime/render/bc_decode.cpp)
+  radical_add_test(image_png SOURCES tests/render/image_png_test.cpp runtime/render/image.cpp BUILD_DIR)
   radical_add_test(texture_mips SOURCES tests/render/texture_mips_test.cpp RUNTIME)
   # SystemInfo.GetGraphicsFormat(DefaultFormat) for the project's colour space, gamma and linear.
   radical_add_test(default_format

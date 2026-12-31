@@ -1,7 +1,10 @@
 #include "render/image.h"
 
+#include <array>
+#include <climits>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 
@@ -127,25 +130,294 @@ bool decode_reference(const uint8_t* data, size_t size, std::vector<uint8_t>& rg
 }
 
 namespace {
+
+#ifndef __vita__
 void append(void* ctx, void* data, int size) {
     auto* out = static_cast<std::vector<uint8_t>*>(ctx);
     out->insert(out->end(), static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
 }
+#endif
+
+void put_be32(uint8_t* dst, uint32_t v) {
+    dst[0] = uint8_t(v >> 24);
+    dst[1] = uint8_t(v >> 16);
+    dst[2] = uint8_t(v >> 8);
+    dst[3] = uint8_t(v);
+}
+
+void put_le16(uint8_t* dst, uint16_t v) {
+    dst[0] = uint8_t(v & 0xFFu);
+    dst[1] = uint8_t(v >> 8);
+}
+
+constexpr std::array<uint32_t, 256> make_crc32_table() {
+    std::array<uint32_t, 256> table{};
+    for (uint32_t n = 0; n < 256; n++) {
+        uint32_t c = n;
+        for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        table[n] = c;
+    }
+    return table;
+}
+
+constexpr std::array<uint32_t, 256> kCrc32Table = make_crc32_table();
+
+uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t len) {
+    for (size_t i = 0; i < len; i++) crc = kCrc32Table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    return crc;
+}
+
+constexpr uint32_t kAdlerMod = 65521u;
+constexpr size_t kAdlerNmax = 5552u;
+
+void adler32_update(uint32_t& s1, uint32_t& s2, const uint8_t* p, size_t len) {
+    while (len > 0) {
+        size_t n = len < kAdlerNmax ? len : kAdlerNmax;
+        len -= n;
+        while (n--) {
+            s1 += *p++;
+            s2 += s1;
+        }
+        s1 %= kAdlerMod;
+        s2 %= kAdlerMod;
+    }
+}
+
+constexpr uint32_t kMaxStoredBlock = 65535u;
+
+struct StoredPngLayout {
+    size_t row_bytes = 0;
+    uint64_t total_raw = 0;
+    uint64_t num_blocks = 0;
+    uint64_t total_png_bytes = 0;
+};
+
+bool compute_stored_png_layout(int width, int height, StoredPngLayout& layout) {
+    if (width <= 0 || height <= 0) return false;
+    const uint64_t w = uint64_t(width);
+    const uint64_t h = uint64_t(height);
+    if (w > uint64_t(std::numeric_limits<size_t>::max()) / 4u) return false;
+    const uint64_t row_bytes = w * 4u;
+    if (row_bytes > uint64_t(std::numeric_limits<size_t>::max()) / h) return false;
+    const uint64_t scanline = row_bytes + 1u;  // 1 filter byte + RGBA row
+    if (scanline > std::numeric_limits<uint64_t>::max() / h) return false;
+    const uint64_t total_raw = scanline * h;
+    if (total_raw > std::numeric_limits<uint64_t>::max() - (kMaxStoredBlock - 1u)) return false;
+    const uint64_t num_blocks = (total_raw + (kMaxStoredBlock - 1u)) / kMaxStoredBlock;
+    // 8 (sig) + 25 (IHDR) + (num_blocks * 17 + total_raw + 6) (IDATs) + 12 (IEND)
+    if (num_blocks > (std::numeric_limits<uint64_t>::max() - 51u - total_raw) / 17u) return false;
+    layout.row_bytes = size_t(row_bytes);
+    layout.total_raw = total_raw;
+    layout.num_blocks = num_blocks;
+    layout.total_png_bytes = 51u + num_blocks * 17u + total_raw;
+    return true;
+}
+
+template <typename Sink>
+bool write_png_stored_sink(const uint8_t* rgba, int width, int height, Sink&& sink) {
+    if (!rgba) return false;
+    StoredPngLayout layout;
+    if (!compute_stored_png_layout(width, height, layout)) return false;
+
+    static constexpr uint8_t kSig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (!sink(kSig, sizeof(kSig))) return false;
+
+    // IHDR: 8-bit RGBA, deflate, adaptive filter, non-interlaced.
+    {
+        uint8_t ihdr[25];
+        put_be32(ihdr + 0, 13u);
+        ihdr[4] = 'I';
+        ihdr[5] = 'H';
+        ihdr[6] = 'D';
+        ihdr[7] = 'R';
+        put_be32(ihdr + 8, uint32_t(width));
+        put_be32(ihdr + 12, uint32_t(height));
+        ihdr[16] = 8;
+        ihdr[17] = 6;
+        ihdr[18] = 0;
+        ihdr[19] = 0;
+        ihdr[20] = 0;
+        const uint32_t crc = crc32_update(0xFFFFFFFFu, ihdr + 4, 17u) ^ 0xFFFFFFFFu;
+        put_be32(ihdr + 21, crc);
+        if (!sink(ihdr, sizeof(ihdr))) return false;
+    }
+
+    // One IDAT chunk per RFC 1951 deflate stored block (<= 65,535 raw bytes). The RFC 1950 zlib
+    // datastream spans consecutive IDAT chunks: 2-byte header in the first, 4-byte Adler-32 in
+    // the last. Streaming CRC-32 and Adler-32 lets us write directly with zero large buffers.
+    uint32_t adler_s1 = 1u;
+    uint32_t adler_s2 = 0u;
+    uint64_t remaining = layout.total_raw;
+    int cur_y = 0;
+    size_t row_off = 0;
+    bool need_filter = true;
+    bool is_first = true;
+
+    while (remaining > 0) {
+        const uint16_t block_len = uint16_t(remaining < kMaxStoredBlock ? remaining : kMaxStoredBlock);
+        remaining -= block_len;
+        const bool is_final = (remaining == 0);
+
+        const uint32_t idat_data_len =
+            (is_first ? 2u : 0u) + 5u + uint32_t(block_len) + (is_final ? 4u : 0u);
+
+        uint8_t chunk_len_be[4];
+        put_be32(chunk_len_be, idat_data_len);
+        if (!sink(chunk_len_be, 4u)) return false;
+
+        uint32_t crc = 0xFFFFFFFFu;
+        auto emit_crc = [&](const uint8_t* p, size_t n) -> bool {
+            crc = crc32_update(crc, p, n);
+            return sink(p, n);
+        };
+
+        uint8_t hdr[4 + 2 + 5];
+        size_t hdr_len = 0;
+        hdr[hdr_len++] = 'I';
+        hdr[hdr_len++] = 'D';
+        hdr[hdr_len++] = 'A';
+        hdr[hdr_len++] = 'T';
+        if (is_first) {
+            hdr[hdr_len++] = 0x78u;  // CMF: deflate, 32K window
+            hdr[hdr_len++] = 0x01u;  // FLG: fastest, no dict ((0x7801 % 31) == 0)
+        }
+        hdr[hdr_len++] = is_final ? 0x01u : 0x00u;  // BFINAL | BTYPE=00 (stored)
+        put_le16(hdr + hdr_len, block_len);
+        hdr_len += 2;
+        put_le16(hdr + hdr_len, uint16_t(~block_len));
+        hdr_len += 2;
+        if (!emit_crc(hdr, hdr_len)) return false;
+
+        uint32_t left = block_len;
+        while (left > 0) {
+            if (need_filter) {
+                const uint8_t filter_none = 0u;
+                if (!emit_crc(&filter_none, 1u)) return false;
+                adler32_update(adler_s1, adler_s2, &filter_none, 1u);
+                need_filter = false;
+                left -= 1u;
+                continue;
+            }
+            const size_t avail = layout.row_bytes - row_off;
+            const size_t take = left < avail ? size_t(left) : avail;
+            const uint8_t* src = rgba + size_t(cur_y) * layout.row_bytes + row_off;
+            if (!emit_crc(src, take)) return false;
+            adler32_update(adler_s1, adler_s2, src, take);
+            row_off += take;
+            left -= uint32_t(take);
+            if (row_off == layout.row_bytes) {
+                row_off = 0;
+                cur_y++;
+                need_filter = true;
+            }
+        }
+
+        if (is_final) {
+            uint8_t adler_be[4];
+            put_be32(adler_be, (adler_s2 << 16) | adler_s1);
+            if (!emit_crc(adler_be, 4u)) return false;
+        }
+
+        uint8_t crc_be[4];
+        put_be32(crc_be, crc ^ 0xFFFFFFFFu);
+        if (!sink(crc_be, 4u)) return false;
+
+        is_first = false;
+    }
+
+    static constexpr uint8_t kIend[12] = {0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    return sink(kIend, sizeof(kIend));
+}
+
+class BufferedFileSink {
+    std::FILE* f_;
+    uint8_t buf_[8192];
+    size_t used_ = 0;
+
+public:
+    explicit BufferedFileSink(std::FILE* f) : f_(f) {}
+
+    bool write(const uint8_t* p, size_t n) {
+        while (n > 0) {
+            if (used_ == 0 && n >= sizeof(buf_)) return std::fwrite(p, 1, n, f_) == n;
+            const size_t space = sizeof(buf_) - used_;
+            const size_t take = n < space ? n : space;
+            std::memcpy(buf_ + used_, p, take);
+            used_ += take;
+            p += take;
+            n -= take;
+            if (used_ == sizeof(buf_) && !flush()) return false;
+        }
+        return true;
+    }
+
+    bool flush() {
+        if (used_ == 0) return true;
+        const bool ok = std::fwrite(buf_, 1, used_, f_) == used_;
+        used_ = 0;
+        return ok;
+    }
+};
+
+bool write_png_stored(std::FILE* f, const uint8_t* rgba, int width, int height) {
+    if (!f) return false;
+    BufferedFileSink sink(f);
+    if (!write_png_stored_sink(rgba, width, height, [&](const uint8_t* p, size_t n) { return sink.write(p, n); }))
+        return false;
+    return sink.flush();
+}
+
 }  // namespace
+
+bool encode_png_stored(const uint8_t* rgba, int width, int height, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!rgba) return false;
+    StoredPngLayout layout;
+    if (!compute_stored_png_layout(width, height, layout)) return false;
+    if (layout.total_png_bytes > uint64_t(out.max_size())) return false;
+    out.reserve(size_t(layout.total_png_bytes));
+    const bool ok = write_png_stored_sink(rgba, width, height, [&](const uint8_t* p, size_t n) {
+        out.insert(out.end(), p, p + n);
+        return true;
+    });
+    if (!ok) out.clear();
+    return ok;
+}
+
+bool write_png_stored(const std::string& path, const uint8_t* rgba, int width, int height) {
+    if (!rgba) return false;
+    StoredPngLayout layout;
+    if (!compute_stored_png_layout(width, height, layout)) return false;
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = write_png_stored(f, rgba, width, height);
+    if (std::fclose(f) != 0) ok = false;
+    return ok;
+}
 
 bool encode_png(const uint8_t* rgba, int width, int height, std::vector<uint8_t>& out) {
     out.clear();
+    if (!rgba || width <= 0 || height <= 0) return false;
+#ifdef __vita__
+    return encode_png_stored(rgba, width, height, out);
+#else
+    if (uint64_t(width) > uint64_t(INT_MAX) / 4u) return false;
     return stbi_write_png_to_func(append, &out, width, height, 4, rgba, width * 4) != 0;
+#endif
 }
 
 bool write_png(const std::string& path, const uint8_t* rgba, int width, int height) {
+#ifdef __vita__
+    return write_png_stored(path, rgba, width, height);
+#else
     std::vector<uint8_t> png;
     if (!encode_png(rgba, width, height, png)) return false;
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
     bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
-    std::fclose(f);
+    if (std::fclose(f) != 0) ok = false;
     return ok;
+#endif
 }
 
 }  // namespace radical::render::image
