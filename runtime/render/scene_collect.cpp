@@ -39,6 +39,12 @@ using namespace detail;
 
 namespace {
 
+// ShadowsOnly renderers stay in the active lists for collect_shadow_meshes,
+// but no camera draws them into its color target.
+inline bool draws_in_camera(const Renderer* r) {
+    return r->enabled && !r->force_rendering_off && r->shadow_casting_mode != 3;
+}
+
 // A camera's cull took `r` in (visibility.h): the frame stamp isVisible reads, and the visible set's bookkeeping only
 // when a game has visibility messages.
 inline void note_culled_in(Renderer* r) {
@@ -566,7 +572,7 @@ void SceneCull::cull_sprites() {
             __builtin_prefetch(sp_data[si + 2], 0, 0);
         }
         auto* sr = static_cast<SpriteRenderer*>(sp_data[si]);
-        if (!sr->enabled || sr->force_rendering_off) continue;
+        if (!draws_in_camera(sr)) continue;
         const Sprite* sp = sr->sprite;
         if (!sp) continue;
         GameObject* go = sr->game_object;
@@ -783,9 +789,7 @@ void SceneCull::cull_meshes() {
     };
     auto visit_mesh_slow = [&](Component* comp) {
         auto* mr = static_cast<Renderer*>(comp);
-        if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
-        if (mr->shadow_casting_mode == 3 && cam->rendering_path == Camera::DeferredLighting && !cam->orthographic)
-            return;
+        if (!draws_in_camera(mr) || mr->is_destroyed()) return;
         GameObject* go = mr->game_object;
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
         auto* rigid = fast_object_cast<MeshRenderer>(mr);
@@ -830,7 +834,6 @@ void SceneCull::cull_meshes() {
     g_active_meshes.collect_in_mask(mask, active_buf);
     const size_t n_mr = active_buf.size();
     Renderer* const* mr_data = active_buf.data();
-    const bool deferred_persp = cam->rendering_path == Camera::DeferredLighting && !cam->orthographic;
     const bool prefetch = scan_prefetch_enabled();
     const uint64_t mc_epoch = mesh_cull_epoch();
     const uint32_t cur_qtgen = quiet_transform_generation();
@@ -931,8 +934,7 @@ void SceneCull::cull_meshes() {
             }
         }
         Renderer* mr = mr_data[mi];
-        if (!mr->enabled || mr->force_rendering_off) continue;
-        if (mr->shadow_casting_mode == 3 && deferred_persp) continue;
+        if (!draws_in_camera(mr)) continue;
         if (mr->class_id != ClassID::MeshRenderer) {
             // SkinnedMeshRenderer fast path: g_active_meshes guarantees alive, non-persistent, active_in_hierarchy.
             auto* skin = static_cast<SkinnedMeshRenderer*>(mr);
@@ -1332,7 +1334,7 @@ void SceneCull::cull_meshes() {
 void SceneCull::cull_shapes() {
     auto visit_shape = [&](Component* comp) {
         auto* ss = static_cast<SpriteShapeRenderer*>(comp);
-        if (!ss->enabled || ss->force_rendering_off || ss->segments.empty() || ss->is_destroyed()) return;
+        if (!draws_in_camera(ss) || ss->segments.empty() || ss->is_destroyed()) return;
         GameObject* go = ss->game_object;
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
         Transform* t = go->transform();
@@ -1361,7 +1363,7 @@ void SceneCull::cull_shapes() {
 void SceneCull::cull_lines() {
     auto visit_line = [&](Component* comp) {
         auto* lr = static_cast<LineRenderer*>(comp);
-        if (!lr->enabled || lr->force_rendering_off || lr->positions.size() < 2 || lr->is_destroyed()) return;
+        if (!draws_in_camera(lr) || lr->positions.size() < 2 || lr->is_destroyed()) return;
         GameObject* go = lr->game_object;
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
         if (frustum.valid) {
@@ -1385,7 +1387,7 @@ void SceneCull::cull_lines() {
 void SceneCull::cull_trails() {
     auto visit_trail = [&](Component* comp) {
         auto* tr = static_cast<TrailRenderer*>(comp);
-        if (!tr->enabled || tr->force_rendering_off || tr->points.empty() || tr->is_destroyed()) return;
+        if (!draws_in_camera(tr) || tr->points.empty() || tr->is_destroyed()) return;
         GameObject* go = tr->game_object;
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
         Transform* t = go->transform();
@@ -1420,8 +1422,7 @@ void SceneCull::cull_particles(const std::vector<particles::ParticleSystem*>& no
         if (!((mask >> (go->layer & 31)) & 1u)) continue;
         if (!go->active_in_hierarchy()) continue;
         auto* pr = particles::renderer_of(ps);
-        if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
-            pr->persistent_asset)
+        if (!pr || pr->is_destroyed() || !draws_in_camera(pr) || pr->render_mode == 5 || pr->persistent_asset)
             continue;
         Material* mat = pr->active_material_0();
         if (!particle_uses_legacy_prepass(mat) && !material_has_drawable_pass(mat, true)) continue;
@@ -2006,7 +2007,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                                       [](const Drawable& d) {
                                           if (d.kind == Drawable::CanvasC) return d.obj->is_destroyed();
                                           auto* r = static_cast<const Renderer*>(d.obj);
-                                          return r->is_destroyed() || r->destroying || !r->enabled || r->force_rendering_off ||
+                                          return r->is_destroyed() || r->destroying || !draws_in_camera(r) ||
                                                  !r->game_object ||
                                                  r->game_object->is_destroyed() ||
                                                  !r->game_object->active_in_hierarchy();

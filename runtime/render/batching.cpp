@@ -981,6 +981,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
     std::vector<Key> keys;
     keys.reserve(items.size());
     for (Item& it : items) {
+        if (it.q->cast_shadows == 3) continue;  // ShadowsOnly stays in items for the separate shadow pass.
         // The queued mesh's bounds, not a page copy's.
         const int queue = it.q->material->queue();
         float dist = 0.0f;
@@ -1021,7 +1022,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
             for (size_t i = 0; i < opaque_end; ++i) {
                 const Queued& q = *keys[i].it->q;
                 uint32_t g = UINT32_MAX;
-                if (!q.quad_data && q.cast_shadows != 3 && material_uses_legacy_prepass(q.material)) {
+                if (!q.quad_data && material_uses_legacy_prepass(q.material)) {
                     has_deferred = true;
                     const uint64_t sig = prepass_light_signature(
                         q.layer, 1u, q.receive_shadows,
@@ -1074,7 +1075,6 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         cand.clear();
         Item& it = *k.it;
         Queued& q = *it.q;
-        if (q.cast_shadows == 3 && cam->rendering_path == Camera::DeferredLighting && !cam->orthographic) continue;
         target.receive_shadows = q.receive_shadows;
         target.layer = q.layer;
         target.bounds = q.quad_data ? nullptr : &queued_bounds;

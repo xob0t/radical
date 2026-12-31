@@ -2062,7 +2062,7 @@ void submit_chunk_run(const TilemapRenderer* r, Material* mat, const Matrix4& wo
 }
 
 bool renderer_drawable(const TilemapRenderer* r, uint32_t mask) {
-    if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off) return false;
+    if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->shadow_casting_mode == 3) return false;
     if (!r->game_object || r->game_object->is_destroyed() || r->game_object->persistent_asset) return false;
     if (!((mask >> (r->game_object->layer & 31)) & 1u)) return false;
     return player::active_in_hierarchy(r->game_object);
