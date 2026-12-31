@@ -88,6 +88,16 @@ std::vector<uint8_t> make_bank(const BankSpec& b, std::vector<int16_t>* pcm_out)
 // vorbis_headers finds again): `loud` frames of noise, then a quiet sine to `samples`. FSB5 stores the packets as
 // a u16 size and the packet. *samples_out gets the frames the bank declares.
 std::vector<uint8_t> make_vorbis_bank(int64_t samples, int64_t loud, int64_t* samples_out) {
+    static std::mutex cache_mu;
+    static std::map<std::pair<int64_t, int64_t>, std::vector<uint8_t>> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto it = cache.find({samples, loud});
+        if (it != cache.end()) {
+            if (samples_out) *samples_out = samples;
+            return it->second;
+        }
+    }
     auto put32 = [](std::vector<uint8_t>& v, uint32_t x) {
         for (int i = 0; i < 4; i++) v.push_back(uint8_t(x >> (8 * i)));
     };
@@ -159,6 +169,10 @@ std::vector<uint8_t> make_vorbis_bank(int64_t samples, int64_t loud, int64_t* sa
     bank.resize(0x3c, 0);
     bank.insert(bank.end(), sh.begin(), sh.end());
     bank.insert(bank.end(), data.begin(), data.end());
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        cache.emplace(std::make_pair(samples, loud), bank);
+    }
     if (samples_out) *samples_out = samples;
     return bank;
 }
@@ -172,11 +186,18 @@ bool parses(const std::vector<uint8_t>& bank, std::string* why) {
 }
 
 // Waits (up to 5 s, wall-clock steady_clock deadline) until `done`, for the worker threads.
+// Yields briefly before sleeping so fast worker completions return immediately without hitting OS timer ticks.
 bool wait_for(const std::function<bool()>& done) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto start = std::chrono::steady_clock::now();
+    const auto spin_until = start + std::chrono::milliseconds(4);
+    const auto deadline = start + std::chrono::seconds(5);
     while (!done()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        if (now < spin_until)
+            std::this_thread::yield();
+        else
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
 }

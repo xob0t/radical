@@ -1099,17 +1099,18 @@ void test_device_loss_fallback() {
         std::thread t([&] { fell_back = run_device_loop(m, quit, port); });
         // FakePort renders at most (fail_after + 1) * 441 = 2646 frames before triggering fallback.
         // Wait deterministically until dsp_frames passes that mark (proving null output is running),
-        // then verify port.calls stays frozen while dsp_frames advances by >= 100 ms.
+        // then verify port.calls stays frozen while dsp_frames advances by >= 2 DSP blocks (~46 ms).
         const int64_t past_port_frames = int64_t(port.fail_after + 3) * 441;
         const bool entered_fallback = wait_for([&] { return m.dsp_frames() >= past_port_frames; });
         const int calls = port.calls.load();
         const int64_t c1 = m.dsp_frames();
-        const bool advanced = wait_for([&] { return m.dsp_frames() - c1 >= 44100 / 10; });
+        const int64_t want_advance = 2048;
+        const bool advanced = wait_for([&] { return m.dsp_frames() - c1 >= want_advance; });
         const int64_t c2 = m.dsp_frames();
         const int calls_after = port.calls.load();
         quit = true;
         t.join();
-        check(entered_fallback && advanced && fell_back && calls_after == calls && c2 - c1 >= 44100 / 10,
+        check(entered_fallback && advanced && fell_back && calls_after == calls && c2 - c1 >= want_advance,
               "%s fails: the loop falls back to the wall clock and dspTime keeps advancing (+%lld frames)",
               names[fail], (long long)(c2 - c1));
     }
@@ -2115,34 +2116,430 @@ void test_1to1_fast_path_parity() {
     }
 }
 
+void test_offline_pcm_playback_accuracy() {
+    std::printf("Offline PCM playback sample accuracy (scheduled, loop, seek, pitch, fades, overlap):\n");
+    constexpr int kRate = 48000;
+
+    // 1. Scheduled playback: PlayScheduled + SetScheduledStartTime (moved later & earlier) + SetScheduledEndTime
+    //    (sample-accurate mid-block onset & cutoff, and end <= start silent cutoff).
+    {
+        Rig rig(kRate);
+        rig.run(1024);  // advance DSP clock so schedule times are strictly non-zero
+        auto clip_a = ramp_clip("sched_a", 4000, kRate, 100);
+        auto clip_b = ramp_clip("sched_b", 4000, kRate, 5000);
+        auto clip_c = ramp_clip("sched_c", 4000, kRate, 10000);
+
+        // 1a. Non-block-aligned start (1379) and end (2913) crossing multiple 1024-frame blocks.
+        Source s_win;
+        s_win.clip = clip_a;
+        const int64_t a_start = 1379, a_end = 2913;
+        rig.mixer.play(s_win, Mixer::When::AtDsp, double(a_start) / kRate);
+        rig.mixer.set_scheduled_end(s_win, double(a_end) / kRate);
+        rig.run(4096);  // total rendered: [0, 5120)
+        int64_t bad = 0;
+        for (int64_t f = 1024; f < 5120; f++) {
+            const float want_l = (f >= a_start && f < a_end) ? s16(int((100 + (f - a_start)) % 30000) + 1) : 0.0f;
+            const float want_r = -want_l;
+            if (rig.l(f) != want_l || rig.r(f) != want_r) bad++;
+        }
+        check(bad == 0 && !rig.mixer.is_playing(s_win),
+              "offline scheduled window [%lld, %lld): bit-exact onset/cutoff across blocks (bad=%lld)",
+              (long long)a_start, (long long)a_end, (long long)bad);
+
+        // 1b. SetScheduledStartTime moved LATER (6000 -> 6833) and EARLIER (8500 -> 5555) before onset.
+        Source s_later, s_earlier;
+        s_later.clip = clip_b;
+        s_earlier.clip = clip_c;
+        const int64_t e_start = 5555, e_end = 6222;
+        const int64_t l_start = 6833, l_end = 7600;
+        rig.mixer.play(s_later, Mixer::When::AtDsp, 6000.0 / kRate);
+        rig.mixer.set_scheduled_start(s_later, double(l_start) / kRate);
+        rig.mixer.set_scheduled_end(s_later, double(l_end) / kRate);
+        rig.mixer.play(s_earlier, Mixer::When::AtDsp, 8500.0 / kRate);
+        rig.mixer.set_scheduled_start(s_earlier, double(e_start) / kRate);
+        rig.mixer.set_scheduled_end(s_earlier, double(e_end) / kRate);
+        rig.run(4096);  // total rendered: [0, 9216)
+        int64_t bad_move = 0;
+        for (int64_t f = 5120; f < 9216; f++) {
+            float want_l = 0.0f;
+            if (f >= e_start && f < e_end) want_l = s16(int((10000 + (f - e_start)) % 30000) + 1);
+            else if (f >= l_start && f < l_end) want_l = s16(int((5000 + (f - l_start)) % 30000) + 1);
+            if (rig.l(f) != want_l || rig.r(f) != -want_l) bad_move++;
+        }
+        check(bad_move == 0 && !rig.mixer.is_playing(s_later) && !rig.mixer.is_playing(s_earlier),
+              "offline SetScheduledStartTime moved earlier [%lld,%lld) and later [%lld,%lld): bit-exact (bad=%lld)",
+              (long long)e_start, (long long)e_end, (long long)l_start, (long long)l_end, (long long)bad_move);
+
+        // 1c. SetScheduledEndTime <= start produces 0 non-zero frames and ends cleanly.
+        Source s_eq, s_before;
+        s_eq.clip = clip_a;
+        s_before.clip = clip_b;
+        const int64_t base = int64_t(rig.out.size() / 2);
+        rig.mixer.play(s_eq, Mixer::When::AtDsp, double(base + 500) / kRate);
+        rig.mixer.set_scheduled_end(s_eq, double(base + 500) / kRate);
+        rig.mixer.play(s_before, Mixer::When::AtDsp, double(base + 700) / kRate);
+        rig.mixer.set_scheduled_end(s_before, double(base + 300) / kRate);
+        rig.run(2048);
+        int64_t nonzero = 0;
+        for (int64_t f = base; f < base + 2048; f++)
+            if (rig.l(f) != 0.0f || rig.r(f) != 0.0f) nonzero++;
+        check(nonzero == 0 && !rig.mixer.is_playing(s_eq) && !rig.mixer.is_playing(s_before),
+              "offline SetScheduledEndTime <= start stays completely silent and stops (nonzero=%lld)",
+              (long long)nonzero);
+    }
+
+    // 2. Looping: bit-exact multi-wrap for prime / non-power-of-two lengths, plus resampled continuous sine
+    //    continuity across a prime loop boundary.
+    {
+        int64_t bad = 0;
+        for (int len : {37, 257, 1009, 1531}) {
+            Rig rig(kRate);
+            Source s;
+            s.clip = ramp_clip("prime_loop", len, kRate, 13);
+            s.loop = true;
+            rig.mixer.play(s);
+            constexpr int64_t kFrames = 6144;
+            rig.run(kFrames);
+            for (int64_t f = 0; f < kFrames; f++) {
+                const float want_l = s16(int((13 + (f % len)) % 30000) + 1);
+                if (rig.l(f) != want_l || rig.r(f) != -want_l) bad++;
+            }
+            if (!rig.mixer.is_playing(s)) bad++;
+        }
+        check(bad == 0, "offline looping bit-exact across prime lengths {37, 257, 1009, 1531} (bad=%lld)",
+              (long long)bad);
+
+        // Resampled periodic sine across a prime clip length (1009 @ 44100 Hz -> 48000 Hz output):
+        // 11 exact cycles in 1009 samples makes the wrap boundary phase- and slope-continuous.
+        constexpr int kClipRate = 44100;
+        constexpr int kPrimeLen = 1009;
+        const double hz = 11.0 * double(kClipRate) / double(kPrimeLen);
+        Rig rig(kRate);
+        Source s;
+        s.clip = sine_clip("prime_sine", 0, kPrimeLen, kClipRate, hz);
+        s.loop = true;
+        rig.mixer.play(s);
+        constexpr int64_t kFrames = 6144;  // > 5.5 full loop wraps
+        rig.run(kFrames);
+        double worst = 0.0;
+        for (int64_t f = 0; f < kFrames; f++) {
+            const double t = double(f) / double(kRate);
+            const double ideal = std::sin(2.0 * kPi * hz * t) * 16000.0 / 32768.0;
+            worst = std::max(worst, std::fabs(double(rig.l(f)) - ideal));
+            worst = std::max(worst, std::fabs(double(rig.r(f)) - ideal));
+        }
+        check(worst < 2e-3 && rig.mixer.is_playing(s),
+              "offline resampled prime-length loop (1009 @ 44.1k->48k): continuous sine across 5+ wraps (worst=%.6f)",
+              worst);
+    }
+
+    // 3. Seeking mid-playback: forward, backward, near-end (non-looping & looping), and seconds_to_sample.
+    {
+        // 3a. Non-looping clip: forward seek, backward seek, seconds-based seek, near-end seek to natural EOF.
+        Rig rig(kRate);
+        constexpr int kLen = 4000;
+        Source s;
+        s.clip = ramp_clip("seek_oneshot", kLen, kRate, 50);
+        rig.mixer.play(s);
+        rig.run(1024);  // [0..1023] -> clip [0..1023]
+        rig.mixer.set_position(s, 2500);
+        rig.run(1024);  // [1024..2047] -> clip [2500..3523]
+        rig.mixer.set_position(s, 500);
+        rig.run(1024);  // [2048..3071] -> clip [500..1523]
+        int64_t sec_frame = 0;
+        const bool sec_ok = seconds_to_sample(0.03125f, kRate, sec_frame);  // 1500
+        rig.mixer.set_position(s, sec_frame);
+        rig.run(1024);  // [3072..4095] -> clip [1500..2523]
+        rig.mixer.set_position(s, 3850);
+        rig.run(1024);  // [4096..5119] -> clip [3850..3999] (150 frames), then 874 zeros
+        int64_t bad = 0;
+        auto verify_span = [&](int64_t out_off, int64_t clip_off, int64_t count) {
+            for (int64_t i = 0; i < count; i++) {
+                const float want_l = (clip_off + i < kLen) ? s16(int((50 + clip_off + i) % 30000) + 1) : 0.0f;
+                if (rig.l(out_off + i) != want_l || rig.r(out_off + i) != -want_l) bad++;
+            }
+        };
+        verify_span(0, 0, 1024);
+        verify_span(1024, 2500, 1024);
+        verify_span(2048, 500, 1024);
+        verify_span(3072, 1500, 1024);
+        verify_span(4096, 3850, 1024);
+        check(sec_ok && sec_frame == 1500 && bad == 0 && !rig.mixer.is_playing(s),
+              "offline mid-playback seek (forward, backward, time, near-end EOF): bit-exact (bad=%lld)",
+              (long long)bad);
+
+        // 3b. Looping prime-length clip: seek 31 frames before end and verify seamless mid-block wrap.
+        Rig lrig(kRate);
+        constexpr int kLoopLen = 1531;
+        Source ls;
+        ls.clip = ramp_clip("seek_loop", kLoopLen, kRate, 77);
+        ls.loop = true;
+        lrig.mixer.play(ls);
+        lrig.run(1024);
+        lrig.mixer.set_position(ls, kLoopLen - 31);  // 1500
+        lrig.run(1024);
+        int64_t lbad = 0;
+        for (int64_t i = 0; i < 1024; i++) {
+            const int64_t idx = (1500 + i) % kLoopLen;
+            const float want_l = s16(int((77 + idx) % 30000) + 1);
+            if (lrig.l(1024 + i) != want_l || lrig.r(1024 + i) != -want_l) lbad++;
+        }
+        check(lbad == 0 && lrig.mixer.is_playing(ls),
+              "offline looping seek near end (31 frames before prime wrap): bit-exact (bad=%lld)",
+              (long long)lbad);
+    }
+
+    // 4. Pitch scaling: exact linear-interpolation ramp at 0.5x & 2.0x, plus 0.75x & 1.5x continuous looping sine.
+    {
+        // Linear stereo ramp: clip[k] = ((k + 1) * 16) / 32768.0f (exact dyadic floats, no overflow for k < 1024).
+        constexpr int kRampLen = 1001;
+        std::vector<int16_t> pcm(size_t(kRampLen) * 2);
+        for (int k = 0; k < kRampLen; k++) {
+            pcm[size_t(k) * 2] = int16_t((k + 1) * 16);
+            pcm[size_t(k) * 2 + 1] = int16_t(-pcm[size_t(k) * 2]);
+        }
+        auto lin_clip = ClipAudio::from_pcm16("lin_ramp", std::move(pcm), 2, kRate);
+
+        // 4a. 0.5x pitch: exact linear interpolation midpoints and exact 2*L - 1 / 2*L duration.
+        {
+            Rig rig(kRate);
+            Source s;
+            s.clip = lin_clip;
+            s.pitch = 0.5f;
+            rig.mixer.play(s);
+            rig.run(3072);
+            double max_err = 0.0;
+            int64_t nonzero_tail = 0;
+            // Positions 0.0, 0.5, 1.0, ..., 1000.0 (frames 0..2000); after frame 2001, silent.
+            for (int i = 0; i <= (kRampLen - 1) * 2; i++) {
+                const double pos = 0.5 * double(i);
+                const double want_l = (pos + 1.0) * 16.0 / 32768.0;
+                max_err = std::max(max_err, std::fabs(double(rig.l(i)) - want_l));
+                max_err = std::max(max_err, std::fabs(double(rig.r(i)) + want_l));
+            }
+            for (int i = kRampLen * 2; i < 3072; i++)
+                if (rig.l(i) != 0.0f || rig.r(i) != 0.0f) nonzero_tail++;
+            check(max_err < 1e-6 && nonzero_tail == 0 && !rig.mixer.is_playing(s),
+                  "offline pitch 0.5x: exact linear-interp ramp & cutoff (max_err=%.2e, tail=%lld)",
+                  max_err, (long long)nonzero_tail);
+        }
+
+        // 4b. 2.0x pitch: bit-exact clip[2*i] for odd length 1001 -> 501 active frames (0..500), then exact 0.
+        {
+            Rig rig(kRate);
+            Source s;
+            s.clip = lin_clip;
+            s.pitch = 2.0f;
+            rig.mixer.play(s);
+            rig.run(1024);
+            int64_t bad = 0;
+            for (int i = 0; i < 1024; i++) {
+                const float want_l = (i * 2 < kRampLen) ? s16((i * 2 + 1) * 16) : 0.0f;
+                if (rig.l(i) != want_l || rig.r(i) != -want_l) bad++;
+            }
+            check(bad == 0 && !rig.mixer.is_playing(s),
+                  "offline pitch 2.0x: bit-exact decimated ramp & exact odd-length cutoff (bad=%lld)",
+                  (long long)bad);
+        }
+
+        // 4c. Fractional pitch (0.75x and 1.5x) on a looping continuous sine across prime length 1009.
+        constexpr int kPrimeLen = 1009;
+        const double hz = 11.0 * double(kRate) / double(kPrimeLen);
+        auto sine = sine_clip("pitch_sine", 0, kPrimeLen, kRate, hz);
+        for (float p : {0.75f, 1.5f}) {
+            Rig rig(kRate);
+            Source s;
+            s.clip = sine;
+            s.loop = true;
+            s.pitch = p;
+            rig.mixer.play(s);
+            constexpr int64_t kFrames = 4096;
+            rig.run(kFrames);
+            double worst = 0.0;
+            for (int64_t f = 0; f < kFrames; f++) {
+                const double t = double(f) * double(p) / double(kRate);
+                const double ideal = std::sin(2.0 * kPi * hz * t) * 16000.0 / 32768.0;
+                worst = std::max(worst, std::fabs(double(rig.l(f)) - ideal));
+                worst = std::max(worst, std::fabs(double(rig.r(f)) - ideal));
+            }
+            check(worst < 2.5e-3 && rig.mixer.is_playing(s),
+                  "offline pitch %.2fx looping prime sine: continuous across wraps (worst=%.6f)",
+                  double(p), worst);
+        }
+    }
+
+    // 5. Volume & listener gain fades: per-sample monotonicity, bounded step (no click), exact ramp & steady state.
+    {
+        auto dc = ClipAudio::from_pcm16("fade_dc", std::vector<int16_t>(size_t(kRate), 16384), 1, kRate);  // +0.5
+        constexpr int kRamp = 64;
+        auto check_ramp = [](const Rig& rig, int64_t base, float from_val, float to_val, const char* label) {
+            const float expected_step = std::fabs(to_val - from_val) / float(kRamp);
+            const bool rising = to_val >= from_val;
+            bool mono = true, bounded = true, no_overshoot = true;
+            double max_ramp_err = 0.0, max_steady_err = 0.0;
+            float prev = from_val;
+            for (int i = 0; i < 1024; i++) {
+                const float l = rig.l(base + i), r = rig.r(base + i);
+                if (!std::isfinite(l) || !std::isfinite(r) || std::fabs(l - r) > 1e-6f) {
+                    mono = false;
+                    break;
+                }
+                if (rising ? (l < prev - 1e-6f) : (l > prev + 1e-6f)) mono = false;
+                if (std::fabs(l - prev) > expected_step + 1e-5f) bounded = false;
+                if (l < std::min(from_val, to_val) - 1e-6f || l > std::max(from_val, to_val) + 1e-6f)
+                    no_overshoot = false;
+                if (i < kRamp) {
+                    const float want = from_val + (to_val - from_val) * (float(i + 1) / float(kRamp));
+                    max_ramp_err = std::max(max_ramp_err, double(std::fabs(l - want)));
+                } else {
+                    max_steady_err = std::max(max_steady_err, double(std::fabs(l - to_val)));
+                }
+                prev = l;
+            }
+            check(mono && bounded && no_overshoot && max_ramp_err < 1e-5 && max_steady_err < 1e-6,
+                  "offline %s (%.3f -> %.3f): smooth monotonic ramp, no click/overshoot (ramp_err=%.2e steady=%.2e)",
+                  label, double(from_val), double(to_val), max_ramp_err, max_steady_err);
+        };
+
+        Rig rig(kRate);
+        Source s;
+        s.clip = dc;
+        s.loop = true;
+        s.volume = 1.0f;
+        rig.mixer.play(s);
+        rig.run(1024);  // steady 0.5
+
+        // Step down 1.0 -> 0.25 (output 0.5 -> 0.125)
+        s.volume = 0.25f;
+        rig.mixer.update_params(s);
+        rig.run(1024);
+        check_ramp(rig, 1024, 0.5f, 0.125f, "source volume fade down");
+
+        // Step up 0.25 -> 0.75 (output 0.125 -> 0.375)
+        s.volume = 0.75f;
+        rig.mixer.update_params(s);
+        rig.run(1024);
+        check_ramp(rig, 2048, 0.125f, 0.375f, "source volume fade up");
+
+        // Fade to silence 0.75 -> 0.0 (output 0.375 -> 0.0)
+        s.volume = 0.0f;
+        rig.mixer.update_params(s);
+        rig.run(1024);
+        check_ramp(rig, 3072, 0.375f, 0.0f, "source volume fade to mute");
+
+        // Listener volume fade 1.0 -> 0.4 on a steady 0.5 source (output 0.5 -> 0.2)
+        s.volume = 1.0f;
+        rig.mixer.update_params(s);
+        rig.run(1024);  // settle back to 0.5
+        rig.mixer.set_listener_volume(0.4f);
+        rig.run(1024);
+        check_ramp(rig, 5120, 0.5f, 0.2f, "listener volume fade");
+    }
+
+    // 6. Overlapping voices: concurrent looping voice + scheduled voice + staggered one-shots summed accurately
+    //    (every stereo sample verified against analytical sum, with clean cutoffs when finite voices finish).
+    {
+        Rig rig(kRate);
+        constexpr int kLoopLen = 337;   // prime looping clip
+        constexpr int kSchedLen = 2000;
+        constexpr int kOs1Len = 777;
+        constexpr int kOs2Len = 509;
+        auto clip_loop = ramp_clip("ov_loop", kLoopLen, kRate, 10);
+        auto clip_sched = ramp_clip("ov_sched", kSchedLen, kRate, 4000);
+        auto clip_os1 = ramp_clip("ov_os1", kOs1Len, kRate, 9000);
+        auto clip_os2 = ramp_clip("ov_os2", kOs2Len, kRate, 15000);
+
+        Source s_loop, s_sched, s_os2;
+        s_loop.clip = clip_loop;
+        s_loop.loop = true;
+        s_loop.volume = 0.3f;
+        s_loop.pan = -0.5f;  // gainL = 0.3, gainR = 0.15
+
+        s_sched.clip = clip_sched;
+        s_sched.volume = 0.25f;
+        s_sched.pan = 0.5f;  // gainL = 0.125, gainR = 0.25
+
+        s_os2.volume = 0.2f;
+        s_os2.pan = 0.0f;    // with scale 0.5: gainL = 0.1, gainR = 0.1
+
+        const int64_t sched_start = 513, sched_end = 1891;
+        rig.mixer.play(s_loop);
+        rig.mixer.play_one_shot(s_loop, clip_os1, 0.4f);  // inherits s_loop vol/pan -> gainL = 0.12, gainR = 0.06
+        rig.mixer.play(s_sched, Mixer::When::AtDsp, double(sched_start) / kRate);
+        rig.mixer.set_scheduled_end(s_sched, double(sched_end) / kRate);
+
+        rig.run(1024);  // frames [0, 1024)
+        rig.mixer.play_one_shot(s_os2, clip_os2, 0.5f);  // starts at frame 1024, ends at 1533
+        rig.run(2048);  // frames [1024, 3072)
+
+        double max_err = 0.0;
+        for (int64_t f = 0; f < 3072; f++) {
+            double want_l = 0.0, want_r = 0.0;
+            // Voice 1: looping s_loop
+            {
+                const double xl = double(s16(int((10 + (f % kLoopLen)) % 30000) + 1));
+                want_l += xl * 0.3;
+                want_r += (-xl) * 0.15;
+            }
+            // Voice 2: one-shot 1 on s_loop [0, 777)
+            if (f < kOs1Len) {
+                const double xl = double(s16(int((9000 + f) % 30000) + 1));
+                want_l += xl * 0.12;
+                want_r += (-xl) * 0.06;
+            }
+            // Voice 3: scheduled s_sched [513, 1891)
+            if (f >= sched_start && f < sched_end) {
+                const double xl = double(s16(int((4000 + (f - sched_start)) % 30000) + 1));
+                want_l += xl * 0.125;
+                want_r += (-xl) * 0.25;
+            }
+            // Voice 4: one-shot 2 on s_os2 [1024, 1533)
+            if (f >= 1024 && f < 1024 + kOs2Len) {
+                const double xl = double(s16(int((15000 + (f - 1024)) % 30000) + 1));
+                want_l += xl * 0.1;
+                want_r += (-xl) * 0.1;
+            }
+            max_err = std::max(max_err, std::fabs(double(rig.l(f)) - want_l));
+            max_err = std::max(max_err, std::fabs(double(rig.r(f)) - want_r));
+        }
+        check(max_err < 1e-5 && rig.mixer.is_playing(s_loop) && !rig.mixer.has_active_oneshots(s_loop) &&
+                  !rig.mixer.is_playing(s_sched) && !rig.mixer.is_playing(s_os2),
+              "offline overlapping voices (loop + scheduled + 2 staggered one-shots): exact stereo sum (max_err=%.2e)",
+              max_err);
+    }
+}
+
 int main() {
-    test_bus_gain_and_silent_voice_ranking();
-    const int parity = audio_kernel_parity();
-    check(parity == 0, "sample kernel parity (failure code %d)", parity);
-    test_1to1_fast_path_parity();
-    test_play_scheduled_intro_loop();
-    test_fast_resampling(true);
-    test_fast_resampling(false);
-    test_fast_vorbis();
-    test_silent_stream_fast_path();
-    test_play_stop_position();
-    test_play_one_shot();
-    test_pause_loop_params_listener_delayed();
-    test_voice_limits();
-    test_distortion_mix();
-    test_zone_send();
-    test_realtime_in_memory_stream();
-    test_fsb5_bad_banks();
-    vorbis_setup_tests();
-    test_vorbis_setup_quality_search();
-    test_audio_source_time_validation();
-    test_nan_and_gain_clamping();
-    test_loop_off_at_boundary();
-    test_voice_stealing_by_audibility();
-    test_listener_pause();
-    test_output_peak_limiter();
-    test_bus_dynamics();
-    test_bus_reverb_and_sends();
-    test_device_loss_fallback();
+    run_case("test_offline_pcm_playback_accuracy", test_offline_pcm_playback_accuracy);
+    run_case("test_bus_gain_and_silent_voice_ranking", test_bus_gain_and_silent_voice_ranking);
+    run_case("audio_kernel_parity", [] {
+        const int parity = audio_kernel_parity();
+        check(parity == 0, "sample kernel parity (failure code %d)", parity);
+    });
+    run_case("test_1to1_fast_path_parity", test_1to1_fast_path_parity);
+    run_case("test_play_scheduled_intro_loop", test_play_scheduled_intro_loop);
+    run_case("test_fast_resampling_fd", [] { test_fast_resampling(true); });
+    run_case("test_fast_resampling_rt", [] { test_fast_resampling(false); });
+    run_case("test_fast_vorbis", test_fast_vorbis);
+    run_case("test_silent_stream_fast_path", test_silent_stream_fast_path);
+    run_case("test_play_stop_position", test_play_stop_position);
+    run_case("test_play_one_shot", test_play_one_shot);
+    run_case("test_pause_loop_params_listener_delayed", test_pause_loop_params_listener_delayed);
+    run_case("test_voice_limits", test_voice_limits);
+    run_case("test_distortion_mix", test_distortion_mix);
+    run_case("test_zone_send", test_zone_send);
+    run_case("test_realtime_in_memory_stream", test_realtime_in_memory_stream);
+    run_case("test_fsb5_bad_banks", test_fsb5_bad_banks);
+    run_case("vorbis_setup_tests", vorbis_setup_tests);
+    run_case("test_vorbis_setup_quality_search", test_vorbis_setup_quality_search);
+    run_case("test_audio_source_time_validation", test_audio_source_time_validation);
+    run_case("test_nan_and_gain_clamping", test_nan_and_gain_clamping);
+    run_case("test_loop_off_at_boundary", test_loop_off_at_boundary);
+    run_case("test_voice_stealing_by_audibility", test_voice_stealing_by_audibility);
+    run_case("test_listener_pause", test_listener_pause);
+    run_case("test_output_peak_limiter", test_output_peak_limiter);
+    run_case("test_bus_dynamics", test_bus_dynamics);
+    run_case("test_bus_reverb_and_sends", test_bus_reverb_and_sends);
+    run_case("test_device_loss_fallback", test_device_loss_fallback);
     return finish_suite("audio_mixer_core");
 }

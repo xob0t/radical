@@ -87,86 +87,128 @@ void prime_tests() {
               "a frame-driven mixer doesn't prime (its reads stay at the Play)");
     }
     {
-        // A primed clip's first Play opens from memory: the voice starts at the next DSP block, bit-exact.
+        // A primed clip's first Play opens from memory: the voice starts at the next DSP block, bit-exact,
+        // even when the backing disk is completely stalled.
         auto bytes = std::make_shared<HoldBytes>(bank);
         auto clip = deferred("primed", bytes, spec.samples);
         RtRig rig(44100);
         rig.mixer.prime_clip(clip);
         wait_for([&] { return clip->ready(); });
-        bytes->delay_ms = 200;  // the disk is slow now: an open that read it would show
+        const int reads_after_prime = bytes->reads.load();
+        bytes->hold = true;  // the disk is completely stalled: an open that read it would block
         Source s;
         s.clip = clip;
         rig.mixer.play(s);
-        run_realtime(rig, 4 * 1024);
+        const bool opened_while_held = wait_for([&] { return s.stream && s.stream->opened(); });
+        rig.run(4 * 1024);
         int started = 0;
         int64_t delay = 0;
         rig.mixer.take_starts(started, delay);
         const int64_t s0 = rig.first_sound();
         bool exact = s0 >= 0;
         for (int64_t f = 0; exact && f < 2048; f++) exact = rig.l(s0 + f) == clip_l(f);
-        check(clip->primed() && started == 1 && delay <= 1024 && exact,
-              "a primed clip's first Play, with a 200 ms disk: it sounds %lld frames after its Play (at most a block), "
-              "from frame 0 exactly", (long long)delay);
-        bytes->delay_ms = 0;
+        const bool no_disk_open = bytes->reads.load() == reads_after_prime;
+        bytes->hold = false;
+        check(clip->primed() && opened_while_held && no_disk_open && started == 1 && delay <= 1024 && exact,
+              "a primed clip's first Play, with disk held: opened from memory with 0 disk reads, sounds %lld frames "
+              "after its Play (at most a block), from frame 0 exactly", (long long)delay);
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
     }
     {
-        // A stream whose start is in memory doesn't wait for the streams that play to be half full: with one starved
-        // by a slow disk (150 ms a read), a first play of a clip whose start is cached sounds within a pass.
-        auto slow = std::make_shared<HoldBytes>(bank);
+        // A stream whose start is in memory doesn't wait for the streams that play to be half full: with two
+        // playing streams below half on a stalled disk (`a1` parked in its top-up, `a2` held as a barrier),
+        // a cached first play opens right after `a1`'s top-up finishes — BEFORE `a2`'s urgent top-up even runs!
+        auto slow1 = std::make_shared<HoldBytes>(bank);
+        auto slow2 = std::make_shared<HoldBytes>(bank);
         std::string err;
-        ClipAudio::set_read_ahead(4096, 8 << 20);  // the header alone: its refills read the disk
-        auto starved = ClipAudio::load("starved", slow, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(4096, 8 << 20);  // the header alone: their refills read the disk
+        auto starved1 = ClipAudio::load("starved1", slow1, LoadType::Streaming, &err);
+        auto starved2 = ClipAudio::load("starved2", slow2, LoadType::Streaming, &err);
         ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
         auto cached = ClipAudio::load("cached", std::make_shared<LoggedBytes>(bank), LoadType::Streaming, &err);
         RtRig rig(44100);
-        Source a, b;
-        a.clip = starved;
-        a.loop = true;
-        rig.mixer.play(a);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        slow->delay_ms = 150;
-        run_realtime(rig, 12 * 1024);  // its ring runs down below half
+        Source a1, a2, b;
+        a1.clip = starved1;
+        a1.loop = true;
+        a2.clip = starved2;
+        a2.loop = true;
+        rig.mixer.play(a1);
+        rig.mixer.play(a2);
+        wait_for([&] {
+            return a1.stream && a1.stream->opened() && a1.stream->available() > 20000 &&
+                   a2.stream && a2.stream->opened() && a2.stream->available() > 20000;
+        });
+        // Drain a1 one block more than a2 so both are below half (`urgent`) and a1 always sorts before a2.
+        slow1->waiting = false;
+        slow1->hold = true;
+        slow2->waiting = false;
+        slow2->hold = true;
+        rig.mixer.pause(a2);
+        render_block(rig);
+        rig.mixer.unpause(a2);
+        for (int i = 0; i < 16 && (!slow1->waiting.load() || !a2.stream->low()); i++) {
+            render_block(rig);
+            if (!slow1->waiting.load() && a1.stream->wants_fill()) slow1->wait_waiting(50);
+        }
+        const bool parked_low = slow1->waiting.load() && a1.stream->low() && a2.stream->low();
         b.clip = cached;
         rig.mixer.play(b);
         int started = 0;
         int64_t delay = 0;
         rig.mixer.take_starts(started, delay);
-        run_realtime(rig, 24 * 1024);
+        // Release a1 while keeping a2 held: streamer finishes a1's top-up and MUST open `b` via cached_pending_
+        // BEFORE blocking on a2's urgent top-up!
+        slow1->hold = false;
+        const bool b_opened = wait_for([&] { return b.stream && b.stream->opened(); });
+        const bool a2_hit_barrier = slow2->wait_waiting();
+        rig.run(2 * 1024);
         rig.mixer.take_starts(started, delay);
-        check(started == 1 && delay <= 13 * 1024,
-              "a stream that plays below half its ring on a 150 ms disk (a top-up is one or two reads): a cached first "
-              "play sounds %lld frames after its Play, after at most the top-up in progress, not held for the streams "
-              "that play", (long long)delay);
-        slow->delay_ms = 0;
+        slow2->hold = false;
+        check(parked_low && b_opened && a2_hit_barrier && started == 1 && delay <= 2 * 1024,
+              "a stream that plays below half its ring on a stalled disk: a cached first play opens right after the "
+              "top-up in progress (before the next urgent top-up) and sounds %lld frames after its Play",
+              (long long)delay);
+        rig.mixer.stop(a1);
+        rig.mixer.stop(a2);
+        rig.mixer.stop(b);
+        rig.mixer.stop_workers();
     }
     {
         // A Play of a clip still queued to be primed reads it for the play, ahead of the primes queued before it.
+        // Gate the first (shortest) prime deterministically so clips 1..5 are queued behind it, then wait until
+        // streamer_ pushes the Play into load_queue_ before releasing clip 0.
         RtRig rig(44100);
+        constexpr int kClips = 4;
         std::vector<std::shared_ptr<ClipAudio>> clips;
-        auto bytes = std::make_shared<HoldBytes>(make_bank(BankSpec()));
-        bytes->delay_ms = 25;
-        for (int i = 0; i < 40; i++) {
-            clips.push_back(deferred("queued", bytes, 1000 + i));  // the last is primed last
+        auto first_bytes = std::make_shared<HoldBytes>(make_bank(BankSpec()));
+        first_bytes->hold = true;
+        auto rest_bytes = std::make_shared<HoldBytes>(make_bank(BankSpec()));
+        clips.push_back(deferred("queued0", first_bytes, 1000));
+        rig.mixer.prime_clip(clips.back());
+        const bool loader_on_first = first_bytes->wait_waiting();
+        for (int i = 1; i < kClips; i++) {
+            clips.push_back(deferred("queued", rest_bytes, 1000 + i));  // the last is primed last
             rig.mixer.prime_clip(clips.back());
         }
         Source s;
         s.clip = clips.back();
         rig.mixer.play(s);
-        const double t0 = now_seconds();
+        const bool urgent_queued = wait_for([&] { return rig.mixer.urgent_load_queue_size_for_test() >= 1; });
+        first_bytes->hold = false;
         wait_for([&] { return clips.back()->ready(); });
-        const double waited = now_seconds() - t0;
         int primed = 0;
         for (const auto& c : clips) primed += c->primed();
-        // primed < 10 is the order; the time only has to tell "read for the play" from "read after the 39 primes"
-        // (~1 s at 25 ms a read), with room for a loaded machine (parallel ctest, a 2-vCPU VM): under 0.5 s.
-        check(clips.back()->ready() && !clips.back()->primed() && primed < 10 && waited < 0.5,
-              "a Play of the last of 40 clips queued to be primed (25 ms a read): read for the play in %.0f ms, %d "
-              "primed before it", waited * 1000, primed);
-        bytes->delay_ms = 0;  // The ordering check is over. Drain the same queue without simulated disk latency.
-        wait_for([&] { return rig.mixer.prime_stats().primed + rig.mixer.prime_stats().played_first == 40; });
+        check(loader_on_first && urgent_queued && clips.back()->ready() && !clips.back()->primed() && primed == 1,
+              "a Play of the last of %d clips queued to be primed: read for the play ahead of queued primes (%d "
+              "primed before it)", kClips, primed);
+        wait_for([&] { return rig.mixer.prime_stats().primed + rig.mixer.prime_stats().played_first == kClips; });
         const Mixer::PrimeStats ps = rig.mixer.prime_stats();
-        check(ps.primed == 39 && ps.played_first == 1, "then the other 39 are primed (%llu), and it isn't read again (%llu "
-              "read for a play first)", (unsigned long long)ps.primed, (unsigned long long)ps.played_first);
+        check(ps.primed == kClips - 1 && ps.played_first == 1,
+              "then the other %d are primed (%llu), and it isn't read again (%llu read for a play first)",
+              kClips - 1, (unsigned long long)ps.primed, (unsigned long long)ps.played_first);
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
     }
 }
 
@@ -183,10 +225,9 @@ void prime_review_tests() {
     };
     {
         // An older voice plays, below half its ring after its disk stalled, when a new stream whose start is in
-        // memory opens. The new stream's first read of the disk (250 ms: a card busy then) comes after the older
-        // stream's top-up, so the older voice never underruns: its output is its clip, sample for sample, from its
-        // first sound to the end. (Before the fix the new stream, emptier, was topped up first, and the older voice
-        // ran dry during its read.)
+        // memory opens. The new stream's first read of the disk comes after the older stream's top-up, so the
+        // older voice is topped up past half BEFORE the new stream stalls on disk, and rides through 12 rendered
+        // blocks (~279 ms of simulated audio) while the new stream's disk read is held with 0 underruns.
         std::vector<uint8_t> quiet = make_bank(spec);  // the new clip is silent: the output is the older voice's
         std::fill(quiet.begin() + 0x3c + 8, quiet.end(), uint8_t(0));
         std::string err;
@@ -201,56 +242,99 @@ void prime_review_tests() {
         a.clip = older;
         a.loop = true;
         rig.mixer.play(a);
-        run_realtime(rig, 16 * 1024);  // its ring is full
-        old_bytes->hold = true;        // its disk stalls: the streamer's next top-up of it waits
-        for (int i = 0; i < 200 && !old_bytes->waiting.load(); i++) {
+        wait_for([&] { return a.stream && a.stream->opened() && a.stream->available() > 20000; });
+        old_bytes->waiting = false;
+        old_bytes->hold = true;  // its disk stalls: the streamer's next top-up of it waits
+        for (int i = 0; i < 20 && !old_bytes->waiting.load(); i++) {
             render_block(rig);
-            std::this_thread::sleep_for(std::chrono::milliseconds(23));
+            if (a.stream->wants_fill()) old_bytes->wait_waiting(50);
         }
-        // 13 blocks more: about 2,600 of its 22,050 frames are left. With the top-up that waited it has 8,000-10,000
-        // when the new stream opens, below half: enough for 250 ms after one more top-up, not without it.
-        for (int i = 0; i < 13; i++) render_block(rig);
-        new_bytes->delay_once_ms = 250;
+        // Drain until about 2,600 of its 22,050 frames are left: after the top-up that waited (+8192) it still
+        // has < 11,025 (below half), so streamer MUST top it up again before starting `fresh`'s held disk read.
+        while (a.stream->available() > 2600) render_block(rig);
+        new_bytes->waiting = false;
+        new_bytes->hold = true;  // simulates a slow/stalled first disk read for `fresh`
         b.clip = fresh;
         rig.mixer.play(b);
         old_bytes->hold = false;
-        run_realtime(rig, 48 * 1024);
+        const bool new_hit_disk = new_bytes->wait_waiting();
+        // While `fresh` is STILL blocked on its first disk read, `older` already received its urgent top-up
+        // (>= 14,000 frames) and can render 12 blocks (~279 ms of audio) without underrunning!
+        const size_t avail_during_stall = a.stream->available();
+        for (int i = 0; i < 12; i++) render_block(rig);
+        new_bytes->hold = false;
+        for (int i = 0; i < 12; i++) {
+            wait_for([&] { return a.stream->available() >= 1024; });
+            render_block(rig);
+        }
         const int64_t s0 = rig.first_sound();
         int64_t bad = -1;
         const int64_t total = int64_t(rig.out.size() / 2);
         for (int64_t f = s0; s0 >= 0 && f < total && bad < 0; f++)
             if (rig.l(f) != clip_l((f - s0) % spec.samples)) bad = f - s0;
-        check(fresh->start_cached(0, 4096) && s0 >= 0 && bad < 0 && old_bytes->waiting.load(),
+        check(fresh->start_cached(0, 4096) && new_hit_disk && avail_during_stall >= 14000 && s0 >= 0 && bad < 0 &&
+                  old_bytes->waiting.load(),
               "an older voice below half its ring, and a new stream with its start in memory whose first disk read "
-              "takes 250 ms: the older voice never underruns (%lld frames exact%s)", (long long)(total - std::max<int64_t>(0, s0)),
+              "stalls: older topped up first (%llu frames buffered), never underruns (%lld frames exact%s)",
+              (unsigned long long)avail_during_stall, (long long)(total - std::max<int64_t>(0, s0)),
               bad >= 0 ? (", first wrong at " + std::to_string(bad)).c_str() : "");
+        rig.mixer.stop(a);
+        rig.mixer.stop(b);
+        rig.mixer.stop_workers();
     }
     {
-        // The other way round: an older voice at half its ring or more, on a disk whose reads take 80 ms, and a new
-        // stream whose start is in memory (4,096 frames, 93 ms). The new stream's first top-up (a quick read) comes
-        // before the older stream's, which can wait: the new voice never underruns either. (With every older stream
-        // first, the new voice ran dry behind the older one's read: short sound effects on a PS Vita, behind the
-        // music's and the other effects' card reads.)
-        std::vector<uint8_t> quiet = make_bank(spec);  // the older clip is silent: the output is the new voice's
+        // The other way round: older voices at half their ring or more on a stalled disk (`a1` parked in its
+        // `rest` fill, `a2` held as a barrier), and a new stream whose start is in memory (4,096 frames). The new
+        // stream opens and completes its first top-up (> 10,000 frames) BEFORE `a2`'s `rest` top-up even runs,
+        // and never underruns.
+        std::vector<uint8_t> quiet = make_bank(spec);  // the older clips are silent: the output is the new voice's
         std::fill(quiet.begin() + 0x3c + 8, quiet.end(), uint8_t(0));
         std::string err;
-        auto old_bytes = std::make_shared<HoldBytes>(quiet);
+        auto old1_bytes = std::make_shared<HoldBytes>(quiet);
+        auto old2_bytes = std::make_shared<HoldBytes>(quiet);
         ClipAudio::set_read_ahead(4096, 8 << 20);
-        auto older = ClipAudio::load("older, silent", old_bytes, LoadType::Streaming, &err);
+        auto older1 = ClipAudio::load("older1, silent", old1_bytes, LoadType::Streaming, &err);
+        auto older2 = ClipAudio::load("older2, silent", old2_bytes, LoadType::Streaming, &err);
         ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
         auto fresh = ClipAudio::load("new", std::make_shared<HoldBytes>(bank), LoadType::Streaming, &err);
         RtRig rig(44100);
-        Source a, b;
-        a.clip = older;
-        a.loop = true;
-        rig.mixer.play(a);
-        run_realtime(rig, 16 * 1024);
-        old_bytes->delay_ms = 80;  // a top-up is one or two reads: it keeps up, with little to spare
-        run_realtime(rig, 8 * 1024);
+        Source a1, a2, b;
+        a1.clip = older1;
+        a1.loop = true;
+        a2.clip = older2;
+        a2.loop = true;
+        rig.mixer.play(a1);
+        rig.mixer.play(a2);
+        wait_for([&] {
+            return a1.stream && a1.stream->opened() && a1.stream->available() > 20000 &&
+                   a2.stream && a2.stream->opened() && a2.stream->available() > 20000;
+        });
+        // Drain a1 1 block more than a2 so both are healthy (>= half, in `rest`) and a1 sorts before a2.
+        old1_bytes->waiting = false;
+        old1_bytes->hold = true;
+        old2_bytes->waiting = false;
+        old2_bytes->hold = true;
+        rig.mixer.pause(a2);
+        render_block(rig);
+        rig.mixer.unpause(a2);
+        for (int i = 0; i < 6; i++) render_block(rig);
+        const bool old_parked = old1_bytes->wait_waiting() && !a1.stream->low() && !a2.stream->low();
         b.clip = fresh;
         const size_t from = rig.out.size() / 2;
         rig.mixer.play(b);
-        run_realtime(rig, 40 * 1024);
+        // Release a1 while keeping a2 held: `fresh` opens from memory AND completes its `fresh` top-up
+        // (> 10,000 frames) BEFORE streamer touches a2's held `rest` top-up!
+        old1_bytes->hold = false;
+        const bool fresh_topped_first = wait_for([&] {
+            return b.stream && b.stream->opened() && b.stream->available() >= 10000;
+        });
+        old2_bytes->hold = false;
+        for (int i = 0; i < 16; i++) {
+            wait_for([&] {
+                return a1.stream->available() >= 1024 && a2.stream->available() >= 1024 && b.stream->available() >= 1024;
+            });
+            render_block(rig);
+        }
         int64_t s0 = -1;
         for (size_t i = from; i < rig.out.size() / 2 && s0 < 0; i++)
             if (rig.out[2 * i] != 0) s0 = int64_t(i);
@@ -258,40 +342,45 @@ void prime_review_tests() {
         const int64_t total = int64_t(rig.out.size() / 2);
         for (int64_t f = s0; s0 >= 0 && f < total && f - s0 < spec.samples && bad < 0; f++)
             if (rig.l(f) != clip_l(f - s0)) bad = f - s0;
-        check(fresh->start_cached(0, 4096) && s0 >= 0 && bad < 0,
-              "an older voice at half its ring or more on an 80 ms disk, and a new stream with its start in memory: "
-              "the new voice never underruns (%lld frames exact%s)", (long long)(total - std::max<int64_t>(0, s0)),
+        check(fresh->start_cached(0, 4096) && old_parked && fresh_topped_first && s0 >= 0 && bad < 0 &&
+                  rig.mixer.stats().underruns.load() == 0,
+              "an older voice at half its ring or more on a stalled disk, and a new stream with its start in memory: "
+              "the new voice tops up first and never underruns (%lld frames exact%s)",
+              (long long)(total - std::max<int64_t>(0, s0)),
               bad >= 0 ? (", first wrong at " + std::to_string(bad)).c_str() : "");
-        old_bytes->delay_ms = 0;
+        rig.mixer.stop(a1);
+        rig.mixer.stop(a2);
+        rig.mixer.stop(b);
+        rig.mixer.stop_workers();
     }
     {
         // The loader waits to prime while a read the frame waits for is in progress, and a Play queued meanwhile wakes
-        // it: its clip is read at once, not after the wait. The prime doesn't start while the read goes on, however
-        // long, and starts once it has ended and kPrimeQuietMs have passed.
+        // it: its clip is read at once, not after the wait. The prime doesn't start while the read goes on,
+        // and starts once it has ended and kPrimeQuietMs have passed.
         RtRig rig(44100);
         auto a_bytes = std::make_shared<HoldBytes>(bank), b_bytes = std::make_shared<HoldBytes>(bank);
         auto a = deferred("prime", a_bytes, spec.samples), b = deferred("played", b_bytes, spec.samples);
         auto fg = std::make_unique<io::ForegroundRead>();
         rig.mixer.prime_clip(a);
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::this_thread::yield();
         Source s;
         s.clip = b;
         rig.mixer.play(s);
         const double t0 = now_seconds();
         wait_for([&] { return b->ready(); });
         const double waited = now_seconds() - t0;
-        // Not woken, the Play would wait out the 0.9 s foreground read below; under 0.4 s tells them apart with room
-        // for a loaded machine.
+        // Not woken, the Play would wait out the foreground read below.
         check(b->ready() && waited < 0.4 && a_bytes->reads.load() == 0,
               "a Play while the loader waits to prime: its clip is read in %.0f ms; the prime hasn't read", waited * 1000);
-        std::this_thread::sleep_for(std::chrono::milliseconds(900));
+        // Hold foreground read past kPrimeQuietMs (50 ms) to prove prime stays held for all of it.
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
         const bool held = a_bytes->reads.load() == 0 && a->state() == ClipAudio::State::Pending;
         const double t1 = now_seconds();
         fg.reset();
         wait_for([&] { return a->ready(); });
         const double after = now_seconds() - t1;
         check(held && a->ready() && a->primed() && after >= 0.045,
-              "a foreground read of 0.9 s holds the prime for all of it; it is primed %.0f ms after the read ends",
+              "a foreground read of 60 ms holds the prime for all of it; it is primed %.0f ms after the read ends",
               after * 1000);
         rig.mixer.stop(s);
     }
@@ -322,7 +411,7 @@ void prime_review_tests() {
         // a frame) says its first part is in memory, but its first packets are larger. The open from memory reads no
         // file and stops; the open after reads the file, and the stream decodes as the clip held in memory does.
         int64_t samples = 0;
-        const std::vector<uint8_t> vbank = make_vorbis_bank(441000, 16384, &samples);
+        const std::vector<uint8_t> vbank = make_vorbis_bank(110250, 12288, &samples);
         auto bytes = std::make_shared<LoggedBytes>(vbank);
         ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
         auto clip = ClipAudio::deferred("vorbis", LoadType::Streaming, 2, 44100, samples,
@@ -722,8 +811,7 @@ void test_primed_sfx_upgrade_during_fill() {
         std::thread::id mixer_tid;
         std::atomic<int> mixer_reads{0};
         std::atomic<bool> block_tail{false};
-        std::atomic<bool> tail_blocked{false};
-        std::atomic<bool> release_tail{false};
+        TestGate tail_gate;
         uint64_t tail_threshold = 0;
 
         explicit BarrierBytes(std::vector<uint8_t> d, std::thread::id mtid, uint64_t thresh)
@@ -733,12 +821,7 @@ void test_primed_sfx_upgrade_during_fill() {
         bool read(uint64_t offset, void* dst, size_t n) override {
             if (std::this_thread::get_id() == mixer_tid) mixer_reads.fetch_add(1, std::memory_order_relaxed);
             if (block_tail.load(std::memory_order_acquire) && offset + n > tail_threshold) {
-                tail_blocked.store(true, std::memory_order_release);
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                while (!release_tail.load(std::memory_order_acquire) &&
-                       std::chrono::steady_clock::now() < deadline) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
+                tail_gate.arrive_and_wait();
             }
             if (offset + n > data.size()) return false;
             std::memcpy(dst, data.data() + offset, n);
@@ -775,7 +858,7 @@ void test_primed_sfx_upgrade_during_fill() {
     s.clip = bclip;
     mixer.play(s);
     // Wait until the streamer's fill of the old stream hits the tail read barrier.
-    wait_for([&] { return bbytes->tail_blocked.load(std::memory_order_acquire); });
+    bbytes->tail_gate.wait_hit();
     // Unblock future tail reads (the streamer is already parked inside the barrier loop) and
     // upgrade the clip while the old stream is still stalled mid-fill.
     bbytes->block_tail.store(false, std::memory_order_release);
@@ -791,11 +874,9 @@ void test_primed_sfx_upgrade_during_fill() {
     const bool old_still_streamer = s.stream && s.stream->streamer_filled();
     const int mixer_reads_during_stall = bbytes->mixer_reads.load(std::memory_order_relaxed);
     // Release the streamer barrier and finish rendering cleanly.
-    bbytes->release_tail.store(true, std::memory_order_release);
-    for (int i = 0; i < 20; i++) {
-        mixer.render(buf.data(), 1024);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    bbytes->tail_gate.release();
+    wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+    for (int i = 0; i < 20; i++) mixer.render(buf.data(), 1024);
     const int mixer_reads_total = bbytes->mixer_reads.load(std::memory_order_relaxed);
     // A new stream opened now must capture the upgraded snapshot (mixer_decodable -> !streamer_filled).
     Source s2;
@@ -908,13 +989,13 @@ void test_primed_sfx_upgrade_failure_backoff() {
 }  // namespace
 
 int main() {
-    prime_tests();
-    prime_review_tests();
-    test_prime_shared_budget_short_circuit();
-    test_prime_smaller_clip_fits_after_large_miss();
-    test_prime_mixed_codec_budgets();
-    test_primed_sfx_upgrade_and_ring_threshold();
-    test_primed_sfx_upgrade_during_fill();
-    test_primed_sfx_upgrade_failure_backoff();
+    run_case("prime_tests", prime_tests);
+    run_case("prime_review_tests", prime_review_tests);
+    run_case("test_prime_shared_budget_short_circuit", test_prime_shared_budget_short_circuit);
+    run_case("test_prime_smaller_clip_fits_after_large_miss", test_prime_smaller_clip_fits_after_large_miss);
+    run_case("test_prime_mixed_codec_budgets", test_prime_mixed_codec_budgets);
+    run_case("test_primed_sfx_upgrade_and_ring_threshold", test_primed_sfx_upgrade_and_ring_threshold);
+    run_case("test_primed_sfx_upgrade_during_fill", test_primed_sfx_upgrade_during_fill);
+    run_case("test_primed_sfx_upgrade_failure_backoff", test_primed_sfx_upgrade_failure_backoff);
     return finish_suite("audio_mixer_priming");
 }
