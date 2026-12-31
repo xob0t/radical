@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -130,19 +132,40 @@ AudioClip* make_clip(const char* name, const fs::path& file, uint64_t size, int3
 
 template <class Pred>
 bool wait_until(Pred&& pred, int timeout_ms = 3000) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (!pred() && std::chrono::steady_clock::now() < deadline) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto spin_until = start + std::chrono::milliseconds(4);
+    const auto deadline = start + std::chrono::milliseconds(timeout_ms);
+    while (!pred()) {
         if (audio::Mixer* m = audio::mixer()) m->collect();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (pred()) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        if (now < spin_until)
+            std::this_thread::yield();
+        else
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (audio::Mixer* m = audio::mixer()) m->collect();
     return pred();
 }
 
 struct LoaderBlocker {
-    std::atomic<bool> entered{false};
-    std::atomic<bool> release{false};
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+    };
+    std::shared_ptr<State> state = std::make_shared<State>();
     std::shared_ptr<const audio::ClipAudio> clip;
+
+    ~LoaderBlocker() {
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            state->release = true;
+        }
+        state->cv.notify_all();
+    }
 
     bool start(audio::Mixer* m) {
         const std::vector<uint8_t> blk_bank = build_pcm16_fsb5(1, 256);
@@ -155,20 +178,27 @@ struct LoaderBlocker {
         auto payload = std::make_shared<std::vector<uint8_t>>(
             blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset),
             blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset + bs.data_size));
+        auto st = state;
         clip = audio::ClipAudio::deferred_sound(
             "loader_blocker", bs, audio::LoadType::CompressedInMemory,
-            [payload, this](std::string*, double*) -> std::shared_ptr<audio::Bytes> {
-                entered.store(true, std::memory_order_release);
-                while (!release.load(std::memory_order_acquire))
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            [payload, st](std::string*, double*) -> std::shared_ptr<audio::Bytes> {
+                std::unique_lock<std::mutex> lock(st->mu);
+                st->entered = true;
+                st->cv.notify_all();
+                st->cv.wait_for(lock, std::chrono::seconds(5), [&] { return st->release; });
                 return std::make_shared<audio::MemoryBytes>(*payload);
             });
         m->load_clip(clip, audio::Mixer::LoadPriority::Background);
-        return wait_until([&] { return entered.load(std::memory_order_acquire); });
+        std::unique_lock<std::mutex> lock(state->mu);
+        return state->cv.wait_for(lock, std::chrono::seconds(3), [&] { return state->entered; });
     }
 
     bool finish() {
-        release.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            state->release = true;
+        }
+        state->cv.notify_all();
         return wait_until([&] { return clip && clip->ready(); });
     }
 };

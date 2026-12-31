@@ -767,7 +767,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
       LIBS radical_audio
       COMPILE_OPTIONS -Wno-unused-parameter)
   endforeach()
-  # Streamer and priming assertions check wall-clock timing that can flake under parallel ctest load.
+  # Streamer and priming are fast (<2s combined) and primarily synchronized via deterministic barriers,
+  # but retain brief real-time scheduling / latency smoke checks that should not contend with parallel ctest load.
   set_tests_properties(audio_mixer_streamer audio_mixer_priming PROPERTIES RUN_SERIAL TRUE LABELS realtime)
   radical_add_test(cg_programs
     SOURCES tests/render/cg_programs_test.cpp runtime/render/program_source.cpp

@@ -868,6 +868,118 @@ void test_priority_icalls() {
     flush_graveyard();
 }
 
+void test_offline_pcm_icalls(audio::Mixer& m) {
+    using PlaySched = void (*)(intptr_t, double);
+    using SetSched = void (*)(intptr_t, double);
+    using SetF = void (*)(intptr_t, float);
+    using SetI = void (*)(intptr_t, int32_t);
+    using SetB = void (*)(intptr_t, bool);
+    using StopFn = void (*)(intptr_t, bool);
+    auto play_sched = icall<PlaySched>("UnityEngine.AudioSource::Play_Injected(System.IntPtr,System.Double)");
+    auto set_start = icall<SetSched>("UnityEngine.AudioSource::SetScheduledStartTime_Injected(System.IntPtr,System.Double)");
+    auto set_end = icall<SetSched>("UnityEngine.AudioSource::SetScheduledEndTime_Injected(System.IntPtr,System.Double)");
+    auto set_pitch = icall<SetF>("UnityEngine.AudioSource::SetPitch_Injected(System.IntPtr,System.Single)");
+    auto set_vol = icall<SetF>("UnityEngine.AudioSource::set_volume_Injected(System.IntPtr,System.Single)");
+    auto set_loop = icall<SetB>("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.Boolean)");
+    auto set_samples = icall<SetI>("UnityEngine.AudioSource::set_timeSamples_Injected(System.IntPtr,System.Int32)");
+    auto set_time = icall<SetF>("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.Single)");
+    auto stop = icall<StopFn>("UnityEngine.AudioSource::Stop_Injected(System.IntPtr,System.Boolean)");
+    if (!play_sched || !set_start || !set_end || !set_pitch || !set_vol || !set_loop || !set_samples || !set_time ||
+        !stop) {
+        expect(false, "offline PCM icalls resolve");
+        return;
+    }
+
+    const int rate = m.rate();
+    const int block = m.config().block;
+    constexpr int kLen = 4096;
+    std::vector<int16_t> pcm(size_t(kLen) * 2);
+    for (int i = 0; i < kLen; i++) {
+        pcm[size_t(i) * 2] = int16_t((i + 1) * 4);
+        pcm[size_t(i) * 2 + 1] = int16_t(-pcm[size_t(i) * 2]);
+    }
+    auto clip = audio::ClipAudio::from_pcm16("icall_ramp", pcm, 2, rate);
+    auto sample_l = [&](int idx) { return float(pcm[size_t(idx) * 2]) / 32768.0f; };
+
+    auto* src = new audio::AudioSourceComponent();
+    const auto h = reinterpret_cast<intptr_t>(src);
+    src->clip_resolved = true;
+    m.set_clip(src->source, clip);
+
+    // 1. PlayScheduled + SetScheduledStartTime + SetScheduledEndTime via Unity icalls: sample-accurate window.
+    const int64_t base = m.dsp_frames();
+    const int64_t s_off = 317, e_off = 1483;
+    play_sched(h, double(base + 800) / double(rate));
+    set_start(h, double(base + s_off) / double(rate));
+    set_end(h, double(base + e_off) / double(rate));
+    std::vector<float> rendered;
+    const int blocks = (int(e_off) + block * 2 - 1) / block;
+    std::vector<float> tmp(size_t(block) * 2);
+    for (int b = 0; b < blocks; b++) {
+        m.render(tmp.data(), block);
+        rendered.insert(rendered.end(), tmp.begin(), tmp.end());
+    }
+    int64_t bad_sched = 0;
+    for (int64_t f = 0; f < int64_t(blocks) * block; f++) {
+        const float want = (f >= s_off && f < e_off) ? sample_l(int(f - s_off)) : 0.0f;
+        if (rendered[size_t(f) * 2] != want || rendered[size_t(f) * 2 + 1] != -want) bad_sched++;
+    }
+    expect(bad_sched == 0 && !m.is_playing(src->source),
+           "AudioSource PlayScheduled/SetScheduledStartTime/SetScheduledEndTime icalls are sample-exact");
+
+    // 2. Mid-playback seeking via set_timeSamples_Injected & set_time_Injected produces exact offline PCM.
+    set_loop(h, true);
+    set_vol(h, 1.0f);
+    set_pitch(h, 1.0f);
+    set_samples(h, 0);
+    play_sched(h, 0.0);
+    m.render(tmp.data(), block);  // frames [0..block-1]
+    set_samples(h, 2000);
+    m.render(tmp.data(), block);
+    int64_t bad_seek = 0;
+    for (int i = 0; i < block; i++) {
+        const float want = sample_l((2000 + i) % kLen);
+        if (tmp[size_t(i) * 2] != want || tmp[size_t(i) * 2 + 1] != -want) bad_seek++;
+    }
+    set_time(h, float(1200.0 / double(rate)));
+    m.render(tmp.data(), block);
+    for (int i = 0; i < block; i++) {
+        const float want = sample_l((1200 + i) % kLen);
+        if (tmp[size_t(i) * 2] != want || tmp[size_t(i) * 2 + 1] != -want) bad_seek++;
+    }
+    expect(bad_seek == 0, "AudioSource set_timeSamples and set_time mid-playback seeks produce bit-exact offline PCM");
+
+    // 3. Pitch scaling via SetPitch_Injected (2.0x and 0.5x) produces accurate resampled PCM.
+    stop(h, true);
+    set_loop(h, false);
+    set_samples(h, 0);
+    set_pitch(h, 2.0f);
+    play_sched(h, 0.0);
+    m.render(tmp.data(), block);
+    int64_t bad_pitch2 = 0;
+    for (int i = 0; i < block; i++) {
+        const float want = sample_l(i * 2);
+        if (tmp[size_t(i) * 2] != want || tmp[size_t(i) * 2 + 1] != -want) bad_pitch2++;
+    }
+    stop(h, true);
+    set_samples(h, 0);
+    set_pitch(h, 0.5f);
+    play_sched(h, 0.0);
+    m.render(tmp.data(), block);
+    double max_pitch_half_err = 0.0;
+    for (int i = 0; i < block; i++) {
+        const double want = (0.5 * double(i) + 1.0) * 4.0 / 32768.0;
+        max_pitch_half_err = std::max(max_pitch_half_err, std::fabs(double(tmp[size_t(i) * 2]) - want));
+        max_pitch_half_err = std::max(max_pitch_half_err, std::fabs(double(tmp[size_t(i) * 2 + 1]) + want));
+    }
+    expect(bad_pitch2 == 0 && max_pitch_half_err < 1e-6,
+           "AudioSource SetPitch_Injected (2.0x and 0.5x) produces exact offline resampled PCM");
+
+    stop(h, true);
+    retire_object(src);
+    flush_graveyard();
+}
+
 int run_priority_virtualization() {
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
@@ -1018,6 +1130,7 @@ int main(int argc, char** argv) {
     test_spatial(*m);
     test_panning(*m);
     test_priority_icalls();
+    test_offline_pcm_icalls(*m);
     auto* s = new audio::AudioSourceComponent();
     const auto self = reinterpret_cast<intptr_t>(s);
     // A second of a 1 kHz-rate mono clip, attached as AudioSource.clip would leave it once resolved.

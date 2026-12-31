@@ -10,6 +10,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -58,6 +59,25 @@ struct TrackHeap {
 
 void check(bool ok, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 int finish_suite(const char* name);
+
+inline bool timing_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_AUDIO_TEST_TIMING");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+template <class Fn>
+void run_case(const char* name, Fn&& fn) {
+    const auto t0 = std::chrono::steady_clock::now();
+    fn();
+    if (timing_enabled()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[timing] %-52s %8.1f ms\n", name, ms);
+        std::fflush(stdout);
+    }
+}
 
 inline float s16(int v) { return float(v) / 32768.0f; }
 
@@ -108,21 +128,87 @@ std::vector<uint8_t> make_bank(const BankSpec& b, std::vector<int16_t>* pcm_out 
 std::vector<uint8_t> make_vorbis_bank(int64_t samples, int64_t loud, int64_t* samples_out);
 bool parses(const std::vector<uint8_t>& bank, std::string* why = nullptr);
 
+// One-shot condition-variable barrier for deterministic worker-thread synchronization in tests.
+struct TestGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hit = false;
+    bool released = false;
+
+    void arrive_and_wait(int timeout_ms = 5000) {
+        std::unique_lock<std::mutex> lock(mu);
+        if (!hit) {
+            hit = true;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return released; });
+        }
+    }
+    bool wait_hit(int timeout_ms = 5000) {
+        std::unique_lock<std::mutex> lock(mu);
+        return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return hit; });
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+// Atomic wrapper that notifies a condition variable whenever updated, so gated I/O wakes immediately.
+template <class T>
+struct NotifyingValue {
+    std::mutex* mu;
+    std::condition_variable* cv;
+    std::atomic<T> val;
+    NotifyingValue(std::mutex& m, std::condition_variable& c, T init) : mu(&m), cv(&c), val(init) {}
+    T load(std::memory_order mo = std::memory_order_seq_cst) const { return val.load(mo); }
+    void store(T v, std::memory_order mo = std::memory_order_seq_cst) {
+        {
+            std::lock_guard<std::mutex> lock(*mu);
+            val.store(v, mo);
+        }
+        cv->notify_all();
+    }
+    T operator=(T v) {
+        store(v);
+        return v;
+    }
+    operator T() const { return load(); }
+};
+
 // File-like bytes (not in memory, so the streamer thread reads them) whose reads past `allowed`
-// wait until the test lets them through: a disk that falls behind.
+// wait on a condition variable until the test lets them through: a disk that falls behind.
 class GatedBytes : public Bytes {
 public:
-    explicit GatedBytes(std::vector<uint8_t> b) : bytes_(std::move(b)) {}
+    explicit GatedBytes(std::vector<uint8_t> b)
+        : allowed(mu_, cv_, 0), open_all(mu_, cv_, false), bytes_(std::move(b)) {}
     uint64_t size() const override { return bytes_.size(); }
     bool in_memory() const override { return false; }
     bool read(uint64_t off, void* dst, size_t len) override {
         if (off > bytes_.size() || len > bytes_.size() - off) return false;
-        while (off + len > allowed.load() && !open_all.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+                return open_all.load(std::memory_order_acquire) || off + len <= allowed.load(std::memory_order_acquire);
+            });
+        }
         std::memcpy(dst, bytes_.data() + off, len);
+        uint64_t end = off + len;
+        uint64_t prev = max_end_read.load(std::memory_order_relaxed);
+        while (end > prev && !max_end_read.compare_exchange_weak(prev, end, std::memory_order_release)) {}
         return true;
     }
-    std::atomic<uint64_t> allowed{0};
-    std::atomic<bool> open_all{false};
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+
+public:
+    NotifyingValue<uint64_t> allowed;
+    NotifyingValue<bool> open_all;
+    std::atomic<uint64_t> max_end_read{0};
 
 private:
     std::vector<uint8_t> bytes_;
@@ -135,7 +221,7 @@ struct FakePort : DevicePort {
     std::atomic<int> calls{0};
     std::vector<float> buf = std::vector<float>(4096);
     bool wait(int) override {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::yield();
         if (fail == NoEvents && calls.load() >= fail_after) return false;
         return true;
     }
@@ -159,6 +245,7 @@ struct RtRig {
     Mixer mixer;
     std::vector<float> out;
     explicit RtRig(int rate) : mixer(cfg(rate)) {}
+    explicit RtRig(MixerConfig c) : mixer(c) {}
     static MixerConfig cfg(int rate) {
         MixerConfig c;
         c.rate = rate;
@@ -215,12 +302,15 @@ private:
     std::vector<uint8_t> bytes_;
 };
 
-// A file (for SharedFile) whose reads inside [lo, hi) wait until `open` is set: a slow card read of one clip's
-// bank, with other clips in the same file. Every handle of it shares the gate.
+// A file (for SharedFile) whose reads inside [lo, hi) wait on a condvar until `open` is set: a slow card read
+// of one clip's bank, with other clips in the same file. Every handle of it shares the gate.
 struct FileGate {
+    FileGate() : open(mu, cv, false) {}
     std::vector<uint8_t> bytes;
     uint64_t lo = 0, hi = 0;
-    std::atomic<bool> open{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    NotifyingValue<bool> open;
     std::atomic<bool> waiting{false};
     std::atomic<int> handles{0};
 };
@@ -230,9 +320,13 @@ public:
     uint64_t size() const override { return g_->bytes.size(); }
     bool read(uint64_t off, void* dst, size_t len) override {
         if (off > g_->bytes.size() || len > g_->bytes.size() - off) return false;
-        while (off < g_->hi && off + len > g_->lo && !g_->open.load()) {
-            g_->waiting.store(true);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (off < g_->hi && off + len > g_->lo) {
+            std::unique_lock<std::mutex> lock(g_->mu);
+            if (!g_->open.load(std::memory_order_acquire)) {
+                g_->waiting.store(true, std::memory_order_release);
+                g_->cv.notify_all();
+                g_->cv.wait_for(lock, std::chrono::seconds(5), [&] { return g_->open.load(std::memory_order_acquire); });
+            }
         }
         std::memcpy(dst, g_->bytes.data() + off, len);
         return true;
@@ -244,18 +338,23 @@ private:
 
 void run_realtime(RtRig& rig, int64_t frames);
 
-// File-like bytes whose reads wait while `hold` is set (`waiting` says one does), then take `delay_ms` (the next
-// one also `delay_once_ms`).
+// File-like bytes whose reads wait on a condvar while `hold` is set (`waiting` says one does), then take
+// `delay_ms` (the next one also `delay_once_ms`).
 class HoldBytes : public Bytes {
 public:
-    explicit HoldBytes(std::vector<uint8_t> b) : bytes_(std::move(b)) {}
+    explicit HoldBytes(std::vector<uint8_t> b) : hold(mu_, cv_, false), bytes_(std::move(b)) {}
     uint64_t size() const override { return bytes_.size(); }
     bool in_memory() const override { return false; }
     bool read(uint64_t off, void* dst, size_t len) override {
         if (off > bytes_.size() || len > bytes_.size() - off) return false;
-        while (hold.load()) {
-            waiting.store(true);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            if (hold.load(std::memory_order_acquire)) {
+                waiting.store(true, std::memory_order_release);
+                cv_.notify_all();
+                cv_.wait_for(lock, std::chrono::seconds(5),
+                             [&] { return !hold.load(std::memory_order_acquire); });
+            }
         }
         const int ms = delay_ms.load() + delay_once_ms.exchange(0);
         if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
@@ -263,7 +362,19 @@ public:
         std::memcpy(dst, bytes_.data() + off, len);
         return true;
     }
-    std::atomic<bool> hold{false}, waiting{false};
+    bool wait_waiting(int timeout_ms = 5000) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                            [&] { return waiting.load(std::memory_order_acquire); });
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+
+public:
+    NotifyingValue<bool> hold;
+    std::atomic<bool> waiting{false};
     std::atomic<int> delay_ms{0}, delay_once_ms{0}, reads{0};
 
 private:

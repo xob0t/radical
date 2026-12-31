@@ -584,7 +584,8 @@ public:
     // loadInBackground); calling load_clip(clip, Urgent) promotes a clip queued at Background to the
     // urgent queue so a play never waits behind a burst of unplayed creations.
     enum class LoadPriority : uint8_t { Urgent, Background };
-    void load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority priority = LoadPriority::Urgent);
+    void load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority priority = LoadPriority::Urgent,
+                   const Stream* guard = nullptr);
     // Cancels a queued (not yet started) load for `clip` if no live uncancelled stream still needs it. Main thread.
     void cancel_load(const std::shared_ptr<const ClipAudio>& clip);
     // Queues background Vorbis setup header + shared codebook table rebuild on the loader thread (no-op if cached
