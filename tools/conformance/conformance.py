@@ -36,6 +36,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -402,6 +403,8 @@ def write_pack(a, player, variant):
 def assembly_key(player):
     """Include local edits, the pinned compiler and patch, and the player's managed inputs."""
     h = hashlib.sha256(json.dumps(managed_files(player), sort_keys=True).encode())
+    h.update(json.dumps(PACK_ASSEMBLIES).encode())
+    h.update(Path(__file__).read_bytes())  # pack format and compiler options
     h.update((player / STAMP).read_bytes())
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
                                      "--", *GA_INPUTS], cwd=ROOT)
@@ -411,7 +414,7 @@ def assembly_key(player):
     return h.hexdigest()
 
 
-def cmd_build(a, *, needed=None):
+def cmd_build(a, *, needed=None, leases=None):
     player = find_player(a)
     key = assembly_key(player)
     todo = needed if needed is not None else (BUILDS if a.variant == "all" else [a.variant])
@@ -419,13 +422,23 @@ def cmd_build(a, *, needed=None):
 
     def reusable(v):
         stamp = build_dir(a, v) / "assembly.sha256"
-        return (game_assembly(a, v).is_file() and (build_dir(a, v) / "pack/game-pack.json").is_file()
-                and stamp.is_file() and stamp.read_text() == key)
+        if not game_assembly(a, v).is_file() or not (build_dir(a, v) / "pack/game-pack.json").is_file():
+            return False
+        try:
+            return stamp.read_text() == key
+        except FileNotFoundError:
+            return False
 
     # A prepared main checkout can serve every worktree. Only read its builds, never its run directory.
     if needed and pinned and a.work == ROOT / "work" / project_dir():
         a.build_root = main_checkout() / "work" / project_dir()
         if all(reusable(v) for v in todo):
+            # Windows keeps a shared stamp open for all readers. A build must unlink it before writing.
+            if leases is not None and a.build_root != a.work:
+                for v in todo:
+                    stamp = leases.enter_context((build_dir(a, v) / "assembly.sha256").open())
+                    if stamp.read() != key:
+                        fail("shared fixture changed during setup, rerun the tests")
             return
         a.build_root = a.work
     for v in todo:
@@ -455,8 +468,10 @@ def cmd_build(a, *, needed=None):
         print(f"build {v}: {game_assembly(a, v)} ({time.time() - t:.0f} s)")
 
 
-def prepare(a):
+def prepare(a, leases):
     """Cold start the selected fixtures only. Explicit player and schema overrides are authoritative."""
+    if os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1":
+        fail("unset RADICAL_DN2CPP_UNPINNED for the engine gate")
     cases = [r for r in pick(a.ids) if a.ids or a.all or not r.get("opt_in")]
     player_var = "RADICAL_CONFORMANCE_2020_PLAYER" if a.unity_2020 else "RADICAL_CONFORMANCE_PLAYER"
     if a.player or os.environ.get(player_var):
@@ -467,7 +482,7 @@ def prepare(a):
                                  for root in (ROOT, main_checkout())):
         if subprocess.call([sys.executable, "-I", ROOT / "tools/typetrees/gen_schema.py", UNITY_VERSION], cwd=ROOT):
             fail(f"could not generate {UNITY_VERSION} schema")
-    cmd_build(a, needed=sorted({variants(r) for r in cases}))
+    cmd_build(a, needed=sorted({variants(r) for r in cases}), leases=leases)
 
 
 # ---- test: radical.exe runs each probe and compares ------------------------------------------------------------------
@@ -864,10 +879,11 @@ def main(argv=None):
         a.work = ROOT / "work" / project_dir()
     a.work = a.work.resolve()
     try:
-        if a.command == "test" and a.strict:
-            prepare(a)
-        {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list,
-         "check": cmd_check, "docs": cmd_docs}[a.command](a)
+        with ExitStack() as leases:
+            if a.command == "test" and a.strict:
+                prepare(a, leases)
+            {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list,
+             "check": cmd_check, "docs": cmd_docs}[a.command](a)
     except SystemExit as exc:
         if a.strict and exc.code == SKIP:
             sys.exit(1)

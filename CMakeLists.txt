@@ -1075,19 +1075,12 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(log_once
     SOURCES tests/core/log_once_test.cpp tests/common/test_seams.cpp RUNTIME BUILD_DIR LABELS contract)
   radical_add_test(byval_dispatch SOURCES tests/scripting/byval_dispatch_test.cpp RUNTIME BUILD_DIR LABELS contract)
-  # tools/test.py runs all native tests, including the extra invocations registered with add_test.
-  get_property(radical_native_tests DIRECTORY PROPERTY TESTS)
-  set_property(TEST ${radical_native_tests} APPEND PROPERTY LABELS native)
-
-  # Transpiles a synthetic fixture with tools/dn2cpp-radical (trim on and off, with and without a preserve list) and
-  # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
   find_program(RADICAL_TEST_PYTHON NAMES python3 python)
   if(RADICAL_TEST_PYTHON)
     add_test(NAME state_diff COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/player/state_diff_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_sync_primitives COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_sync_primitives_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME jobs_burst_parity COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/jobs_burst_parity_test.py ${CMAKE_SOURCE_DIR})
-    add_test(NAME gate_tool COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/gate_test.py ${CMAKE_SOURCE_DIR})
     if(WIN32)
       add_test(NAME host_refusal COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/host_refusal_test.py
                $<TARGET_FILE:radical>)
@@ -1106,7 +1099,19 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     endif()
     add_test(NAME shader_catalog COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/tests/test_shader_catalog.py
              $<TARGET_FILE:radical-dump> $<TARGET_FILE:radical_shader_catalog_test>)
+    # The PC gate includes native tests and their Python drivers. Missing hardware is a failure here.
+    if(RADICAL_ENGINE_GATE)
+      if(NOT TEST gc_verify OR NOT TEST bridge_thread OR NOT TEST physics3d OR NOT TEST navmesh)
+        message(FATAL_ERROR "Engine tests require Physics3D, NavMesh and dn2cpp (RADICAL_TEST_DN2CPP_ROOT)")
+      endif()
+      get_property(engine_tests DIRECTORY PROPERTY TESTS)
+      set_property(TEST ${engine_tests} APPEND PROPERTY LABELS engine)
+      set_property(TEST ${engine_tests} PROPERTY SKIP_RETURN_CODE)
+    endif()
+    add_test(NAME gate_tool COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/gate_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME scene_cuts_tool COMMAND ${RADICAL_TEST_PYTHON} -I -B ${CMAKE_SOURCE_DIR}/tools/scene-cuts/tests/test_scene_cuts.py)
+    # Transpiles a synthetic fixture with tools/dn2cpp-radical (trim on and off, with and without a preserve list) and
+    # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
     set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)

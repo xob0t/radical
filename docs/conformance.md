@@ -14,7 +14,7 @@ The command builds incrementally in `build-test/` with Physics3D and NavMesh ena
 
 For the first run, use the [PC build tools](build.md) and [pinned dn2cpp setup](aot-runtime.md#setup-and-updating-the-dn2cpp-pin). Supply the two players described below or install Unity 6000.3.23f1 and 2020.3.49f1 so the command can build missing players in batch mode. It generates missing schemas and builds the required GameAssembly variants. Run once in the main checkout to share its prepared players, schemas and matching assemblies across worktrees. Run output stays local to each worktree.
 
-The runner launches up to four hidden processes at a time. Each case starts with fresh managed globals, clocks and scene state. Logic cases skip D3D11 initialization. Mark a case `graphics: true` if it needs the renderer. To reproduce a failure, rerun its ID and inspect `work/conformance/runs/<id>/` (or `work/conformance-2020/runs/<id>/`).
+The gate launches up to four hidden processes at a time. Each case starts with fresh managed globals, clocks and scene state. Logic cases skip D3D11 initialization in the gate. Mark a case `graphics: true` if it needs the renderer. To reproduce a failure, rerun its ID with `tools/test.py` and inspect `work/conformance/runs/<id>/` (or `work/conformance-2020/runs/<id>/`). The lower-level `conformance.py test` command without `--strict` keeps the normal graphics backend and inherited debug settings for comparison.
 
 ## Fixture commands
 
@@ -68,5 +68,5 @@ Probes log exact bits (`f:<8 hex>`, `d:<16 hex>`, `p:<1e-4 int>`) via `Conf.Begi
 ## Regenerating goldens & CTest
 
 - Any edit under `tests/conformance/unity` changes the player source digest (`test` refuses mismatched players): rebuild `player`, rerun `goldens` (inspect `(CHANGED)` lines for determinism), and rerun `build` after `dn2cpp`/`tools/recovered` changes.
-- Player lookup: `--player` if given, else `RADICAL_CONFORMANCE_PLAYER` (`RADICAL_CONFORMANCE_2020_PLAYER` with `--unity-2020`) if set (no fallback when an explicit override is given), else `<checkout>/work/<dir>/player` then `<main>/work/<dir>/player` where `<dir>` is `conformance` (or `conformance-2020` with `--unity-2020`). Radical builds (`work/<dir>/radical-<variant>`) stay per checkout.
+- Player lookup: `--player` if given, else `RADICAL_CONFORMANCE_PLAYER` (`RADICAL_CONFORMANCE_2020_PLAYER` with `--unity-2020`) if set (no fallback when an explicit override is given), else `<checkout>/work/<dir>/player` then `<main>/work/<dir>/player` where `<dir>` is `conformance` (or `conformance-2020` with `--unity-2020`). Only the strict gate reuses matching Radical builds from the main checkout. Explicit builds stay local.
 - **CTest:** `conformance_cases` runs `conformance.py check` everywhere. `unity_conformance`, `physics3d_conformance`, and `navmesh_conformance` skip (exit 77) if the player or builds are absent.

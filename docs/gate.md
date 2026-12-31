@@ -9,6 +9,8 @@ python -I tools/test.py physics2d-exit   # focus on one probe during development
 
 The tests use synthetic inputs and checked-in Unity reference results. A game install, port checkout and second engine build are unnecessary.
 
+The PC gate covers native tests, host and CLI checks, and Unity conformance. When changing the compiler or bridge, also run `ctest --test-dir build-test -L contract --output-on-failure` for the separate dn2cpp compilation tests and check for skipped prerequisites. Platform-specific checks such as `physics3d_vita_neon` and tooling tests remain separate.
+
 ## PR policy
 
 - For **engine changes**, run `python -I tools/test.py` before opening the PR. Add a regression test for bug fixes. Include test results, prerequisites and any coverage gaps in the PR.
