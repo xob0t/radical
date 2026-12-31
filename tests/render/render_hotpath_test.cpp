@@ -3625,5 +3625,190 @@ RADICAL_TEST_MAIN() {
         expect(!up.assign(small, sizeof small), "gxm secondary assign: deduplicates unchanged small payload");
     }
 
+    // TexPlan::SpriteMain inline Texture2D fast-path + single-slot last-texture cache:
+    // verifies cache hit, atlas switch, sampler change invalidation, dirty / cold_evicted fallback,
+    // null texture handling, and destroyed texture handling.
+    {
+        SpyDevice spy;
+        set_device_for_test(&spy);
+
+        Shader sh_sp;
+        sh_sp.data = std::make_shared<ShaderData>();
+        sh_sp.data->ok = true;
+        SubShader sub;
+        ShaderPass pass;
+        pass.type = 0;
+        ProgramVariant vs, ps;
+        vs.materialized = true;
+        vs.program = std::shared_ptr<gfx::Program>(spy.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+        CBLayout cb0;
+        cb0.slot = 0;
+        cb0.size = 64;
+        CBParam o2w;
+        o2w.prop = property_id("unity_ObjectToWorld");
+        o2w.name = "unity_ObjectToWorld";
+        o2w.offset = 0;
+        o2w.type = 0;
+        o2w.rows = 4;
+        o2w.columns = 4;
+        o2w.matrix = true;
+        cb0.params.push_back(o2w);
+        vs.cbs.push_back(cb0);
+        ps.materialized = true;
+        ps.program = std::shared_ptr<gfx::Program>(spy.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+        TexBinding tb;
+        tb.prop = property_id("_MainTex");
+        tb.name = "_MainTex";
+        tb.slot = 0;
+        tb.sampler_slot = 0;
+        tb.dim = 2;
+        ps.textures.push_back(tb);
+        pass.vs.variants.push_back(std::move(vs));
+        pass.ps.variants.push_back(std::move(ps));
+        sub.passes.push_back(std::move(pass));
+        sh_sp.data->subshaders.push_back(std::move(sub));
+
+        Material mat_sp;
+        mat_sp.shader = &sh_sp;
+
+        auto* tex_a = new Texture2D();
+        init_tex2d(*tex_a, 4, 4);
+        tex_a->filter = 0;  // Point
+        tex_a->wrap_u = 1;  // Clamp
+        auto* tex_b = new Texture2D();
+        init_tex2d(*tex_b, 4, 4);
+        tex_b->filter = 1;  // Bilinear
+        tex_b->wrap_u = 0;  // Repeat
+
+        // Minimal valid DrawCall backed by a static dummy VB/IB.
+        const float vdata[15] = {0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+        const uint16_t idata[3] = {0, 1, 2};
+        auto vb = spy.create_buffer(gfx::BufferKind::Vertex, sizeof vdata, vdata, gfx::BufferUsage::Static);
+        auto ib = spy.create_buffer(gfx::BufferKind::Index, sizeof idata, idata, gfx::BufferUsage::Static);
+        static const gfx::VertexAttrib kAttribs[2] = {
+            {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+            {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+        };
+        gfx::DrawCall call;
+        call.streams[0] = {vb.get(), 20, 0};
+        call.stream_count = 1;
+        call.attribs = kAttribs;
+        call.attrib_count = 2;
+        call.index_buffer = ib.get();
+        call.index32 = false;
+        call.index_count = 3;
+        call.topology = gfx::Topology::Triangles;
+
+        // 1. First draw with tex_a populates SpriteMain single-slot cache; second draw hits cache.
+        spy.reset_recording();
+        tex_a->last_used_frame = 0;
+        expect(submit_plain_sprite_draw(&mat_sp, tex_a, Matrix4::identity(), call, true),
+               "SpriteMain: first draw with tex_a succeeds");
+        expect(submit_plain_sprite_draw(&mat_sp, tex_a, Matrix4::identity(), call, true),
+               "SpriteMain: second draw (cache hit) with tex_a succeeds");
+        expect_eq(spy.draws.size(), size_t(2), "SpriteMain: recorded 2 draws for tex_a");
+        if (spy.draws.size() == 2) {
+            expect(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}) == tex_a->tex.get(),
+                   "SpriteMain: draw 1 binds tex_a GPU texture");
+            expect(spy.draws[1].textures.at({int(gfx::Stage::Fragment), 0}) == tex_a->tex.get(),
+                   "SpriteMain: draw 2 (cache hit) binds tex_a GPU texture");
+            expect(spy.draws[1].samplers.at({int(gfx::Stage::Fragment), 0}).filter == gfx::Filter::Point &&
+                       spy.draws[1].samplers.at({int(gfx::Stage::Fragment), 0}).wrap_u == gfx::Wrap::Clamp,
+                   "SpriteMain: draw 2 preserves tex_a sampler");
+        }
+        expect_eq(tex_a->last_used_frame, uint32_t(frame_number()) + 1u,
+                  "SpriteMain: updates tex_a last_used_frame");
+
+        // 2. Atlas switch to already-resident tex_b skips virtual gpu(), updates tex_b last_used_frame & sampler.
+        spy.reset_recording();
+        tex_b->last_used_frame = 0;
+        expect(submit_plain_sprite_draw(&mat_sp, tex_b, Matrix4::identity(), call, true),
+               "SpriteMain: atlas switch to tex_b succeeds");
+        expect_eq(spy.draws.size(), size_t(1), "SpriteMain: recorded 1 draw for tex_b");
+        if (spy.draws.size() == 1) {
+            expect(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}) == tex_b->tex.get(),
+                   "SpriteMain: atlas switch binds tex_b GPU texture");
+            expect(spy.draws[0].samplers.at({int(gfx::Stage::Fragment), 0}).filter == gfx::Filter::Bilinear &&
+                       spy.draws[0].samplers.at({int(gfx::Stage::Fragment), 0}).wrap_u == gfx::Wrap::Repeat,
+                   "SpriteMain: atlas switch binds tex_b sampler");
+        }
+        expect_eq(tex_b->last_used_frame, uint32_t(frame_number()) + 1u,
+                  "SpriteMain: atlas switch updates tex_b last_used_frame");
+
+        // 3. Sampler change invalidation while tex_b is cached.
+        tex_b->filter = 0;  // Point
+        tex_b->wrap_u = 1;  // Clamp
+        bump_texture_state_generation();
+        spy.reset_recording();
+        expect(submit_plain_sprite_draw(&mat_sp, tex_b, Matrix4::identity(), call, true),
+               "SpriteMain: draw after sampler mutation succeeds");
+        if (spy.draws.size() == 1) {
+            expect(spy.draws[0].samplers.at({int(gfx::Stage::Fragment), 0}).filter == gfx::Filter::Point &&
+                       spy.draws[0].samplers.at({int(gfx::Stage::Fragment), 0}).wrap_u == gfx::Wrap::Clamp,
+                   "SpriteMain: sampler change invalidates cached sampler");
+        }
+
+        // 4. dirty = true forces fallback to virtual Texture2D::gpu() re-upload.
+        std::unique_ptr<gfx::Texture> held_old_b = std::move(tex_b->tex);
+        tex_b->dirty = true;
+        spy.reset_recording();
+        expect(submit_plain_sprite_draw(&mat_sp, tex_b, Matrix4::identity(), call, true),
+               "SpriteMain: dirty texture fallback re-uploads cleanly");
+        expect(!tex_b->dirty && tex_b->tex != nullptr, "SpriteMain: dirty fallback invoked Texture2D::gpu()");
+        if (spy.draws.size() == 1) {
+            expect(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}) == tex_b->tex.get() &&
+                       tex_b->tex.get() != held_old_b.get(),
+                   "SpriteMain: dirty fallback binds freshly uploaded GPU texture");
+        }
+        held_old_b.reset();
+
+        // 5. cold_evicted = true (even with dirty == false and tex non-null) forces fallback to Texture2D::gpu(),
+        //    which clears cold_evicted; and cold_evicted + dirty re-uploads a fresh GPU texture cleanly.
+        tex_b->cold_evicted = true;
+        spy.reset_recording();
+        expect(submit_plain_sprite_draw(&mat_sp, tex_b, Matrix4::identity(), call, true),
+               "SpriteMain: cold_evicted texture fallback succeeds");
+        expect(!tex_b->cold_evicted && tex_b->tex != nullptr,
+               "SpriteMain: cold_evicted flag alone forces Texture2D::gpu() fallback and clears cold_evicted");
+        std::unique_ptr<gfx::Texture> held_pre_reupload = std::move(tex_b->tex);
+        tex_b->dirty = true;
+        tex_b->cold_evicted = true;
+        spy.reset_recording();
+        expect(submit_plain_sprite_draw(&mat_sp, tex_b, Matrix4::identity(), call, true),
+               "SpriteMain: cold_evicted + dirty texture re-uploads cleanly");
+        expect(!tex_b->cold_evicted && !tex_b->dirty && tex_b->tex != nullptr,
+               "SpriteMain: cold_evicted + dirty fallback re-uploads and clears both flags");
+        if (spy.draws.size() == 1) {
+            expect(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}) == tex_b->tex.get() &&
+                       tex_b->tex.get() != held_pre_reupload.get(),
+                   "SpriteMain: cold_evicted + dirty fallback binds freshly uploaded GPU texture");
+        }
+        held_pre_reupload.reset();
+
+        // 6. Null sprite_main_tex resolves to default texture + default sampler cleanly.
+        spy.reset_recording();
+        expect(submit_plain_sprite_draw(&mat_sp, nullptr, Matrix4::identity(), call, true),
+               "SpriteMain: null sprite_main_tex draw succeeds");
+        gfx::Texture* default_gpu = spy.draws.empty() ? nullptr : spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0});
+        expect(default_gpu != nullptr && default_gpu != tex_a->tex.get() && default_gpu != tex_b->tex.get(),
+               "SpriteMain: null sprite_main_tex binds shader default texture");
+
+        // 7. Destroyed texture (previously cached in SpriteMain) falls back to default texture safely.
+        expect(submit_plain_sprite_draw(&mat_sp, tex_a, Matrix4::identity(), call, true),
+               "SpriteMain: re-cache tex_a before retiring");
+        retire_object(tex_a);
+        spy.reset_recording();
+        expect(submit_plain_sprite_draw(&mat_sp, tex_a, Matrix4::identity(), call, true),
+               "SpriteMain: destroyed sprite_main_tex draw succeeds");
+        if (spy.draws.size() == 1) {
+            expect(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}) == default_gpu,
+                   "SpriteMain: destroyed texture falls back to default GPU texture instead of cached stale pointer");
+        }
+
+        set_device_for_test(nullptr);
+        retire_object(tex_b);
+        flush_graveyard();
+    }
+
     return radical::test::summary("render_hotpath");
 }
