@@ -25,6 +25,8 @@
 #include <tuple>
 #include <vector>
 
+#include "animation/animation.h"
+#include "animation/objects.h"
 #include "assets/assets.h"
 #include "bindings/marshal.h"
 #include "core/frame_workers.h"
@@ -8914,6 +8916,441 @@ RADICAL_TEST_MAIN() {
         // Restore previously active cameras.
         for (Camera* c : saved_cams) {
             if (c && !c->is_destroyed()) c->enabled = true;
+        }
+    }
+
+    // --- SystemConfig content-hashed weak-reference interning, COW, trimming, and memory accounting ---
+    {
+        clear_system_config_cache_for_test();
+        set_system_config_intern_for_test(1);
+
+        // 1. Default-constructed ParticleSystems share default_system_config() singleton and COW-clone on edit().
+        {
+            const std::shared_ptr<SystemConfig> def_cfg = default_system_config();
+            auto* a = new ParticleSystem();
+            auto* b = new ParticleSystem();
+            expect(a->config.get() == def_cfg.get() && b->config.get() == def_cfg.get() && a->config.use_count() >= 3,
+                   "default-constructed ParticleSystems share default_system_config() singleton");
+            a->edit().main.duration = 42.0f;
+            expect(a->config.get() != def_cfg.get() && b->config.get() == def_cfg.get() &&
+                       near(def_cfg->main.duration, 5.0f) && near(b->cfg().main.duration, 5.0f) &&
+                       near(a->cfg().main.duration, 42.0f) && !a->config->interned,
+                   "edit() COW-clones default_system_config() without mutating singleton or sibling");
+            const SystemConfig* a_ptr = a->config.get();
+            a->edit().main.duration = 43.0f;
+            expect(a->config.get() == a_ptr, "subsequent edit() on exclusive SystemConfig mutates in place");
+            delete a;
+            delete b;
+        }
+
+        // 2. End-to-end load_system() deduplicates identical serialized ParticleSystems and separates differing ones.
+        {
+            clear_system_config_cache_for_test();
+            auto push_be32 = [&](std::vector<uint8_t>& v, uint32_t x) {
+                v.push_back(uint8_t(x >> 24)); v.push_back(uint8_t(x >> 16));
+                v.push_back(uint8_t(x >> 8));  v.push_back(uint8_t(x));
+            };
+            auto push_le16 = [&](std::vector<uint8_t>& v, uint16_t x) {
+                v.push_back(uint8_t(x)); v.push_back(uint8_t(x >> 8));
+            };
+            auto push_le32 = [&](std::vector<uint8_t>& v, uint32_t x) {
+                v.push_back(uint8_t(x));       v.push_back(uint8_t(x >> 8));
+                v.push_back(uint8_t(x >> 16)); v.push_back(uint8_t(x >> 24));
+            };
+            auto push_le64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+                push_le32(v, uint32_t(x)); push_le32(v, uint32_t(x >> 32));
+            };
+            auto push_f32 = [&](std::vector<uint8_t>& v, float f) {
+                uint32_t u = 0; std::memcpy(&u, &f, 4); push_le32(v, u);
+            };
+            struct TTNode {
+                uint8_t level; const char* type; const char* name; int32_t size; uint32_t flags;
+            };
+            auto write_tree = [&](std::vector<uint8_t>& meta, const std::vector<TTNode>& nodes) {
+                std::string strs;
+                auto intern = [&](const char* s) -> uint32_t {
+                    uint32_t off = uint32_t(strs.size()); strs.append(s); strs.push_back('\0'); return off;
+                };
+                std::vector<std::pair<uint32_t, uint32_t>> offs;
+                for (const TTNode& n : nodes) offs.push_back({intern(n.type), intern(n.name)});
+                push_le32(meta, uint32_t(nodes.size()));
+                push_le32(meta, uint32_t(strs.size()));
+                for (size_t i = 0; i < nodes.size(); i++) {
+                    push_le16(meta, 1); meta.push_back(nodes[i].level); meta.push_back(0);
+                    push_le32(meta, offs[i].first); push_le32(meta, offs[i].second);
+                    push_le32(meta, uint32_t(nodes[i].size)); push_le32(meta, uint32_t(i));
+                    push_le32(meta, nodes[i].flags);
+                }
+                meta.insert(meta.end(), strs.begin(), strs.end());
+            };
+            const std::vector<TTNode> tree_ps = {
+                {0, "ParticleSystem", "Base", -1, 0},
+                {1, "float", "lengthInSec", 4, 0},
+                {1, "float", "simulationSpeed", 4, 0},
+                {1, "bool", "looping", 1, 0x4000},
+            };
+            auto make_pay = [&](float dur, float speed, bool loop) {
+                std::vector<uint8_t> p;
+                push_f32(p, dur);
+                push_f32(p, speed);
+                p.push_back(loop ? 1 : 0); p.push_back(0); p.push_back(0); p.push_back(0);
+                return p;
+            };
+            const std::vector<uint8_t> pay_a = make_pay(7.5f, 1.25f, true);
+            const std::vector<uint8_t> pay_b = make_pay(7.5f, 1.25f, true);
+            const std::vector<uint8_t> pay_c = make_pay(7.5f, 1.25f, false);
+
+            std::vector<uint8_t> meta;
+            const char* ver = "6000.0.51f1";
+            meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+            push_le32(meta, 5);
+            meta.push_back(1);
+            push_le32(meta, 1);
+            push_le32(meta, int32_t(ClassID::ParticleSystem));
+            meta.push_back(0);
+            push_le16(meta, 0xFFFF);
+            for (int i = 0; i < 16; i++) meta.push_back(0);
+            write_tree(meta, tree_ps);
+            push_le32(meta, 3);
+            auto push_obj = [&](int64_t pid, uint32_t off, uint32_t sz) {
+                while (meta.size() % 4) meta.push_back(0);
+                push_le64(meta, uint64_t(pid));
+                push_le32(meta, off);
+                push_le32(meta, sz);
+                push_le32(meta, 0);
+            };
+            push_obj(301, 0, uint32_t(pay_a.size()));
+            push_obj(302, uint32_t(pay_a.size()), uint32_t(pay_b.size()));
+            push_obj(303, uint32_t(pay_a.size() + pay_b.size()), uint32_t(pay_c.size()));
+            push_le32(meta, 0);
+            push_le32(meta, 0);
+            meta.push_back(0);
+
+            const uint32_t header_size = 20;
+            const uint32_t data_offset = (header_size + uint32_t(meta.size()) + 15u) & ~15u;
+            const uint32_t file_size = data_offset + uint32_t(pay_a.size() + pay_b.size() + pay_c.size());
+            std::vector<uint8_t> file_bytes;
+            push_be32(file_bytes, uint32_t(meta.size()));
+            push_be32(file_bytes, file_size);
+            push_be32(file_bytes, 17);
+            push_be32(file_bytes, data_offset);
+            file_bytes.resize(20, 0);
+            file_bytes.insert(file_bytes.end(), meta.begin(), meta.end());
+            file_bytes.resize(data_offset, 0);
+            file_bytes.insert(file_bytes.end(), pay_a.begin(), pay_a.end());
+            file_bytes.insert(file_bytes.end(), pay_b.begin(), pay_b.end());
+            file_bytes.insert(file_bytes.end(), pay_c.begin(), pay_c.end());
+
+            radical::test::TempDir tmp("radical_particles_intern_load_test_");
+            const std::filesystem::path tmp_dir = tmp.path();
+            {
+                std::ofstream out(tmp_dir / "level_intern_test", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(file_bytes.data()), std::streamsize(file_bytes.size()));
+            }
+            const std::string prev_overlay = assets::db().overlay_dir();
+            assets::db().set_overlay_dir(tmp_dir.string());
+            serialize::SerializedFile* sf = assets::db().file("level_intern_test");
+            expect(sf != nullptr, "opened synthetic SerializedFile for SystemConfig interning test");
+            if (sf) {
+                auto load_ps = [&](int64_t pid) -> ParticleSystem* {
+                    const serialize::ObjectInfo* oi = sf->find(pid);
+                    return oi ? dynamic_cast<ParticleSystem*>(assets::load(serialize::ObjectHandle{sf, oi})) : nullptr;
+                };
+                ParticleSystem* ps1 = load_ps(301);
+                ParticleSystem* ps2 = load_ps(302);
+                ParticleSystem* ps3 = load_ps(303);
+                const SystemConfigCacheStats st = system_config_cache_stats();
+                expect(ps1 != nullptr && ps2 != nullptr && ps3 != nullptr &&
+                           ps1->config.get() == ps2->config.get() && ps1->config.use_count() >= 2 &&
+                           ps1->config.get() != ps3->config.get() && st.hits == 1 && st.misses == 2 &&
+                           st.live_entries == 2,
+                       "load_system() interns identical ParticleSystems to one shared SystemConfig and keeps differing ones distinct");
+
+                // 3. COW on shared interned config leaves sibling AND intern cache completely unmodified.
+                const SystemConfig* shared_ptr_before = ps1->config.get();
+                ps1->edit().main.duration = 99.0f;
+                expect(ps1->config.get() != shared_ptr_before && ps2->config.get() == shared_ptr_before &&
+                           near(ps2->cfg().main.duration, 7.5f) && near(ps1->cfg().main.duration, 99.0f),
+                       "edit() on shared interned SystemConfig triggers COW without affecting sibling");
+                SystemConfig probe = *ps2->config;
+                probe.interned = false;
+                auto re_interned = intern_system_config(std::move(probe));
+                expect(re_interned.get() == shared_ptr_before && near(re_interned->main.duration, 7.5f),
+                       "intern cache still serves unmodified canonical SystemConfig after sibling edit()");
+
+                // 4. Sole holder of an interned config MUST also COW-clone on edit() so cache is never mutated in place.
+                const SystemConfig* sole_ptr_before = ps3->config.get();
+                expect(ps3->config.use_count() == 1 && ps3->config->interned,
+                       "sole-holder interned SystemConfig has use_count==1 and interned==true");
+                SystemConfig orig_ps3 = *ps3->config;
+                orig_ps3.interned = false;
+                ps3->edit().main.duration = 123.0f;
+                expect(ps3->config.get() != sole_ptr_before && !ps3->config->interned &&
+                           near(ps3->cfg().main.duration, 123.0f),
+                       "edit() on sole-holder interned SystemConfig COW-clones instead of mutating cache entry in place");
+                auto re_ps3 = intern_system_config(std::move(orig_ps3));
+                expect(near(re_ps3->main.duration, 7.5f) && re_ps3.get() != ps3->config.get(),
+                       "sole-holder edit() did not poison intern cache with mutated config");
+            }
+            assets::db().set_overlay_dir(prev_overlay);
+        }
+
+        // 5. Exhaustive zero-false-sharing checks: floats (-0.0f vs +0.0f, NaN bit patterns), curves, gradients,
+        //    bursts, PPtr IDs, all 15 optional modules (absent vs present & field diffs), and TextureSheetModule cache_*.
+        {
+            clear_system_config_cache_for_test();
+            auto make_base = []() {
+                SystemConfig c;
+                c.main.duration = 3.0f;
+                c.main.start_speed = MinMaxCurve(0.0f);  // +0.0f
+                c.shape.radius.value = 1.0f;
+                c.shape.arc.value = 360.0f;
+                return c;
+            };
+            auto base = intern_system_config(make_base());
+            auto same = intern_system_config(make_base());
+            expect(base.get() == same.get() && base.use_count() == 2, "identical SystemConfigs intern to same pointer");
+
+            // -0.0f vs +0.0f must NOT collide
+            {
+                SystemConfig c = make_base();
+                c.main.start_speed = MinMaxCurve(-0.0f);
+                auto neg0 = intern_system_config(std::move(c));
+                expect(neg0.get() != base.get(), "-0.0f vs +0.0f produce distinct SystemConfigs");
+            }
+            // NaN bit patterns: identical NaN payload matches; differing NaN payload does NOT collide
+            {
+                auto make_nan = [](uint32_t bits) {
+                    float f = 0.0f;
+                    std::memcpy(&f, &bits, 4);
+                    return f;
+                };
+                SystemConfig n1a = make_base();
+                n1a.main.flip_rotation = make_nan(0x7fc00001u);
+                SystemConfig n1b = make_base();
+                n1b.main.flip_rotation = make_nan(0x7fc00001u);
+                SystemConfig n2 = make_base();
+                n2.main.flip_rotation = make_nan(0x7fc00002u);
+                auto sp1a = intern_system_config(std::move(n1a));
+                auto sp1b = intern_system_config(std::move(n1b));
+                auto sp2 = intern_system_config(std::move(n2));
+                expect(sp1a.get() == sp1b.get() && sp1a.get() != sp2.get() && sp1a.get() != base.get(),
+                       "NaN bit patterns: identical payload interns cleanly, differing payload stays distinct");
+            }
+            // Curve keys, gradient keys, bursts, PPtr IDs, trails_enabled
+            {
+                SystemConfig c_curve = make_base();
+                c_curve.main.start_lifetime.mode = kCurve;
+                c_curve.main.start_lifetime.edit_max_curve().set_keys({{0, 0, 1, 1, 0, 0, 0}, {1, 1, 1, 1, 0, 0, 0}});
+                auto sp_c1 = intern_system_config(SystemConfig(c_curve));
+                c_curve.main.start_lifetime.edit_max_curve().set_keys({{0, 0, 1, 2, 0, 0, 0}, {1, 1, 1, 1, 0, 0, 0}});
+                auto sp_c2 = intern_system_config(std::move(c_curve));
+                expect(sp_c1.get() != base.get() && sp_c1.get() != sp_c2.get(),
+                       "curve key tangent difference produces distinct SystemConfig");
+
+                SystemConfig c_grad = make_base();
+                c_grad.main.start_color.mode = kGradient;
+                c_grad.main.start_color.edit_max_gradient().colors[0] = {1, 0, 0, 1};
+                auto sp_g1 = intern_system_config(SystemConfig(c_grad));
+                c_grad.main.start_color.edit_max_gradient().alphas[1] = 0.5f;
+                auto sp_g2 = intern_system_config(std::move(c_grad));
+                expect(sp_g1.get() != base.get() && sp_g1.get() != sp_g2.get(),
+                       "gradient key alpha difference produces distinct SystemConfig");
+
+                SystemConfig c_burst = make_base();
+                Burst b;
+                b.time = 0.5f;
+                b.cycles = 2;
+                c_burst.emission.bursts.push_back(b);
+                auto sp_b1 = intern_system_config(SystemConfig(c_burst));
+                c_burst.emission.bursts[0].probability = 0.5f;
+                auto sp_b2 = intern_system_config(std::move(c_burst));
+                expect(sp_b1.get() != base.get() && sp_b1.get() != sp_b2.get(),
+                       "emission burst difference produces distinct SystemConfig");
+
+                SystemConfig c_pptr = make_base();
+                c_pptr.main.custom_space_id = 101;
+                auto sp_p1 = intern_system_config(SystemConfig(c_pptr));
+                c_pptr.main.custom_space_id = 102;
+                auto sp_p2 = intern_system_config(std::move(c_pptr));
+                expect(sp_p1.get() != base.get() && sp_p1.get() != sp_p2.get(),
+                       "custom_space_id PPtr difference produces distinct SystemConfig");
+
+                SystemConfig c_trail = make_base();
+                c_trail.trails_enabled = true;
+                auto sp_tr = intern_system_config(std::move(c_trail));
+                expect(sp_tr.get() != base.get(), "trails_enabled difference produces distinct SystemConfig");
+            }
+            // All 15 optional modules: absent vs present (even with default values) must be distinct
+            {
+                bool all_distinct = true;
+                auto check_opt = [&](auto fn) {
+                    SystemConfig c = make_base();
+                    fn(c);
+                    auto sp = intern_system_config(std::move(c));
+                    if (sp.get() == base.get()) all_distinct = false;
+                };
+                check_opt([](SystemConfig& c) { c.velocity.ensure(); });
+                check_opt([](SystemConfig& c) { c.limit_velocity.ensure(); });
+                check_opt([](SystemConfig& c) { c.force.ensure(); });
+                check_opt([](SystemConfig& c) { c.inherit_velocity.ensure(); });
+                check_opt([](SystemConfig& c) { c.color.ensure(); });
+                check_opt([](SystemConfig& c) { c.color_by_speed.ensure(); });
+                check_opt([](SystemConfig& c) { c.size.ensure(); });
+                check_opt([](SystemConfig& c) { c.size_by_speed.ensure(); });
+                check_opt([](SystemConfig& c) { c.rotation.ensure(); });
+                check_opt([](SystemConfig& c) { c.rotation_by_speed.ensure(); });
+                check_opt([](SystemConfig& c) { c.noise.ensure(); });
+                check_opt([](SystemConfig& c) { c.texture_sheet.ensure(); });
+                check_opt([](SystemConfig& c) { c.sub_emitters.ensure(); });
+                check_opt([](SystemConfig& c) { c.collision.ensure(); });
+                check_opt([](SystemConfig& c) { c.trigger.ensure(); });
+                expect(all_distinct, "all 15 OptionalBox modules distinguish null vs allocated");
+            }
+            // TextureSheetModule mutable cache_* fields are ignored for interning
+            {
+                SystemConfig ts1 = make_base();
+                ts1.texture_sheet.ensure().enabled = true;
+                ts1.texture_sheet.ensure().mode = 1;
+                ts1.texture_sheet.ensure().sprite_ids = {11, 22};
+                auto sp_ts1 = intern_system_config(std::move(ts1));
+                // Simulate render.cpp populating mutable cache_* on the shared interned config
+                sp_ts1->texture_sheet.raw()->cache_retire_epoch = 777;
+                sp_ts1->texture_sheet.raw()->cache_tex_gen = 888;
+                sp_ts1->texture_sheet.raw()->cache_ids = {11, 22};
+                sp_ts1->texture_sheet.raw()->cache_frames.resize(2);
+
+                SystemConfig ts2 = make_base();
+                ts2.texture_sheet.ensure().enabled = true;
+                ts2.texture_sheet.ensure().mode = 1;
+                ts2.texture_sheet.ensure().sprite_ids = {11, 22};
+                auto sp_ts2 = intern_system_config(std::move(ts2));
+                expect(sp_ts1.get() == sp_ts2.get(),
+                       "TextureSheetModule mutable cache_* fields do not prevent SystemConfig interning");
+            }
+            // Vector trimming (shrink_to_fit) trims excess capacity across retained configs
+            {
+                SystemConfig trim_cfg = make_base();
+                trim_cfg.emission.bursts.reserve(32);
+                trim_cfg.emission.bursts.push_back(Burst{});
+                trim_cfg.main.start_lifetime.mode = kCurve;
+                auto& cv = trim_cfg.main.start_lifetime.edit_max_curve();
+                cv.set_keys({{0, 0, 1, 1, 0, 0, 0}, {1, 1, 1, 1, 0, 0, 0}});
+                cv.keys.reserve(64);
+                cv.segs.reserve(64);
+                trim_cfg.texture_sheet.ensure().sprite_ids.reserve(32);
+                trim_cfg.texture_sheet.ensure().sprite_ids.push_back(5);
+                trim_cfg.sub_emitters.ensure().emitters.reserve(32);
+                trim_cfg.sub_emitters.ensure().emitters.push_back(SubEmitter{9, 0, 0, 1.0f});
+                trim_cfg.collision.ensure().plane_ids.reserve(32);
+                trim_cfg.collision.ensure().plane_ids.push_back(7);
+                trim_cfg.trigger.ensure().collider_ids.reserve(32);
+                trim_cfg.trigger.ensure().collider_ids.push_back(8);
+
+                auto sp_trimmed = intern_system_config(std::move(trim_cfg));
+                const bool trimmed_ok =
+                    sp_trimmed->emission.bursts.capacity() == sp_trimmed->emission.bursts.size() &&
+                    sp_trimmed->main.start_lifetime.max_curve().keys.capacity() ==
+                        sp_trimmed->main.start_lifetime.max_curve().keys.size() &&
+                    sp_trimmed->main.start_lifetime.max_curve().segs.capacity() ==
+                        sp_trimmed->main.start_lifetime.max_curve().segs.size() &&
+                    sp_trimmed->texture_sheet.raw()->sprite_ids.capacity() ==
+                        sp_trimmed->texture_sheet.raw()->sprite_ids.size() &&
+                    sp_trimmed->sub_emitters.raw()->emitters.capacity() ==
+                        sp_trimmed->sub_emitters.raw()->emitters.size() &&
+                    sp_trimmed->collision.raw()->plane_ids.capacity() ==
+                        sp_trimmed->collision.raw()->plane_ids.size() &&
+                    sp_trimmed->trigger.raw()->collider_ids.capacity() ==
+                        sp_trimmed->trigger.raw()->collider_ids.size();
+                expect(trimmed_ok, "intern_system_config() trims excess vector capacities to exact size");
+            }
+        }
+
+        // 6. Weak-reference expiration and automatic + explicit pruning (no memory leak).
+        {
+            clear_system_config_cache_for_test();
+            {
+                SystemConfig c;
+                c.main.duration = 17.0f;
+                auto sp1 = intern_system_config(SystemConfig(c));
+                auto sp2 = intern_system_config(std::move(c));
+                expect(sp1.get() == sp2.get() && system_config_cache_stats().live_entries == 1,
+                       "intern cache tracks 1 live entry while referenced");
+            }
+            const SystemConfigCacheStats after_drop = system_config_cache_stats();
+            expect(after_drop.live_entries == 0 && after_drop.expired_entries == 1,
+                   "weak_ptr entry expires once all referencing ParticleSystems release it");
+            prune_system_config_cache();
+            const SystemConfigCacheStats after_prune = system_config_cache_stats();
+            expect(after_prune.live_entries == 0 && after_prune.expired_entries == 0 && after_prune.bucket_count == 0,
+                   "prune_system_config_cache() removes expired entries and empty buckets");
+
+            // Periodic auto-sweep after 256 inserts
+            for (int i = 0; i < 260; ++i) {
+                SystemConfig c;
+                c.main.duration = float(i + 1);
+                auto tmp = intern_system_config(std::move(c));
+                (void)tmp;
+            }
+            const SystemConfigCacheStats after_sweep = system_config_cache_stats();
+            expect(after_sweep.live_entries == 0 && after_sweep.bucket_count < 16,
+                   "periodic sweep automatically reclaims expired weak_ptr buckets every 256 inserts");
+        }
+
+        // 7. Kill-switch disables interning cleanly.
+        {
+            clear_system_config_cache_for_test();
+            set_system_config_intern_for_test(0);
+            SystemConfig c1;
+            c1.main.duration = 12.0f;
+            SystemConfig c2 = c1;
+            auto sp1 = intern_system_config(std::move(c1));
+            auto sp2 = intern_system_config(std::move(c2));
+            expect(sp1.get() != sp2.get() && !sp1->interned && !sp2->interned &&
+                       system_config_cache_stats().live_entries == 0,
+                   "RADICAL_PARTICLES_INTERN_CONFIG=0 disables interning");
+            set_system_config_intern_for_test(-1);
+            clear_system_config_cache_for_test();
+        }
+
+        // 8. Read-only C-heap memory accounting helpers (Animator, ShaderData, Material::PassCaches, Physics2D, cache).
+        {
+            std::unordered_set<const void*> seen;
+            auto* sh = new render::Shader();
+            sh->data = std::make_shared<render::ShaderData>();
+            sh->data->name = "Test/MemoryAccountingShaderLongNameForHeapAlloc";
+            sh->data->keyword_names = {"KEYWORD_ALPHA_LONG_NAME_TEST", "KEYWORD_BETA_LONG_NAME_TEST"};
+            sh->data->subshaders.resize(1);
+            sh->data->subshaders[0].passes.resize(1);
+            HeapBytes sh_bytes;
+            render::add_shader_data_memory(sh->data.get(), seen, sh_bytes);
+            HeapBytes sh_dup;
+            render::add_shader_data_memory(sh->data.get(), seen, sh_dup);
+            expect(sh_bytes.cost >= sizeof(render::ShaderData) && sh_bytes.blocks > 0 && sh_dup.cost == 0,
+                   "render::add_shader_data_memory() counts ShaderData heap bytes and deduplicates shared pointers");
+
+            auto* mat = new render::Material();
+            mat->pass_cache_ = std::make_unique<render::Material::PassCaches>();
+            HeapBytes mat_bytes;
+            render::add_material_pass_cache_memory(mat, seen, mat_bytes);
+            expect(mat_bytes.cost >= sizeof(render::Material::PassCaches),
+                   "render::add_material_pass_cache_memory() counts Material::PassCaches heap bytes");
+
+            auto* anim_obj = new Animator();
+            anim_obj->behaviour_instances.reserve(4);
+            anim_obj->behaviour_instances.push_back({1, 2});
+            HeapBytes anim_bytes;
+            anim::MemoryStats anim_bd;
+            anim::add_animator_memory(anim_obj, seen, anim_bytes, &anim_bd);
+            expect(anim_bytes.cost > 0, "anim::add_animator_memory() counts Animator auxiliary allocations");
+            (void)anim::pool_memory_bytes();
+            (void)render::frame_shader_cache_memory();
+            (void)physics2d::world_memory_stats();
+            (void)particles::system_config_cache_memory();
+
+            delete anim_obj;
+            delete mat;
+            delete sh;
         }
     }
 

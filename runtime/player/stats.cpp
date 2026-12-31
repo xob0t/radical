@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "animation/animation.h"
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
@@ -361,6 +362,8 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
         add_minmax_curve_bytes(ts->frame_over_time, h);
         add_minmax_curve_bytes(ts->start_frame, h);
         h.add(ts->sprite_ids.capacity() * sizeof(int32_t));
+        h.add(ts->cache_ids.capacity() * sizeof(int32_t));
+        h.add(ts->cache_frames.capacity() * sizeof(particles::ResolvedSpriteFrame));
     }
     if (const auto* sub = c.sub_emitters.raw()) {
         h.add(sizeof(particles::SubEmittersModule));
@@ -379,7 +382,8 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
     }
 }
 
-HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {
+HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared,
+                              anim::MemoryStats& anim_mem, render::ShaderMemoryStats& shader_mem) {
     HeapBytes h;
     if (const void* np = o->name.pool_key(); np && seen_shared.insert(np).second) h.add(o->name.heap_bytes());
     switch (o->class_id) {
@@ -415,9 +419,12 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
         case ClassID::Camera:
             h.add(sizeof(Camera));
             break;
-        case ClassID::Animator:
+        case ClassID::Animator: {
+            const auto* a = static_cast<const Animator*>(o);
             h.add(sizeof(Animator));
+            anim::add_animator_memory(a, seen_shared, h, &anim_mem);
             break;
+        }
         case ClassID::PlayableDirector: {
             const auto* pd = static_cast<const PlayableDirector*>(o);
             h.add(sizeof(PlayableDirector));
@@ -487,6 +494,7 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
                     h.add(string_heap_bytes(kv.second));
                 }
             }
+            anim::add_controller_plan_memory(ctrl, seen_shared, h, &anim_mem);
             break;
         }
         case ClassID::TextAsset: {
@@ -522,17 +530,31 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
             const auto* m = static_cast<const render::Material*>(o);
             h.add(sizeof(render::Material));
             if (m->pass_cache_) {
-                h.add(sizeof(render::Material::PassCaches));
-                h.add(string_heap_bytes(m->pass_cache_->slot1_extra_kw));
+                HeapBytes mch;
+                render::add_material_pass_cache_memory(m, seen_shared, mch);
+                h.add(mch);
+                shader_mem.material_caches.add(mch);
+                ++shader_mem.material_cache_count;
             }
             add_property_sheet_bytes(m->props, h);
             h.add(m->keywords.capacity() * sizeof(std::string));
             for (const auto& k : m->keywords) h.add(string_heap_bytes(k));
             break;
         }
-        case ClassID::Shader:
+        case ClassID::Shader: {
+            const auto* sh = static_cast<const render::Shader*>(o);
             h.add(sizeof(render::Shader));
+            if (sh->data) {
+                HeapBytes sdh;
+                render::add_shader_data_memory(sh->data.get(), seen_shared, sdh);
+                if (sdh.cost > 0) {
+                    h.add(sdh);
+                    shader_mem.shader_data.add(sdh);
+                    ++shader_mem.shader_data_count;
+                }
+            }
             break;
+        }
         case ClassID::Sprite: {
             const auto* s = static_cast<const render::Sprite*>(o);
             h.add(sizeof(render::Sprite));
@@ -737,12 +759,14 @@ void log_memory(const char* when) {
     std::map<ClassID, HeapBytes> class_bytes;
     HeapBytes objects_total;
     std::unordered_set<const void*> seen_shared;
+    anim::MemoryStats anim_mem;
+    render::ShaderMemoryStats shader_mem;
     size_t tex_cpu = 0, tex_dev = 0, rt_dev = 0, mesh_cpu = 0, mesh_dev = 0;
     HeapBytes mesh_native;
     const ObjectSnapshot live_objs = all_objects();
     for (Object* o : live_objs) {
         count[o->class_id]++;
-        HeapBytes ob = object_native_bytes(o, seen_shared);
+        HeapBytes ob = object_native_bytes(o, seen_shared, anim_mem, shader_mem);
         class_bytes[o->class_id].add(ob);
         objects_total.add(ob);
         switch (o->class_id) {
@@ -807,10 +831,16 @@ void log_memory(const char* when) {
     const player::TableMemory ptm = player::table_memory();
     const HeapBytes first_use_list = first_use::list_memory();
     const HeapBytes physics_steps = physics2d::step_cache_memory();
+    const physics2d::WorldMemoryStats p2d_world = physics2d::world_memory_stats();
     const HeapBytes particle_plays = particles::identity_plays_memory();
     const HeapBytes particle_mesh_shapes = particles::mesh_shape_cache_memory();
+    const HeapBytes particle_cfg_cache = particles::system_config_cache_memory();
+    const particles::SystemConfigCacheStats particle_cfg_stats = particles::system_config_cache_stats();
+    anim_mem.pools = anim::pool_memory_bytes();
+    shader_mem.frame_cache = render::frame_shader_cache_memory();
     const size_t tables_cost = ptm.find_index.cost + ptm.script_lists.cost + first_use_list.cost + physics_steps.cost +
-                               particle_plays.cost + particle_mesh_shapes.cost;
+                               p2d_world.heap.cost + particle_plays.cost + particle_mesh_shapes.cost +
+                               particle_cfg_cache.cost + anim_mem.pools.cost + shader_mem.frame_cache.cost;
     const double db_cache_structs_mib = mib(double(dbm.cached_structs.cost));
     const double db_cache_raw_mib = mib(double(dbm.cached_raw_blobs.cost));
     const double asset_tables_mib = mib(double(atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.exec_order.cost));
@@ -858,10 +888,26 @@ void log_memory(const char* when) {
 
     RLOG("mem",
          "%s tables: first_use_list %.2f MiB, find_index %.2f MiB, script_lists %.2f MiB, physics_step_caches %.2f MiB, "
-         "particle_seed_plays %.2f MiB, audio bank headers %.2f MiB (%zu banks), reverb delays %.2f MiB",
+         "physics2d_world %.2f MiB (%d bodies, %d fixtures, %d joints, %d contacts, %d proxies), "
+         "particle_seed_plays %.2f MiB, particle_cfg_cache %.2f MiB (%zu live, %llu hits/%llu misses), "
+         "anim_subsystems %.2f MiB (runtimes %.2f/%zu, bind_caches %.2f/%zu, timelines %.2f/%zu, ctrl_plans %.2f/%zu, pools %.2f), "
+         "shader_subsystems %.2f MiB (shader_data %.2f/%zu, mat_pass_caches %.2f/%zu, frame_cache %.2f), "
+         "audio bank headers %.2f MiB (%zu banks), reverb delays %.2f MiB",
          when, mib(double(first_use_list.cost)), mib(double(ptm.find_index.cost)), mib(double(ptm.script_lists.cost)),
-         mib(double(physics_steps.cost)), mib(double(particle_plays.cost)), mib(double(aum.fsb5_bank_bytes)),
-         aum.fsb5_banks, mib(double(aum.reverb_bytes)));
+         mib(double(physics_steps.cost)), mib(double(p2d_world.heap.cost)), p2d_world.bodies, p2d_world.fixtures,
+         p2d_world.joints, p2d_world.contacts, p2d_world.proxies, mib(double(particle_plays.cost)),
+         mib(double(particle_cfg_cache.cost)), particle_cfg_stats.live_entries,
+         (unsigned long long)particle_cfg_stats.hits, (unsigned long long)particle_cfg_stats.misses,
+         mib(double(anim_mem.runtimes.cost + anim_mem.bind_caches.cost + anim_mem.timelines.cost +
+                    anim_mem.controller_plans.cost + anim_mem.pools.cost)),
+         mib(double(anim_mem.runtimes.cost)), anim_mem.runtime_count, mib(double(anim_mem.bind_caches.cost)),
+         anim_mem.bind_cache_count, mib(double(anim_mem.timelines.cost)), anim_mem.timeline_count,
+         mib(double(anim_mem.controller_plans.cost)), anim_mem.controller_plan_count, mib(double(anim_mem.pools.cost)),
+         mib(double(shader_mem.shader_data.cost + shader_mem.material_caches.cost + shader_mem.frame_cache.cost)),
+         mib(double(shader_mem.shader_data.cost)), shader_mem.shader_data_count,
+         mib(double(shader_mem.material_caches.cost)), shader_mem.material_cache_count,
+         mib(double(shader_mem.frame_cache.cost)), mib(double(aum.fsb5_bank_bytes)), aum.fsb5_banks,
+         mib(double(aum.reverb_bytes)));
 
     std::vector<std::pair<ClassID, HeapBytes>> ranked(class_bytes.begin(), class_bytes.end());
     std::sort(ranked.begin(), ranked.end(),

@@ -459,6 +459,7 @@ struct SystemConfig {
     OptionalBox<CollisionModule> collision;
     OptionalBox<TriggerModule> trigger;
     bool trails_enabled = false;  // read for TrailModule.enabled; trails are not drawn
+    bool interned = false;        // true while shared by default singleton or intern cache; edit() must COW-clone
 };
 
 // --- Particles and systems --------------------------------------------------------------------------------------
@@ -866,6 +867,25 @@ Component* clone_component(const Component* src);
 // moved from the original's objects to their clones (instance id -> instance id).
 void remap_references(ParticleSystem* ps, int32_t (*remap)(int32_t, void*), void* ctx);
 void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids);
+
+// Shared default-constructed SystemConfig singleton used by newly constructed ParticleSystems until edit()
+// or load_system() replaces it.
+std::shared_ptr<SystemConfig> default_system_config();
+// Content-hashed weak-reference interning for loaded SystemConfigs (trims excess vector capacity first).
+std::shared_ptr<SystemConfig> intern_system_config(SystemConfig&& cfg);
+struct SystemConfigCacheStats {
+    size_t live_entries = 0;
+    size_t expired_entries = 0;
+    size_t bucket_count = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+};
+SystemConfigCacheStats system_config_cache_stats();
+HeapBytes system_config_cache_memory();
+void prune_system_config_cache();
+void clear_system_config_cache_for_test();
+// Override RADICAL_PARTICLES_INTERN_CONFIG in unit tests (-1: use env, 0: force off, 1: force on).
+void set_system_config_intern_for_test(int mode);
 
 }  // namespace radical::particles
 

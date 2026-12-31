@@ -2819,7 +2819,8 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
                           const StencilOverride* pretested_stencil = nullptr,
                           const MaskPlan* preplanned_mask = nullptr,
                           TransformWorldCache* tcache = nullptr,
-                          uint32_t world_idx = TransformWorldCache::kInvalid, bool prechecked = false) {
+                          uint32_t world_idx = TransformWorldCache::kInvalid, bool prechecked = false,
+                          int prechecked_flip_static = -1) {
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;
     if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object) return;
 
@@ -2905,7 +2906,9 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     // (no Normal/Tangent/WorldToObject/WorldTransformParams reads, vertex only used through
     // ObjectToWorld/MVP), so mirrored winding cancels identically with front_ccw = into_texture ^ neg_det
     // and white-tinted flipped sprites perform zero transient ring writes.
-    const bool can_use_static_gpu = (!fx && !fy) || material_allows_cpu_transform_batching(mat, true, true);
+    const bool can_use_static_gpu =
+        (!fx && !fy) || (prechecked_flip_static >= 0 ? (prechecked_flip_static != 0)
+                                                     : material_allows_cpu_transform_batching(mat, true, true));
     auto emit_static_gpu = [&](gfx::Buffer* vb, uint32_t vb_off, gfx::Buffer* ib, uint32_t ib_off,
                                uint32_t idx_count) -> bool {
         Matrix4 draw_world = world;
@@ -2939,9 +2942,17 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
         call.topology = gfx::Topology::Triangles;
         const bool same_world = !fx && !fy;
         if (white_tint) {
-            call.stream_count = 1;
-            call.attribs = kWhiteAttribs;
-            call.attrib_count = 2;
+            gfx::Buffer* white_buf = nullptr;
+            if (constant_white_color_buffer(white_buf)) {
+                call.streams[1] = {white_buf, 0, 0};
+                call.stream_count = 2;
+                call.attribs = kTintedAttribs;
+                call.attrib_count = 3;
+            } else {
+                call.stream_count = 1;
+                call.attribs = kWhiteAttribs;
+                call.attrib_count = 2;
+            }
             call.present_semantics = gfx::DrawCall::kSemanticMaskValid;
             emit_draw(call, draw_world, same_world);
             return true;
@@ -3155,7 +3166,8 @@ struct BatchTransform {
 };
 
 SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, BatchTransform transform, bool allow_high_vertex,
-                                     Material* resolved_mat = nullptr, bool allow_masked = false) {
+                                     Material* resolved_mat = nullptr, bool allow_masked = false,
+                                     int ext_batch_override = -1, Texture* cached_white_tex = nullptr) {
     SpriteBatchKey k;
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return k;
     if (!allow_masked && (sr->mask_interaction == 1 || sr->mask_interaction == 2)) return k;
@@ -3166,7 +3178,8 @@ SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, BatchTransform tr
     if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return k;
     // High-vertex static sprites require an exact axis-aligned matrix so CPU-baked positions are
     // bit-identical to single-draw GPU vertex transforms (no rotated FMA rounding drift on dense meshes).
-    const bool exact_only = high_vert || !sprite_extended_batch_enabled();
+    const bool ext_on = ext_batch_override >= 0 ? (ext_batch_override != 0) : sprite_extended_batch_enabled();
+    const bool exact_only = high_vert || !ext_on;
     const bool eligible = exact_only ? transform.exact() : transform.affine();
     if (!eligible) return k;
     Material* mat = resolved_mat ? resolved_mat : sr->active_material_0();
@@ -3174,8 +3187,9 @@ SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, BatchTransform tr
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
     if (sr->color.a == 0.0f && sprite_is_zero_alpha_noop(sr, mat)) return k;
     k.mat = mat;
-    k.main_tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
-                                                              : static_cast<Texture*>(white_texture());
+    k.main_tex = (sp->texture && !sp->texture->is_destroyed())
+                     ? static_cast<Texture*>(sp->texture)
+                     : (cached_white_tex ? cached_white_tex : static_cast<Texture*>(white_texture()));
     k.alpha_tex = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
     k.ok = true;
     return k;
@@ -3496,12 +3510,21 @@ bool submit_sprite_batch_buffers(const SpriteBatchKey& key, SpriteBatchVertexLay
     call.first_index = ib_off / 2;
     call.index_count = index_count;
     call.topology = gfx::Topology::Triangles;
+    call.present_semantics = gfx::DrawCall::kSemanticMaskValid;
 
     if (layout == SpriteBatchVertexLayout::WhitePosUv) {
         call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
-        call.stream_count = 1;
-        call.attribs = kWhiteAttribs;
-        call.attrib_count = 2;
+        gfx::Buffer* white_buf = nullptr;
+        if (constant_white_color_buffer(white_buf)) {
+            call.streams[1] = {white_buf, 0, 0};
+            call.stream_count = 2;
+            call.attribs = kTintedAttribs;
+            call.attrib_count = 3;
+        } else {
+            call.stream_count = 1;
+            call.attribs = kWhiteAttribs;
+            call.attrib_count = 2;
+        }
     } else if (layout == SpriteBatchVertexLayout::UniformColorPosUv) {
         gfx::Buffer* col_buf = nullptr;
         uint32_t col_off = 0;
@@ -3567,8 +3590,8 @@ struct StaticSpriteBatchCache {
     // pooled pages instead of creating dedicated GPU buffers (separate kernel memblocks on Vita).
     static constexpr size_t kMaxChunkVbBytes = 240u << 10;
     static constexpr size_t kMaxSingleBatchBytes = 320u << 10;
-    static constexpr size_t kMaxEntries = 128;
-    static constexpr size_t kHashSlots = 256;
+    static constexpr size_t kMaxEntries = 256;
+    static constexpr size_t kHashSlots = 512;
     static constexpr uint16_t kEmptySlot = 0xffffu;
     static constexpr int kIdleFrames = 15;
     static constexpr uint8_t kMoveCooldownThreshold = 3;
@@ -3580,8 +3603,6 @@ struct StaticSpriteBatchCache {
         const Sprite* sp = nullptr;
         uint32_t sp_creation = 0;
         uint32_t sp_geo_ver = 0;
-        uint32_t sp_vcount = 0;
-        uint32_t sp_icount = 0;
         uint32_t world_ver = 0;
         int32_t draw_mode = 0;
         int32_t tile_mode = 0;
@@ -3839,10 +3860,7 @@ struct StaticSpriteBatchCache {
         m.sr_creation = sr->creation;
         m.sp = sp;
         m.sp_creation = sp->creation;
-        const Sprite::MeshView dm = sp->draw_mesh();
         m.sp_geo_ver = sp->gpu_geo_.geo_ver;
-        m.sp_vcount = dm.vertex_count;
-        m.sp_icount = dm.index_count;
         m.world_ver = world_ver;
         m.draw_mode = sr->draw_mode;
         m.tile_mode = sr->tile_mode;
@@ -3856,10 +3874,8 @@ struct StaticSpriteBatchCache {
 
     static bool member_equals(const Member& a, const SpriteRenderer* sr, uint32_t world_ver) {
         const Sprite* sp = sr->sprite;
-        const Sprite::MeshView dm = sp->draw_mesh();
         return a.sr_id == sr->instance_id && a.sr_creation == sr->creation && a.sp == sp &&
                a.sp_creation == sp->creation && a.sp_geo_ver == sp->gpu_geo_.geo_ver &&
-               a.sp_vcount == dm.vertex_count && a.sp_icount == dm.index_count &&
                a.world_ver == world_ver && a.draw_mode == sr->draw_mode && a.tile_mode == sr->tile_mode &&
                float_bits_equal(a.size.x, sr->size.x) && float_bits_equal(a.size.y, sr->size.y) &&
                float_bits_equal(a.adaptive_threshold, sr->adaptive_mode_threshold) &&
@@ -4797,9 +4813,15 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
                                     ss->color.b == 1.0f && ss->color.a == 1.0f;
             gfx::Buffer* col_buf = nullptr;
             uint32_t col_off = 0;
+            bool use_const_color = false;
             bool color_ok = true;
-            if (!has_colors && !white_tint) {
-                color_ok = upload_transient_constant_color(ss->color, col_buf, col_off);
+            if (!has_colors) {
+                if (white_tint) {
+                    use_const_color = constant_white_color_buffer(col_buf);
+                } else {
+                    color_ok = upload_transient_constant_color(ss->color, col_buf, col_off);
+                    use_const_color = color_ok;
+                }
             }
             if (color_ok) {
                 static const gfx::VertexAttrib kWhiteAttribs[2] = {
@@ -4839,23 +4861,24 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
                         call.stream_count = 1;
                         call.attribs = kInterleavedColor;
                         call.attrib_count = 3;
-                    } else if (white_tint) {
-                        call.streams[0] = {vb, sizeof(SpritePosUv), vb_off + seg.vb_byte_offset};
-                        call.stream_count = 1;
-                        call.attribs = kWhiteAttribs;
-                        call.attrib_count = 2;
-                    } else {
+                    } else if (use_const_color) {
                         call.streams[0] = {vb, sizeof(SpritePosUv), vb_off + seg.vb_byte_offset};
                         call.streams[1] = {col_buf, 0, col_off};
                         call.stream_count = 2;
                         call.attribs = kTintedAttribs;
                         call.attrib_count = 3;
+                    } else {
+                        call.streams[0] = {vb, sizeof(SpritePosUv), vb_off + seg.vb_byte_offset};
+                        call.stream_count = 1;
+                        call.attribs = kWhiteAttribs;
+                        call.attrib_count = 2;
                     }
                     call.index_buffer = ib;
                     call.index32 = false;
                     call.first_index = ib_off / 2 + seg.first_index;
                     call.index_count = seg.index_count;
                     call.topology = gfx::Topology::Triangles;
+                    call.present_semantics = gfx::DrawCall::kSemanticMaskValid;
 
                     if (masked_stencil.stencil.enabled) set_stencil_override(&masked_stencil);
                     if (!has_pb) {
@@ -5296,7 +5319,62 @@ struct SceneDraw {
     std::vector<SpritePosUv>& batch_pos_uv;
     std::vector<uint16_t>& batch_idx;
     bool draw_prefetch;
+    bool ext_batch = false;
+    Material* default_mat = nullptr;
+    Texture* white_tex = nullptr;
+    // 1-entry material capability cache valid for the duration of this draw_scene_list pass
+    // (no materials, shaders, keywords, or lights mutate mid-pass).
+    Material* cached_mat = nullptr;
+    bool cached_has_drawable_pass = false;
+    bool cached_cpu_batch_plain_checked = false;
+    bool cached_allows_cpu_batch_plain = false;
+    bool cached_cpu_batch_ext_checked = false;
+    bool cached_allows_cpu_batch_ext = false;
+    uint8_t cached_xform_order[3] = {1, 0, 2};
     size_t pf_obj = 0, pf_ref = 0;
+
+    Material* resolve_default_mat() {
+        if (!default_mat) default_mat = default_sprite_material();
+        return default_mat;
+    }
+
+    Texture* resolve_white_tex() {
+        if (!white_tex) white_tex = white_texture();
+        return white_tex;
+    }
+
+    void ensure_mat_cache(Material* mat) {
+        if (cached_mat == mat) return;
+        cached_mat = mat;
+        cached_has_drawable_pass = material_has_drawable_pass(mat, true);
+        cached_cpu_batch_plain_checked = false;
+        cached_cpu_batch_ext_checked = false;
+    }
+
+    bool mat_has_drawable_pass(Material* mat) {
+        ensure_mat_cache(mat);
+        return cached_has_drawable_pass;
+    }
+
+    bool mat_allows_cpu_batch(Material* mat, bool flip_is_identity, uint8_t out_order[3] = nullptr) {
+        ensure_mat_cache(mat);
+        if (flip_is_identity) {
+            if (!cached_cpu_batch_ext_checked) {
+                cached_cpu_batch_ext_checked = true;
+                cached_allows_cpu_batch_ext =
+                    material_allows_cpu_transform_batching(mat, true, true, cached_xform_order);
+            }
+            if (cached_allows_cpu_batch_ext && out_order) std::memcpy(out_order, cached_xform_order, 3);
+            return cached_allows_cpu_batch_ext;
+        }
+        if (!cached_cpu_batch_plain_checked) {
+            cached_cpu_batch_plain_checked = true;
+            cached_allows_cpu_batch_plain =
+                material_allows_cpu_transform_batching(mat, true, false, cached_xform_order);
+        }
+        if (cached_allows_cpu_batch_plain && out_order) std::memcpy(out_order, cached_xform_order, 3);
+        return cached_allows_cpu_batch_plain;
+    }
 
     BatchTransform batch_transform(size_t i) const {
         const uint32_t slot = list[i].world_idx;
@@ -5350,8 +5428,9 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
         auto* srp = static_cast<SpriteRenderer*>(list[p].obj);
         if (has_high_vertices && srp->draw_mode == 0 &&
             srp->sprite->draw_mesh().vertex_count > kMaxSpriteBatchVertices) {
+            const int flip_ok = (srp->flip_x || srp->flip_y) ? int(mat_allows_cpu_batch(k0.mat, true)) : -1;
             draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr, nullptr, &tcache,
-                                 list[p].world_idx);
+                                 list[p].world_idx, false, flip_ok);
             ++p;
             continue;
         }
@@ -5362,8 +5441,9 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
             ++sub_end;
         }
         if (sub_end == p + 1) {
+            const int flip_ok = (srp->flip_x || srp->flip_y) ? int(mat_allows_cpu_batch(k0.mat, true)) : -1;
             draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr, nullptr, &tcache,
-                                 list[p].world_idx);
+                                 list[p].world_idx, false, flip_ok);
             ++p;
             continue;
         }
@@ -5410,26 +5490,28 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
                 continue;
             }
         }
+        const int flip_ok = (srp->flip_x || srp->flip_y) ? int(mat_allows_cpu_batch(k0.mat, true)) : -1;
         draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr, nullptr, &tcache,
-                             list[p].world_idx);
+                             list[p].world_idx, false, flip_ok);
         ++p;
     }
 }
 
 bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0, const MaskPlan& plan0, size_t& i) {
     if (g_static_sprite_batches.entries.empty()) return false;
+    size_t slot = StaticSpriteBatchCache::first_sr_slot(sr0->instance_id);
+    uint16_t ei = g_static_sprite_batches.first_sr_table[slot];
+    if (ei == StaticSpriteBatchCache::kEmptySlot) return false;
+
     const size_t n_list = list.size();
-    const bool ext_batch = sprite_extended_batch_enabled();
-    Material* def_mat = nullptr;
-    Texture* white_tex = nullptr;
     uint8_t cur_order[3] = {1, 0, 2};
     bool order_checked = false;
     bool order_ok = false;
 
-    size_t slot = StaticSpriteBatchCache::first_sr_slot(sr0->instance_id);
-    while (g_static_sprite_batches.first_sr_table[slot] != StaticSpriteBatchCache::kEmptySlot) {
-        auto& e = g_static_sprite_batches.entries[g_static_sprite_batches.first_sr_table[slot]];
+    do {
+        auto& e = g_static_sprite_batches.entries[ei];
         slot = (slot + 1) & (StaticSpriteBatchCache::kHashSlots - 1);
+        ei = g_static_sprite_batches.first_sr_table[slot];
         if (!e.promoted || e.members.empty()) continue;
         if (e.members[0].sr_id != sr0->instance_id || e.members[0].sr_creation != sr0->creation) continue;
         if (e.mat != mat0 || e.mat_creation != mat0->creation) continue;
@@ -5440,7 +5522,7 @@ bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0
 
         if (!order_checked) {
             order_checked = true;
-            order_ok = material_allows_cpu_transform_batching(mat0, true, ext_batch, cur_order);
+            order_ok = mat_allows_cpu_batch(mat0, ext_batch, cur_order);
         }
         if (!order_ok || e.xform_order[0] != cur_order[0] || e.xform_order[1] != cur_order[1] ||
             e.xform_order[2] != cur_order[2]) {
@@ -5455,10 +5537,7 @@ bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0
                 (sr_after->sprite->texture == sr0->sprite->texture || !sr_after->sprite->texture ||
                  !sr0->sprite->texture)) {
                 Material* ma = sr_after->active_material_0();
-                if (!ma) {
-                    if (!def_mat) def_mat = default_sprite_material();
-                    ma = def_mat;
-                }
+                if (!ma) ma = resolve_default_mat();
                 const bool ma_compat =
                     (ma == mat0) ||
                     (material_draw_equiv_id(mat0) != 0u && material_draw_equiv_id(ma) == material_draw_equiv_id(mat0));
@@ -5484,8 +5563,8 @@ bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0
 
         if (!e.main_tex || e.main_tex->is_destroyed() || e.main_tex->creation != e.main_tex_creation) continue;
         if (e.alpha_tex && (e.alpha_tex->is_destroyed() || e.alpha_tex->creation != e.alpha_tex_creation)) continue;
-        if (!white_tex) white_tex = white_texture();
-        const bool main_is_white = (e.main_tex == white_tex);
+        Texture* const wt = resolve_white_tex();
+        const bool main_is_white = (e.main_tex == wt);
 
         bool all_match = true;
         MaskPlan plann;
@@ -5509,9 +5588,7 @@ bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0
                 all_match = false;
                 break;
             }
-            const Sprite::MeshView dm = sp->draw_mesh();
-            if (dm.vertex_count != m.sp_vcount || dm.index_count != m.sp_icount ||
-                tcache.world_ver_at(dr.world_idx) != m.world_ver || sr->draw_mode != m.draw_mode ||
+            if (tcache.world_ver_at(dr.world_idx) != m.world_ver || sr->draw_mode != m.draw_mode ||
                 !color_bits_equal(m.color, sr->color) || sr->flip_x != m.flip_x || sr->flip_y != m.flip_y) {
                 all_match = false;
                 break;
@@ -5539,10 +5616,7 @@ bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0
             }
             if (r > 0) {
                 Material* matn = sr->active_material_0();
-                if (!matn) {
-                    if (!def_mat) def_mat = default_sprite_material();
-                    matn = def_mat;
-                }
+                if (!matn) matn = resolve_default_mat();
                 if (matn != mat0) {
                     all_match = false;
                     break;
@@ -5581,7 +5655,7 @@ bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0
             k0.mat = mat0;
             k0.main_tex = (sr0->sprite->texture && !sr0->sprite->texture->is_destroyed())
                               ? static_cast<Texture*>(sr0->sprite->texture)
-                              : white_tex;
+                              : wt;
             k0.alpha_tex = (sr0->sprite->alpha_texture && !sr0->sprite->alpha_texture->is_destroyed())
                                ? sr0->sprite->alpha_texture
                                : nullptr;
@@ -5594,7 +5668,7 @@ bool SceneDraw::try_draw_promoted_static_run(SpriteRenderer* sr0, Material* mat0
             g_static_sprite_batches.release_entry_gpu(e);
         }
         return false;
-    }
+    } while (ei != StaticSpriteBatchCache::kEmptySlot);
     return false;
 }
 
@@ -5682,7 +5756,7 @@ bool SceneDraw::draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t x
                 }
             }
             if (unchanged) {
-                entry->extended_batch = sprite_extended_batch_enabled();
+                entry->extended_batch = ext_batch;
                 entry->hit_chunk_cap = hit_chunk_cap;
                 entry->run_verts = run_verts;
                 entry->run_indices = run_indices;
@@ -5857,7 +5931,7 @@ void SceneDraw::track_static_sprite_run(uint64_t h, const SpriteBatchKey& k0, co
         ne.alpha_tex_creation = k0.alpha_tex ? k0.alpha_tex->creation : 0;
         std::memcpy(ne.xform_order, xform_order, 3);
         ne.has_non_simple = run_non_simple;
-        ne.extended_batch = sprite_extended_batch_enabled();
+        ne.extended_batch = ext_batch;
         ne.hit_chunk_cap = hit_chunk_cap;
         ne.run_verts = run_verts;
         ne.run_indices = run_indices;
@@ -5914,9 +5988,9 @@ void SceneDraw::draw_sprite_item(size_t& i) {
     const Drawable& d = list[i];
     auto* sr0 = static_cast<SpriteRenderer*>(d.obj);
     Material* mat0 = sr0->active_material_0();
-    if (!mat0) mat0 = default_sprite_material();
+    if (!mat0) mat0 = resolve_default_mat();
     if (sprite_is_zero_alpha_noop(sr0, mat0)) return;
-    if (!material_has_drawable_pass(mat0, true)) return;
+    if (!mat_has_drawable_pass(mat0)) return;
     // Pure read-only mask planning: NEVER mutate the dynamic stencil bit cache during batch lookahead.
     MaskPlan plan0;
     if (!plan_mask_test(sr0, plan0)) return;
@@ -5931,7 +6005,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
         MaskPlan plan1;
         const bool sr1_vis = tex_compat && plan_mask_test(sr1, plan1);
         Material* mat1 = sr1_vis ? sr1->active_material_0() : nullptr;
-        if (sr1_vis && !mat1) mat1 = default_sprite_material();
+        if (sr1_vis && !mat1) mat1 = resolve_default_mat();
         const bool mat01_same_ptr = (mat1 == mat0);
         std::optional<uint32_t> equiv;
         auto first_equiv = [&] {
@@ -5942,14 +6016,14 @@ void SceneDraw::draw_sprite_item(size_t& i) {
             sr1_vis && (mat01_same_ptr || (first_equiv() != 0u && first_equiv() == material_draw_equiv_id(mat1)));
         uint8_t xform_order[3] = {1, 0, 2};
         if (mat01_equiv && mask_plans_batch_compatible(plan0, plan1) &&
-            material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
-                                                   xform_order)) {
+            mat_allows_cpu_batch(mat0, ext_batch, xform_order)) {
             const bool allow_static_pair = allow_static_batch && mat01_same_ptr;
+            Texture* const wt = resolve_white_tex();
             const SpriteBatchKey k0 = sprite_batch_key_impl(sr0, batch_transform(i),
-                                                            allow_static_pair, mat0, true);
+                                                            allow_static_pair, mat0, true, int(ext_batch), wt);
             if (k0.ok) {
                 const SpriteBatchKey k1 = sprite_batch_key_impl(
-                    sr1, batch_transform(i + 1), allow_static_pair, mat1, true);
+                    sr1, batch_transform(i + 1), allow_static_pair, mat1, true, int(ext_batch), wt);
                 if (k1.ok && k1.main_tex == k0.main_tex &&
                     k1.alpha_tex == k0.alpha_tex) {
                     // Scan maximal consecutive compatible run (capping total simple vertices at 65535,
@@ -5992,7 +6066,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                 if (!plan_mask_test(sr, plann) || !mask_plans_batch_compatible(plan0, plann)) break;
                             }
                             Material* matn = sr->active_material_0();
-                            if (!matn) matn = default_sprite_material();
+                            if (!matn) matn = resolve_default_mat();
                             const bool next_same_mat_ptr = run_same_mat_ptr && (matn == k0.mat);
                             if (matn != k0.mat) {
                                 // Keep high-vertex static runs strictly pointer-equal so StaticSpriteBatchCache
@@ -6002,7 +6076,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             }
                             const bool allow_static_next = allow_static_batch && next_same_mat_ptr;
                             const SpriteBatchKey kn = sprite_batch_key_impl(
-                                sr, batch_transform(end), allow_static_next, matn, true);
+                                sr, batch_transform(end), allow_static_next, matn, true, int(ext_batch), wt);
                             if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex)
                                 break;
                             const Sprite::MeshView dmn = sr->sprite->draw_mesh();
@@ -6067,9 +6141,12 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                 const BatchTransform w0 = batch_transform(i);
                 const BatchTransform w1 = batch_transform(i + 1);
                 if (is_xy_planar_affine(w0) && is_xy_planar_affine(w1)) {
-                    const SpriteBatchKey k0 = sprite_batch_key_impl(sr0, w0, false, mat0, true);
-                    const SpriteBatchKey k1 = k0.ok ? sprite_batch_key_impl(sr1, w1, false, mat1, true)
-                                                    : SpriteBatchKey{};
+                    Texture* const wt = resolve_white_tex();
+                    const SpriteBatchKey k0 =
+                        sprite_batch_key_impl(sr0, w0, false, mat0, true, int(ext_batch), wt);
+                    const SpriteBatchKey k1 =
+                        k0.ok ? sprite_batch_key_impl(sr1, w1, false, mat1, true, int(ext_batch), wt)
+                              : SpriteBatchKey{};
                     if (k0.ok && k1.ok && k1.main_tex == k0.main_tex &&
                         k1.alpha_tex == k0.alpha_tex) {
                         LightTarget lt0;
@@ -6096,14 +6173,15 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                         if (!plan_mask_test(sr, plann) || !mask_plans_batch_compatible(plan0, plann))
                                             break;
                                         Material* matn = sr->active_material_0();
-                                        if (!matn) matn = default_sprite_material();
+                                        if (!matn) matn = resolve_default_mat();
                                         if (matn != k0.mat) {
                                             const uint32_t k0_eq = first_equiv();
                                             if (k0_eq == 0u || material_draw_equiv_id(matn) != k0_eq) break;
                                         }
                                         const BatchTransform wn = batch_transform(end);
                                         if (!is_xy_planar_affine(wn)) break;
-                                        const SpriteBatchKey kn = sprite_batch_key_impl(sr, wn, false, matn, true);
+                                        const SpriteBatchKey kn =
+                                            sprite_batch_key_impl(sr, wn, false, matn, true, int(ext_batch), wt);
                                         if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex) break;
                                         const size_t sv = (sr->draw_mode == 0) ? sr->sprite->draw_mesh().vertex_count : 0;
                                         if (run_verts + sv > 65535u) break;
@@ -6134,7 +6212,8 @@ void SceneDraw::draw_sprite_item(size_t& i) {
             }
         }
     }
-    draw_sprite_renderer(sr0, tcache.world_at(d.world_idx), mat0, nullptr, &plan0, &tcache, d.world_idx, true);
+    const int flip_ok = (sr0->flip_x || sr0->flip_y) ? int(mat_allows_cpu_batch(mat0, true)) : -1;
+    draw_sprite_renderer(sr0, tcache.world_at(d.world_idx), mat0, nullptr, &plan0, &tcache, d.world_idx, true, flip_ok);
 }
 
 void SceneDraw::draw_line_item(size_t& i) {
@@ -7380,8 +7459,9 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     // The sprite batching scan reads each renderer, its sprite, material, world matrix and cache entry: dependent
     // misses on consoles too. Prefetch the sorted list ahead of the scan in two stages, as the cull loop does.
     const bool draw_prefetch = has_sprites_in_list && use_fast && use_shared && scan_prefetch_enabled();
+    const bool ext_batch = has_sprites_in_list && sprite_extended_batch_enabled();
     SceneDraw draw{cam,          list,        tcache,     fwd,       allow_static_batch, cur_frame, run_tiles,
-                   run_particles, batch_verts, batch_pos_uv, batch_idx, draw_prefetch};
+                   run_particles, batch_verts, batch_pos_uv, batch_idx, draw_prefetch, ext_batch};
     size_t opaque_end = 0;
     while (opaque_end < list.size() && !list[opaque_end].transparent) ++opaque_end;
     static std::vector<uint32_t> shared_opaque_groups;
@@ -7592,6 +7672,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                 flush_opaque_forward_add_fast();
                 flush_legacy_prepass_fast();
                 camera_blits.execute(cam, active_target());
+                draw.cached_mat = nullptr;
                 before_alpha = false;
             }
             draw.pf_upto(i);

@@ -2015,49 +2015,100 @@ uint64_t transient_ring_epoch(gfx::BufferKind kind) { return g_ring[int(kind)].e
 
 void end_transient_ring_frame_for_test() { rings_end_frame(device()); }
 
+bool constant_white_color_buffer(gfx::Buffer*& out_buf) {
+    gfx::Device* dev = device();
+    static gfx::Device* buf_dev = nullptr;
+    static std::unique_ptr<gfx::Buffer>& buf = *new std::unique_ptr<gfx::Buffer>();  // never destroyed (exit order)
+    if (buf_dev != dev || !buf) {
+        const float data[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        buf = dev ? dev->create_buffer(gfx::BufferKind::Vertex, sizeof data, data, gfx::BufferUsage::Static) : nullptr;
+        buf_dev = dev;
+    }
+    out_buf = buf.get();
+    return out_buf != nullptr;
+}
+
 bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset) {
     struct Entry {
-        Color color;
+        uint32_t bits[4];
         uint32_t offset = 0;
+        uint32_t hash = 0;
     };
-    constexpr int kCap = 8;
+    constexpr int kCap = 64;
+    constexpr int kSlots = 128;
+    constexpr uint8_t kEmpty = 0xffu;
+    static_assert(kCap <= 254 && (kSlots & (kSlots - 1)) == 0 && kSlots >= kCap * 2,
+                  "constant color cache table sizing");
+
     static Entry entries[kCap];
+    static uint8_t slots[kSlots];
     static int count = 0;
     static int next = 0;
     static int cached_frame = -1;
     static uint64_t cached_gen = 0;
+    static uint64_t cached_epoch = 0;
+
+    uint32_t bits[4];
+    std::memcpy(bits, &color, sizeof(bits));
+    uint32_t hash = bits[0] ^ (bits[1] * 0x9e3779b1u) ^ (bits[2] * 0x85ebca77u) ^ (bits[3] * 0xc2b2ae3du);
+    hash ^= hash >> 16;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15;
 
     const Ring& vr = g_ring[int(gfx::BufferKind::Vertex)];
     gfx::Buffer* cur_buf = vr.buf.get();
     const uint64_t cur_gen = vr.buffer_gen;
-    if (cached_frame == g_frame && cur_buf && cached_gen != 0 && cached_gen == cur_gen) {
-        for (int i = 0; i < count; ++i) {
-            if (std::memcmp(&entries[i].color, &color, sizeof(Color)) == 0) {
+    const uint64_t cur_epoch = vr.epoch;
+    if (cached_frame == g_frame && cur_buf && cached_gen != 0 && cached_gen == cur_gen && cached_epoch == cur_epoch) {
+        size_t s = hash & (kSlots - 1);
+        while (slots[s] != kEmpty) {
+            const Entry& e = entries[slots[s]];
+            if (e.bits[0] == bits[0] && e.bits[1] == bits[1] && e.bits[2] == bits[2] && e.bits[3] == bits[3]) {
                 out_buf = cur_buf;
-                out_offset = entries[i].offset;
+                out_offset = e.offset;
                 return true;
             }
+            s = (s + 1) & (kSlots - 1);
         }
     } else {
+        std::memset(slots, kEmpty, sizeof(slots));
         count = 0;
         next = 0;
         cached_frame = g_frame;
         cached_gen = cur_buf ? cur_gen : 0;
+        cached_epoch = cur_buf ? cur_epoch : 0;
     }
 
     const size_t off = ring_write(gfx::BufferKind::Vertex, &color, sizeof(Color));
     if (off == SIZE_MAX) return false;
     cur_buf = vr.buf.get();
     const uint64_t new_gen = vr.buffer_gen;
+    const uint64_t new_epoch = vr.epoch;
     if (!cur_buf) return false;
-    if (cached_gen != new_gen) {
+    if (cached_gen != new_gen || cached_epoch != new_epoch) {
+        std::memset(slots, kEmpty, sizeof(slots));
         count = 0;
         next = 0;
         cached_gen = new_gen;
+        cached_epoch = new_epoch;
     }
-    entries[next] = {color, uint32_t(off)};
+    const uint8_t idx = uint8_t(next);
+    const bool evicting = (count == kCap);
+    entries[idx] = {{bits[0], bits[1], bits[2], bits[3]}, uint32_t(off), hash};
     next = (next + 1) % kCap;
-    if (count < kCap) ++count;
+    if (!evicting) {
+        ++count;
+        size_t s = hash & (kSlots - 1);
+        while (slots[s] != kEmpty) s = (s + 1) & (kSlots - 1);
+        slots[s] = idx;
+    } else {
+        std::memset(slots, kEmpty, sizeof(slots));
+        for (int i = 0; i < kCap; ++i) {
+            size_t s = entries[i].hash & (kSlots - 1);
+            while (slots[s] != kEmpty) s = (s + 1) & (kSlots - 1);
+            slots[s] = uint8_t(i);
+        }
+    }
     out_buf = cur_buf;
     out_offset = uint32_t(off);
     return true;
@@ -3260,17 +3311,98 @@ inline void resolve_cached_tex_plan(Material::PassDrawPlan::TexPlan& tp, const S
         }
         return;
     }
-    Texture* t = (tp.kind == Material::PassDrawPlan::TexPlan::SpriteMain && sprite_main_tex &&
-                  !sprite_main_tex->is_destroyed())
-                     ? sprite_main_tex
-                     : nullptr;
-    gfx::Texture* g = t ? t->gpu() : nullptr;
-    if (!g) {
-        if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
-        g = tp.default_gpu;
+    if (tp.kind == Material::PassDrawPlan::TexPlan::SpriteMain) {
+        if (!sprite_main_tex) {
+            if (tp.cached_valid && tp.cached_tex == nullptr) {
+                out_g = tp.cached_gpu;
+                out_smp = tp.cached_sampler;
+                return;
+            }
+            if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
+            out_g = tp.default_gpu;
+            out_smp = gfx::Sampler();
+            tp.cached_tex = nullptr;
+            tp.cached_gpu = out_g;
+            tp.cached_sampler = out_smp;
+            tp.cached_tex_gen = cur_tex_gen;
+            tp.cached_graveyard_epoch = cur_gy_epoch;
+            tp.cached_touch_frame = touch_stamp;
+            tp.cached_valid = true;
+            return;
+        }
+        // Single-slot last-texture cache hit (avoids virtual gpu() and sampler() on repeated draws).
+        if (tp.cached_valid && tp.cached_tex == sprite_main_tex && tp.cached_graveyard_epoch == cur_gy_epoch) {
+            const bool gen_same = (tp.cached_tex_gen == cur_tex_gen);
+            if (!sprite_main_tex->is_destroyed()) {
+                if (sprite_main_tex->class_id == ClassID::Texture2D) {
+                    auto* t2d = static_cast<Texture2D*>(sprite_main_tex);
+                    if (!t2d->dirty && !t2d->cold_evicted && t2d->pack_source < 0 &&
+                        (!t2d->source || t2d->source_loaded) && tp.cached_gpu && t2d->tex.get() == tp.cached_gpu) {
+                        if (!gen_same) {
+                            tp.cached_sampler = t2d->sampler();
+                            tp.cached_tex_gen = cur_tex_gen;
+                        }
+                        if (tp.cached_touch_frame != touch_stamp) {
+                            if (t2d->last_used_frame != touch_stamp) t2d->last_used_frame = touch_stamp;
+                            tp.cached_touch_frame = touch_stamp;
+                        }
+                        out_g = tp.cached_gpu;
+                        out_smp = tp.cached_sampler;
+                        return;
+                    }
+                } else if (sprite_main_tex->class_id == ClassID::Cubemap && tp.cached_gpu) {
+                    if (!gen_same) {
+                        tp.cached_sampler = sprite_main_tex->sampler();
+                        tp.cached_tex_gen = cur_tex_gen;
+                    }
+                    out_g = tp.cached_gpu;
+                    out_smp = tp.cached_sampler;
+                    return;
+                }
+            }
+        }
+        // Cache miss (atlas switch, first draw, sampler/state change, or non-Texture2D/destroyed).
+        Texture* t = !sprite_main_tex->is_destroyed() ? sprite_main_tex : nullptr;
+        gfx::Texture* g = nullptr;
+        bool inline_t2d_hit = false;
+        if (t && t->class_id == ClassID::Texture2D) {
+            auto* t2d = static_cast<Texture2D*>(t);
+            if (!t2d->dirty && !t2d->cold_evicted && t2d->pack_source < 0 &&
+                (!t2d->source || t2d->source_loaded)) {
+                g = t2d->tex.get();
+                if (g) {
+                    if (t2d->last_used_frame != touch_stamp) t2d->last_used_frame = touch_stamp;
+                    inline_t2d_hit = true;
+                }
+            }
+        }
+        if (!inline_t2d_hit) {
+            g = t ? t->gpu() : nullptr;
+        }
+        if (!g) {
+            if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
+            g = tp.default_gpu;
+        }
+        const gfx::Sampler smp = t ? t->sampler() : gfx::Sampler();
+        out_g = g;
+        out_smp = smp;
+        if (!t || (t->class_id == ClassID::Texture2D && g && static_cast<Texture2D*>(t)->tex.get() == g) ||
+            (t->class_id == ClassID::Cubemap && g)) {
+            tp.cached_tex = t;
+            tp.cached_gpu = g;
+            tp.cached_sampler = smp;
+            tp.cached_tex_gen = inline_t2d_hit ? cur_tex_gen : texture_asset_state_generation();
+            tp.cached_graveyard_epoch = inline_t2d_hit ? cur_gy_epoch : texture_asset_retire_epoch();
+            tp.cached_touch_frame = touch_stamp;
+            tp.cached_valid = true;
+        } else {
+            tp.cached_valid = false;
+        }
+        return;
     }
-    out_g = g;
-    out_smp = t ? t->sampler() : gfx::Sampler();
+    if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
+    out_g = tp.default_gpu;
+    out_smp = gfx::Sampler();
 }
 
 bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
@@ -3381,6 +3513,7 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
     }
     geometry.attribs = call.attribs;
     geometry.attrib_count = call.attrib_count;
+    geometry.present_semantics = call.present_semantics;
     const int sc = call.stream_count < 0 ? 0 : (call.stream_count > 16 ? 16 : call.stream_count);
     geometry.stream_count = sc;
     for (int i = 0; i < sc; ++i) geometry.streams[i] = call.streams[i];
@@ -3656,6 +3789,7 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
     }
     geometry.attribs = call.attribs;
     geometry.attrib_count = call.attrib_count;
+    geometry.present_semantics = call.present_semantics;
     const int sc = call.stream_count < 0 ? 0 : (call.stream_count > 16 ? 16 : call.stream_count);
     geometry.stream_count = sc;
     for (int i = 0; i < sc; ++i) geometry.streams[i] = call.streams[i];
@@ -3990,6 +4124,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
     }
     geometry.attribs = call.attribs;
     geometry.attrib_count = call.attrib_count;
+    geometry.present_semantics = call.present_semantics;
     const int sc = call.stream_count < 0 ? 0 : (call.stream_count > 16 ? 16 : call.stream_count);
     geometry.stream_count = sc;
     for (int i = 0; i < sc; ++i) geometry.streams[i] = call.streams[i];
@@ -10199,6 +10334,106 @@ void apply_engine_stencil(gfx::PipelineState& st, const StencilOverride* overrid
         st.stencil.ref &= keep;
         st.stencil.read_mask &= keep;
         st.stencil.write_mask &= keep;
+    }
+}
+
+namespace {
+
+void add_pass_draw_plan_bytes(const Material::PassDrawPlan* p, std::unordered_set<const void*>& seen_shared,
+                              HeapBytes& h) {
+    if (!p) return;
+    h.add(sizeof(Material::PassDrawPlan));
+    if (p->layout && seen_shared.insert(p->layout.get()).second) {
+        const auto& l = *p->layout;
+        h.add(sizeof(Material::PassDrawPlan::Layout));
+        h.add(vector_heap_bytes(l.per_cam_env_patches));
+        h.add(vector_heap_bytes(l.per_time_env_patches));
+        h.add(vector_heap_bytes(l.per_ambient_patches));
+        h.add(vector_heap_bytes(l.per_draw_env_patches));
+        h.add(vector_heap_bytes(l.per_light_patches));
+        h.add(vector_heap_bytes(l.mat_patches));
+        h.add(vector_heap_bytes(l.mat_st_patches));
+        h.add(vector_heap_bytes(l.inline_samplers));
+        h.add(vector_heap_bytes(l.global_patches));
+        h.add(vector_heap_bytes(l.read_props));
+        h.add(vector_heap_bytes(l.state_props));
+        h.add(vector_heap_bytes(l.param_index));
+    }
+    h.add(vector_heap_bytes(p->cbs));
+    for (const auto& cb : p->cbs) {
+        h.add(vector_heap_bytes(cb.bytes));
+        if (cb.ovr_cache) {
+            h.add(sizeof(Material::PassDrawPlan::StageCB::OvrCache));
+            for (const auto& e : cb.ovr_cache->slots) h.add(vector_heap_bytes(e.bytes));
+        }
+    }
+    h.add(vector_heap_bytes(p->borrowed_cbs));
+    h.add(vector_heap_bytes(p->texel_patches));
+    h.add(vector_heap_bytes(p->textures));
+    h.add(vector_heap_bytes(p->mat_state_deps));
+    h.add(vector_heap_bytes(p->global_deps));
+    h.add(vector_heap_bytes(p->global_state_deps));
+}
+
+void add_pass_cache_plans(const Material::PassCache& pc, std::unordered_set<const void*>& seen_shared, HeapBytes& h) {
+    add_pass_draw_plan_bytes(pc.plan_direct.get(), seen_shared, h);
+    add_pass_draw_plan_bytes(pc.plan_sprite.get(), seen_shared, h);
+    add_pass_draw_plan_bytes(pc.plan_particle.get(), seen_shared, h);
+    add_pass_draw_plan_bytes(pc.plan_particle_tex.get(), seen_shared, h);
+}
+
+}  // namespace
+
+void add_material_pass_cache_memory(const Material* m, std::unordered_set<const void*>& seen_shared, HeapBytes& out) {
+    if (!m || !m->pass_cache_) return;
+    const Material::PassCaches& pc = *m->pass_cache_;
+    out.add(sizeof(Material::PassCaches));
+    out.add(string_heap_bytes(pc.slot1_extra_kw));
+    for (const auto& slot : pc.slots) add_pass_cache_plans(slot, seen_shared, out);
+    if (pc.lit) {
+        out.add(sizeof(Material::LitPasses));
+        for (const auto& e : pc.lit->entries) add_pass_cache_plans(e, seen_shared, out);
+    }
+    if (pc.legacy_prepass) {
+        const auto& lp = *pc.legacy_prepass;
+        out.add(sizeof(Material::LegacyPrepassCache));
+        add_pass_cache_plans(lp.base_pc, seen_shared, out);
+        for (const auto& fs : lp.finals) {
+            if (!fs) continue;
+            out.add(sizeof(Material::LegacyPrepassCache::FinalSlot));
+            add_pass_cache_plans(fs->pc, seen_shared, out);
+            if (fs->index && seen_shared.insert(fs->index.get()).second) {
+                out.add(sizeof(Material::LegacyPrepassCache::FinalIndex));
+                out.add(vector_heap_bytes(fs->index->tex_override_kind));
+                out.add(vector_heap_bytes(fs->index->lm_st_slots));
+                out.add(vector_heap_bytes(fs->index->lm_hdr_slots));
+            }
+        }
+    }
+    if (pc.multi_pass) {
+        out.add(sizeof(Material::MultiPassCache));
+        for (const auto& mp : pc.multi_pass->passes) add_pass_cache_plans(mp, seen_shared, out);
+    }
+    if (pc.forward_lightmap) {
+        const auto& fl = *pc.forward_lightmap;
+        out.add(sizeof(Material::ForwardLightmapCache));
+        for (const auto& ms : fl.masks) {
+            if (!ms) continue;
+            out.add(sizeof(Material::ForwardLightmapCache::MaskSlot));
+            for (const auto& ps : ms->passes) {
+                add_pass_cache_plans(ps.pc, seen_shared, out);
+                if (ps.index && seen_shared.insert(ps.index.get()).second) {
+                    out.add(sizeof(Material::ForwardLightmapCache::LmIndex));
+                    out.add(vector_heap_bytes(ps.index->tex_override_kind));
+                    out.add(vector_heap_bytes(ps.index->lm_st_slots));
+                    out.add(vector_heap_bytes(ps.index->lm_hdr_slots));
+                }
+            }
+        }
+    }
+    if (pc.blit_pass) {
+        out.add(sizeof(Material::BlitPassCache));
+        for (const auto& bp : pc.blit_pass->passes) add_pass_cache_plans(bp.pc, seen_shared, out);
     }
 }
 

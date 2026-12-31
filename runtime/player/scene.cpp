@@ -43,6 +43,7 @@
 #include "serialize/bundle.h"
 #include "text/font.h"
 #include "core/mutex.h"
+#include "particles/particles.h"
 
 namespace radical::player {
 
@@ -316,7 +317,10 @@ int g_scene_op_depth = 0;
 struct SceneOpScope {
     SceneOpScope() { g_scene_op_depth++; }
     ~SceneOpScope() {
-        if (--g_scene_op_depth == 0 && managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
+        if (--g_scene_op_depth == 0 && managed::dispatch_depth() == 0) {
+            flush_graveyard_and_prune_ticks();
+            particles::prune_system_config_cache();
+        }
     }
 };
 
@@ -1078,6 +1082,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         // old+new scene objects across fill(loaded).
         if (unloaded_single_scenes && g_scene_op_depth == 1 && managed::dispatch_depth() == 0) {
             flush_graveyard_and_prune_ticks();
+            particles::prune_system_config_cache();
         }
         // When transitioning to a different scene, reclaim unreferenced assets from the old scene(s)
         // before loading the new scene's meshes and textures to avoid a 2x peak memory spike.
