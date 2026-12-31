@@ -1,0 +1,9 @@
+BEGIN integration-menu default
+layout x=p:-240000,p:240000
+move selected=slot1 equipped=-1 clicks=0
+submit selected=slot1 equipped=1 clicks=1
+click selected=slot0 equipped=0 clicks=2
+disabled selected=slot0 equipped=0 clicks=2
+inside=1
+clip left=1 right=0
+END

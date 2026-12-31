@@ -1,0 +1,32 @@
+BEGIN integration-scene-lifecycle default
+actor Awake Carrier
+actor OnEnable Carrier
+carrier scene=DontDestroyOnLoad scenes=1
+actor Awake StageRoot
+actor OnEnable StageRoot
+actor Awake StageChild
+actor OnEnable StageChild
+sceneLoaded LifecycleStage Additive
+loaded valid=1 loaded=1 scenes=2 roots=2 r0=StageRoot r1=StageInactive
+actor Awake StageInactive
+actor OnEnable StageInactive
+actor Awake Guest
+actor OnEnable Guest
+moved roots=3 guestScene=LifecycleStage
+loadCompleted done=1
+actor OnDisable StageChild
+actor OnDisable StageRoot
+actor OnDestroy StageRoot
+actor OnDestroy StageChild
+actor OnDisable StageInactive
+actor OnDestroy StageInactive
+actor OnDisable Guest
+actor OnDestroy Guest
+sceneUnloaded LifecycleStage
+afterUnload scenes=1 stageLoaded=0 rootNull=1 rootRefNull=0 actorNull=1 guestNull=1 guestActorNull=1 carrierAlive=1 carrierScene=DontDestroyOnLoad
+unloadCompleted done=1
+cleanup done=1 carrierAlive=1
+actor OnDisable Carrier
+actor OnDestroy Carrier
+carrierDestroyed null=1 refNull=0
+END

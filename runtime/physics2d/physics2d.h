@@ -500,6 +500,7 @@ struct ContactPoint {
     Vector2 normal{0, 0};  // from collider B to collider A (A's view: "pushes A away from B")
     float separation = 0;
     float normal_impulse = 0, tangent_impulse = 0;
+    bool enabled = true;
 };
 
 struct Event {

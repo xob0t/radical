@@ -1,0 +1,9 @@
+BEGIN integration-resource-churn default
+wave w=0 alive=0 destroyed=4 found=0 liveRefs=0
+wave w=1 alive=0 destroyed=8 found=0 liveRefs=0
+wave w=2 alive=0 destroyed=12 found=0 liveRefs=0
+wave w=3 alive=0 destroyed=16 found=0 liveRefs=0
+wave w=4 alive=0 destroyed=20 found=0 liveRefs=0
+afterSweep done=1 alive=1 destroyed=20 found=1 sentinel=1 dims=4x4
+final alive=0 destroyed=21
+END

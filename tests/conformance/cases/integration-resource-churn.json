@@ -1,0 +1,4 @@
+{
+  "probe": "integration-resource-churn",
+  "fps": 50
+}

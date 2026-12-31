@@ -59,7 +59,7 @@ SKIP = 77
 # Windows process flags: below-normal / idle priority (the PC is shared), no console window.
 BELOW_NORMAL, IDLE, NO_WINDOW = 0x00004000, 0x00000040, 0x08000000
 # The pack's assemblies, the dn2cpp root first.
-PACK_ASSEMBLIES = ["Assembly-CSharp", "Unity.Timeline"]
+PACK_ASSEMBLIES = ["Assembly-CSharp", "Unity.Timeline", "UnityEngine.UI"]
 
 
 def fail(msg, code=1):
@@ -121,8 +121,9 @@ SHARED = ("Runner.cs", "Conf.cs", "ConformanceProbeAttribute.cs", "Probe.cs",
 
 
 def sources_digest():
-    """Hash the active project and any shared sources by path and bytes."""
+    """Hash the active project, package manifest and any shared sources by path and bytes."""
     h = hashlib.sha256()
+    h.update(b"manifest\0" + json.dumps(MANIFEST, sort_keys=True).encode() + b"\0")
     for f in sorted(p for p in UNITY_SRC.rglob("*") if p.is_file()):
         h.update(f.relative_to(UNITY_SRC).as_posix().encode() + b"\0")
         h.update(f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
@@ -218,6 +219,7 @@ def radical_exe(arg):
 MANIFEST = {
     "dependencies": {
         "com.unity.timeline": "1.8.13",
+        "com.unity.ugui": "2.0.0",
         "com.unity.modules.ai": "1.0.0",
         "com.unity.modules.animation": "1.0.0",
         "com.unity.modules.audio": "1.0.0",
@@ -856,7 +858,8 @@ def use_2020():
     suite = SUITE / "2020"
     UNITY_SRC = suite / "unity"
     CASES, PROBE_DOCS, GOLDENS = suite / "cases", suite / "probes", suite / "goldens"
-    MANIFEST = {"dependencies": {k: v for k, v in MANIFEST["dependencies"].items() if k != "com.unity.timeline"}}
+    MANIFEST = {"dependencies": {k: v for k, v in MANIFEST["dependencies"].items()
+                                 if k not in ("com.unity.timeline", "com.unity.ugui")}}
     PACK_ASSEMBLIES = ["Assembly-CSharp"]
 
 

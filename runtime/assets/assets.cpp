@@ -964,11 +964,26 @@ void replace_object(const Object* old_obj, Object* new_obj) {
 
 const std::vector<Object*>& loaded() { return g_loaded; }
 
-Il2CppClass* engine_class(int32_t class_id) {
-    static platform::Mutex cache_mutex;
+namespace {
+platform::Mutex& engine_class_cache_mutex() {
+    static platform::Mutex m;
+    return m;
+}
+std::unordered_map<int32_t, Il2CppClass*>& engine_class_cache() {
     static std::unordered_map<int32_t, Il2CppClass*> cache;
+    return cache;
+}
+}  // namespace
+
+void reset_engine_class_cache_for_test() {
+    std::lock_guard<platform::Mutex> lock(engine_class_cache_mutex());
+    engine_class_cache().clear();
+}
+
+Il2CppClass* engine_class(int32_t class_id) {
     {
-        std::lock_guard<platform::Mutex> lock(cache_mutex);
+        std::lock_guard<platform::Mutex> lock(engine_class_cache_mutex());
+        auto& cache = engine_class_cache();
         auto it = cache.find(class_id);
         if (it != cache.end()) return it->second;
     }
@@ -978,8 +993,8 @@ Il2CppClass* engine_class(int32_t class_id) {
     if (!k && class_id == 134) k = managed::find_class("UnityEngine", "PhysicMaterial");
     if (!k) k = managed::classes.object;
     {
-        std::lock_guard<platform::Mutex> lock(cache_mutex);
-        auto [it, inserted] = cache.emplace(class_id, k);
+        std::lock_guard<platform::Mutex> lock(engine_class_cache_mutex());
+        auto [it, inserted] = engine_class_cache().emplace(class_id, k);
         return it->second;
     }
 }

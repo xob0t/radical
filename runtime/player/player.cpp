@@ -4226,7 +4226,7 @@ void disable_and_destroy_script(MonoBehaviour* mb) {
 
 }  // namespace
 
-void destroy_immediate(Object* obj, bool allow_destroying_assets) {
+void destroy_immediate(Object* obj, bool allow_destroying_assets, bool disable_children_first) {
     if (!obj || (!allow_destroying_assets && obj->persistent_asset) || obj->destroying || obj->destroyed) return;
     // Its colliders leave the world first, and their contacts' Exits reach the scripts on both sides before anything
     // is disabled (Unity, conformance probe physics2d-exit). A handler may destroy it meanwhile.
@@ -4240,7 +4240,9 @@ void destroy_immediate(Object* obj, bool allow_destroying_assets) {
         collect_hierarchy(root, tree);
         std::vector<int32_t> tree_ids;
         std::vector<MonoBehaviour*> scripts_in_tree;
+        std::vector<std::pair<size_t, size_t>> go_script_spans;
         tree_ids.reserve(tree.size());
+        if (disable_children_first) go_script_spans.reserve(tree.size());
         // Mark the whole subtree destroying BEFORE any callback runs so re-entrant DestroyImmediate
         // on self, parent, or siblings is a safe no-op and never invalidates iteration. Scripts an
         // outer destroy already marked (its OnDisable destroyed this GameObject) still get their
@@ -4253,21 +4255,35 @@ void destroy_immediate(Object* obj, bool allow_destroying_assets) {
             if (g != root) g->destroy_reparent_locked = true;
             if (Transform* tr = g->transform()) tr->bump_subtree_structure();
             tree_ids.push_back(g->instance_id);
+            const size_t span_begin = scripts_in_tree.size();
             for (Component* c : g->components) {
                 if (!c || c->destroyed) continue;
                 c->destroying = true;
                 if (c->class_id == ClassID::MonoBehaviour) scripts_in_tree.push_back(static_cast<MonoBehaviour*>(c));
             }
+            if (disable_children_first) go_script_spans.emplace_back(span_begin, scripts_in_tree.size());
         }
 #ifdef RADICAL_PHYSICS3D
         // An OnDisable callback can resync the scene before component retirement.
         physics3d::note_destroyed_hierarchy(root);
 #endif
-        for (MonoBehaviour* mb : scripts_in_tree) {
-            if (mb->destroyed) continue;
-            stop_all_coroutines(mb);
-            cancel_invoke(mb);
-            send_disable(mb);
+        if (disable_children_first) {
+            for (auto it = go_script_spans.rbegin(); it != go_script_spans.rend(); ++it) {
+                for (size_t i = it->first; i < it->second; ++i) {
+                    MonoBehaviour* mb = scripts_in_tree[i];
+                    if (mb->destroyed) continue;
+                    stop_all_coroutines(mb);
+                    cancel_invoke(mb);
+                    send_disable(mb);
+                }
+            }
+        } else {
+            for (MonoBehaviour* mb : scripts_in_tree) {
+                if (mb->destroyed) continue;
+                stop_all_coroutines(mb);
+                cancel_invoke(mb);
+                send_disable(mb);
+            }
         }
         // A visible renderer in the tree turns invisible: OnBecameInvisible to its (now disabled) scripts.
         for (int32_t id : tree_ids)

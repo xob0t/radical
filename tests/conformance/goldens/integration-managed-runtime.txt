@@ -1,0 +1,7 @@
+BEGIN integration-managed-runtime default
+delegates sum=25 open=16 static=106
+generics v1=fancy:4:ok:True:41 v2=(1.00, 2.00):null:x v3=(3.00, 4.00):9:5 cov=alpha,beta contra=gamma struct=10/15/17/17 nullbox=1,12
+reflection attr=derived:7,boom:9 assign=1,1 secret=41->50 scaled=62 tie=InvalidOperationException:neg:bad
+exceptions try>rethrow>inner_finally>caught:idx>outer_finally
+roots field=field:1337 handle=handle:4242 same=1 dead=1 compDead=1
+END
