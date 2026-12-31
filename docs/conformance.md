@@ -14,7 +14,7 @@ The command builds incrementally in `build-test/` with Physics3D and NavMesh ena
 
 For the first run, use the [PC build tools](build.md) and [pinned dn2cpp setup](aot-runtime.md#setup-and-updating-the-dn2cpp-pin). Supply the two players described below or install Unity 6000.3.23f1 and 2020.3.49f1 so the command can build missing players in batch mode. It generates missing schemas and builds the required GameAssembly variants. Run once in the main checkout to share its prepared players, schemas and matching assemblies across worktrees. Run output stays local to each worktree.
 
-The gate launches up to four hidden processes at a time. Each case starts with fresh managed globals, clocks and scene state. Logic cases skip D3D11 initialization in the gate. Mark a case `graphics: true` if it needs the renderer. To reproduce a failure, rerun its ID with `tools/test.py` and inspect `work/conformance/runs/<id>/` (or `work/conformance-2020/runs/<id>/`). The lower-level `conformance.py test` command without `--strict` keeps the normal graphics backend and inherited debug settings for comparison.
+The gate launches up to eight hidden processes at a time. Each case starts with fresh managed globals, clocks and scene state. Logic cases skip D3D11 initialization in the gate. Mark a case `graphics: true` if it needs the renderer. To reproduce a failure, rerun its ID with `tools/test.py` and inspect `work/conformance/runs/<id>/` (or `work/conformance-2020/runs/<id>/`). For frame statistics and icall reports, the lower-level `conformance.py test` command without `--strict` keeps the normal graphics backend and inherited debug settings.
 
 ## Fixture commands
 

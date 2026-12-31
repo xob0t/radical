@@ -16,6 +16,25 @@ import conformance as conf
 
 
 class FixtureReuse(unittest.TestCase):
+    def test_key_follows_pack_compiler_inputs_and_variant_flags(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(conf, "ROOT", Path(tmp)), \
+                patch.object(subprocess, "check_output", return_value=b"bridge.cpp\0"):
+            root = Path(tmp)
+            (root / "bridge.cpp").write_text("first")
+            for name in ("local", "shared"):
+                (root / name / conf.MANAGED).mkdir(parents=True)
+                (root / name / conf.STAMP).write_text("same player")
+                (root / name / conf.MANAGED / "test.dll").write_bytes(b"managed")
+            player = root / "local"
+            key = conf.assembly_key(player)
+            self.assertEqual(key, conf.assembly_key(root / "shared"))
+            with patch.object(conf, "PACK_ASSEMBLIES", ["different"]):
+                self.assertNotEqual(key, conf.assembly_key(player))
+            with patch.dict(conf.BUILDS, mono=["new-flag"]):
+                self.assertNotEqual(key, conf.assembly_key(player))
+            (root / "bridge.cpp").write_text("second")
+            self.assertNotEqual(key, conf.assembly_key(player))
+
     def test_worktree_reuses_matching_main_only_and_preserves_local_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             main, checkout = Path(tmp) / "main", Path(tmp) / "topic"
@@ -124,6 +143,8 @@ class ProbeOutcome(unittest.TestCase):
             both_started.wait()
             self.assertEqual(env["RADICAL_WINDOW"], "hidden")
             self.assertEqual(env["RADICAL_AUDIO"], "null")
+            self.assertEqual(env["RADICAL_ICALL_REPORT"], "0")
+            self.assertEqual(env["RADICAL_FRAMES"], "0")
             self.assertNotIn("RADICAL_INPUT_SCRIPT", env)
             self.assertEqual(env.get("RADICAL_GFX"), None if rid == "camera" else "null")
             self.assertGreater(int(cmd[cmd.index("--frames") + 1]), 0)

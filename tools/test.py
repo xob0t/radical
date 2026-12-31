@@ -67,10 +67,10 @@ def test_engine(names):
     run("cmake", "--build", BUILD, "--parallel", "6", *target)
     built = time.monotonic()
     if not names:
-        run("ctest", "--test-dir", BUILD, "-L", "^engine$", "--parallel", "4", "--output-on-failure", "--no-tests=error")
+        run("ctest", "--test-dir", BUILD, "-L", "^engine$", "--parallel", "6", "--output-on-failure", "--no-tests=error")
     for flags, cases in suites:
         run(*CONFORMANCE, "check", *flags)
-        run(*CONFORMANCE, "test", *cases, "--strict", "--radical-exe", BUILD / "radical.exe", *flags)
+        run(*CONFORMANCE, "test", *cases, "--strict", "--jobs", "8", "--radical-exe", BUILD / "radical.exe", *flags)
     print(f"Passed (build {built - start:.1f}s, tests {time.monotonic() - built:.1f}s)")
 
 

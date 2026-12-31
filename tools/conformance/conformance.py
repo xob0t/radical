@@ -83,7 +83,8 @@ def main_checkout():
 # A case file's fields (docs/conformance.md, "How a run works"); its id is the file's name.
 CASE_FIELDS = {"probe": str, "case": str, "fps": int, "ulps": int, "build": str, "golden": str, "graphics": bool,
                "xfail": str, "opt_in": bool, "pose": bool}
-BUILDS = ("default", "mono")
+BUILDS = {"default": [], "mono": ["--dn2cpp-float-semantics", "mono"]}
+BUILD_ARGS = ["--backend", "dn2cpp", "--arch", "x64"]
 
 
 def runs():
@@ -382,17 +383,22 @@ def managed_files(player):
     return {f"{MANAGED}/{f.name}": sha256(f) for f in sorted((player / MANAGED).glob("*.dll"))}
 
 
-def write_pack(a, player, variant):
-    """The game pack for the player as it is (docs/game-pack.md): its Managed/*.dll pinned by SHA-256."""
+def player_pack(player):
+    """Portable build inputs, excluding the checkout-specific install path."""
     files = managed_files(player)
     stamp = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:12]
-    pack = {
+    return {
         "format": 1,
         "name": "unity-conformance",
-        "game": {"scripting": "mono", "managed_dir": MANAGED, "install": str(player),
+        "game": {"scripting": "mono", "managed_dir": MANAGED,
                  "builds": [{"name": f"conformance player {stamp}", "files": files}]},
         "assemblies": [{"name": n} for n in PACK_ASSEMBLIES],
     }
+
+
+def write_pack(a, player, variant):
+    pack = player_pack(player)
+    pack["game"]["install"] = str(player)
     out = build_dir(a, variant) / "pack"
     out.mkdir(parents=True, exist_ok=True)
     text = json.dumps(pack, indent=2) + "\n"
@@ -402,9 +408,7 @@ def write_pack(a, player, variant):
 
 def assembly_key(player):
     """Include local edits, the pinned compiler and patch, and the player's managed inputs."""
-    h = hashlib.sha256(json.dumps(managed_files(player), sort_keys=True).encode())
-    h.update(json.dumps(PACK_ASSEMBLIES).encode())
-    h.update(Path(__file__).read_bytes())  # pack format and compiler options
+    h = hashlib.sha256(json.dumps([player_pack(player), BUILD_ARGS, BUILDS], sort_keys=True).encode())
     h.update((player / STAMP).read_bytes())
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
                                      "--", *GA_INPUTS], cwd=ROOT)
@@ -448,10 +452,8 @@ def cmd_build(a, *, needed=None, leases=None):
         stamp.unlink(missing_ok=True)
         pack = write_pack(a, player, v)
         cmd = [sys.executable, "-I", str(ROOT / "tools" / "recovered" / "build.py"), "--pack", str(pack),
-               "--work", str(build_dir(a, v)), "--game", str(player), "--backend", "dn2cpp", "--arch", "x64",
-               "--cecil", str(cecil(a.cecil))]
-        if v == "mono":
-            cmd += ["--dn2cpp-float-semantics", "mono"]
+               "--work", str(build_dir(a, v)), "--game", str(player), *BUILD_ARGS,
+               "--cecil", str(cecil(a.cecil)), *BUILDS[v]]
         print(f"build {v}: tools/recovered/build.py (log {build_dir(a, v) / 'build.log'}) ...", flush=True)
         t = time.time()
         env = dict(os.environ)
@@ -670,8 +672,10 @@ def cmd_test(a):
         out = run_dir / "out.txt"
         golden = golden_file.read_text(encoding="utf-8")
         frames = max(200, 40 + sum(l.startswith("frame ") for l in golden.splitlines()))
-        env = dict(base_env, RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_FIXED_DT=str(r["fps"]),
-                   RADICAL_FRAMES="0")
+        env = dict(base_env, RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_FIXED_DT=str(r["fps"]))
+        if a.strict:
+            env.update(RADICAL_FRAMES="0", RADICAL_ICALL_REPORT="0", RADICAL_ICALL_COUNT="0",
+                       RADICAL_LOG_COALESCE_MS="1000")
         if a.strict and not r.get("graphics"):
             env["RADICAL_GFX"] = "null"
         cmd = [str(exe), "--game", str(player), "--game-assembly", str(ga), "--work", str(run_dir / "work"),

@@ -72,6 +72,7 @@ For checks without a launch, `common.verified_dn2cpp_assembly(game, PACK, PACKAG
 | `RADICAL_PHYSICS2D_LOG=1` | Logs all Physics2D trigger/collision events including Stay (default: first 64 Enter/Exit) | `runtime/physics2d/world.cpp` |
 | `RADICAL_PHYSICS2D_QUERY_LAYERS=0` | Disables Box2D tree layer-bit pruning for A/B | `runtime/physics2d/query.cpp` |
 | `RADICAL_ICALL_COUNT=0\|1` | Wraps implemented icalls in counting thunks (default `1` PC, `0` Vita; stubs always counted) | `runtime/scripting/icalls.cpp` |
+| `RADICAL_ICALL_REPORT=0` | Skip writing `icall-report.txt` at shutdown (enabled by default) | `runtime/player/report.cpp` |
 | `RADICAL_ICALL_TRACE=<file>` | Win64 main-thread normalized icall trace (`RADICAL_ICALL_TRACE_FRAMES=a-b`, `RADICAL_ICALL_TRACE_MODE=hash`); compared via `tools/recovered/compare.py` | `runtime/scripting/trace.cpp` |
 | `RADICAL_FIRST_USE_TRACE=<file>`, `RADICAL_FIRST_USE=<file\|none>` | Records / loads first-use preload list (default `<data>/radical-first-use.txt` if present) | `runtime/player/first_use.cpp` |
 | `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: invokes allowlisted static methods (`RADICAL_TEST_CALLS_ALLOW=<sigs\|@file>`), `frame <n> load-scene <idx>`, or `frame <n> gc-collect` after checking sandboxed saves (Vita requires `--vita-test-controls`) | `runtime/player/test_calls.h` |
