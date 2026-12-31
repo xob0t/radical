@@ -20,6 +20,7 @@
 #include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -411,7 +412,7 @@ int run_synthetic_benchmark() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench-mask") == 0) return run_mask_benchmark();
         if (std::strcmp(argv[i], "--bench") == 0) return run_synthetic_benchmark();

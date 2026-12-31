@@ -36,6 +36,7 @@
 #include "scripting/managed.h"
 #include "test_assert.h"
 #include "text/font.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1066,7 +1067,7 @@ void test_text_generator_lifetime() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_player_prefs();
     test_animation_curve();
     test_material_property_block();

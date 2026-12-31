@@ -33,6 +33,7 @@
 #include "render/skinning.h"
 #include "render/sprite.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -3282,7 +3283,7 @@ void test_palette_min_max_range_and_worker_skin_groups() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     test_gpu_skin();
     test_gpu_skin_affine();
     test_gpu_skin_groups();

@@ -10,6 +10,7 @@
 #include "core/object.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -35,7 +36,7 @@ F icall(const char* name) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto* go = new GameObject();
     auto* t = new Transform();
     go->add_component(t);

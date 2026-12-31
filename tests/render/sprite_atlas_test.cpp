@@ -8,6 +8,7 @@
 #include "serialize/asset_db.h"
 #include "serialized_fixture.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::test::serialized;
@@ -196,7 +197,7 @@ Bytes atlas() {
 }
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test::TempDir tmp("radical_sprite_atlas_");
     auto root = tmp.path();
     Bytes tex;

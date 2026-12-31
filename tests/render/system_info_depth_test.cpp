@@ -17,6 +17,7 @@
 #include "render/properties.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -446,7 +447,7 @@ void test_camera_depth_texture_scoping() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_system_info_icalls();
     test_camera_depth_texture_mode_icalls();
     test_camera_depth_texture_scoping();

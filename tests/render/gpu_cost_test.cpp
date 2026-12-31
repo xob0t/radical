@@ -12,6 +12,7 @@
 
 #include "gfx/device.h"
 #include "gfx/gpu_cost.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -190,7 +191,7 @@ void test_frame_record(const std::string& dir) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     // Its own folder in the working directory (ctest: the build folder).
     const std::string dir = argc > 1 ? argv[1] : "gpu_cost_test_out";
     std::filesystem::create_directories(dir);

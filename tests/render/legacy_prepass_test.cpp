@@ -21,6 +21,7 @@
 #include "render/visibility.h"
 #include "test_env.h"
 #include "gfx/d3d11/hlsl.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -151,7 +152,7 @@ bool make_shader(gfx::Device* dev, Shader& shader, bool particles = false) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test::set_env("RADICAL_WINDOW", "hidden");
     test::set_env("RADICAL_AUDIO", "null");
     auto* dev = device();

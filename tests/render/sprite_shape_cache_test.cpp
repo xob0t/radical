@@ -32,6 +32,7 @@
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -232,7 +233,7 @@ Camera* make_camera(GameObject*& out_go) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash keeps every line before it
     RecordingDevice dev;
     set_device_for_test(&dev);

@@ -24,6 +24,7 @@
 #include "serialize/prefetch.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -409,7 +410,7 @@ std::string write_paletted_pack(const fs::path& dir, const std::vector<uint8_t>&
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     radical::test::TempDir tmp("radical-texture-subst-test-");
     const fs::path root = tmp.path();
     const fs::path data = root / "Game_Data";

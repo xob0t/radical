@@ -25,6 +25,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -262,7 +263,7 @@ Sprite* make_quad_sprite(Texture2D* tex) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     AmbientTestDevice dev;
     set_device_for_test(&dev);
 

@@ -41,6 +41,7 @@
 #include "serialize/io.h"
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1770,7 +1771,7 @@ void test_is_static_and_rt_depth() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     MockHeap heap;
     install_mock_il2cpp(&heap);
 

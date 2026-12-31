@@ -35,6 +35,7 @@
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "text/font.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -64,7 +65,7 @@ void awake_sets_itself_active(int32_t h) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using namespace radical;
 
     // 0. The scene load's log line, which tools read a load's frame from.

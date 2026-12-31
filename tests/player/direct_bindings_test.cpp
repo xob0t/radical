@@ -31,6 +31,7 @@
 #include "test_assert.h"
 #include "text/font.h"
 #include "text/layout.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::test;
@@ -2728,7 +2729,7 @@ void particles_u2020_minmax() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     install_runtime();
     hide_flags();
     layers_and_tags();

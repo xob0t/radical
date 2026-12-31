@@ -11,6 +11,7 @@
 #include "core/object.h"
 #include "core/profile.h"
 #include "render/camera.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -79,7 +80,7 @@ double ns_per_call(F f, const std::vector<intptr_t>& objs, long iters, long& sin
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     profile::set_main_thread();  // object_from_ptr's main-thread cache, as in the player
 
     auto* go = new GameObject();

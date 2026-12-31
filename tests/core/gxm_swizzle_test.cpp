@@ -8,6 +8,7 @@
 
 #include "gfx/gxm/gxm_swizzle.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -106,7 +107,7 @@ void check_non_pot_safe(uint32_t w, uint32_t h, size_t elem_bytes) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     const uint32_t sizes[][2] = {
         {1, 1},     {1, 2},     {2, 1},     {2, 2},     {4, 4},     {4, 16},    {16, 4},
         {8, 8},     {8, 32},    {32, 8},    {16, 16},   {32, 16},   {16, 32},   {64, 64},

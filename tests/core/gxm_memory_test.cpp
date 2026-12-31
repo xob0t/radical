@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "gfx/gxm/gxm_memory.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -2467,7 +2468,7 @@ void test_rename_would_lose_mips() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_upload_reserve();
     test_prewarm_and_zero_midframe_blocks();
     test_prewarm_reclaimable_for_dedicated_alloc();

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "render/texture_subst_manifest.h"
+#include "test_runner.h"
 
 using namespace radical::render::texture_subst;
 
@@ -155,7 +156,7 @@ void refused(const std::string& what, const std::function<void(Spec&)>& edit, co
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     {
         auto bytes = build(good());
         Manifest m;

@@ -21,6 +21,7 @@
 #include "render/lighting.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -365,7 +366,7 @@ void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const fs::path root = fs::temp_directory_path() / "radical_sequential_scene_load_test";
     std::error_code ec;

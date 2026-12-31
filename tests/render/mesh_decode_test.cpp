@@ -12,6 +12,7 @@
 #include "render/objects.h"
 #include "render/skinning.h"
 #include "render/sprite.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -60,7 +61,7 @@ SerializedMesh five_vertices() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. The stream layout.
     {
         SerializedMesh s = five_vertices();

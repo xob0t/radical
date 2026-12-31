@@ -3,10 +3,11 @@
 #include <limits>
 
 #include "gfx/gxm/gxm_opaque_viewport.h"
+#include "test_runner.h"
 
 using namespace radical;
 
-int main() {
+RADICAL_TEST_MAIN() {
     int failures = 0;
     auto expect = [&](bool ok, const char* msg) {
         if (!ok) {

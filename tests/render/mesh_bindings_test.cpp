@@ -17,6 +17,7 @@
 #include "render/renderer.h"
 #include "render/sprite.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -1333,7 +1334,7 @@ void test_mesh_sibling_native_array_and_nonalloc_icalls() {
 }
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     install_fakes();
     intptr_t ptr = 0;
     Obj self = reinterpret_cast<Obj>(&ptr);

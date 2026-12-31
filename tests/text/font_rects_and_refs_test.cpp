@@ -28,6 +28,7 @@
 #include "serialize/asset_db.h"
 #include "test_assert.h"
 #include "text/font.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -763,7 +764,7 @@ void test_for_each_ref_and_loaded_font() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_rect_of_binary_search();
     test_for_each_ref_and_loaded_font();
     return test::summary("font_rects_and_refs");

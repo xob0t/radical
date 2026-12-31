@@ -25,6 +25,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -693,7 +694,7 @@ void install_fake_runtime() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     const bool bench = argc == 2;
     if (bench) {
         radical::test::set_env("RADICAL_PROFILE", "0");

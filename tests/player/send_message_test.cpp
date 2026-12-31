@@ -19,6 +19,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -40,7 +41,7 @@ int count_lines(const std::string& text, const std::string& needle) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     profile::set_main_thread();  // the late-token raise runs on the main thread only
     log_open("send_message_test.log");
     auto* go = new GameObject();

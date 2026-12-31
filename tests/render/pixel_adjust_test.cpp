@@ -11,6 +11,7 @@
 #include "player/player.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -93,7 +94,7 @@ MonoBehaviour* add_script(GameObject* go, bool with_cr) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     player::state.screen_width = 320;
     player::state.screen_height = 180;
 

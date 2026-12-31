@@ -14,6 +14,7 @@
 #include "render/properties.h"
 #include "render/sprite.h"
 #include "render/ui.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -690,7 +691,7 @@ void test_mesh_and_canvas_renderer_reuse() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_alpha8_and_r8_formats();
     test_rect_transform_local_position();
     test_rect_contains_screen_point_tilted_under_scale();

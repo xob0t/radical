@@ -12,6 +12,7 @@
 
 #include "dn2cpp/gc/vita_mem_arena.h"
 #include "dn2cpp/gc/vita_world_stop.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -222,7 +223,7 @@ void test_mem_arena() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_world_stop();
     test_mem_arena();
     if (failures) {

@@ -36,6 +36,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1154,7 +1155,7 @@ void test_particle_instances(SpyDevice& dev, bool enabled) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     SpyDevice dev;
     set_device_for_test(&dev);
 

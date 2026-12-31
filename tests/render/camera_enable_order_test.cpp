@@ -9,6 +9,7 @@
 #include "render/camera.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -66,7 +67,7 @@ std::vector<Camera*> render_sort_order(const std::vector<Camera*>& input) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. CamA created first (inactive) vs CamB created second (active), equal depth -1:
     //    activating CamA later places CamA after CamB in both player::cameras() and render_frame_cameras().
     CamObj a = make_cam(false, -1.0f);

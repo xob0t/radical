@@ -21,6 +21,7 @@
 #include "player/player.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -42,7 +43,7 @@ F icall(const char* name) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Hidden/BlitCopy by name only (no programs: its copies draw nothing here), so the renderer takes the paths that
     // copy with it.
     auto* blit_copy = new render::Shader();

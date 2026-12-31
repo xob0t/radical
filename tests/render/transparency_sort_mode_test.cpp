@@ -23,6 +23,7 @@
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1082,7 +1083,7 @@ void test_ortho_perspective_particle_sorting_fudge() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_resolve_transparency_sort();
     test_icalls_copy_and_instantiate();
     test_scene_cull_transparency_sorting();

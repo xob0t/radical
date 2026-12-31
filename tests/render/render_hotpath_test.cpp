@@ -49,6 +49,7 @@
 #include "render/visibility.h"
 #include "scripting/icalls.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -3220,7 +3221,7 @@ void maybe_run_hotpath_bench(SpyDevice& spy) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     SpyDevice spy;
     set_device_for_test(&spy);
 

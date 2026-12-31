@@ -17,6 +17,7 @@
 #include "scripting/managed.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::physics3d;
@@ -3345,7 +3346,7 @@ void async_fixed_update_reentry_transforms_and_2d_coupling() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--benchmark") {
         membership_churn(true);
         interpolation_rigs<1>(2, true, 1);

@@ -17,6 +17,7 @@
 #include "serialize/asset_db.h"
 #include "serialized_fixture.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -111,7 +112,7 @@ std::vector<uint8_t> make_texture2d_payload(const std::string& name, int width, 
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     radical::test::TempDir tmp("radical_scene_embedded_texture_test_");
     const fs::path root = tmp.path();
     const fs::path data_dir = root / "data";

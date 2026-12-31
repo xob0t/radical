@@ -10,6 +10,7 @@
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/ui.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -43,7 +44,7 @@ Overlay make_overlay(bool active, int32_t sorting_order = 0) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. Out-of-order creation vs scene-load file order:
     //    Suppose recursive Transform loading instantiates inactive cutscene3 and active cutscene1
     //    before an active background canvas, even though the scene file lists bg before cutscene1.

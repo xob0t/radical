@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "render/formats.h"
+#include "test_runner.h"
 
 using namespace radical;
 namespace fmt = radical::render::fmt;
@@ -20,7 +21,7 @@ void check(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     check(fmt::fit_level(8192, 8192, 4096) == 1, "fit_level: 8192x8192 under 4096 starts at mip 1");
     check(fmt::fit_level(8192, 1024, 4096) == 1, "fit_level: the longer side decides");
     check(fmt::fit_level(4096, 4096, 4096) == 0, "fit_level: a texture at the limit starts at mip 0");

@@ -46,6 +46,7 @@
 #include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::particles;
@@ -234,7 +235,7 @@ void test_direct_playback() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Pending mutex fast-path (run before other tests create detached/unattached systems):
     // pre-reconciled systems still drain from g_pending via g_pending_nonempty, steady-state frames skip
     // locking g_pending_mutex, and systems created afterwards still reconcile and trigger Play On Awake.

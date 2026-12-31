@@ -17,6 +17,7 @@
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -93,7 +94,7 @@ public:
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto release_icall = icall<void (*)(intptr_t)>("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)");
     auto is_created_icall = icall<bool (*)(intptr_t)>("UnityEngine.RenderTexture::IsCreated_Injected(System.IntPtr)");
     if (!release_icall || !is_created_icall) return 1;

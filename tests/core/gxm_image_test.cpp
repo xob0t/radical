@@ -6,6 +6,7 @@
 
 #include "gfx/gxm/gxm_image.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -65,7 +66,7 @@ void check(int w, int h, int mips, bool block, size_t eb, const char* what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     check(4096, 2048, 1, true, 8, "DXT1 4096x2048, one level");
     check(2048, 1024, 12, true, 16, "DXT5 2048x1024, a chain longer than GXM keeps");
     check(1024, 2048, 12, true, 16, "DXT5 1024x2048 portrait, a chain longer than GXM keeps");

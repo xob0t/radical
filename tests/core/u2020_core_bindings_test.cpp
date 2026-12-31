@@ -37,6 +37,7 @@
 #include "scripting/managed.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace radical::bindings {
 void set_build_scenes_for_test(const std::vector<std::string>* scenes);
@@ -818,7 +819,7 @@ void test_direct_and_system_icalls() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     setup_fake_il2cpp();
     test_scene_utility();
     test_color_utility();

@@ -9,6 +9,7 @@
 #include "render/camera.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -42,7 +43,7 @@ Node canvas_node(RectTransform* parent, int32_t mode, Camera* cam) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto* cam = new Camera();
     auto* other = new Camera();
     auto* cam_go = new GameObject();

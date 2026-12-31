@@ -37,6 +37,7 @@
 #include "render/visibility.h"
 #include "scripting/icalls.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -311,7 +312,7 @@ bool read_last_vs_world_xy(const CountingDevice& dev, float& out_x, float& out_y
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto* tex_a = make_1x1_rgba_texture(10);
     auto* tex_b = make_1x1_rgba_texture(20);
     auto* alpha_a = make_1x1_rgba_texture(30);

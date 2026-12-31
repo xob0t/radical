@@ -7,6 +7,7 @@
 
 #include "gfx/gxm/shader_cache.h"
 #include "render/program_source.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -352,7 +353,7 @@ void test_optional_sprite_pack(uint64_t key) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_options_and_keys();
     test_launch_groups();
     test_compact_launch_jobs();

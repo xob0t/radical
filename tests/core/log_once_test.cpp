@@ -22,6 +22,7 @@
 #include "scripting/managed.h"
 #include "test_assert.h"
 #include "test_seams.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -49,7 +50,7 @@ constexpr int kFrames = 600;
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::remove(kLog);
     log_open(kLog);
 

@@ -29,6 +29,7 @@
 #include "render/sprite.h"
 #include "render/visibility.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -919,7 +920,7 @@ void test_wave3_cull_epoch_world_inv_and_material_clone(SpyDevice& dev) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_property_sheet_noop_writes();
     test_renderer_set_shared_materials();
     test_prepass_lights_view_single_pass_cache();

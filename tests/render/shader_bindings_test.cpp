@@ -10,6 +10,7 @@
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -57,7 +58,7 @@ FakeClass g_cls_color{sizeof(Color)};
 Il2CppAssembly* g_fake_asm_ptr = reinterpret_cast<Il2CppAssembly*>(1);
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     il2cpp::il2cpp_object_get_class = [](Obj) -> Il2CppClass* { return nullptr; };
     il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) { return std::calloc(1, n); };
     il2cpp::il2cpp_gc_wbarrier_set_field = [](Obj, void** p, void* v) { *p = v; };

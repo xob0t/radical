@@ -28,6 +28,7 @@
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -519,7 +520,7 @@ void test_batching_channel_copies_and_transform(SpyDevice& spy) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     SpyDevice spy;
     set_device_for_test(&spy);
 

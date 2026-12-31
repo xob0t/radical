@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "render/bc_decode.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -29,7 +30,7 @@ void set_bits(uint8_t* block, int first, int count) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::vector<uint8_t> out;
 
     // BC1: colour 0 pure red (565 0xF800), colour 1 blue, every index 0. A 5x3 image takes 2x1 blocks.

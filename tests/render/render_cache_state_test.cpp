@@ -43,6 +43,7 @@
 #include "render/sprite.h"
 #include "render/visibility.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -985,7 +986,7 @@ void test_quiet_and_bone_transform_epochs() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     SpyDevice spy;
     set_device_for_test(&spy);
 

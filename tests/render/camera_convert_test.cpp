@@ -20,6 +20,7 @@
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -53,7 +54,7 @@ Vector3 to_screen(const Camera* c, const Vector3& p) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     radical::test::set_env("RADICAL_WINDOW", "hidden");  // nothing here should make a device; if something did, no window shows
     player::state.screen_width = 1920;
     player::state.screen_height = 1080;

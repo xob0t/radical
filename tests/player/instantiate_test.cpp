@@ -34,6 +34,7 @@
 #include "scripting/managed.h"
 #include "serialize/io.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1820,7 +1821,7 @@ void test_physics2d_trigger_stay_handler_lifecycle() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     install_fake_runtime();
     test_deep_hierarchy_clone();
     test_direct_instantiation();

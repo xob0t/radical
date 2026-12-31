@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "gfx/gxm/gxm_uniform_cache.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -259,7 +260,7 @@ void test_stream_direct_f32_specialized_sizes() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_probe_direct_f32_uniform();
     test_f32_to_f16_and_probe();
     test_coalesce_and_zero_gaps();

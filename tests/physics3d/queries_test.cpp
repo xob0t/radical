@@ -11,6 +11,7 @@
 #include "render/objects.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::test;
@@ -1762,7 +1763,7 @@ void auto_sync_flushes_dirty_dynamic_compound_on_disjoint_query() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     collider_index_rebuild();
     rotated_capsule_bounds();
     mesh_floor();

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <thread>
+#include "test_runner.h"
 
 namespace {
 using radical::gfx::gxm::CompilerScratch;
@@ -117,7 +118,7 @@ void test_screen() {
 }
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_worker_count();
     test_scratch();
     test_screen();

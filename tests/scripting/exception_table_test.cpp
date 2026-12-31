@@ -9,6 +9,7 @@
 #include <string>
 
 #include "scripting/exception_table.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -23,7 +24,7 @@ void expect(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     const std::string nre = "System.NullReferenceException: Object reference not set to an instance of an object.";
     int deserialize = 0, hit = 0, step = 0;  // stand-ins for three MethodInfos
     {

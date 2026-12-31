@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "core/native_thread.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -29,7 +30,7 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using radical::platform::WakeSignal;
     {
         WakeSignal w;

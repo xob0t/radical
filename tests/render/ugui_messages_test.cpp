@@ -33,6 +33,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "test_seams.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -183,7 +184,7 @@ Node node(const char* name, Transform* parent, bool rect = false, FakeClass* kla
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     install_fake_runtime();
     test_seams::set_hierarchy_message_observer(on_message);
     render::set_dimensions_change_observer_for_test(on_dimensions);

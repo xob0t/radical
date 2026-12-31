@@ -13,6 +13,7 @@
 #include "gfx/device.h"
 #include "gfx/winding.h"
 #include "render/instancing.h"
+#include "test_runner.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -711,7 +712,7 @@ void test_d3d11_gpu_behavior() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_raster_key_exactness();
     test_blend_and_depth_keys();
     test_d3d11_gpu_behavior();

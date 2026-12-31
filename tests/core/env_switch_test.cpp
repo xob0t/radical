@@ -3,12 +3,13 @@
 #include "core/env_switch.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 using radical::env_switch;
 using radical::env_switch_value;
 using radical::test::expect_eq;
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Unset or empty: the default.
     expect_eq(env_switch_value(nullptr, true), true, "unset, default on");
     expect_eq(env_switch_value(nullptr, false), false, "unset, default off");

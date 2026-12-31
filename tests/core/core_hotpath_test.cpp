@@ -38,6 +38,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -571,7 +572,7 @@ void test_direct_renderer(render::SpriteRenderer* sr) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     profile::set_main_thread();
     install_fake_il2cpp();
 

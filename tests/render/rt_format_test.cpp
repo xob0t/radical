@@ -7,6 +7,7 @@
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -28,7 +29,7 @@ F icall(const char* name) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto color_format = icall<int32_t (*)(intptr_t, bool)>(
         "UnityEngine.RenderTexture::GetColorFormat_Injected(System.IntPtr,System.Boolean)");
     auto uv_top = icall<bool (*)()>("UnityEngine.SystemInfo::GetGraphicsUVStartsAtTop()");

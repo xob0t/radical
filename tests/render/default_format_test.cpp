@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "render/formats.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -18,7 +19,7 @@ void expect(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using namespace radical::render::fmt;
     constexpr int32_t kGamma = 0, kLinear = 1;
     constexpr int32_t kLDR = 0, kHDR = 1, kDepthStencil = 2, kShadow = 3, kVideo = 4;

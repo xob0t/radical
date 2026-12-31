@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <thread>
 #include <vector>
+#include "test_runner.h"
 
 #ifdef _WIN32
 #define SETENV(k, v) _putenv_s(k, v)
@@ -21,7 +22,7 @@ static void check(bool cond, const char* msg) {
     }
 }
 
-int main() {
+RADICAL_TEST_MAIN() {
     SETENV("RADICAL_TROPHIES_TEST", "");
     radical::trophy::init(nullptr);
     radical::trophy::init("DEMO00001_00");

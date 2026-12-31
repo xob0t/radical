@@ -11,6 +11,7 @@
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::navigation;
@@ -1425,7 +1426,7 @@ void carved_bv_tree_and_incremental_updates() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     malformed();
     tile_bound_epsilon();
     obstacle_unload();

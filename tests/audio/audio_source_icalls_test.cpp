@@ -19,6 +19,7 @@
 #include "core/animation_curve.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -1071,7 +1072,7 @@ int run_priority_virtualization() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "priority-virtualization") == 0) return run_priority_virtualization();
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");

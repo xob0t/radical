@@ -33,6 +33,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -648,7 +649,7 @@ void test_scene_cull_tbdr_end_to_end() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_ub_pack_cache();
     test_cross_uniform_layout_and_cache();
     test_tbdr_sort_keys();

@@ -7,6 +7,7 @@
 #include "core/language.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 using namespace radical::language;
 
@@ -16,7 +17,7 @@ void check(const char* what, int got, int want) { TEST_EQ(got, want, what); }
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Unity's numbering (UnityEngine.CoreModule 6000.0.60f1), which the game compares against.
     check("English", English, 10);
     check("German", German, 15);

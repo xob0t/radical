@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "scripting/worker_log_queue.h"
+#include "test_runner.h"
 
 using radical::managed::WorkerLogQueue;
 
@@ -75,7 +76,7 @@ Run run(size_t capacity, int threads, int per_thread) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     {
         const int threads = 4, per_thread = 20000;
         Run r = run(size_t(threads) * per_thread, threads, per_thread);

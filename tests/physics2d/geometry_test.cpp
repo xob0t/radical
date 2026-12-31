@@ -5,6 +5,7 @@
 #include <cstdlib>
 
 #include "physics2d/geometry.h"
+#include "test_runner.h"
 
 using namespace radical::physics2d::geom;
 
@@ -165,7 +166,7 @@ void test_ellipse_ring() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_ellipse_ring();
     test_convex_square();
     test_clockwise_concave_l();

@@ -15,6 +15,7 @@
 #include "player/player_loop.h"
 #include "player/runtime_init.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -145,7 +146,7 @@ const std::vector<std::pair<int, const char*>> kTree = {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. Two fixed steps: the FixedUpdate subtree twice, every other system once, each at its place.
     pl::set_tree_for_test(tree(kTree), on_run);
     g_trace.clear();

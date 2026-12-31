@@ -8,6 +8,7 @@
 
 #include "gfx/gxm/gxm_memory.h"
 #include "render/ring_space.h"
+#include "test_runner.h"
 
 using radical::gfx::gxm::BlockBackend;
 using radical::gfx::gxm::BlockHandle;
@@ -53,7 +54,7 @@ struct Owners {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Laps of a frame-sized write each: in place, never on bytes an unfinished frame wrote.
     {
         const size_t cap = 1000;

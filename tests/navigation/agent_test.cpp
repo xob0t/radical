@@ -7,6 +7,7 @@
 #include "player/player.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::navigation;
@@ -584,7 +585,7 @@ void parented_transform_sync() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     wall_samples();
     auto surface = ramp();
     check(bool(surface), "synthetic ramp decoded");

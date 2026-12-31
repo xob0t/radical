@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "gfx/gxm/gxm_surface_keep.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -571,7 +572,7 @@ void test_outside_scene_background_clear_skips_redundant_quad() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_lazy_stencil_clear_dropped_at_scene_end();
     test_lazy_stencil_clear_drawn_before_use();
     test_lazy_clear_outside_scene();

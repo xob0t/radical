@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "render/sprite.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -736,7 +737,7 @@ void test_pack_rotation_uvs() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_canonical_preserved_and_perforated_cw_simplified();
     test_ccw_and_flipped_uvs();
     test_polygon_and_packing_flags();

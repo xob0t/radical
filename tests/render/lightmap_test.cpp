@@ -8,6 +8,7 @@
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 using namespace radical;
@@ -138,7 +139,7 @@ void lifetime() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     renderer_bindings();
     lifetime();
     return failures != 0;

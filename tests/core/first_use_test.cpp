@@ -6,6 +6,7 @@
 #include "gfx/device.h"
 #include "player/first_use.h"
 #include "render/objects.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -22,7 +23,7 @@ void expect(bool ok, const std::string& what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using radical::first_use::keep_complement_texture;
     using radical::render::Texture2D;
 
