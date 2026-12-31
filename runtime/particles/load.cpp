@@ -1287,10 +1287,25 @@ Component* make_renderer() {
     return pr;
 }
 
+void on_system_added(Component* c) {
+    if (!c || !c->game_object || c->game_object->destroyed || c->game_object->destroying) return;
+    GameObject* go = c->game_object;
+    for (Component* existing : go->components)
+        if (existing && !existing->is_destroyed() && existing->class_id == ClassID::ParticleSystemRenderer) return;
+    // Unity's AddComponent<ParticleSystem>() natively creates a paired ParticleSystemRenderer even though
+    // ParticleSystem only declares [RequireComponent(typeof(Transform))] in managed metadata.
+    if (Il2CppClass* pr_cls = assets::engine_class(int32_t(ClassID::ParticleSystemRenderer))) {
+        player::add_component(go, pr_cls);
+    } else {
+        Component* pr = make_renderer();
+        go->add_component(pr);
+    }
+}
+
 const bool g_registered = [] {
     assets::register_factory(ClassID::ParticleSystem, load_system);
     assets::register_factory(ClassID::ParticleSystemRenderer, load_renderer);
-    player::register_component_maker("UnityEngine.ParticleSystem", make_system, clone_component);
+    player::register_component_maker("UnityEngine.ParticleSystem", make_system, clone_component, on_system_added);
     player::register_component_maker("UnityEngine.ParticleSystemRenderer", make_renderer, clone_component);
     return true;
 }();
