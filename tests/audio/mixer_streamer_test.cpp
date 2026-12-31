@@ -5456,6 +5456,8 @@ void test_vorbis_coarse_seek_bit_exact() {
 
 void test_mem_worker_low_fills_and_prewarm_preemption() {
     std::printf("mem_worker low fills never skipped behind short healthy ring & queued prewarm sets mem_open_pending:\n");
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    ClipAudio::set_decode_cache(0, 3.0);
     std::string err;
     // 1. Short (~0.27 s = 12,000 frames) vs long (~2 s = 88,200 frames) looping compressed Vorbis clips on MemWorker:
     //    short clip has ring capacity ~12,000 (low() < 6,000), long clip has capacity ~22,050 at 500 ms (low() < 11,025).
@@ -6878,8 +6880,9 @@ void test_bus_silent_stream_virtualization() {
     }
 }
 
-// Brief (~140 ms) real-time scheduling & live-refill smoke test: exercises wall-clock pacing across
-// a small ring buffer so at least one genuine live worker refill happens during run_realtime() with 0 underruns.
+// Brief (~280 ms) real-time scheduling & live-refill smoke test: exercises wall-clock pacing across
+// a 250 ms ring (11,025 frames at 44.1 kHz) so rendering 12 * 1024 = 12,288 frames exceeds the full
+// ring capacity and genuinely requires live worker refills during run_realtime() with 0 underruns.
 void test_realtime_scheduling_smoke() {
     std::printf("Real-time scheduling & live-refill smoke test:\n");
     BankSpec spec;
@@ -6894,29 +6897,30 @@ void test_realtime_scheduling_smoke() {
     auto ok_clip = ClipAudio::load("rt_smoke_ok", ok_bytes, LoadType::Streaming, &err);
     ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
 
-    // Use a 120 ms ring (~5,292 frames) so rendering 6 * 1024 = 6,144 frames (~139 ms) exceeds the full
-    // ring capacity and requires at least one live worker refill during real-time paced rendering.
+    // Minimum clamped ring is 250 ms (11,025 frames at 44.1 kHz). Wait until initial post-open fill
+    // finishes (!wants_fill()) before recording reads_before, then render 12 * 1024 = 12,288 frames
+    // (~279 ms > 11,025 frames) so a live worker refill MUST occur during run_realtime() to avoid underrun.
     MixerConfig cfg = RtRig::cfg(44100);
-    cfg.stream_buffer_ms = 120;
+    cfg.stream_buffer_ms = 250;
     RtRig rig(cfg);
     Source s;
     s.clip = ok_clip;
     s.loop = true;
     rig.mixer.play(s);
-    check(wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; }),
-          "rt smoke: stream opened on worker");
+    check(wait_for([&] { return s.stream && s.stream->opened() && !s.stream->wants_fill(); }),
+          "rt smoke: stream opened and filled on worker");
     auto read_count = [&] {
         std::lock_guard<std::mutex> lock(ok_bytes->mutex);
         return ok_bytes->reads.size();
     };
     const size_t reads_before = read_count();
-    run_realtime(rig, 6 * 1024);  // ~139 ms wall-clock paced rendering (> 120 ms ring capacity)
+    run_realtime(rig, 12 * 1024);  // ~279 ms wall-clock paced rendering (> 250 ms ring capacity)
     const size_t reads_after = read_count();
     const int64_t s0 = rig.first_sound();
     bool exact = s0 == 0;
-    for (int64_t f = 0; exact && f < 6 * 1024; f++) exact = rig.l(f) == clip_l(f);
+    for (int64_t f = 0; exact && f < 12 * 1024; f++) exact = rig.l(f) == clip_l(f);
     check(exact && reads_after > reads_before && rig.mixer.stats().underruns.load() == 0,
-          "rt smoke: 6 real-time paced blocks played bit-exact with live worker refill (%llu -> %llu reads) and 0 "
+          "rt smoke: 12 real-time paced blocks played bit-exact with live worker refill (%llu -> %llu reads) and 0 "
           "underruns (s0=%lld underruns=%llu)",
           (unsigned long long)reads_before, (unsigned long long)reads_after, (long long)s0,
           (unsigned long long)rig.mixer.stats().underruns.load());
