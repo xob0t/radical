@@ -117,7 +117,11 @@ class DeviceImage {
 public:
     virtual ~DeviceImage() = default;
     const uint8_t* data() const { return data_; }
+    uint8_t* mutable_data() { return data_; }
     size_t size() const { return size_; }
+    void truncate(size_t n) {
+        if (n < size_) size_ = n;
+    }
 
 protected:
     uint8_t* data_ = nullptr;
@@ -437,6 +441,14 @@ public:
         (void)t;
         (void)image;
         return false;
+    }
+    // Allocates a temporary CPU-readable/writable decode scratch buffer of `bytes` in device-chosen memory outside
+    // the main C heap (sceGxm: an unmapped CDRAM kernel memblock) when C-heap headroom is too tight to decode a
+    // large texture in place. Returns nullptr if unsupported or insufficient device memory is available.
+    // The caller must release the returned DeviceImage as soon as GPU upload finishes.
+    virtual std::unique_ptr<DeviceImage> alloc_texture_decode_scratch(size_t bytes) {
+        (void)bytes;
+        return nullptr;
     }
     // A buffer (see BufferUsage). data, if given, is its initial contents (size bytes).
     virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr,

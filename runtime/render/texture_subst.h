@@ -113,6 +113,9 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
 long find_listed(const std::string& file, int64_t path_id, uint64_t* stored_bytes);
 bool prefetch_stored(long index, uint64_t gen, bool* stage_open = nullptr);
 size_t drop_prefetched(const std::unordered_set<long>* keep = nullptr);
+// Non-blocking, zero-allocation drop of prefetched/staged entries for operator new's OOM handler.
+// Uses try_lock on the read-ahead map, skips Busy entries safely, and frees buffers outside the lock.
+size_t try_drop_prefetched_for_oom() noexcept;
 size_t prefetched_bytes();
 
 // Staging (RADICAL_TEXTURE_STAGE=0 turns it off; RADICAL_TEXTURE_STAGE_MIB, default 24): the read-ahead also does a
@@ -144,5 +147,10 @@ void log_run_end();
 bool verify_stored_enabled();
 uint64_t stored_hashes_for_test();
 uint64_t container_reads_for_test();
+// Test-only override for the C-heap free-bytes probe (default: platform::c_heap_free_bytes).
+void set_c_heap_probe_for_test(int64_t (*probe)());
+// Test-only helpers to transition a held read-ahead entry into/out of Kind::Busy deterministically.
+bool mark_ahead_busy_for_test(long index, size_t busy_bytes);
+void clear_ahead_busy_for_test(long index, size_t busy_bytes);
 
 }  // namespace radical::render::texture_subst
