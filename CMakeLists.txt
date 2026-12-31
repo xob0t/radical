@@ -752,6 +752,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(gxm_opaque_viewport SOURCES tests/core/gxm_opaque_viewport_test.cpp)
   radical_add_test(gxm_surface_keep SOURCES tests/core/gxm_surface_keep_test.cpp)
   radical_add_test(gxm_uniform_cache SOURCES tests/core/gxm_uniform_cache_test.cpp)
+  radical_add_test(gxm_program_reflect SOURCES tests/core/gxm_program_reflect_test.cpp)
   radical_add_test(gxm_draw_cache SOURCES tests/core/gxm_draw_cache_test.cpp)
   radical_add_test(gxm_cross_uniform_tbdr_sort SOURCES tests/render/gxm_cross_uniform_tbdr_sort_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(trophy

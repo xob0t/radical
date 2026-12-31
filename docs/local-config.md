@@ -54,6 +54,7 @@ The example shows the available sections together. Omit unused keys. Local lock 
   "obj_cache": "%LOCALAPPDATA%/radical/cache",
   "obj_cache_gb": 20,
   "psp2cgc": "<optional path to local psp2cgc>",
+  "vita_shaderc": "<optional path to local vita-shaderc>",
   "build": {
     "ccache": "<folder or off>",
     "ccache_gb": 10,
@@ -76,6 +77,7 @@ The example shows the available sections together. Omit unused keys. Local lock 
 - **`vita3k_locks`**: Local directory for `vita3k-<n>.lock` files (`RADICAL_VITA3K_LOCKS` overrides).
 - **`obj_cache` / `obj_cache_gb`**: Shared `dn2cpp` object cache (`radical-dn2cpp-obj/` inside the folder, default 20 GiB; `RADICAL_OBJ_CACHE` / `RADICAL_OBJ_CACHE_GB` override, `off` disables; [aot-runtime.md](aot-runtime.md)).
 - **`psp2cgc`**: Optional native `psp2cgc` shader compiler for `tools/recovered/precompile_shaders.py` (`RADICAL_PSP2CGC` / `--psp2cgc` override, else searches `PATH` before falling back to Vita3K).
+- **`vita_shaderc`**: Optional open-source `vita-shaderc` GLSL-to-GXP compiler for `tools/recovered/precompile_shaders.py --backend vita-shaderc` (`RADICAL_VITA_SHADERC` / `--vita-shaderc` override, else searches `PATH`).
 - **`build`**: Engine `ccache`, `fetch_cache`, and `build-times.tsv` settings ([build.md](build.md)).
 - **`gate`**: Gate caches, worktrees, slots, and private port overrides ([gate.md](gate.md#local-config)).
 - **`vita_host`**: Linux Docker host (`vitasdk/vitasdk`) reached over SSH (`tools/vita_host.sh` in shell, `tools/local_config.py` in Python):

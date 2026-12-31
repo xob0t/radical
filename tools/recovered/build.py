@@ -2401,6 +2401,8 @@ def _package_vita_assets(p, a, dst, copied, prev_shader_count):
                 radical_exe=getattr(a, "radical_exe", None),
                 backend=getattr(a, "precompile_backend", "auto"),
                 psp2cgc=getattr(a, "psp2cgc", None),
+                vita_shaderc=getattr(a, "vita_shaderc", None),
+                vita_shaderc_quick=getattr(a, "vita_shaderc_quick", False),
                 jobs=getattr(a, "precompile_jobs", None),
             )
         except precomp.PrecompileError as e:
@@ -2912,12 +2914,16 @@ def parser(*, add_help=True):
                          help="package (armv7): export cg-jobs.bin for resumable compilation on the Vita at startup")
     shaders.add_argument("--precompile-shaders", action="store_true",
                          help="package (armv7): pre-compile all Vita Cg shaders ahead of time (local psp2cgc if available, else Vita3K) and pack into app0:shader-cache.bin")
-    ap.add_argument("--precompile-backend", choices=("auto", "psp2cgc", "vita3k"), default="auto",
+    ap.add_argument("--precompile-backend", choices=("auto", "psp2cgc", "vita-shaderc", "vita3k"), default="auto",
                     help="package (armv7 --precompile-shaders): compiler backend (default: auto)")
     ap.add_argument("--psp2cgc", metavar="EXE",
                     help="package (armv7 --precompile-shaders): path to local psp2cgc executable")
+    ap.add_argument("--vita-shaderc", metavar="EXE",
+                    help="package (armv7 --precompile-shaders): path to local vita-shaderc executable")
+    ap.add_argument("--vita-shaderc-quick", action="store_true",
+                    help="package (armv7 --precompile-shaders --precompile-backend vita-shaderc): pass --quick for faster builds")
     ap.add_argument("--precompile-jobs", type=int, default=None, metavar="N",
-                    help="package (armv7 --precompile-shaders): parallel psp2cgc jobs (default: CPU count)")
+                    help="package (armv7 --precompile-shaders): parallel psp2cgc / vita-shaderc jobs (default: CPU count)")
     shaders.add_argument("--vita-shader-cache", metavar="DIR",
                          help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache.bin")
     ap.add_argument("--vita-data-stage-sha256", metavar="HEX",

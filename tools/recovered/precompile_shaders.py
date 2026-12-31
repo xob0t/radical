@@ -11,8 +11,9 @@ No compiled GXP blobs are committed to the repository: they live only in build o
 Bulk shader compilation runs on PC / Vita3K, never on a real console.
 
     python -I tools/recovered/precompile_shaders.py --game <dir> --schemas <dir> --out <dir>
-        [--cg-programs <manifest>] [--radical-exe <exe>] [--backend auto|psp2cgc|vita3k]
-        [--psp2cgc <exe>] [--jobs <n>] [--probe-vpk <vpk>] [--instance 42]
+        [--cg-programs <manifest>] [--radical-exe <exe>] [--backend auto|psp2cgc|vita-shaderc|vita3k]
+        [--psp2cgc <exe>] [--vita-shaderc <exe>] [--vita-shaderc-quick]
+        [--jobs <n>] [--probe-vpk <vpk>] [--instance 42]
 """
 
 import argparse
@@ -40,6 +41,10 @@ _lc_spec = importlib.util.spec_from_file_location("radical_local_config", REPO /
 local_config = importlib.util.module_from_spec(_lc_spec)
 _lc_spec.loader.exec_module(local_config)
 
+_bg_spec = importlib.util.spec_from_file_location("radical_builtin_glsl", HERE / "builtin_glsl.py")
+builtin_glsl = importlib.util.module_from_spec(_bg_spec)
+_bg_spec.loader.exec_module(builtin_glsl)
+
 RCGJ_MAGIC = b"RCGJ"
 RCGJ_VERSION = 1
 LAUNCH_FILE_LIMIT = 32 << 20  # exclusive, matches gxm::kLaunchFileLimit
@@ -52,8 +57,10 @@ FNV_BASIS = 1469598103934665603
 FNV_PRIME = 1099511628211
 FNV_MASK = (1 << 64) - 1
 
-BACKENDS = ("auto", "psp2cgc", "vita3k")
+BACKENDS = ("auto", "psp2cgc", "vita-shaderc", "vita3k")
 PSP2CGC_PROFILE = {0: "sce_vp_psp2", 1: "sce_fp_psp2"}
+VITA_SHADERC_STAGE = {0: "vert", 1: "frag"}
+VITA_SHADERC_HANG_WARNING_RE = re.compile(r"stopped the GPU|automatic level behind a branch", re.I)
 # Exact 1:1 mapping of SceShaccCgCompileOptions in runtime/gfx/gxm/shader_compiler.cpp & shader_cache.h:
 #   entryFunctionName = "main"      -> -entry main
 #   useFx = 1                       -> -fx
@@ -497,9 +504,12 @@ def format_missing_keys(missing, total, limit=5):
     return f"missing {len(missing)}/{total} exported shader key(s) [{sample}]; re-run precompile_shaders.py"
 
 
-def select_missing_jobs(jobs, cache_dir, *, require_psp2cgc=False):
+def select_missing_jobs(jobs, cache_dir, *, require_psp2cgc=False, require_identity=None):
     """Returns (present_keys, missing_jobs) after verifying every existing RGXC file in cache_dir."""
     cache_dir = Path(cache_dir)
+    want_id = None
+    if require_identity is not None:
+        want_id = require_identity.encode("utf-8") if isinstance(require_identity, str) else bytes(require_identity)
     present, missing = [], []
     for j in jobs:
         fname = f"{j['key']:016x}.gxp"
@@ -511,6 +521,9 @@ def select_missing_jobs(jobs, cache_dir, *, require_psp2cgc=False):
                 # entry's recorded compiler, not just the last run's manifest.
                 size, = struct.unpack_from("<I", data, 16)
                 identity = data[20:20 + size]
+                if want_id is not None and identity != want_id:
+                    missing.append(j)
+                    continue
                 if not require_psp2cgc or re.search(rb"(?:^|[\\/])psp2cgc(?:\.exe)?(?:[:\s]|$)", identity, re.I):
                     present.append(j["key"])
                     continue
@@ -575,12 +588,57 @@ def find_psp2cgc(psp2cgc=None, env=None, config=None):
     return Path(found) if found else None
 
 
-def resolve_backend(backend="auto", psp2cgc=None, env=None, config=None):
-    """Selects ('psp2cgc', Path) or ('vita3k', None) according to backend='auto'|'psp2cgc'|'vita3k'."""
+def find_vita_shaderc(vita_shaderc=None, env=None, config=None):
+    """Locates a local vita-shaderc executable via --vita-shaderc, RADICAL_VITA_SHADERC,
+    local.json (`vita_shaderc`), or PATH (in that order). Returns a Path or None."""
+    eff_env = os.environ if env is None else env
+    path_env = eff_env.get("PATH")
+    if vita_shaderc:
+        exe = _resolve_executable(vita_shaderc, path_env=path_env)
+        if not exe:
+            raise PrecompileError(f"--vita-shaderc executable not found: {vita_shaderc}")
+        return exe
+    env_val = eff_env.get("RADICAL_VITA_SHADERC")
+    if env_val:
+        try:
+            expanded = local_config.expand(env_val, eff_env)
+        except local_config.Missing as e:
+            raise PrecompileError(str(e))
+        exe = _resolve_executable(expanded, path_env=path_env)
+        if not exe:
+            raise PrecompileError(f"RADICAL_VITA_SHADERC executable not found: {expanded}")
+        return exe
+    try:
+        cfg_val = local_config.get("vita_shaderc", env=eff_env, config=config)
+    except local_config.Missing as e:
+        raise PrecompileError(str(e))
+    if cfg_val:
+        try:
+            expanded = local_config.expand(cfg_val, eff_env)
+        except local_config.Missing as e:
+            raise PrecompileError(str(e))
+        exe = _resolve_executable(expanded, path_env=path_env)
+        if not exe:
+            raise PrecompileError(f"local config vita_shaderc executable not found: {expanded}")
+        return exe
+    found = shutil.which("vita-shaderc", path=path_env)
+    return Path(found) if found else None
+
+
+def resolve_backend(backend="auto", psp2cgc=None, vita_shaderc=None, env=None, config=None):
+    """Selects ('psp2cgc', Path), ('vita-shaderc', Path), or ('vita3k', None)."""
     if backend not in BACKENDS:
         raise PrecompileError(f"unknown backend {backend!r} (expected one of {', '.join(BACKENDS)})")
     if backend == "vita3k":
         return "vita3k", None
+    if backend == "vita-shaderc":
+        exe = find_vita_shaderc(vita_shaderc=vita_shaderc, env=env, config=config)
+        if exe is None:
+            raise PrecompileError(
+                "vita-shaderc not found (pass --vita-shaderc, set RADICAL_VITA_SHADERC, "
+                "set vita_shaderc in local.json, or add vita-shaderc to PATH)"
+            )
+        return "vita-shaderc", exe
     exe = find_psp2cgc(psp2cgc=psp2cgc, env=env, config=config)
     if exe is not None:
         return "psp2cgc", exe
@@ -589,6 +647,118 @@ def resolve_backend(backend="auto", psp2cgc=None, env=None, config=None):
             "psp2cgc not found (pass --psp2cgc, set RADICAL_PSP2CGC, set psp2cgc in local.json, or add psp2cgc to PATH)"
         )
     return "vita3k", None
+
+
+def vita_shaderc_identity(vita_shaderc_exe, *, quick=False):
+    """Returns a clean, path-free compiler identity string tying RGXC entries to the binary digest and mode."""
+    h = hashlib.sha256()
+    try:
+        with open(vita_shaderc_exe, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        tag = f"sha256={h.hexdigest()[:16]}"
+    except OSError:
+        tag = "unknown"
+    return f"vita-shaderc {tag}{' quick' if quick else ''}"
+
+
+def build_vita_shaderc_cmd(vita_shaderc_exe, stage, defines, src_path, out_path, *,
+                           extra_flags=("--relaxed",), quick=False):
+    """Builds a vita-shaderc CLI command line for a GLSL 450 vertex or fragment shader."""
+    if stage not in VITA_SHADERC_STAGE:
+        raise PrecompileError(f"invalid shader stage {stage!r}")
+    cmd = [str(vita_shaderc_exe), "-S", VITA_SHADERC_STAGE[stage], *extra_flags]
+    if quick and "--quick" not in cmd:
+        cmd.append("--quick")
+    for d in defines:
+        ds = d.decode("utf-8") if isinstance(d, (bytes, bytearray)) else str(d)
+        cmd.append(f"-D{ds}")
+    cmd += ["-o", str(out_path), str(src_path)]
+    return cmd
+
+
+def compile_with_vita_shaderc(missing_jobs, out_cache_dir, vita_shaderc_exe, *,
+                              jobs=None, timeout=180, quick=False, cg_to_glsl=None, repo=REPO):
+    """Compiles `missing_jobs` natively in parallel via `vita-shaderc`, rejecting GPU-hang warnings."""
+    if jobs is not None and jobs < 1:
+        raise PrecompileError(f"--jobs must be >= 1 (got {jobs})")
+    if not missing_jobs:
+        return
+    workers = jobs if jobs is not None else (os.cpu_count() or 1)
+    workers = max(1, min(workers, len(missing_jobs)))
+    out_cache_dir = Path(out_cache_dir)
+    out_cache_dir.mkdir(parents=True, exist_ok=True)
+    identity = vita_shaderc_identity(vita_shaderc_exe, quick=quick)
+    source_map = cg_to_glsl if cg_to_glsl is not None else builtin_glsl.build_cg_to_glsl_map(repo)
+
+    with tempfile.TemporaryDirectory(prefix="radical-vita-shaderc-") as tmp:
+        tmp_path = Path(tmp)
+
+        def compile_one(idx, job):
+            key = job["key"]
+            stage = job["stage"]
+            label = job["label"].decode("utf-8", "replace")
+            raw_src = job["source"]
+            if builtin_glsl.is_glsl_source(raw_src):
+                glsl_bytes = raw_src if isinstance(raw_src, (bytes, bytearray)) else raw_src.encode("utf-8")
+                extra_flags = ("--relaxed",)
+            else:
+                sha = hashlib.sha256(raw_src).hexdigest()
+                mapped = source_map.get((stage, sha))
+                if mapped is None:
+                    return key, label, "no GLSL 450 source for Cg shader (port to GLSL or use psp2cgc/vita3k backend)"
+                glsl_bytes = mapped.source.encode("utf-8")
+                extra_flags = mapped.flags
+            ext = "vert" if stage == 0 else "frag"
+            src_file = tmp_path / f"{idx:06d}_{key:016x}.{ext}"
+            out_file = tmp_path / f"{idx:06d}_{key:016x}.gxp"
+            src_file.write_bytes(glsl_bytes)
+            cmd = build_vita_shaderc_cmd(
+                vita_shaderc_exe, stage, job["defines"], src_file, out_file,
+                extra_flags=extra_flags, quick=quick,
+            )
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return key, label, f"failed to run vita-shaderc: {e}"
+            diag = "\n".join(part for part in (r.stderr.strip(), r.stdout.strip()) if part)
+            if r.returncode != 0:
+                if len(diag) > 400:
+                    diag = diag[:400] + "..."
+                return key, label, f"exit {r.returncode}: {diag or 'no diagnostics'}"
+            if VITA_SHADERC_HANG_WARNING_RE.search(diag):
+                return key, label, f"refused GPU-hang warning: {diag[:400]}"
+            if not out_file.is_file():
+                return key, label, "vita-shaderc produced no output file"
+            gxp = out_file.read_bytes()
+            err = validate_gxp(gxp)
+            if err:
+                return key, label, f"GXP validation failed: {err}"
+            entry = wrap_rgxc_entry(key, identity, gxp)
+            err = verify_rgxc_entry(entry, key)
+            if err:
+                return key, label, f"RGXC verification failed: {err}"
+            final_path = out_cache_dir / f"{key:016x}.gxp"
+            tmp_out = out_cache_dir / f"{key:016x}.gxp.{idx}.tmp"
+            tmp_out.write_bytes(entry)
+            os.replace(tmp_out, final_path)
+            return None
+
+        failures = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(compile_one, idx, job) for idx, job in enumerate(missing_jobs)]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                if res is not None:
+                    failures.append(res)
+
+        if failures:
+            failures.sort(key=lambda item: item[0])
+            shown = "\n".join(f"  {key:016x} ({label}): {msg}" for key, label, msg in failures[:5])
+            extra = f"\n  ... +{len(failures) - 5} more" if len(failures) > 5 else ""
+            raise PrecompileError(
+                f"vita-shaderc failed on {len(failures)}/{len(missing_jobs)} shader(s):\n{shown}{extra}"
+            )
 
 
 def psp2cgc_identity(psp2cgc_exe):
@@ -735,11 +905,14 @@ def compile_on_vita3k(missing_jobs, out_cache_dir, probe_vpk, instance=42, secon
 
 
 def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=None, probe_vpk=None,
-               rebuild_probe=False, instance=42, seconds=600, backend="auto", psp2cgc=None, jobs=None):
+               rebuild_probe=False, instance=42, seconds=600, backend="auto", psp2cgc=None,
+               vita_shaderc=None, vita_shaderc_quick=False, jobs=None):
     """End-to-end AOT shader pre-compilation into `out_dir`; returns manifest dict."""
     if jobs is not None and jobs < 1:
         raise PrecompileError(f"--jobs must be >= 1 (got {jobs})")
-    chosen_backend, psp2cgc_exe = resolve_backend(backend=backend, psp2cgc=psp2cgc)
+    chosen_backend, compiler_exe = resolve_backend(
+        backend=backend, psp2cgc=psp2cgc, vita_shaderc=vita_shaderc
+    )
     radical_exe = Path(radical_exe) if radical_exe else default_radical_exe()
     if not radical_exe or not radical_exe.is_file():
         raise PrecompileError("radical.exe not found (build PC host first or pass --radical-exe)")
@@ -756,7 +929,15 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
     jobs_blob = bin_path.read_bytes()
     jobs_sha = hashlib.sha256(jobs_blob).hexdigest()
     parsed_jobs = parse_cg_jobs(jobs_blob)
-    present, missing = select_missing_jobs(parsed_jobs, cache_dir, require_psp2cgc=backend == "psp2cgc")
+    req_identity = (
+        vita_shaderc_identity(compiler_exe, quick=vita_shaderc_quick)
+        if chosen_backend == "vita-shaderc" else None
+    )
+    present, missing = select_missing_jobs(
+        parsed_jobs, cache_dir,
+        require_psp2cgc=backend == "psp2cgc",
+        require_identity=req_identity,
+    )
     print(f"precompile-shaders: {len(parsed_jobs)} unique GXP jobs ({len(present)} cached, {len(missing)} to compile)",
           flush=True)
 
@@ -765,7 +946,13 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
         if chosen_backend == "psp2cgc":
             workers = jobs if jobs is not None else (os.cpu_count() or 1)
             print(f"precompile-shaders: compiling {len(missing)} shader(s) with psp2cgc ({workers} jobs)", flush=True)
-            compile_with_psp2cgc(missing, cache_dir, psp2cgc_exe, jobs=jobs)
+            compile_with_psp2cgc(missing, cache_dir, compiler_exe, jobs=jobs)
+        elif chosen_backend == "vita-shaderc":
+            workers = jobs if jobs is not None else (os.cpu_count() or 1)
+            mode = " quick" if vita_shaderc_quick else ""
+            print(f"precompile-shaders: compiling {len(missing)} shader(s) with vita-shaderc{mode} ({workers} jobs)",
+                  flush=True)
+            compile_with_vita_shaderc(missing, cache_dir, compiler_exe, jobs=jobs, quick=vita_shaderc_quick)
         else:
             print(f"precompile-shaders: compiling {len(missing)} shader(s) with vita3k (instance {instance})", flush=True)
             vpk = ensure_probe_vpk(probe_vpk=probe_vpk, rebuild=rebuild_probe)
@@ -800,6 +987,9 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
         "bytes": total_bytes,
         "files": files,
     }
+    if chosen_backend == "vita-shaderc":
+        manifest["builtin_glsl_sha256"] = hashlib.sha256((HERE / "builtin_glsl.py").read_bytes()).hexdigest()
+        manifest["vita_shaderc_quick"] = bool(vita_shaderc_quick)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"precompile-shaders: {len(files)} validated GXP blobs ({total_bytes / 1048576.0:.2f} MiB) in {cache_dir} "
           f"({time.monotonic() - t0:.2f}s total)", flush=True)
@@ -814,10 +1004,13 @@ def main(argv=None):
     ap.add_argument("--out", required=True, help="output directory (writes shader-cache/*.gxp and manifest.json)")
     ap.add_argument("--radical-exe", help="path to PC radical.exe (default: build/radical.exe)")
     ap.add_argument("--backend", choices=BACKENDS, default="auto",
-                    help="compiler backend: auto (psp2cgc if available, else vita3k), psp2cgc, or vita3k (default: auto)")
+                    help="compiler backend: auto (psp2cgc if available, else vita3k), psp2cgc, vita-shaderc, or vita3k (default: auto)")
     ap.add_argument("--psp2cgc", help="path to local psp2cgc executable (overrides RADICAL_PSP2CGC, local.json, PATH)")
+    ap.add_argument("--vita-shaderc", help="path to local vita-shaderc executable (overrides RADICAL_VITA_SHADERC, local.json, PATH)")
+    ap.add_argument("--vita-shaderc-quick", action="store_true",
+                    help="pass --quick to vita-shaderc for faster compiles")
     ap.add_argument("--jobs", "-j", type=int, default=None,
-                    help="parallel psp2cgc compile jobs (default: CPU count)")
+                    help="parallel psp2cgc / vita-shaderc compile jobs (default: CPU count)")
     ap.add_argument("--probe-vpk", help="path to RDCL00010 probe VPK (default: work/vita-engine/out/radical_vita.vpk)")
     ap.add_argument("--rebuild-probe", action="store_true", help="rebuild the RDCL00010 probe VPK before compiling")
     ap.add_argument("--instance", type=int, default=42, help="Vita3K instance on the Vita host (default 42)")
@@ -826,7 +1019,8 @@ def main(argv=None):
     try:
         precompile(a.game, a.schemas, a.out, cg_programs=a.cg_programs, radical_exe=a.radical_exe,
                    probe_vpk=a.probe_vpk, rebuild_probe=a.rebuild_probe, instance=a.instance, seconds=a.seconds,
-                   backend=a.backend, psp2cgc=a.psp2cgc, jobs=a.jobs)
+                   backend=a.backend, psp2cgc=a.psp2cgc, vita_shaderc=a.vita_shaderc,
+                   vita_shaderc_quick=a.vita_shaderc_quick, jobs=a.jobs)
     except PrecompileError as e:
         sys.exit(f"precompile-shaders: {e}")
     return 0

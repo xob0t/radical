@@ -107,6 +107,18 @@ def psp2cgc(env=None, config=None):
     return expand(val, env)
 
 
+def vita_shaderc(env=None, config=None):
+    """Optional path to a local vita-shaderc shader compiler executable: RADICAL_VITA_SHADERC, else the local config's
+    `vita_shaderc` (with %VAR%, $VAR and ~ expanded), else None."""
+    env = os.environ if env is None else env
+    val = env.get("RADICAL_VITA_SHADERC")
+    if val is None or val == "":
+        val = get("vita_shaderc", env=env, config=config)
+    if val in (None, ""):
+        return None
+    return expand(val, env)
+
+
 def expand(value, env=None):
     """A path from the config with %VAR%, $VAR and ~ expanded (against env when given)."""
     env = os.environ if env is None else env
@@ -138,7 +150,18 @@ def main(argv=None):
                     require("psp2cgc", why="local psp2cgc shader compiler")
                 return str(v)
 
-            special = {"vita_host.ssh": vita_ssh, "vita_host.root": vita_root, "psp2cgc": _get_psp2cgc}
+            def _get_vita_shaderc():
+                v = vita_shaderc()
+                if v is None:
+                    require("vita_shaderc", why="local vita-shaderc shader compiler")
+                return str(v)
+
+            special = {
+                "vita_host.ssh": vita_ssh,
+                "vita_host.root": vita_root,
+                "psp2cgc": _get_psp2cgc,
+                "vita_shaderc": _get_vita_shaderc,
+            }
             value = special[argv[1]]() if argv[1] in special else require(argv[1])
         except Missing as e:
             print(f"local_config.py: {e}", file=sys.stderr)

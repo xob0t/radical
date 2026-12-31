@@ -68,6 +68,7 @@
 #include "gfx/gxm/gxm_surface_keep.h"
 #include "gfx/gxm/gxm_swizzle.h"
 #include "gfx/gxm/gxm_draw_cache.h"
+#include "gfx/gxm/gxm_program_reflect.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
 #include "gfx/gxm/gxm_secondary.h"
 #include "gfx/gxm/gxm_vertex_key.h"
@@ -384,6 +385,18 @@ public:
         for (unsigned i = 0; i < count; ++i) {
             const auto* param = sceGxmProgramGetParameter(gxp, i);
             if (sceGxmProgramParameterGetCategory(param) != SCE_GXM_PARAMETER_CATEGORY_UNIFORM) continue;
+            if (sceGxmProgramParameterGetContainerIndex(param) >= gxm::kSecondarySlots) {
+                const SceGxmParameterType ptype = sceGxmProgramParameterGetType(param);
+                const uint32_t cb = (ptype == SCE_GXM_PARAMETER_TYPE_F16 || ptype == SCE_GXM_PARAMETER_TYPE_U16 ||
+                                     ptype == SCE_GXM_PARAMETER_TYPE_S16) ? 2u
+                                    : (ptype == SCE_GXM_PARAMETER_TYPE_U8 || ptype == SCE_GXM_PARAMETER_TYPE_S8) ? 1u
+                                    : 4u;
+                if (!gxm::clamp_default_uniform(sceGxmProgramParameterGetResourceIndex(param), cb,
+                                                sceGxmProgramParameterGetComponentCount(param),
+                                                std::max(1u, sceGxmProgramParameterGetArraySize(param)),
+                                                default_uniform_bytes).in_bounds)
+                    continue;
+            }
             const char* name = sceGxmProgramParameterGetName(param);
             if (!name || !*name) result.reset();
             else if (matches(name)) return true;
@@ -3052,6 +3065,7 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
             GxmProgram::Attribute a;
             a.semantic = semantic_of(sceGxmProgramParameterGetSemantic(param));
             a.index = uint8_t(sceGxmProgramParameterGetSemanticIndex(param));
+            if (a.semantic == Semantic::Other) a.semantic = gxm::semantic_from_attribute_name(name, a.index);
             a.reg = sceGxmProgramParameterGetResourceIndex(param);
             a.components = sceGxmProgramParameterGetComponentCount(param) * std::max(1u, sceGxmProgramParameterGetArraySize(param));
             p->attributes.push_back(a);
@@ -3074,14 +3088,26 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
                 return nullptr;
         } else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && layout) {
             const unsigned components = sceGxmProgramParameterGetComponentCount(param);
-            const unsigned array = std::max(1u, sceGxmProgramParameterGetArraySize(param));
-            unsigned floats = components * array;
+            const unsigned raw_array = std::max(1u, sceGxmProgramParameterGetArraySize(param));
+            const SceGxmParameterType ptype = sceGxmProgramParameterGetType(param);
+            const uint32_t comp_bytes =
+                (ptype == SCE_GXM_PARAMETER_TYPE_F16 || ptype == SCE_GXM_PARAMETER_TYPE_U16 ||
+                 ptype == SCE_GXM_PARAMETER_TYPE_S16) ? 2u
+                : (ptype == SCE_GXM_PARAMETER_TYPE_U8 || ptype == SCE_GXM_PARAMETER_TYPE_S8) ? 1u
+                : 4u;
+            const gxm::DefaultUniformBounds bounds = gxm::clamp_default_uniform(
+                sceGxmProgramParameterGetResourceIndex(param), comp_bytes, components, raw_array,
+                p->default_uniform_bytes);
+            if (!bounds.in_bounds) continue;
+            const unsigned array = bounds.max_array;
+            const unsigned clamped_components = array == 1u ? bounds.max_floats : components;
+            unsigned floats = bounds.max_floats;
             const ProgramLayout::Constant* c = nullptr;
             for (const auto& k : layout->constants)
                 if (k.name == name) c = &k;
             if (!c) {
                 if (stage == Stage::Vertex) {
-                    p->cross_uniforms.push_back({param, name, components, array});
+                    p->cross_uniforms.push_back({param, name, clamped_components, array});
                     continue;
                 }
                 RWARN("gxm", "uniform %s isn't in the program's reflection data: it reads 0", name);
@@ -3096,7 +3122,6 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
             floats = by_element ? components : std::min(floats, unsigned(c->bytes / 4));
             if (c->slot >= 0 && c->slot < kSlots) {
                 p->uniform_slot_mask |= (1u << c->slot);
-                const SceGxmParameterType ptype = sceGxmProgramParameterGetType(param);
                 int direct_f32_dst = -1;
                 int direct_f16_dst = -1;
                 if (elements == 1 && floats > 0 && floats <= 64 && c->offset >= 0 && c->offset <= 65535 &&
