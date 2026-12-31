@@ -408,11 +408,31 @@ const bool g_registered = [] {
     FIELD(1971053207, "m_Color.g", render::SpriteShapeRenderer, color.g);
     FIELD(1971053207, "m_Color.b", render::SpriteShapeRenderer, color.b);
     FIELD(1971053207, "m_Color.a", render::SpriteShapeRenderer, color.a);
-    FIELD(212, "m_Size.x", SpriteRenderer, size.x);
-    FIELD(212, "m_Size.y", SpriteRenderer, size.y);
-    PROP_RPROP(212, "m_FlipX", SR(c)->flip_x ? 1.0f : 0.0f, SR(c)->flip_x = float_to_bool(v));
-    PROP_RPROP(212, "m_FlipY", SR(c)->flip_y ? 1.0f : 0.0f, SR(c)->flip_y = float_to_bool(v));
-    PROP_RPROP(212, "m_DrawMode", float(SR(c)->draw_mode), SR(c)->draw_mode = int32_t(v + 0.5f));
+    register_float_property(
+        212, "m_Size.x", [](Component* c) -> float { return SR(c)->size.x; },
+        [](Component* c, float v) {
+            auto* sr = SR(c);
+            if (sr->size.x != v) {
+                sr->size.x = v;
+                if (sr->draw_mode != 0) sr->note_bounds_changed();
+            }
+            note_anim_target_write(c, AnimWriteDomain::FloatField, in_controller_write());
+        },
+        true, uint8_t(AnimWriteDomain::FloatField));
+    register_float_property(
+        212, "m_Size.y", [](Component* c) -> float { return SR(c)->size.y; },
+        [](Component* c, float v) {
+            auto* sr = SR(c);
+            if (sr->size.y != v) {
+                sr->size.y = v;
+                if (sr->draw_mode != 0) sr->note_bounds_changed();
+            }
+            note_anim_target_write(c, AnimWriteDomain::FloatField, in_controller_write());
+        },
+        true, uint8_t(AnimWriteDomain::FloatField));
+    PROP_RPROP(212, "m_FlipX", SR(c)->flip_x ? 1.0f : 0.0f, SR(c)->set_flip_x(float_to_bool(v)));
+    PROP_RPROP(212, "m_FlipY", SR(c)->flip_y ? 1.0f : 0.0f, SR(c)->set_flip_y(float_to_bool(v)));
+    PROP_RPROP(212, "m_DrawMode", float(SR(c)->draw_mode), SR(c)->set_draw_mode(int32_t(v + 0.5f)));
     // Every Renderer (25 stands for its subclasses).
     PROP_RPROP(25, "m_SortingOrder", float(R(c)->sorting_order), R(c)->sorting_order = int32_t(v < 0 ? v - 0.5f : v + 0.5f));
     PROP_RPROP(25, "m_SortingLayerID", float(R(c)->sorting_layer_id), R(c)->sorting_layer_id = int32_t(v));

@@ -1010,6 +1010,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   add_test(NAME gpu_instancing_off COMMAND radical_dynamic_batch_3d_test off)
   radical_add_test(render_cache_state SOURCES tests/render/render_cache_state_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(render_hotpath SOURCES tests/render/render_hotpath_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(scene_cull SOURCES tests/render/scene_cull_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(opaque_forward_add_batch SOURCES tests/render/opaque_forward_add_batch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(negative_scale_winding SOURCES tests/render/negative_scale_winding_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(frame_blit_batch SOURCES tests/render/frame_blit_batch_test.cpp RUNTIME BUILD_DIR)

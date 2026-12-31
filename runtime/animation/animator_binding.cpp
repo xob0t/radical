@@ -784,7 +784,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             const int32_t cur_obj = sr->sprite && !sr->sprite->destroyed ? sr->sprite->instance_id : 0;
             if (cur_obj == obj) return false;
             Object* n = pre_obj ? pre_obj : (obj ? find_object(obj) : nullptr);
-            sr->sprite = (n && n->class_id == ClassID::Sprite) ? static_cast<render::Sprite*>(n) : nullptr;
+            sr->set_sprite((n && n->class_id == ClassID::Sprite) ? static_cast<render::Sprite*>(n) : nullptr);
             note_anim_target_write(sr, AnimWriteDomain::Sprite, from_animator);
             return true;
         }

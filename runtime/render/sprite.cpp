@@ -221,6 +221,8 @@ Vector4 Sprite::inner_uvs() const {
 
 namespace detail {
 std::atomic<uint64_t> g_sprite_bounds_epoch{1};
+std::atomic<uint64_t> g_sprite_quiet_slab_gen{1};
+std::atomic<uint64_t> g_mesh_quiet_slab_gen{1};
 }  // namespace detail
 
 Vector2 Sprite::uv_from_local(float px, float py, float tw, float th) const {
@@ -981,6 +983,19 @@ void Renderer::set_custom_bounds(Vector3 center, Vector3 extents) {
     Rare& r = ensure_rare();
     r.custom_bounds_center = center;
     r.custom_bounds_extents = extents;
+    if (class_id == ClassID::SpriteRenderer)
+        static_cast<SpriteRenderer*>(this)->note_bounds_changed();
+    else if (class_id == ClassID::MeshRenderer)
+        static_cast<MeshRenderer*>(this)->note_bounds_changed();
+}
+
+void Renderer::reset_custom_bounds() {
+    if (!has_custom_bounds) return;
+    has_custom_bounds = false;
+    if (class_id == ClassID::SpriteRenderer)
+        static_cast<SpriteRenderer*>(this)->note_bounds_changed();
+    else if (class_id == ClassID::MeshRenderer)
+        static_cast<MeshRenderer*>(this)->note_bounds_changed();
 }
 
 bool Renderer::get_custom_bounds(Vector3& center, Vector3& extents) const {
@@ -995,7 +1010,14 @@ void Renderer::copy_rare_from(const Renderer& src) {
     if (primary_shared_material_) primary_shared_material_->note_renderer_ref(this);
     has_primary_shared_ = src.has_primary_shared_;
     has_property_block = src.has_property_block;
+    const bool bounds_changed = (has_custom_bounds != src.has_custom_bounds) || src.has_custom_bounds;
     has_custom_bounds = src.has_custom_bounds;
+    if (bounds_changed) {
+        if (class_id == ClassID::SpriteRenderer)
+            static_cast<SpriteRenderer*>(this)->note_bounds_changed();
+        else if (class_id == ClassID::MeshRenderer)
+            static_cast<MeshRenderer*>(this)->note_bounds_changed();
+    }
     if (src.rare_) {
         const Rare& sr = *src.rare_;
         if (!sr.extra_shared.empty() || src.has_property_block || src.has_custom_bounds ||
@@ -1298,6 +1320,7 @@ void MeshRenderer::set_static_batch_info(int32_t first_submesh_in, int32_t subme
     first_submesh = uint16_t(std::clamp(first_submesh_in, 0, 65535));
     batch_count = uint16_t(std::clamp(submesh_count_in, 0, 65535));
     cull_cache.valid = false;
+    note_bounds_changed();
     if (batch_count != 0) note_static_batch_changed();
 }
 
@@ -7850,7 +7873,7 @@ void forget_sprites(const std::vector<const Sprite*>& sorted) {
     for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
         auto* sr = static_cast<SpriteRenderer*>(o);
         if (gone(sr->sprite)) {
-            sr->sprite = nullptr;
+            sr->set_sprite(nullptr);
             note_anim_target_write(sr, AnimWriteDomain::Sprite);
         }
     }
@@ -7910,7 +7933,7 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
         for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
             auto* sr = static_cast<SpriteRenderer*>(o);
             if (has_sp && sprite_gone(sr->sprite)) {
-                sr->sprite = nullptr;
+                sr->set_sprite(nullptr);
                 note_anim_target_write(sr, AnimWriteDomain::Sprite);
             }
             if (has_mat) sr->forget_materials(materials);
