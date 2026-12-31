@@ -2447,6 +2447,48 @@ void Transform::set_local_rotation(const Quaternion& v) {
     mark_transform_changed();
 }
 
+bool Transform::set_local_pose(bool set_pos, const Vector3& lp, bool set_rot, const Quaternion& raw_lr,
+                               bool suppress_physics2d_dirty) {
+    bool changed = false;
+    if (set_pos) {
+        if (class_id == ClassID::Transform) {
+            if (local_position.x != lp.x || local_position.y != lp.y || local_position.z != lp.z) {
+                local_position = lp;
+                changed = true;
+            }
+        } else {
+            auto* rt = static_cast<RectTransform*>(this);
+            const Vector2 ap = rt->anchor_pivot_in_parent();
+            const Vector2 new_ap{lp.x - ap.x, lp.y - ap.y};
+            if (local_position.x != lp.x || local_position.y != lp.y || local_position.z != lp.z ||
+                rt->anchored_position.x != new_ap.x || rt->anchored_position.y != new_ap.y) {
+                local_position = lp;
+                rt->anchored_position = new_ap;
+                changed = true;
+            }
+        }
+    }
+    if (set_rot) {
+        const float xx = raw_lr.x * raw_lr.x, yy = raw_lr.y * raw_lr.y, zz = raw_lr.z * raw_lr.z,
+                    ww = raw_lr.w * raw_lr.w;
+        const float xz = std::sqrt((xx + yy) + (zz + ww));
+        const float yw = std::sqrt((yy + zz) + (ww + xx));
+        const Quaternion q = xz > 1e-15f && yw > 1e-15f
+                                 ? Quaternion{raw_lr.x / xz + 0.0f, raw_lr.y / yw + 0.0f, raw_lr.z / xz + 0.0f,
+                                              raw_lr.w / yw + 0.0f}
+                                 : Quaternion{0, 0, 0, 1};
+        if (local_rotation.x != q.x || local_rotation.y != q.y || local_rotation.z != q.z || local_rotation.w != q.w) {
+            local_rotation = q;
+            changed = true;
+        }
+    }
+    if (changed) {
+        const bool notify_physics2d = !suppress_physics2d_dirty || (profile::main_thread_set() && !profile::on_main());
+        mark_transform_changed_impl(anim_bound, bump_transform_change_generation(), notify_physics2d);
+    }
+    return changed;
+}
+
 Vector3 Transform::lossy_scale_from_cache() const noexcept {
     const Vector3& bx = cached_world_x_;
     const Vector3& by = cached_world_y_;

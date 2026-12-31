@@ -147,16 +147,27 @@ public:
     bool center_of_mass_set = false;
     Vector2 center_of_mass{0, 0};
     bool has_live_joint = false;  // attached to >= 1 joint in g_live_joints
-    // Last 2D linear basis (world_affine a,b,c,d) and angle synced for live joint anchors;
-    // body_anchor() is invariant to pure translation, so unchanged basis skips redundant sync_joints().
+    // Last unrotated 2D linear basis (R(-angle) * [w.a, w.b, w.c, w.d]) synced for live joint anchors;
+    // body_anchor() is invariant to pure translation and rigid 2D rotation, so unchanged basis skips redundant
+    // sync_joints() calls. joint_anchor_version tracks the last non-own Transform chain version reflected in
+    // synced_joint_basis so own write_pose() writes do not invalidate Joint2D::synced_ver_a/b.
     bool has_synced_joint_basis = false;
-    float synced_joint_basis[5] = {};
+    float synced_joint_basis[4] = {};
+    uint64_t joint_anchor_version = 0;
     // Last unrotated 2D linear basis (R(-angle) * [col_x, col_y, col_z].xy) synced for attached colliders;
     // relative_to(host_pose, collider_world_affine) is invariant to rigid body translation/rotation, so an
     // unchanged body basis (including local-Z XY projection for 3D-tilted bodies) lets rigidly-attached child
     // colliders skip world_affine/relative_to in pose_sync().
     bool has_synced_body_basis = false;
     float synced_body_basis[6] = {};
+    // Cached check that this body's Transform subtree contains no other Rigidbody2D, no child Joint2D, no
+    // RectTransform, and no Collider2D hosted on a different b2Body (valid while live/reparent/move gens and
+    // physics_subtree_count match), allowing own write_pose() writes to suppress redundant physics_dirty marks.
+    bool subtree_self_owned = false;
+    uint32_t subtree_check_phys_count = 0;
+    uint64_t subtree_check_live_gen = 0;
+    uint64_t subtree_check_reparent_gen = 0;
+    uint64_t subtree_check_move_gen = 0;
     int32_t synced_go_id = 0;     // game_object->instance_id at last body sync (detects add_component moves)
     size_t registry_index = SIZE_MAX;
 };
