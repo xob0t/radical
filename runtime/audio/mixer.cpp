@@ -3629,6 +3629,7 @@ void Mixer::mix_block(float* out) {
                 v->src->position_tag.store(position_tag_of(v->serial, v->seek), std::memory_order_release);
             }
             if (!config_.frame_driven && v->stream && v->stream->streamer_filled() &&
+                !v->stream->prefill_skipped() &&
                 !v->stream->virtual_paused.load(std::memory_order_relaxed) && v->stream->wants_fill()) {
                 if (v->stream->owner() == Stream::Owner::MemWorker) wake_mem = true;
                 else wake_streamer = true;

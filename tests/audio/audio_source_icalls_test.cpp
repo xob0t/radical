@@ -970,6 +970,7 @@ void test_offline_pcm_icalls(audio::Mixer& m) {
     for (int i = 0; i < block; i++) {
         const double want = (0.5 * double(i) + 1.0) * 4.0 / 32768.0;
         max_pitch_half_err = std::max(max_pitch_half_err, std::fabs(double(tmp[size_t(i) * 2]) - want));
+        max_pitch_half_err = std::max(max_pitch_half_err, std::fabs(double(tmp[size_t(i) * 2 + 1]) + want));
     }
     expect(bad_pitch2 == 0 && max_pitch_half_err < 1e-6,
            "AudioSource SetPitch_Injected (2.0x and 0.5x) produces exact offline resampled PCM");

@@ -150,11 +150,22 @@ bool wait_until(Pred&& pred, int timeout_ms = 3000) {
 }
 
 struct LoaderBlocker {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool entered = false;
-    bool release = false;
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+    };
+    std::shared_ptr<State> state = std::make_shared<State>();
     std::shared_ptr<const audio::ClipAudio> clip;
+
+    ~LoaderBlocker() {
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            state->release = true;
+        }
+        state->cv.notify_all();
+    }
 
     bool start(audio::Mixer* m) {
         const std::vector<uint8_t> blk_bank = build_pcm16_fsb5(1, 256);
@@ -167,26 +178,27 @@ struct LoaderBlocker {
         auto payload = std::make_shared<std::vector<uint8_t>>(
             blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset),
             blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset + bs.data_size));
+        auto st = state;
         clip = audio::ClipAudio::deferred_sound(
             "loader_blocker", bs, audio::LoadType::CompressedInMemory,
-            [payload, this](std::string*, double*) -> std::shared_ptr<audio::Bytes> {
-                std::unique_lock<std::mutex> lock(mu);
-                entered = true;
-                cv.notify_all();
-                cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+            [payload, st](std::string*, double*) -> std::shared_ptr<audio::Bytes> {
+                std::unique_lock<std::mutex> lock(st->mu);
+                st->entered = true;
+                st->cv.notify_all();
+                st->cv.wait_for(lock, std::chrono::seconds(5), [&] { return st->release; });
                 return std::make_shared<audio::MemoryBytes>(*payload);
             });
         m->load_clip(clip, audio::Mixer::LoadPriority::Background);
-        std::unique_lock<std::mutex> lock(mu);
-        return cv.wait_for(lock, std::chrono::seconds(3), [&] { return entered; });
+        std::unique_lock<std::mutex> lock(state->mu);
+        return state->cv.wait_for(lock, std::chrono::seconds(3), [&] { return state->entered; });
     }
 
     bool finish() {
         {
-            std::lock_guard<std::mutex> lock(mu);
-            release = true;
+            std::lock_guard<std::mutex> lock(state->mu);
+            state->release = true;
         }
-        cv.notify_all();
+        state->cv.notify_all();
         return wait_until([&] { return clip && clip->ready(); });
     }
 };

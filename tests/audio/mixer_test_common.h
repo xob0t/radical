@@ -245,6 +245,7 @@ struct RtRig {
     Mixer mixer;
     std::vector<float> out;
     explicit RtRig(int rate) : mixer(cfg(rate)) {}
+    explicit RtRig(MixerConfig c) : mixer(c) {}
     static MixerConfig cfg(int rate) {
         MixerConfig c;
         c.rate = rate;
@@ -338,7 +339,7 @@ private:
 void run_realtime(RtRig& rig, int64_t frames);
 
 // File-like bytes whose reads wait on a condvar while `hold` is set (`waiting` says one does), then take
-// `delay_ms` (the next one also `delay_once_ms`). `allow_reads(n)` lets exactly `n` reads pass while `hold` stays true.
+// `delay_ms` (the next one also `delay_once_ms`).
 class HoldBytes : public Bytes {
 public:
     explicit HoldBytes(std::vector<uint8_t> b) : hold(mu_, cv_, false), bytes_(std::move(b)) {}
@@ -348,26 +349,18 @@ public:
         if (off > bytes_.size() || len > bytes_.size() - off) return false;
         {
             std::unique_lock<std::mutex> lock(mu_);
-            if (hold.load(std::memory_order_acquire) && allowed_reads_ <= 0) {
+            if (hold.load(std::memory_order_acquire)) {
                 waiting.store(true, std::memory_order_release);
                 cv_.notify_all();
                 cv_.wait_for(lock, std::chrono::seconds(5),
-                             [&] { return !hold.load(std::memory_order_acquire) || allowed_reads_ > 0; });
+                             [&] { return !hold.load(std::memory_order_acquire); });
             }
-            if (allowed_reads_ > 0) allowed_reads_--;
         }
         const int ms = delay_ms.load() + delay_once_ms.exchange(0);
         if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         reads++;
         std::memcpy(dst, bytes_.data() + off, len);
         return true;
-    }
-    void allow_reads(int count) {
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            allowed_reads_ += count;
-        }
-        cv_.notify_all();
     }
     bool wait_waiting(int timeout_ms = 5000) {
         std::unique_lock<std::mutex> lock(mu_);
@@ -378,7 +371,6 @@ public:
 private:
     std::mutex mu_;
     std::condition_variable cv_;
-    int allowed_reads_ = 0;
 
 public:
     NotifyingValue<bool> hold;
