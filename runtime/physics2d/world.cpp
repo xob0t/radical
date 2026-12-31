@@ -6704,4 +6704,88 @@ HeapBytes step_cache_memory() {
     return h;
 }
 
+WorldMemoryStats world_memory_stats() {
+    WorldMemoryStats out;
+    HeapBytes& h = out.heap;
+    h.add(vector_heap_bytes(g_bodies));
+    h.add(vector_heap_bytes(g_colliders));
+    h.add(vector_heap_bytes(g_joints));
+    h.add(vector_heap_bytes(g_live_bodies));
+    h.add(vector_heap_bytes(g_live_colliders));
+    h.add(vector_heap_bytes(g_live_joints));
+    h.add(vector_heap_bytes(g_broken_joints));
+    h.add(vector_heap_bytes(g_events));
+    h.add(unordered_heap_bytes(g_dirty_roots));
+    h.add(unordered_heap_bytes(g_pending));
+    h.add(unordered_heap_bytes(g_ignored));
+    h.add(vector_heap_bytes(g_pairs));
+    h.add(vector_heap_bytes(g_pairs_next));
+    h.add(vector_heap_bytes(g_before_continued));
+    h.add(vector_heap_bytes(g_now_continued));
+    h.add(vector_heap_bytes(g_step_cols));
+
+    if (g_world) {
+        h.add(sizeof(b2World));
+        out.bodies = g_world->GetBodyCount();
+        out.joints = g_world->GetJointCount();
+        out.contacts = g_world->GetContactCount();
+        out.proxies = g_world->GetProxyCount();
+
+        size_t shape_bytes = 0;
+        size_t chain_vertex_bytes = 0;
+        int fixture_count = 0;
+        for (const Collider2D* c : g_colliders) {
+            if (!c || !c->host) continue;
+            for (const b2Fixture* f : c->fixtures) {
+                if (!f) continue;
+                ++fixture_count;
+                const b2Shape* s = f->GetShape();
+                if (!s) continue;
+                switch (s->GetType()) {
+                    case b2Shape::e_circle:
+                        shape_bytes += sizeof(b2CircleShape);
+                        break;
+                    case b2Shape::e_edge:
+                        shape_bytes += sizeof(b2EdgeShape);
+                        break;
+                    case b2Shape::e_polygon:
+                        shape_bytes += sizeof(b2PolygonShape);
+                        break;
+                    case b2Shape::e_chain: {
+                        const auto* ch = static_cast<const b2ChainShape*>(s);
+                        shape_bytes += sizeof(b2ChainShape);
+                        if (ch->m_count > 0) chain_vertex_bytes += size_t(ch->m_count) * sizeof(b2Vec2);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        }
+        out.fixtures = fixture_count;
+
+        // Box2D allocates bodies, fixtures, shapes, proxies, joints, and contacts from 16 KiB block-allocator chunks.
+        const size_t block_payload =
+            size_t(std::max(0, out.bodies)) * sizeof(b2Body) +
+            size_t(std::max(0, fixture_count)) * sizeof(b2Fixture) + shape_bytes +
+            size_t(std::max(0, out.proxies)) * sizeof(b2FixtureProxy) +
+            size_t(std::max(0, out.joints)) * sizeof(b2RevoluteJoint) +
+            size_t(std::max(0, out.contacts)) * sizeof(b2Contact);
+        if (block_payload > 0) {
+            constexpr size_t kB2ChunkSize = 16 * 1024;
+            const size_t chunks = (block_payload + kB2ChunkSize - 1) / kB2ChunkSize;
+            h.add_repeated(chunks, kB2ChunkSize);
+        }
+        if (chain_vertex_bytes > 0) h.add(chain_vertex_bytes);
+        // Broadphase dynamic tree node array grows by doubling from 16 nodes (~64 B each).
+        if (out.proxies > 0) {
+            size_t tree_cap = 16;
+            const size_t need = size_t(out.proxies) * 2;
+            while (tree_cap < need) tree_cap *= 2;
+            h.add(tree_cap * sizeof(b2TreeNode));
+        }
+    }
+    return out;
+}
+
 }  // namespace radical::physics2d

@@ -7124,6 +7124,210 @@ void log_skip_write_summary() {
 
 void set_event_observer_for_test(EventObserver observer) { g_event_observer = observer; }
 
+namespace {
+
+void add_streamed_cursor_bytes(const ClipData::StreamedCursor& cur, HeapBytes& h) {
+    h.add(vector_heap_bytes(cur.offsets));
+    h.add(vector_heap_bytes(cur.chunks));
+    h.add(vector_heap_bytes(cur.coeffs));
+}
+
+void add_compiled_plan_bytes(const CompiledControllerBindings& p, HeapBytes& h) {
+    h.add(sizeof(CompiledControllerBindings));
+    h.add(vector_heap_bytes(p.chain_sigs));
+    h.add(vector_heap_bytes(p.clip_sigs));
+    h.add(vector_heap_bytes(p.resolved_clips));
+    h.add(vector_heap_bytes(p.clip_index_to_unique));
+    for (const auto& v : p.clip_index_to_unique) h.add(vector_heap_bytes(v));
+    h.add(vector_heap_bytes(p.unique));
+    h.add(vector_heap_bytes(p.curve_parameters));
+    h.add(vector_heap_bytes(p.unique_paths));
+    h.add(vector_heap_bytes(p.unresolved_scripts));
+    h.add(unordered_heap_bytes(p.clip_to_unique));
+    for (const auto& kv : p.clip_to_unique) h.add(vector_heap_bytes(kv.second));
+}
+
+void add_param_curve_plan_bytes(const ParameterCurvePlan& p, HeapBytes& h) {
+    h.add(sizeof(ParameterCurvePlan));
+    h.add(vector_heap_bytes(p.chain_sigs));
+    h.add(vector_heap_bytes(p.clip_sigs));
+    h.add(vector_heap_bytes(p.curve_parameters));
+}
+
+void add_bind_cache_bytes(const AnimatorBindCache& bc, std::unordered_set<const void*>& seen_shared, HeapBytes& out,
+                          MemoryStats* breakdown) {
+    HeapBytes own;
+    own.add(sizeof(AnimatorBindCache));
+    own.add(vector_heap_bytes(bc.slots));
+    own.add(vector_heap_bytes(bc.non_skippable_slots));
+    own.add(vector_heap_bytes(bc.compiled_unique_slots));
+    own.add(vector_heap_bytes(bc.renderers));
+    own.add(vector_heap_bytes(bc.path_snapshot));
+    own.add(vector_heap_bytes(bc.child_names));
+    out.add(own);
+    if (breakdown) {
+        breakdown->bind_caches.add(own);
+        ++breakdown->bind_cache_count;
+    }
+    if (bc.plan && seen_shared.insert(bc.plan.get()).second) {
+        HeapBytes ph;
+        add_compiled_plan_bytes(*bc.plan, ph);
+        out.add(ph);
+        if (breakdown) {
+            breakdown->controller_plans.add(ph);
+            ++breakdown->controller_plan_count;
+        }
+    }
+}
+
+void add_animator_runtime_fields(const AnimatorRuntime& rt, std::unordered_set<const void*>* seen_shared, HeapBytes& own,
+                                 HeapBytes& out, MemoryStats* breakdown) {
+    own.add(vector_heap_bytes(rt.machines));
+    for (const MachineRuntime& m : rt.machines) own.add(vector_heap_bytes(m.dropped));
+    own.add(vector_heap_bytes(rt.layer_weights));
+    own.add(vector_heap_bytes(rt.fval));
+    own.add(vector_heap_bytes(rt.ival));
+    own.add(vector_heap_bytes(rt.bval));
+    own.add(vector_heap_bytes(rt.fired_triggers));
+    own.add(vector_heap_bytes(rt.layer_len_cache));
+    for (const auto& lc : rt.layer_len_cache) {
+        for (const auto& sl : lc.slot) {
+            own.add(vector_heap_bytes(sl.bt_raw_clips));
+            own.add(vector_heap_bytes(sl.bt_params));
+            own.add(vector_heap_bytes(sl.bt_leaves));
+        }
+    }
+    own.add(vector_heap_bytes(rt.clip_cursors));
+    for (const auto& cur : rt.clip_cursors) add_streamed_cursor_bytes(cur, own);
+    own.add(vector_heap_bytes(rt.prebound_defs));
+    own.add(vector_heap_bytes(rt.slots));
+    own.add(vector_heap_bytes(rt.slot_blends));
+    if (seen_shared) {
+        if (rt.compiled_plan && seen_shared->insert(rt.compiled_plan.get()).second) {
+            HeapBytes ph;
+            add_compiled_plan_bytes(*rt.compiled_plan, ph);
+            out.add(ph);
+            if (breakdown) {
+                breakdown->controller_plans.add(ph);
+                ++breakdown->controller_plan_count;
+            }
+        }
+        if (rt.bind_cache_ref && seen_shared->insert(rt.bind_cache_ref.get()).second) {
+            add_bind_cache_bytes(*rt.bind_cache_ref, *seen_shared, out, breakdown);
+        }
+    }
+    own.add(vector_heap_bytes(rt.compiled_unique_slots));
+    own.add(unordered_heap_bytes(rt.clip_slots));
+    for (const auto& kv : rt.clip_slots) own.add(vector_heap_bytes(kv.second));
+    own.add(unordered_heap_bytes(rt.fast_clip_maps));
+    for (const auto& kv : rt.fast_clip_maps) {
+        const auto& fm = kv.second;
+        own.add(vector_heap_bytes(fm.root_first_curves));
+        own.add(vector_heap_bytes(fm.binds));
+        own.add(vector_heap_bytes(fm.const_binds));
+        own.add(vector_heap_bytes(fm.const_rot_binds));
+        own.add(vector_heap_bytes(fm.const_vec3_binds));
+        own.add(vector_heap_bytes(fm.const_f1_binds));
+        own.add(vector_heap_bytes(fm.dyn_binds));
+    }
+    own.add(vector_heap_bytes(rt.clip_cache));
+    own.add(unordered_heap_bytes(rt.root_clips));
+    own.add(vector_heap_bytes(rt.slot_keys.table));
+    own.add(vector_heap_bytes(rt.path_snapshot));
+    own.add(unordered_heap_bytes(rt.paths));
+    own.add(vector_heap_bytes(rt.renderers));
+    own.add(vector_heap_bytes(rt.renderer_ptrs));
+    own.add(vector_heap_bytes(rt.renderer_bounds));
+    own.add(vector_heap_bytes(rt.multi_pose.machines));
+    own.add(vector_heap_bytes(rt.multi_pose.layer_weights));
+    own.add(vector_heap_bytes(rt.non_skippable_slots));
+}
+
+}  // namespace
+
+void add_animator_memory(const Animator* a, std::unordered_set<const void*>& seen_shared, HeapBytes& out,
+                         MemoryStats* breakdown) {
+    if (!a) return;
+    out.add(vector_heap_bytes(a->behaviour_instances));
+    if (a->runtime && seen_shared.insert(a->runtime.get()).second) {
+        HeapBytes rh;
+        rh.add(sizeof(AnimatorRuntime));
+        add_animator_runtime_fields(*a->runtime, &seen_shared, rh, out, breakdown);
+        out.add(rh);
+        if (breakdown) {
+            breakdown->runtimes.add(rh);
+            ++breakdown->runtime_count;
+        }
+    }
+    if (a->bind_cache && seen_shared.insert(a->bind_cache.get()).second) {
+        add_bind_cache_bytes(*a->bind_cache, seen_shared, out, breakdown);
+    }
+    if (a->timeline && seen_shared.insert(a->timeline.get()).second) {
+        HeapBytes th;
+        const TimelineRuntime& tl = *a->timeline;
+        th.add(sizeof(TimelineRuntime));
+        add_animator_runtime_fields(tl.rt, &seen_shared, th, out, breakdown);
+        th.add(vector_heap_bytes(tl.layers));
+        for (const auto& layer : tl.layers) th.add(vector_heap_bytes(layer));
+        th.add(unordered_heap_bytes(tl.legacy_clip_versions));
+        th.add(vector_heap_bytes(tl.pending_prune_spec.surviving_track_ids));
+        th.add(vector_heap_bytes(tl.pending_prune_spec.surviving_clips));
+        out.add(th);
+        if (breakdown) {
+            breakdown->timelines.add(th);
+            ++breakdown->timeline_count;
+        }
+    }
+}
+
+void add_controller_plan_memory(const RuntimeAnimatorController* ctrl, std::unordered_set<const void*>& seen_shared,
+                                HeapBytes& out, MemoryStats* breakdown) {
+    if (!ctrl) return;
+    if (ctrl->binding_plan && seen_shared.insert(ctrl->binding_plan.get()).second) {
+        HeapBytes ph;
+        add_compiled_plan_bytes(*ctrl->binding_plan, ph);
+        out.add(ph);
+        if (breakdown) {
+            breakdown->controller_plans.add(ph);
+            ++breakdown->controller_plan_count;
+        }
+    }
+    if (ctrl->param_curve_plan && seen_shared.insert(ctrl->param_curve_plan.get()).second) {
+        HeapBytes ph;
+        add_param_curve_plan_bytes(*ctrl->param_curve_plan, ph);
+        out.add(ph);
+        if (breakdown) breakdown->controller_plans.add(ph);
+    }
+}
+
+HeapBytes pool_memory_bytes() {
+    HeapBytes h;
+    const auto& rpool = runtime_pool();
+    h.add(vector_heap_bytes(rpool));
+    for (const auto& rt : rpool) {
+        if (!rt) continue;
+        h.add(sizeof(AnimatorRuntime));
+        add_animator_runtime_fields(*rt, nullptr, h, h, nullptr);
+    }
+    const auto& spool = eval_scratch_pool();
+    h.add(vector_heap_bytes(spool));
+    for (const auto& sc : spool) {
+        if (!sc) continue;
+        h.add(sizeof(EvalScratch));
+        h.add(vector_heap_bytes(sc->stepped));
+        h.add(vector_heap_bytes(sc->motions.list));
+        h.add(vector_heap_bytes(sc->leaves));
+        h.add(vector_heap_bytes(sc->values));
+        h.add(vector_heap_bytes(sc->ref_values));
+        h.add(vector_heap_bytes(sc->events));
+        h.add(vector_heap_bytes(sc->touched));
+        h.add(vector_heap_bytes(sc->applied_scripts));
+        h.add(vector_heap_bytes(sc->receivers));
+        h.add(vector_heap_bytes(sc->previous_slots));
+    }
+    return h;
+}
+
 }  // namespace radical::anim
 
 void radical::Animator::ensure_initialized() { anim::Animator_ensure_initialized(this); }

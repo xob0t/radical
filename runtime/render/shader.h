@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "gfx/device.h"
 #include "render/program_source.h"
 #include "serialize/object_handle.h"
@@ -390,5 +391,18 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
 // Materializes every D3D11 subprogram descriptor of a lazily-loaded StageProgram into `p.variants`
 // (used by diagnostic/probe tools that enumerate every variant of a shader).
 void expand_lazy_variants(const ShaderData& s, const StageProgram& p);
+
+class Material;
+// Read-only C-heap accounting for stats.cpp (only invoked inside log_memory()).
+struct ShaderMemoryStats {
+    HeapBytes shader_data;       // ShaderData + subshaders + passes + variants + lazy tables + blobs
+    HeapBytes material_caches;   // Material::PassCaches + PassDrawPlan + LitPasses + LegacyPrepass + MultiPass + Lightmap + Blit
+    HeapBytes frame_cache;       // FrameSegmentCache decompressed segments
+    size_t shader_data_count = 0;
+    size_t material_cache_count = 0;
+};
+void add_shader_data_memory(const ShaderData* sd, std::unordered_set<const void*>& seen_shared, HeapBytes& out);
+HeapBytes frame_shader_cache_memory();
+void add_material_pass_cache_memory(const Material* m, std::unordered_set<const void*>& seen_shared, HeapBytes& out);
 
 }  // namespace radical::render

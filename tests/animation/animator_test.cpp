@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -11701,6 +11702,126 @@ RADICAL_TEST_MAIN() {
         retire_object(sp_pivot);
         retire_object(sp_big);
         retire_object(sp_small);
+        flush_graveyard();
+    }
+
+    // anim::MemoryStats breakdown disjointness: compiled_plan and bind_cache_ref must not be
+    // double- or triple-counted inside runtimes / bind_caches / timelines.
+    {
+        auto cd = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = h("child");
+            b.attribute = 1;  // localPosition.x
+            b.type_id = int(ClassID::Transform);
+            b.custom_type = 0;
+            b.curves = 1;
+            b.first_curve = 0;
+            cd->bindings = {b};
+            cd->constants = {3.0f};
+        }
+        AnimationClip* clip = make_clip("MemStatsClip", 1.0f, true, cd);
+        anim::StateMachine sm;
+        sm.states = {state("Idle", 0)};
+        RuntimeAnimatorController* ctrl = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+
+        GameObject* root_go = make_go("MemStatsRoot", nullptr);
+        GameObject* child_go = make_go("child", root_go->transform());
+        (void)child_go;
+        auto* a = new Animator();
+        a->controller = ctrl;
+        root_go->add_component(a);
+        a->ensure_initialized();
+        anim::update(0.05f, 0.05f, 1.0f);
+
+        auto verify_disjoint = [&](const char* label) {
+            std::unordered_set<const void*> seen;
+            HeapBytes anim_bytes;
+            anim::MemoryStats anim_bd;
+            anim::add_animator_memory(a, seen, anim_bytes, &anim_bd);
+            const HeapBytes beh = vector_heap_bytes(a->behaviour_instances);
+            const size_t bd_cost = anim_bd.runtimes.cost + anim_bd.bind_caches.cost + anim_bd.timelines.cost +
+                                   anim_bd.controller_plans.cost;
+            const size_t bd_req = anim_bd.runtimes.requested + anim_bd.bind_caches.requested +
+                                  anim_bd.timelines.requested + anim_bd.controller_plans.requested;
+            const size_t bd_blks = anim_bd.runtimes.blocks + anim_bd.bind_caches.blocks + anim_bd.timelines.blocks +
+                                   anim_bd.controller_plans.blocks;
+            expect(anim_bd.runtime_count == 1 && anim_bd.bind_cache_count == 1 && anim_bd.controller_plan_count == 1,
+                   label);
+            expect(anim_bd.runtimes.cost > 0 && anim_bd.bind_caches.cost > 0 && anim_bd.controller_plans.cost > 0,
+                   label);
+            expect(anim_bytes.cost == beh.cost + bd_cost && anim_bytes.requested == beh.requested + bd_req &&
+                       anim_bytes.blocks == beh.blocks + bd_blks,
+                   label);
+        };
+
+        expect(a->runtime != nullptr && a->bind_cache != nullptr && a->runtime->compiled_plan != nullptr,
+               "anim::MemoryStats test setup populates runtime, bind_cache, and compiled_plan");
+        verify_disjoint("anim::MemoryStats breakdown is exactly disjoint (initial runtime + bind_cache + compiled_plan)");
+
+        // Trigger deactivation (releases runtime while retaining bind_cache) and test bind_cache-only disjointness,
+        // then reactivate to hit the bind_cache fast path so runtime->bind_cache_ref is also populated.
+        player::set_active(root_go, false);
+        anim::update(0.05f, 0.05f, 1.0f);
+        expect(a->runtime == nullptr && a->bind_cache != nullptr && a->bind_cache->plan != nullptr,
+               "anim::MemoryStats test deactivation retains bind_cache with plan");
+        {
+            std::unordered_set<const void*> seen;
+            HeapBytes bc_only_bytes;
+            anim::MemoryStats bc_only_bd;
+            anim::add_animator_memory(a, seen, bc_only_bytes, &bc_only_bd);
+            expect(bc_only_bd.runtime_count == 0 && bc_only_bd.bind_cache_count == 1 &&
+                       bc_only_bd.controller_plan_count == 1 && bc_only_bd.bind_caches.cost > 0 &&
+                       bc_only_bd.controller_plans.cost > 0 &&
+                       bc_only_bytes.cost == bc_only_bd.bind_caches.cost + bc_only_bd.controller_plans.cost,
+                   "anim::MemoryStats breakdown is exactly disjoint (bind_cache-only + compiled_plan)");
+        }
+        player::set_active(root_go, true);
+        a->ensure_initialized();
+        anim::update(0.05f, 0.05f, 1.0f);
+        expect(a->runtime != nullptr && a->runtime->bind_cache_ref != nullptr &&
+                   a->runtime->compiled_plan != nullptr,
+               "anim::MemoryStats test reactivation populates runtime->bind_cache_ref");
+        verify_disjoint("anim::MemoryStats breakdown is exactly disjoint (with runtime->bind_cache_ref hit)");
+
+        // Verify behaviour_instances + shared controller plan deduplication across Animator and Controller.
+        a->behaviour_instances.reserve(4);
+        a->behaviour_instances.push_back({1, 2});
+        verify_disjoint("anim::MemoryStats breakdown accounts cleanly for behaviour_instances");
+        {
+            std::unordered_set<const void*> seen;
+            HeapBytes total;
+            anim::MemoryStats bd;
+            anim::add_animator_memory(a, seen, total, &bd);
+            anim::add_controller_plan_memory(ctrl, seen, total, &bd);
+            const size_t beh_cost = vector_heap_bytes(a->behaviour_instances).cost;
+            const size_t bd_cost = bd.runtimes.cost + bd.bind_caches.cost + bd.timelines.cost + bd.controller_plans.cost;
+            expect(bd.controller_plan_count == 1 && total.cost == beh_cost + bd_cost,
+                   "anim::MemoryStats deduplicates shared compiled_plan across Animator and Controller");
+        }
+
+        // Verify TimelineRuntime with unseen compiled_plan + bind_cache_ref does not double-count into timelines.
+        {
+            auto* ta = new Animator();
+            ta->timeline = std::make_unique<anim::TimelineRuntime>();
+            ta->timeline->rt.compiled_plan = a->runtime->compiled_plan;
+            ta->timeline->rt.bind_cache_ref = a->bind_cache;
+            std::unordered_set<const void*> seen;
+            HeapBytes tl_bytes;
+            anim::MemoryStats tl_bd;
+            anim::add_animator_memory(ta, seen, tl_bytes, &tl_bd);
+            const size_t tl_bd_cost = tl_bd.runtimes.cost + tl_bd.bind_caches.cost + tl_bd.timelines.cost +
+                                      tl_bd.controller_plans.cost;
+            expect(tl_bd.timeline_count == 1 && tl_bd.bind_cache_count == 1 && tl_bd.controller_plan_count == 1 &&
+                       tl_bd.timelines.cost > 0 && tl_bd.bind_caches.cost > 0 && tl_bd.controller_plans.cost > 0 &&
+                       tl_bytes.cost == tl_bd_cost,
+                   "anim::MemoryStats timeline breakdown is exactly disjoint from bind_caches and controller_plans");
+            delete ta;
+        }
+
+        player::destroy_immediate(root_go);
+        retire_object(ctrl);
+        retire_object(clip);
         flush_graveyard();
     }
 
