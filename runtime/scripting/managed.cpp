@@ -28,6 +28,7 @@ size_t g_cached_ptr_offset = 0;
 namespace {
 
 FieldInfo* g_cached_ptr_field = nullptr;
+std::atomic<FieldInfo*> g_inner_exception_field{nullptr};
 ExceptionTable g_exceptions;
 // Any thread may record an exception (a managed callback on a worker, a finalizer): the table is changed under this
 // lock, on the slow path only. Exactly one caller sees a record as new, so each distinct exception is logged once.
@@ -67,6 +68,38 @@ void collect_images() {
     }
 }
 
+const Il2CppImage* find_corelib_image() {
+    // dn2cpp (.NET CoreLib) defines BCL types in System.Private.CoreLib.dll even when a mscorlib.dll
+    // facade assembly is also loaded; Unity IL2CPP uses mscorlib.dll.
+    if (const Il2CppImage* img = find_image("System.Private.CoreLib.dll")) return img;
+    return find_image("mscorlib.dll");
+}
+
+FieldInfo* inner_exception_field(Il2CppException* exc) {
+    if (FieldInfo* cached = g_inner_exception_field.load(std::memory_order_acquire)) return cached;
+    if (!il2cpp::il2cpp_class_get_field_from_name) return nullptr;
+    FieldInfo* found = nullptr;
+    auto try_class = [&](Il2CppClass* ek) {
+        if (!found && ek) found = il2cpp::il2cpp_class_get_field_from_name(ek, "_innerException");
+    };
+    // Unity IL2CPP keeps System.Exception in mscorlib.dll; dn2cpp (.NET CoreLib) keeps it in
+    // System.Private.CoreLib.dll (even when a mscorlib.dll facade assembly is also loaded).
+    try_class(find_class("mscorlib.dll", "System", "Exception"));
+    try_class(find_class("System.Private.CoreLib.dll", "System", "Exception"));
+    try_class(find_class("System", "Exception"));
+    if (!found && exc && il2cpp::il2cpp_object_get_class) {
+        // Fallback when no assembly table exposes System.Exception by name: walk exc's parent chain
+        // to the base-most class exposing _innerException (System.Exception).
+        Il2CppClass* cur = il2cpp::il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(exc));
+        for (int depth = 0; cur && depth < 128; ++depth) {
+            if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(cur, "_innerException")) found = f;
+            cur = il2cpp::il2cpp_class_get_parent ? il2cpp::il2cpp_class_get_parent(cur) : nullptr;
+        }
+    }
+    if (found) g_inner_exception_field.store(found, std::memory_order_release);
+    return found;
+}
+
 }  // namespace
 
 Il2CppClass* find_class(const char* ns, const char* name) {
@@ -78,7 +111,8 @@ Il2CppClass* find_class(const char* ns, const char* name) {
 
 void raise(const char* ns, const char* name, const std::string& message) {
     Il2CppClass* k = find_class(ns, name);
-    const Il2CppImage* image = k ? il2cpp::il2cpp_class_get_image(k) : find_image("mscorlib.dll");
+    const Il2CppImage* image = k ? il2cpp::il2cpp_class_get_image(k) : nullptr;
+    if (!image) image = find_corelib_image();
     il2cpp::il2cpp_raise_exception(il2cpp::il2cpp_exception_from_name_msg(image, ns, name, message.c_str()));
     std::abort();  // il2cpp_raise_exception unwinds into managed code and never returns
 }
@@ -187,6 +221,8 @@ int32_t default_execution_order(Il2CppClass* klass) {
 }
 
 bool init() {
+    g_images.clear();
+    g_inner_exception_field.store(nullptr, std::memory_order_release);
     classes.object = find_class("UnityEngine", "Object");
     classes.game_object = find_class("UnityEngine", "GameObject");
     classes.component = find_class("UnityEngine", "Component");
@@ -1063,12 +1099,10 @@ void deliver_worker_logs() {
     RERROR("managed", "exception in %s [%s]: %s", what, first_phase.c_str(), message);
     RERROR("managed", "  managed stack:\n%s", !stack.empty() ? stack.c_str() : "  (empty)");
     // The inner exceptions (a TypeInitializationException says only which type's initializer threw).
-    static FieldInfo* inner_field = nullptr;
-    if (!inner_field)
-        if (Il2CppClass* ek = find_class("mscorlib.dll", "System", "Exception"))
-            inner_field = il2cpp::il2cpp_class_get_field_from_name(ek, "_innerException");
+    FieldInfo* inner_field = inner_exception_field(exc);
     Il2CppObject* inner = nullptr;
-    if (inner_field) il2cpp::il2cpp_field_get_value(reinterpret_cast<Il2CppObject*>(exc), inner_field, &inner);
+    if (inner_field && exc && il2cpp::il2cpp_field_get_value)
+        il2cpp::il2cpp_field_get_value(reinterpret_cast<Il2CppObject*>(exc), inner_field, &inner);
     for (int depth = 1; inner && depth <= 4; depth++) {
         char inner_message[4096];
         inner_message[0] = '\0';
@@ -1082,6 +1116,19 @@ void deliver_worker_logs() {
         il2cpp::il2cpp_field_get_value(inner, inner_field, &next);
         inner = next;
     }
+}
+
+void reset_for_test() {
+    g_images.clear();
+    g_inner_exception_field.store(nullptr, std::memory_order_release);
+    g_cached_ptr_field = nullptr;
+    detail::g_cached_ptr_offset = 0;
+    classes = Classes{};
+    g_call_log_callback = nullptr;
+    g_call_log_callback_resolved = false;
+    g_log_callback_defined.store(false, std::memory_order_release);
+    std::lock_guard<platform::Mutex> lock(g_exceptions_mutex);
+    g_exceptions.clear();
 }
 
 int dispatch_depth() { return profile::on_main() ? g_main_dispatch_depth : t_dispatch_depth; }

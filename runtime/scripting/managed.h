@@ -49,6 +49,9 @@ extern Classes classes;
 
 // Call once after il2cpp_init. Finds the engine classes and UnityEngine.Object.m_CachedPtr.
 bool init();
+// TEST-ONLY: clears cached images, exception records, and resolved field/method pointers so a unit test
+// can swap fake IL2CPP/dn2cpp runtimes cleanly within one process.
+void reset_for_test();
 
 Il2CppClass* find_class(const char* ns, const char* name);
 // Throws a managed exception of class ns.name with `message` out of the icall that calls it, as Unity's native code

@@ -676,6 +676,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     LIBS radical_native_thread radical_lz4)
   radical_add_test(texture_budget SOURCES tests/core/texture_budget_test.cpp runtime/render/texture_budget.cpp)
   radical_add_test(exception_table SOURCES tests/scripting/exception_table_test.cpp)
+  radical_add_test(exception_logging SOURCES tests/scripting/exception_logging_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(unity_math SOURCES tests/core/unity_math_test.cpp runtime/core/unity_math.cpp)
   # Float sin, cos, atan2, pow ... that are the same bits on every platform: C99's special values, an ulp of the
   # libm's, and a digest of results that must be one constant everywhere.
