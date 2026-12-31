@@ -8608,6 +8608,509 @@ RADICAL_TEST_MAIN() {
         }
     }
 
+    // 46. write_pose single-mutation fast path, self-write physics_dirty suppression, stationary awake skip,
+    //     and joint anchor sync fast path (bit-exact parity against RADICAL_PHYSICS2D_SUBSTEP_CACHE=0).
+    {
+        // Clean up any leaked scene GameObjects from earlier tests so counters measure only section 46's bodies.
+        {
+            std::vector<GameObject*> leftovers;
+            {
+                auto snap = objects_of_class_raw(ClassID::GameObject);
+                for (Object* o : snap) {
+                    if (o && !o->destroyed && !o->persistent_asset) leftovers.push_back(static_cast<GameObject*>(o));
+                }
+            }
+            for (GameObject* go : leftovers) destroy(go);
+            flush_graveyard();
+        }
+        auto quat_z_deg = [](float deg) -> Quaternion {
+            const float half = deg * 0.5f * (3.14159265359f / 180.0f);
+            return {0.0f, 0.0f, std::sin(half), std::cos(half)};
+        };
+        auto near_f = [](float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; };
+        auto bits_eq = [](float a, float b) {
+            uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &a, sizeof(ba));
+            std::memcpy(&bb, &b, sizeof(bb));
+            return ba == bb;
+        };
+
+        // 46a. Transform::set_local_pose single-mutation semantics and bit-exact parity across root, parented
+        //      (translated, rotated, uniformly scaled, non-uniformly scaled, negatively scaled, deep), and
+        //      nested Rigidbody2D hierarchies.
+        {
+            begin();
+            // Direct unit check of Transform::set_local_pose vs set_position + set_rotation.
+            GameObject* p_ref = make_go("slp_p_ref", {3.5f, -2.25f, 1.0f});
+            p_ref->transform()->set_local_rotation(quat_z_deg(37.0f));
+            set_scale(p_ref, {-2.0f, 2.0f, 1.0f});
+            GameObject* c_ref = make_go("slp_c_ref", {1.0f, 0.5f, 0.25f});
+            c_ref->transform()->set_parent(p_ref->transform(), false);
+            add_box(c_ref, {1, 1});
+
+            GameObject* p_fast = make_go("slp_p_fast", {3.5f, -2.25f, 1.0f});
+            p_fast->transform()->set_local_rotation(quat_z_deg(37.0f));
+            set_scale(p_fast, {-2.0f, 2.0f, 1.0f});
+            GameObject* c_fast = make_go("slp_c_fast", {1.0f, 0.5f, 0.25f});
+            c_fast->transform()->set_parent(p_fast->transform(), false);
+            add_box(c_fast, {1, 1});
+
+            sync_transforms();
+            c_fast->transform()->set_has_changed(false);
+            const uint64_t tgen0 = transform_change_generation();
+            const uint64_t pgen0 = physics_transform_change_generation();
+            const Vector3 target_wp{7.25f, -4.5f, 0.25f};
+            const Quaternion target_wr = quat_z_deg(-63.0f);
+            c_ref->transform()->set_position(target_wp);
+            c_ref->transform()->set_rotation(target_wr);
+            const uint64_t tgen1 = transform_change_generation();
+            const uint64_t pgen1 = physics_transform_change_generation();
+            const Vector3 fast_lp = p_fast->transform()->inverse_transform_point(target_wp);
+            const Quaternion fast_lr = c_fast->transform()->local_rotation_from_world(target_wr);
+            const bool did_change = c_fast->transform()->set_local_pose(true, fast_lp, true, fast_lr, true);
+            const uint64_t tgen2 = transform_change_generation();
+            const uint64_t pgen2 = physics_transform_change_generation();
+            const Affine w_ref = world_affine(c_ref->transform());
+            const Affine w_fast = world_affine(c_fast->transform());
+            expect(did_change && (tgen1 - tgen0) == 2 && (tgen2 - tgen1) == 1 && (pgen1 > pgen0) && (pgen2 == pgen1) &&
+                       !c_fast->transform()->physics_dirty() && c_fast->transform()->has_changed() &&
+                       bits_eq(c_ref->transform()->local_position.x, c_fast->transform()->local_position.x) &&
+                       bits_eq(c_ref->transform()->local_position.y, c_fast->transform()->local_position.y) &&
+                       bits_eq(c_ref->transform()->local_position.z, c_fast->transform()->local_position.z) &&
+                       bits_eq(c_ref->transform()->local_rotation.x, c_fast->transform()->local_rotation.x) &&
+                       bits_eq(c_ref->transform()->local_rotation.y, c_fast->transform()->local_rotation.y) &&
+                       bits_eq(c_ref->transform()->local_rotation.z, c_fast->transform()->local_rotation.z) &&
+                       bits_eq(c_ref->transform()->local_rotation.w, c_fast->transform()->local_rotation.w) &&
+                       bits_eq(w_ref.a, w_fast.a) && bits_eq(w_ref.b, w_fast.b) && bits_eq(w_ref.c, w_fast.c) &&
+                       bits_eq(w_ref.d, w_fast.d) && bits_eq(w_ref.tx, w_fast.tx) && bits_eq(w_ref.ty, w_fast.ty),
+                   "46a: Transform::set_local_pose matches set_position+set_rotation bit-for-bit in 1 mutation and suppresses physics_dirty");
+            destroy(c_fast);
+            destroy(p_fast);
+            destroy(c_ref);
+            destroy(p_ref);
+            flush_graveyard();
+
+            // Multi-hierarchy write_pose simulation parity: cache ON vs cache OFF must match bit-for-bit.
+            struct BodySnap {
+                Vector3 lp;
+                Quaternion lr;
+                Vector3 wp;
+                Quaternion wr;
+                Affine wa;
+            };
+            auto run_hierarchies = [&](bool cache_enabled) -> std::vector<BodySnap> {
+                begin();
+                set_substep_cache_enabled_for_test(cache_enabled);
+                settings().gravity = {0.0f, -9.81f};
+                settings().auto_sync_transforms = true;
+                std::vector<GameObject*> all_gos;
+                std::vector<GameObject*> tracked;
+                auto add_tracked = [&](GameObject* go, int body_type, Vector2 vel, float ang_vel) {
+                    auto* rb = add_body(go, body_type);
+                    add_box(go, {1.0f, 1.0f});
+                    set_body_velocity(rb, vel);
+                    set_body_angular_velocity(rb, ang_vel);
+                    tracked.push_back(go);
+                    all_gos.push_back(go);
+                    return rb;
+                };
+
+                // 1. Root dynamic body.
+                add_tracked(make_go("root_dyn", {0.0f, 5.0f, 0.5f}), 0, {3.0f, 1.5f}, 120.0f);
+
+                // 2. Translated + rotated + uniformly scaled parent.
+                GameObject* p_uni = make_go("p_uni", {10.0f, 2.0f, 0.0f});
+                p_uni->transform()->set_local_rotation(quat_z_deg(25.0f));
+                set_scale(p_uni, {2.0f, 2.0f, 2.0f});
+                all_gos.push_back(p_uni);
+                GameObject* b_uni = make_go("b_uni", {1.0f, 0.5f, 0.0f});
+                b_uni->transform()->set_parent(p_uni->transform(), false);
+                add_tracked(b_uni, 0, {-2.0f, 3.0f}, -90.0f);
+
+                // 3. Non-uniformly scaled parent (non-rigid: must NOT take rigid shortcut, still bit-exact).
+                GameObject* p_nonuni = make_go("p_nonuni", {-10.0f, 4.0f, 0.0f});
+                set_scale(p_nonuni, {2.0f, 1.0f, 1.0f});
+                all_gos.push_back(p_nonuni);
+                GameObject* b_nonuni = make_go("b_nonuni", {0.5f, 0.5f, 0.0f});
+                b_nonuni->transform()->set_parent(p_nonuni->transform(), false);
+                add_tracked(b_nonuni, 0, {1.5f, -1.0f}, 75.0f);
+
+                // 4. Negatively scaled parent (-1, 1, 1) and (-2, -2, 1) in a 3-level chain.
+                GameObject* p_neg1 = make_go("p_neg1", {20.0f, 0.0f, 0.0f});
+                set_scale(p_neg1, {-1.0f, 1.0f, 1.0f});
+                all_gos.push_back(p_neg1);
+                GameObject* p_neg2 = make_go("p_neg2", {1.0f, 2.0f, 0.0f});
+                p_neg2->transform()->set_local_rotation(quat_z_deg(-40.0f));
+                set_scale(p_neg2, {-2.0f, -2.0f, 1.0f});
+                p_neg2->transform()->set_parent(p_neg1->transform(), false);
+                all_gos.push_back(p_neg2);
+                GameObject* b_neg = make_go("b_neg", {0.25f, -0.5f, 0.0f});
+                b_neg->transform()->set_parent(p_neg2->transform(), false);
+                add_tracked(b_neg, 0, {2.5f, 2.0f}, 145.0f);
+
+                // 5. Nested Rigidbody2Ds: Dynamic parent -> Kinematic child + Dynamic child.
+                GameObject* nested_p = make_go("nested_p", {30.0f, 6.0f, 0.0f});
+                add_tracked(nested_p, 0, {4.0f, 0.0f}, 60.0f);
+                GameObject* nested_kin = make_go("nested_kin", {2.0f, 0.0f, 0.0f});
+                nested_kin->transform()->set_parent(nested_p->transform(), false);
+                add_tracked(nested_kin, 1, {0.0f, 0.0f}, 0.0f);
+                GameObject* nested_dyn = make_go("nested_dyn", {0.0f, 2.0f, 0.0f});
+                nested_dyn->transform()->set_parent(nested_p->transform(), false);
+                add_tracked(nested_dyn, 0, {-1.0f, 2.0f}, -45.0f);
+
+                std::vector<BodySnap> snaps;
+                for (int s = 0; s < 8; s++) {
+                    simulate(1.0f / 60.0f);
+                    for (GameObject* g : tracked) {
+                        Transform* t = g->transform();
+                        snaps.push_back({t->local_position, t->local_rotation, t->position(), t->rotation(),
+                                         world_affine(t)});
+                    }
+                }
+                for (size_t i = all_gos.size(); i-- > 0;) destroy(all_gos[i]);
+                flush_graveyard();
+                return snaps;
+            };
+            const auto ref = run_hierarchies(false);
+            const auto opt = run_hierarchies(true);
+            bool exact = ref.size() == opt.size();
+            for (size_t i = 0; exact && i < ref.size(); i++) {
+                exact = bits_eq(ref[i].lp.x, opt[i].lp.x) && bits_eq(ref[i].lp.y, opt[i].lp.y) &&
+                        bits_eq(ref[i].lp.z, opt[i].lp.z) && bits_eq(ref[i].lr.x, opt[i].lr.x) &&
+                        bits_eq(ref[i].lr.y, opt[i].lr.y) && bits_eq(ref[i].lr.z, opt[i].lr.z) &&
+                        bits_eq(ref[i].lr.w, opt[i].lr.w) && bits_eq(ref[i].wp.x, opt[i].wp.x) &&
+                        bits_eq(ref[i].wp.y, opt[i].wp.y) && bits_eq(ref[i].wp.z, opt[i].wp.z) &&
+                        bits_eq(ref[i].wr.x, opt[i].wr.x) && bits_eq(ref[i].wr.y, opt[i].wr.y) &&
+                        bits_eq(ref[i].wr.z, opt[i].wr.z) && bits_eq(ref[i].wr.w, opt[i].wr.w) &&
+                        bits_eq(ref[i].wa.a, opt[i].wa.a) && bits_eq(ref[i].wa.b, opt[i].wa.b) &&
+                        bits_eq(ref[i].wa.c, opt[i].wa.c) && bits_eq(ref[i].wa.d, opt[i].wa.d) &&
+                        bits_eq(ref[i].wa.tx, opt[i].wa.tx) && bits_eq(ref[i].wa.ty, opt[i].wa.ty);
+            }
+            expect(exact, "46a: write_pose fast path matches uncached Transforms and world_affine bit-for-bit across all hierarchies");
+        }
+
+        // 46b. write_pose() suppresses self-inflicted pose_sync() dirty storms for leaf & child-collider bodies,
+        //      skips stationary awake bodies, and still picks up external edits, parent moves, child collider moves,
+        //      child Rigidbody2Ds, and interpolation restore/external edits.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(true);
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = true;
+            const ContactFilter all_filter{};
+
+            // 1. Leaf dynamic body + parented body with child Collider2D and visual child + stationary awake Kinematic.
+            GameObject* leaf_go = make_go("leaf_dyn", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* leaf_rb = add_body(leaf_go, 0);
+            Collider2D* leaf_col = add_box(leaf_go, {1.0f, 1.0f});
+            set_body_velocity(leaf_rb, {5.0f, 0.0f});
+            set_body_angular_velocity(leaf_rb, 90.0f);
+
+            GameObject* room = make_go("room_root", {20.0f, 0.0f, 0.0f});
+            GameObject* host_go = make_go("host_dyn", {0.0f, 0.0f, 0.0f});
+            host_go->transform()->set_parent(room->transform(), false);
+            Rigidbody2D* host_rb = add_body(host_go, 0);
+            Collider2D* host_col = add_box(host_go, {1.0f, 1.0f});
+            GameObject* child_col_go = make_go("host_child_col", {2.0f, 0.0f, 0.0f});
+            child_col_go->transform()->set_parent(host_go->transform(), false);
+            Collider2D* child_col = add_box(child_col_go, {1.0f, 1.0f});
+            GameObject* vis_child = make_go("host_visual_child", {0.0f, 1.0f, 0.0f});
+            vis_child->transform()->set_parent(host_go->transform(), false);
+            set_body_velocity(host_rb, {3.0f, 1.0f});
+            set_body_angular_velocity(host_rb, 45.0f);
+
+            // Stationary awake Kinematic body and NeverSleep stationary Dynamic body.
+            GameObject* kin_still_go = make_go("kin_still", {-20.0f, 0.0f, 0.0f});
+            Rigidbody2D* kin_still_rb = add_body(kin_still_go, 1);
+            add_box(kin_still_go, {1.0f, 1.0f});
+            GameObject* never_sleep_go = make_go("never_sleep", {-30.0f, 0.0f, 0.0f});
+            Rigidbody2D* never_sleep_rb = add_body(never_sleep_go, 0);
+            never_sleep_rb->sleep_mode = 0;  // NeverSleep
+            add_box(never_sleep_go, {1.0f, 1.0f});
+
+            // Initial step settles world + caches.
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            const uint64_t walks0 = pose_sync_walks_for_test();
+            const uint64_t visits0 = pose_sync_dirty_visits_for_test();
+            const uint64_t writes0 = write_pose_calls_for_test();
+
+            // Run 5 steps with repeated queries in between: ONLY the 2 moving bodies call write_pose (10 total,
+            // NOT 20 — the 2 stationary awake bodies skip write_pose), and pose_sync performs ZERO walks/visits!
+            for (int i = 0; i < 5; i++) {
+                simulate(1.0f / 60.0f);
+                const Vector3 lp = leaf_go->transform()->position();
+                auto ov_leaf = overlap_point({lp.x, lp.y}, all_filter);
+                expect(ov_leaf.size() == 1 && ov_leaf[0] == leaf_col,
+                       "46b: moving leaf body query hits updated position without pose_sync walk");
+                const Vector3 hp = host_go->transform()->position();
+                auto ov_host = overlap_point({hp.x, hp.y}, all_filter);
+                expect(ov_host.size() == 1 && ov_host[0] == host_col,
+                       "46b: moving host body with child collider hits updated position without pose_sync walk");
+                const Vector3 cp = child_col_go->transform()->position();
+                auto ov_child = overlap_point({cp.x, cp.y}, all_filter);
+                expect(ov_child.size() == 1 && ov_child[0] == child_col,
+                       "46b: child collider riding suppressed host body hits updated rotated world position");
+            }
+            expect(pose_sync_walks_for_test() == walks0 && pose_sync_dirty_visits_for_test() == visits0,
+                   "46b: moving leaf + child-collider bodies trigger 0 pose_sync walks and 0 dirty visits across steps & queries");
+            const uint64_t writes_delta = write_pose_calls_for_test() - writes0;
+            expect(writes_delta == 10 && kin_still_rb->body->IsAwake() && never_sleep_rb->body->IsAwake(),
+                   ("46b: stationary awake Kinematic and NeverSleep Dynamic bodies skip write_pose() completely (writes=" +
+                    std::to_string(writes_delta) + ", kin_awake=" + std::to_string(kin_still_rb->body->IsAwake()) +
+                    ", ns_awake=" + std::to_string(never_sleep_rb->body->IsAwake()) + ")")
+                       .c_str());
+
+            // Giving the stationary Kinematic body velocity wakes write_pose immediately.
+            set_body_velocity(kin_still_rb, {6.0f, 0.0f});
+            simulate(1.0f / 60.0f);
+            expect(kin_still_go->transform()->position().x > -19.95f,
+                   "46b: stationary Kinematic body resumes write_pose immediately when velocity becomes non-zero");
+            set_body_velocity(kin_still_rb, {0.0f, 0.0f});
+
+            // External edit on leaf body after suppressed steps is picked up immediately.
+            leaf_go->transform()->set_position({-50.0f, 10.0f, 0.0f});
+            auto ov_ext = overlap_point({-50.0f, 10.0f}, all_filter);
+            expect(ov_ext.size() == 1 && ov_ext[0] == leaf_col && near_f(body_pose(leaf_rb).x, -50.0f, 1e-4f),
+                   "46b: external Transform edit after suppressed write_pose immediately moves body and query");
+
+            // External edit on child_col_go after suppressed host steps immediately rebuilds child_col at new offset.
+            child_col_go->transform()->set_local_position({0.0f, 4.0f, 0.0f});
+            const Vector3 new_cp = child_col_go->transform()->position();
+            auto ov_child_moved = overlap_point({new_cp.x, new_cp.y}, all_filter);
+            expect(ov_child_moved.size() == 1 && ov_child_moved[0] == child_col,
+                   "46b: moving child Collider2D after suppressed host write_pose rebuilds child fixtures accurately");
+
+            // Moving room ancestor after suppressed host steps immediately moves host body + colliders.
+            const Vector3 hp_before_room = host_go->transform()->position();
+            room->transform()->set_position({60.0f, 0.0f, 0.0f});
+            auto ov_room = overlap_point({hp_before_room.x + 40.0f, hp_before_room.y}, all_filter);
+            expect(ov_room.size() == 1 && ov_room[0] == host_col,
+                   "46b: moving ancestor after suppressed write_pose immediately updates descendant body");
+
+            // Interpolated body: fixed_update -> frame_update -> queries -> reset_interpolation -> fixed_update
+            // performs zero pose_sync walks in steady state and preserves external script edits during interpolation.
+            leaf_rb->interpolation = 1;
+            set_body_velocity(leaf_rb, {10.0f, 0.0f});
+            set_body_angular_velocity(leaf_rb, 30.0f);
+            set_body_velocity(host_rb, {0.0f, 0.0f});
+            set_body_angular_velocity(host_rb, 0.0f);
+            double sim_t = 0.0;
+            reset_interpolation();
+            fixed_update(0.02f, sim_t);
+            sim_t += 0.02;
+            sync_transforms();
+            const uint64_t walks_interp0 = pose_sync_walks_for_test();
+            for (int i = 0; i < 4; i++) {
+                frame_update(0.01f, sim_t - 0.01);
+                Hit h;
+                (void)raycast_first({-60.0f, 10.0f}, {1.0f, 0.0f}, 30.0f, all_filter, h);
+                reset_interpolation();
+                fixed_update(0.02f, sim_t);
+                sim_t += 0.02;
+            }
+            expect(pose_sync_walks_for_test() == walks_interp0,
+                   "46b: interpolated body steady-state fixed_update/frame_update/query/reset_interpolation does 0 pose_sync walks");
+            // External edit during displayed interpolation must NOT be clobbered by reset_interpolation.
+            frame_update(0.01f, sim_t - 0.01);
+            leaf_go->transform()->set_position({-80.0f, 15.0f, 0.0f});
+            reset_interpolation();
+            expect(near_f(leaf_go->transform()->position().x, -80.0f, 1e-4f) &&
+                       near_f(leaf_go->transform()->position().y, 15.0f, 1e-4f),
+                   "46b: external Transform edit during suppressed write_visual_pose is preserved across reset_interpolation");
+
+            // Child Rigidbody2D under moving parent Rigidbody2D still dirties & updates accurately.
+            GameObject* np_go = make_go("nested_parent_46b", {0.0f, 40.0f, 0.0f});
+            Rigidbody2D* np_rb = add_body(np_go, 0);
+            add_box(np_go, {1.0f, 1.0f});
+            GameObject* nc_go = make_go("nested_child_46b", {2.0f, 0.0f, 0.0f});
+            nc_go->transform()->set_parent(np_go->transform(), false);
+            Rigidbody2D* nc_rb = add_body(nc_go, 1);  // Kinematic child rides awake Dynamic parent
+            Collider2D* nc_col = add_box(nc_go, {1.0f, 1.0f});
+            set_body_velocity(np_rb, {12.0f, 0.0f});
+            simulate(1.0f / 60.0f);
+            const Vector3 nc_pos0 = nc_go->transform()->position();
+            simulate(1.0f / 60.0f);
+            const Vector3 nc_pos1 = nc_go->transform()->position();
+            auto ov_nc = overlap_point({nc_pos1.x, nc_pos1.y}, all_filter);
+            expect(nc_pos1.x > nc_pos0.x + 0.1f && ov_nc.size() == 1 && ov_nc[0] == nc_col,
+                   "46b: child Rigidbody2D under moving parent Rigidbody2D stays tracked and queryable");
+            (void)nc_rb;
+
+            destroy(nc_go);
+            destroy(np_go);
+            destroy(never_sleep_go);
+            destroy(kin_still_go);
+            destroy(vis_child);
+            destroy(child_col_go);
+            destroy(host_go);
+            destroy(room);
+            destroy(leaf_go);
+            flush_graveyard();
+        }
+
+        // 46c. sync_joints() skips anchor recomputation on pure Box2D swinging/rotating HingeJoint2D / SpringJoint2D /
+        //      TargetJoint2D steps (under both autoSyncTransforms=true and false, even when unrelated bodies move),
+        //      and immediately updates anchors when scale, parent scale, or non-uniform parent shear changes.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(true);
+            settings().gravity = {0.0f, -9.81f};
+            settings().auto_sync_transforms = false;
+            const ContactFilter all_filter{};
+
+            // Swinging HingeJoint2D chain (2 links) + SpringJoint2D + TargetJoint2D + unrelated mover.
+            GameObject* chain_parent = make_go("chain_parent", {0.0f, 0.0f, 0.0f});
+            GameObject* link1_go = make_go("link1", {2.0f, 0.0f, 0.0f});
+            link1_go->transform()->set_parent(chain_parent->transform(), false);
+            Rigidbody2D* link1_rb = add_body(link1_go, 0);
+            add_box(link1_go, {1.0f, 0.5f});
+            auto* hinge1 = new Joint2D(ClassID::HingeJoint2D);
+            hinge1->anchor = {-1.0f, 0.0f};
+            hinge1->connected_anchor = {1.0f, 0.0f};
+            hinge1->auto_configure_connected_anchor = false;
+            link1_go->add_component(hinge1);
+
+            GameObject* link2_go = make_go("link2", {4.0f, 0.0f, 0.0f});
+            link2_go->transform()->set_parent(chain_parent->transform(), false);
+            Rigidbody2D* link2_rb = add_body(link2_go, 0);
+            add_box(link2_go, {1.0f, 0.5f});
+            auto* hinge2 = new Joint2D(ClassID::HingeJoint2D);
+            hinge2->connected_body_id = link1_rb->instance_id;
+            hinge2->anchor = {-1.0f, 0.0f};
+            hinge2->connected_anchor = {1.0f, 0.0f};
+            hinge2->auto_configure_connected_anchor = false;
+            link2_go->add_component(hinge2);
+
+            GameObject* spring_go = make_go("swing_spring", {10.0f, 0.0f, 0.0f});
+            Rigidbody2D* spring_rb = add_body(spring_go, 0);
+            add_box(spring_go, {1.0f, 1.0f});
+            Joint2D* spring = add_spring(spring_go, nullptr, {0.5f, 0.0f}, {9.0f, 2.0f}, 2.0f, 4.0f, true);
+            spring->auto_configure_connected_anchor = false;
+            spring->auto_configure_distance = false;
+
+            GameObject* target_go = make_go("swing_target", {20.0f, 0.0f, 0.0f});
+            Rigidbody2D* target_rb = add_body(target_go, 0);
+            add_box(target_go, {1.0f, 1.0f});
+            auto* tj = new Joint2D(ClassID::TargetJoint2D);
+            tj->anchor = {0.4f, 0.0f};
+            tj->target = {22.0f, 1.0f};
+            tj->auto_configure_target = false;
+            target_go->add_component(tj);
+
+            GameObject* unrelated_go = make_go("unrelated_mover", {-20.0f, 0.0f, 0.0f});
+            add_box(unrelated_go, {1.0f, 1.0f});
+
+            // Initial step creates all joints and settles versions.
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            const uint64_t jcalls0 = joint_sync_calls_for_test();
+            const uint64_t walks0 = pose_sync_walks_for_test();
+
+            // Simulate 8 swinging steps under autoSyncTransforms=false with raycasts AND unrelated Transform moves:
+            // bodies actively translate and rotate, yet ZERO joint anchor recomputations occur!
+            const float ang1_before = transform_pose(link1_go->transform()).angle;
+            for (int i = 0; i < 8; i++) {
+                simulate(1.0f / 60.0f);
+                Hit h;
+                (void)raycast_first({-5.0f, 0.0f}, {1.0f, 0.0f}, 30.0f, all_filter, h);
+                if (i == 3) {
+                    // External move of an unrelated physics Transform bumps physics_transform_change_generation():
+                    // sync_joints still skips all 4 swinging joints via joint_effective_version!
+                    unrelated_go->transform()->set_position({-21.0f, 0.0f, 0.0f});
+                    (void)raycast_first({-25.0f, 0.0f}, {1.0f, 0.0f}, 10.0f, all_filter, h);
+                }
+            }
+            const float ang1_after = transform_pose(link1_go->transform()).angle;
+            expect(std::fabs(ang1_after - ang1_before) > 0.05f && joint_sync_calls_for_test() == jcalls0,
+                   "46c: actively swinging Hinge/Spring/Target joints trigger 0 sync_joints anchor recomputations under autoSyncTransforms=false (even with unrelated moves)");
+
+            // Same under autoSyncTransforms=true + pure external rotation on a rigid jointed body.
+            settings().auto_sync_transforms = true;
+            sync_transforms();
+            const uint64_t jcalls_auto = joint_sync_calls_for_test();
+            const uint64_t walks_auto = pose_sync_walks_for_test();
+            for (int i = 0; i < 4; i++) {
+                simulate(1.0f / 60.0f);
+                Hit h;
+                (void)raycast_first({-5.0f, 0.0f}, {1.0f, 0.0f}, 30.0f, all_filter, h);
+            }
+            expect(pose_sync_walks_for_test() == walks_auto && joint_sync_calls_for_test() == jcalls_auto,
+                   ("46c: swinging joints under autoSyncTransforms=true trigger 0 pose_sync walks and 0 sync_joints calls (walks=" +
+                    std::to_string(pose_sync_walks_for_test() - walks_auto) +
+                    ", jcalls=" + std::to_string(joint_sync_calls_for_test() - jcalls_auto) + ")")
+                       .c_str());
+
+            // Pure external rotation on spring_go does NOT change unrotated joint basis -> 0 sync_joints calls.
+            spring_go->transform()->set_rotation(quat_z_deg(33.0f));
+            sync_transforms();
+            expect(joint_sync_calls_for_test() == jcalls_auto,
+                   "46c: pure external rotation of rigid jointed body skips redundant sync_joints");
+
+            // Scaling spring_go 1x -> 2x under autoSyncTransforms=false + query, then back 2x -> 1x under
+            // autoSyncTransforms=true + sync_transforms() must update anchors BOTH ways!
+            settings().auto_sync_transforms = false;
+            spring_rb->body->SetAwake(false);
+            set_scale(spring_go, {2.0f, 2.0f, 1.0f});
+            (void)overlap_point({10.0f, 0.0f}, all_filter);
+            expect(near_f(spring->built_anchor_a.x, 1.0f, 1e-4f) && spring_rb->body->IsAwake(),
+                   "46c: scaling SpringJoint2D under autoSyncTransforms=false updates anchor to 1.0 and wakes body");
+            settings().auto_sync_transforms = true;
+            set_scale(spring_go, {1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(near_f(spring->built_anchor_a.x, 0.5f, 1e-4f),
+                   "46c: restoring SpringJoint2D scale back to 1.0 under autoSyncTransforms=true updates anchor back to 0.5");
+
+            // Scaling chain_parent immediately updates both hinge1 and hinge2 anchors.
+            set_scale(chain_parent, {2.0f, 2.0f, 1.0f});
+            sync_transforms();
+            expect(near_f(hinge1->built_anchor_a.x, -2.0f, 1e-3f) && near_f(hinge2->built_anchor_a.x, -2.0f, 1e-3f) &&
+                       near_f(hinge2->built_anchor_b.x, 2.0f, 1e-3f),
+                   "46c: scaling parent of HingeJoint2D chain immediately updates all child joint anchors");
+
+            destroy(unrelated_go);
+            destroy(target_go);
+            destroy(spring_go);
+            destroy(link2_go);
+            destroy(link1_go);
+            destroy(chain_parent);
+            flush_graveyard();
+
+            // Non-uniform parent scale (2, 1, 1): rotating jointed body shears body_anchor and matches uncached!
+            auto run_sheared_hinge = [&](bool cache_enabled) -> Vector2 {
+                begin();
+                set_substep_cache_enabled_for_test(cache_enabled);
+                settings().gravity = {0.0f, -9.81f};
+                settings().auto_sync_transforms = true;
+                GameObject* sp = make_go("shear_parent", {0.0f, 0.0f, 0.0f});
+                set_scale(sp, {2.0f, 1.0f, 1.0f});
+                GameObject* sb = make_go("shear_body", {1.0f, 0.0f, 0.0f});
+                sb->transform()->set_parent(sp->transform(), false);
+                add_body(sb, 0);
+                add_box(sb, {1.0f, 0.5f});
+                auto* sh = new Joint2D(ClassID::HingeJoint2D);
+                sh->anchor = {-0.5f, 0.0f};
+                sh->connected_anchor = {1.0f, 0.0f};
+                sh->auto_configure_connected_anchor = false;
+                sb->add_component(sh);
+                for (int i = 0; i < 10; i++) simulate(1.0f / 60.0f);
+                const Vector2 a = sh->built_anchor_a;
+                destroy(sb);
+                destroy(sp);
+                flush_graveyard();
+                return a;
+            };
+            const Vector2 shear_ref = run_sheared_hinge(false);
+            const Vector2 shear_opt = run_sheared_hinge(true);
+            expect(bits_eq(shear_ref.x, shear_opt.x) && bits_eq(shear_ref.y, shear_opt.y) &&
+                       std::fabs(shear_opt.y) > 1e-3f,
+                   "46c: swinging HingeJoint2D under non-uniform parent scale updates sheared anchors identically to uncached");
+            (void)link2_rb;
+            (void)target_rb;
+            (void)walks0;
+        }
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

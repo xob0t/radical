@@ -495,7 +495,8 @@ public:
 
     void mark_transform_changed() noexcept { mark_transform_changed_impl(anim_bound); }
     void mark_transform_changed_from_animator() noexcept { mark_transform_changed_impl(anim_shared); }
-    void mark_transform_changed_impl(bool notify_animator, uint64_t version = bump_transform_change_generation()) noexcept {
+    void mark_transform_changed_impl(bool notify_animator, uint64_t version = bump_transform_change_generation(),
+                                     bool notify_physics2d = true) noexcept {
         transform_version = version;
         mark_world_pose_dirty();
         has_changed_flags_ |= kHasChanged;
@@ -508,7 +509,7 @@ public:
         if (physics3d_watched && physics3d_dirty_slot == ~uint32_t(0)) mark_physics3d_dirty();
 #endif
         if (notify_animator) bump_anim_write_epoch(AnimWriteDomain::Transform);
-        if (physics_subtree_count != 0) mark_physics_dirty();
+        if (notify_physics2d && physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
         if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
     }
@@ -564,9 +565,26 @@ public:
         ensure_world_pose();
         return cached_world_rot_;
     }
+    inline void world_pose(Vector3& out_pos, Quaternion& out_rot) const {
+        if (!parent) {
+            out_pos = (class_id == ClassID::Transform) ? local_position : effective_local_position();
+            out_rot = local_rotation;
+            return;
+        }
+        ensure_world_pose();
+        out_pos = cached_world_pos_;
+        out_rot = cached_world_rot_;
+    }
     Quaternion local_rotation_from_world(const Quaternion& world_rot) const;
     void set_rotation(const Quaternion& world_rot);
     void set_local_rotation(const Quaternion& local_rot);
+    // Updates local_position (when set_pos) and/or local_rotation (when set_rot, normalized identically to
+    // set_local_rotation) in a single Transform mutation. When suppress_physics2d_dirty is true on the main
+    // thread, skips mark_physics_dirty() / physics_transform_change_generation() while preserving all other
+    // Transform notifications (version, world cache, hasChanged, quiet/bone, animator, UI, canvas, Physics3D).
+    // Returns true if local_position or local_rotation actually changed.
+    bool set_local_pose(bool set_pos, const Vector3& lp, bool set_rot, const Quaternion& raw_lr,
+                        bool suppress_physics2d_dirty = false);
     Vector3 lossy_scale() const;
     Vector3 transform_point(const Vector3& local_p) const;
     Vector3 inverse_transform_point(const Vector3& world_p) const;
