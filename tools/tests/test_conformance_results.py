@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -54,6 +54,12 @@ class FixtureReuse(unittest.TestCase):
                 conf.cmd_build(args, needed=["mono"])
                 self.assertEqual(conf.game_assembly(args, "mono"), ga)
                 self.assertTrue(args.work.is_relative_to(checkout))
+                # The main checkout can start a rebuild between reading and leasing the stamp.
+                with patch.object(Path, "read_text", return_value="current"), \
+                        patch.object(Path, "open", side_effect=FileNotFoundError), \
+                        redirect_stderr(io.StringIO()) as errors, ExitStack() as leases, self.assertRaises(SystemExit):
+                    conf.cmd_build(args, needed=["mono"], leases=leases)
+                self.assertIn("shared fixture changed", errors.getvalue())
                 (build / "assembly.sha256").write_text("stale")
                 with self.assertRaisesRegex(RuntimeError, "needs a build"):
                     conf.cmd_build(args, needed=["mono"])

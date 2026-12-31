@@ -440,7 +440,10 @@ def cmd_build(a, *, needed=None, leases=None):
             # Windows keeps a shared stamp open for all readers. A build must unlink it before writing.
             if leases is not None and a.build_root != a.work:
                 for v in todo:
-                    stamp = leases.enter_context((build_dir(a, v) / "assembly.sha256").open())
+                    try:
+                        stamp = leases.enter_context((build_dir(a, v) / "assembly.sha256").open())
+                    except FileNotFoundError:
+                        fail("shared fixture changed during setup, rerun the tests")
                     if stamp.read() != key:
                         fail("shared fixture changed during setup, rerun the tests")
             return

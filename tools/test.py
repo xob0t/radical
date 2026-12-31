@@ -52,6 +52,7 @@ def configure():
                                          cwd=ROOT, text=True).strip()
         dn = Path(common).parent / "work/dn2cpp"
     options = ["RADICAL_PHYSICS3D:BOOL=ON", "RADICAL_NAVMESH:BOOL=ON", "RADICAL_ENGINE_GATE:BOOL=ON",
+               f"RADICAL_TEST_PYTHON:FILEPATH={Path(sys.executable).as_posix()}",
                f"RADICAL_TEST_DN2CPP_ROOT:PATH={dn.as_posix()}"]
     cache = BUILD / "CMakeCache.txt"
     if (BUILD / "build.ninja").is_file() and cache.is_file() and set(options) <= set(cache.read_text().splitlines()):

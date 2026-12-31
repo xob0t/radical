@@ -3,6 +3,7 @@
 import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +30,7 @@ class EngineTest(unittest.TestCase):
         configure, build, native, check, test, legacy_check, legacy_test = [c.args[0] for c in self.commands.call_args_list]
         self.assertIn("-DRADICAL_PHYSICS3D:BOOL=ON", configure)
         self.assertIn("-DRADICAL_NAVMESH:BOOL=ON", configure)
+        self.assertIn(f"-DRADICAL_TEST_PYTHON:FILEPATH={Path(sys.executable).as_posix()}", configure)
         self.assertIn("--build", build)
         self.assertEqual(native[0], "ctest")
         self.assertIn("^engine$", native)
