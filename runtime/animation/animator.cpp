@@ -837,7 +837,10 @@ struct CullingCam {
     float aspect = 0.0f;
     Rect rect{0, 0, 1, 1};
     Vector2 lens_shift{0, 0};
-    bool custom_matrices = false;
+    bool has_custom_projection = false;
+    bool has_custom_world_to_camera = false;
+    render::Matrix4 custom_projection = render::Matrix4::identity();
+    render::Matrix4 custom_world_to_camera = render::Matrix4::identity();
     CullingPlane planes[6] = {};
 };
 
@@ -845,7 +848,6 @@ struct CullingCache {
     bool valid = false;
     bool needs_verify = true;
     bool has_unattached = false;
-    bool has_custom_matrices = false;
     uint64_t cam_gen = ~uint64_t(0);
     uint64_t cull_retire = 0;
     uint64_t last_tgen = ~uint64_t(0);
@@ -871,14 +873,38 @@ inline bool culling_cam_active(const Camera* cam) {
            player::active_in_hierarchy(cam->game_object);
 }
 
+inline bool matrix4_exact_eq(const render::Matrix4& a, const render::Matrix4& b) {
+    for (int i = 0; i < 16; ++i) {
+        if (!(a.m[i] == b.m[i])) return false;
+    }
+    return true;
+}
+
 inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool check_transforms) {
-    if (cc.custom_matrices || cam->has_custom_projection || cam->has_custom_world_to_camera) return false;
     if (cc.culling_mask != cam->culling_mask || cc.orthographic != cam->orthographic) return false;
-    if (check_transforms) {
+    if (cc.has_custom_projection != cam->has_custom_projection ||
+        cc.has_custom_world_to_camera != cam->has_custom_world_to_camera)
+        return false;
+    if (cc.has_custom_world_to_camera) {
+        if (!matrix4_exact_eq(cc.custom_world_to_camera, cam->custom_world_to_camera)) return false;
+        if (check_transforms) {
+            Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
+            if ((cc.transform != nullptr) != (ct != nullptr)) return false;
+        }
+    } else if (check_transforms) {
         Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
         if (cc.transform != ct) return false;
         if (ct && (ct->creation != cc.transform_creation ||
                    !(ct->world_cache_flags_ & Transform::kAnimatorCameraValid))) return false;
+    }
+    if (cc.has_custom_projection) {
+        if (!matrix4_exact_eq(cc.custom_projection, cam->custom_projection)) return false;
+        if (!cc.orthographic && cc.target_texture != cam->target_texture) return false;
+        if (!cc.orthographic && cam->target_texture) {
+            const bool alive = !cam->target_texture->is_destroyed();
+            if (alive != cc.target_tex_alive) return false;
+        }
+        return true;
     }
     if (cc.rect.x != cam->rect.x || cc.rect.y != cam->rect.y || cc.rect.width != cam->rect.width ||
         cc.rect.height != cam->rect.height)
@@ -906,7 +932,10 @@ inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool ch
 void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
     g_culling_stats.frustum_rebuilds++;
     out.cam = cam;
-    out.custom_matrices = cam->has_custom_projection || cam->has_custom_world_to_camera;
+    out.has_custom_projection = cam->has_custom_projection;
+    out.has_custom_world_to_camera = cam->has_custom_world_to_camera;
+    if (cam->has_custom_projection) out.custom_projection = cam->custom_projection;
+    if (cam->has_custom_world_to_camera) out.custom_world_to_camera = cam->custom_world_to_camera;
     out.culling_mask = cam->culling_mask;
     out.orthographic = cam->orthographic;
     out.use_physical_properties = cam->use_physical_properties;
@@ -964,8 +993,8 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
         }
     }
     out.frustum_valid = ok;
-    if (ok && out.orthographic && !out.custom_matrices && r0[1] == 0 && r0[2] == 0 &&
-        r1[0] == 0 && r1[2] == 0 && r0[0] != 0 && r1[1] != 0) {
+    if (ok && out.orthographic && !out.has_custom_projection && !out.has_custom_world_to_camera &&
+        r0[1] == 0 && r0[2] == 0 && r1[0] == 0 && r1[2] == 0 && r0[0] != 0 && r1[1] != 0) {
         // Convert clip edges once per camera, including flipped axes.
         out.left = (-1 - r0[3]) / r0[0];
         out.right = (1 - r0[3]) / r0[0];
@@ -1009,8 +1038,8 @@ bool canvas_renderer_visible(const render::CanvasRenderer* cr, const std::vector
 
 bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                       AnimatorRuntime::RendererBoundCache* bc = nullptr, uint64_t cur_cull_retire = 0,
-                      uint64_t cur_tgen = 0, uint64_t cur_ui_tgen = 0, uint64_t cur_mc_epoch = 0,
-                      uint64_t cur_mf_cgen = 0) {
+                      uint64_t cur_tgen = 0, uint64_t cur_ui_tgen = 0, uint32_t cur_qtgen = 0,
+                      uint64_t cur_mc_epoch = 0, uint64_t cur_mf_cgen = 0, uint64_t cur_sb_epoch = 0) {
     if (o->class_id == ClassID::CanvasRenderer)
         return canvas_renderer_visible(static_cast<const render::CanvasRenderer*>(o), cams);
     if (cams.empty()) return false;
@@ -1019,7 +1048,99 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
     Vector3 c, e;
     bool bounds_cached = false;
     if (bc && cur_cull_retire != 0) {
-        if (o->class_id == ClassID::MeshRenderer) {
+        auto try_cached_transform = [&]() -> bool {
+            if (bc->tgen == cur_tgen && bc->ui_tgen == cur_ui_tgen) {
+                if (bc->quiet_tgen == 0 && (bc->tf->has_changed_flags_ & Transform::kQuietTransform))
+                    bc->quiet_tgen = cur_qtgen;
+                c = bc->c;
+                e = bc->e;
+                ++g_culling_stats.bounds_cache_hits;
+                return true;
+            }
+            if (bc->ui_tgen == cur_ui_tgen) {
+                if (bc->quiet_tgen != 0 && bc->quiet_tgen == cur_qtgen &&
+                    (bc->tf->has_changed_flags_ & Transform::kQuietTransform)) {
+                    bc->tgen = cur_tgen;
+                    c = bc->c;
+                    e = bc->e;
+                    ++g_culling_stats.bounds_cache_hits;
+                    ++g_culling_stats.bounds_quiet_hits;
+                    return true;
+                }
+                if (cam_chain_transform_version(bc->tf) == bc->tf_chain_hash) {
+                    bc->tgen = cur_tgen;
+                    bc->quiet_tgen = (bc->tf->has_changed_flags_ & Transform::kQuietTransform) ? cur_qtgen : 0;
+                    c = bc->c;
+                    e = bc->e;
+                    ++g_culling_stats.bounds_cache_hits;
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (o->class_id == ClassID::SpriteRenderer) {
+            auto* sr = static_cast<const render::SpriteRenderer*>(o);
+            if (!sr->has_custom_bounds) {
+                render::Sprite* raw_sp = sr->sprite;
+                render::Sprite* sp = (raw_sp && !raw_sp->is_destroyed()) ? raw_sp : nullptr;
+                const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
+                const bool sprite_ok =
+                    (bc->sprite == sp) &&
+                    (!sp || (sp->creation == bc->sprite_meta.creation &&
+                             (bc->sprite_bounds_epoch == cur_sb_epoch ||
+                              sp->bounds_ver == bc->sprite_meta.bounds_ver)));
+                if (bc->valid && bc->obj == o && bc->cull_retire_epoch == cur_cull_retire &&
+                    !bc->has_custom_bounds && sprite_ok && bc->aux_id == sr->draw_mode &&
+                    bc->flip_bits == flip_bits &&
+                    (sr->draw_mode == 0 || (bc->lc.x == sr->size.x && bc->lc.y == sr->size.y))) {
+                    if (!bc->tf) {
+                        if (!sr->game_object->transform()) {
+                            c = bc->c;
+                            e = bc->e;
+                            ++g_culling_stats.bounds_cache_hits;
+                            bounds_cached = true;
+                        }
+                    } else if (!bc->tf->is_destroyed() && bc->tf->creation == bc->tf_creation &&
+                               bc->tf->game_object == sr->game_object) {
+                        bounds_cached = try_cached_transform();
+                    }
+                    if (bounds_cached && sp && bc->sprite_bounds_epoch != cur_sb_epoch) {
+                        bc->sprite_bounds_epoch = cur_sb_epoch;
+                    }
+                }
+                if (!bounds_cached) {
+                    ++g_culling_stats.bounds_recomputes;
+                    r->compute_world_bounds(c, e);
+                    Transform* tf = r->render_transform();
+                    o->mark_cull_bound();
+                    if (tf) tf->mark_cull_bound();
+                    if (sp) sp->mark_cull_bound();
+                    bc->obj = o;
+                    bc->tf = tf;
+                    bc->sprite = sp;
+                    bc->cull_retire_epoch = cur_cull_retire;
+                    bc->tgen = cur_tgen;
+                    bc->ui_tgen = cur_ui_tgen;
+                    bc->tf_chain_hash = tf ? cam_chain_transform_version(tf) : 0;
+                    bc->sprite_bounds_epoch = cur_sb_epoch;
+                    bc->sprite_meta.creation = sp ? sp->creation : 0;
+                    bc->sprite_meta.bounds_ver = sp ? sp->bounds_ver : 0;
+                    bc->tf_creation = tf ? tf->creation : 0;
+                    bc->quiet_tgen = (tf && (tf->has_changed_flags_ & Transform::kQuietTransform)) ? cur_qtgen : 0;
+                    bc->aux_id = sr->draw_mode;
+                    bc->flip_bits = flip_bits;
+                    bc->has_custom_bounds = false;
+                    bc->lc.x = sr->size.x;
+                    bc->lc.y = sr->size.y;
+                    bc->c = c;
+                    bc->e = e;
+                    bc->valid = true;
+                    bounds_cached = true;
+                }
+            } else {
+                bc->valid = false;
+            }
+        } else if (o->class_id == ClassID::MeshRenderer) {
             auto* mr = static_cast<const render::MeshRenderer*>(o);
             if (!mr->has_custom_bounds) {
                 const bool mesh_ok =
@@ -1033,24 +1154,16 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                         if (mr->batch_count != 0 || !mr->game_object->transform()) {
                             c = bc->c;
                             e = bc->e;
+                            ++g_culling_stats.bounds_cache_hits;
                             bounds_cached = true;
                         }
                     } else if (!bc->tf->is_destroyed() && bc->tf->creation == bc->tf_creation &&
                                (mr->batch_count != 0 || bc->tf->game_object == mr->game_object)) {
-                        if (bc->tgen == cur_tgen && bc->ui_tgen == cur_ui_tgen) {
-                            c = bc->c;
-                            e = bc->e;
-                            bounds_cached = true;
-                        } else if (bc->ui_tgen == cur_ui_tgen &&
-                                   cam_chain_transform_version(bc->tf) == bc->tf_chain_hash) {
-                            bc->tgen = cur_tgen;
-                            c = bc->c;
-                            e = bc->e;
-                            bounds_cached = true;
-                        }
+                        bounds_cached = try_cached_transform();
                     }
                 }
                 if (!bounds_cached) {
+                    ++g_culling_stats.bounds_recomputes;
                     const render::MeshFilter* mf = mr->cached_mesh_filter();
                     if (mf) mf->watch_cull();
                     render::Mesh* mesh = mf ? mf->active_mesh() : nullptr;
@@ -1072,6 +1185,7 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                     bc->mesh_rev = mesh ? mesh->revision() : 0;
                     bc->mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
                     bc->tf_creation = tf ? tf->creation : 0;
+                    bc->quiet_tgen = (tf && (tf->has_changed_flags_ & Transform::kQuietTransform)) ? cur_qtgen : 0;
                     bc->aux_id = mr->batch_root_id;
                     bc->first_submesh = mr->first_submesh;
                     bc->batch_count = mr->batch_count;
@@ -1098,24 +1212,16 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                         if (!smr->render_transform()) {
                             c = bc->c;
                             e = bc->e;
+                            ++g_culling_stats.bounds_cache_hits;
                             bounds_cached = true;
                         }
                     } else if (!bc->tf->is_destroyed() && bc->tf->creation == bc->tf_creation &&
                                (smr->root_bone_id != 0 || bc->tf->game_object == smr->game_object)) {
-                        if (bc->tgen == cur_tgen && bc->ui_tgen == cur_ui_tgen) {
-                            c = bc->c;
-                            e = bc->e;
-                            bounds_cached = true;
-                        } else if (bc->ui_tgen == cur_ui_tgen &&
-                                   cam_chain_transform_version(bc->tf) == bc->tf_chain_hash) {
-                            bc->tgen = cur_tgen;
-                            c = bc->c;
-                            e = bc->e;
-                            bounds_cached = true;
-                        }
+                        bounds_cached = try_cached_transform();
                     }
                 }
                 if (!bounds_cached) {
+                    ++g_culling_stats.bounds_recomputes;
                     r->compute_world_bounds(c, e);
                     Transform* tf = r->render_transform();
                     o->mark_cull_bound();
@@ -1127,6 +1233,7 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                     bc->ui_tgen = cur_ui_tgen;
                     bc->tf_chain_hash = tf ? cam_chain_transform_version(tf) : 0;
                     bc->tf_creation = tf ? tf->creation : 0;
+                    bc->quiet_tgen = (tf && (tf->has_changed_flags_ & Transform::kQuietTransform)) ? cur_qtgen : 0;
                     bc->aux_id = smr->root_bone_id;
                     bc->has_custom_bounds = has_cb;
                     bc->lc = lc;
@@ -1141,7 +1248,10 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
             }
         }
     }
-    if (!bounds_cached) r->compute_world_bounds(c, e);
+    if (!bounds_cached) {
+        ++g_culling_stats.bounds_recomputes;
+        r->compute_world_bounds(c, e);
+    }
     const bool has_extents = (e.x > 0.0f || e.y > 0.0f || e.z > 0.0f);
     if (!has_extents && o->class_id == ClassID::ParticleSystemRenderer) {
         if (Transform* tr = r->game_object->transform()) c = tr->position();
@@ -1174,9 +1284,13 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
     return false;
 }
 
-bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_epoch) {
+bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_epoch,
+                      bool* out_all_quiet = nullptr) {
     const std::vector<int32_t>& rends = rt.bind_cache_ref ? rt.bind_cache_ref->renderers : rt.renderers;
-    if (rends.empty()) return false;
+    if (rends.empty()) {
+        if (out_all_quiet) *out_all_quiet = true;
+        return false;
+    }
     std::vector<CullingCam> local_active;
     const std::vector<CullingCam>* active_cams = nullptr;
     const int sw_i = player::state.screen_width;
@@ -1185,6 +1299,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
     const float sh = float(sh_i);
     const uint64_t cur_tgen = transform_change_generation();
     const uint64_t cur_ui_tgen = ui_transform_change_generation();
+    const uint32_t cur_qtgen = quiet_transform_generation();
     const uint64_t cur_canvas_gen = canvas_drive_generation();
     const uint64_t cur_cull_retire = cull_retire_epoch();
     if (cache) {
@@ -1221,15 +1336,12 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             cache->screen_h = sh_i;
             cache->active_cams.clear();
             cache->active_cams.reserve(cache->cams.size());
-            bool any_custom = false;
             for (Camera* cam : cache->cams) {
                 if (!culling_cam_active(cam)) continue;
                 CullingCam cc;
                 rebuild(cam, cc);
-                any_custom |= cc.custom_matrices;
                 cache->active_cams.push_back(cc);
             }
-            cache->has_custom_matrices = any_custom;
             cache->valid = true;
             cache->needs_verify = false;
             cache->last_tgen = cur_tgen;
@@ -1239,8 +1351,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             g_culling_stats.cache_hits++;
             const bool check_transforms =
                 cache->needs_verify || cache->last_tgen != cur_tgen || cache->last_ui_tgen != cur_ui_tgen;
-            const bool check_cam_props =
-                check_transforms || cache->has_custom_matrices || cache->last_canvas_gen != cur_canvas_gen;
+            const bool check_cam_props = check_transforms || cache->last_canvas_gen != cur_canvas_gen;
             if (cache->needs_verify) {
                 // Verify whether the active camera subset changed after scripts or frame boundaries without
                 // re-querying player::cameras() or re-extracting frustums for unchanged cameras.
@@ -1254,7 +1365,6 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                     }
                     ++active_idx;
                 }
-                bool any_custom = false;
                 if (!active_set_same || active_idx != cache->active_cams.size()) {
                     cache->active_cams.clear();
                     cache->active_cams.reserve(cache->cams.size());
@@ -1262,26 +1372,20 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                         if (!culling_cam_active(cam)) continue;
                         CullingCam cc;
                         rebuild(cam, cc);
-                        any_custom |= cc.custom_matrices;
                         cache->active_cams.push_back(cc);
                     }
                 } else {
                     for (CullingCam& cc : cache->active_cams) {
                         if (!culling_cam_matches(cc, cc.cam, true)) rebuild(cc.cam, cc);
-                        any_custom |= cc.custom_matrices;
                     }
                 }
-                cache->has_custom_matrices = any_custom;
                 cache->needs_verify = false;
             } else if (check_cam_props) {
-                // Recompute frustum when a Transform moved, a camera uses custom matrices, or a camera
-                // projection property (FOV / orthographicSize / clip / rect) changed mid-pass.
-                bool any_custom = false;
+                // Recompute frustum when a Transform moved or a camera projection property
+                // (FOV / orthographicSize / clip / rect) changed mid-pass.
                 for (CullingCam& cc : cache->active_cams) {
                     if (!culling_cam_matches(cc, cc.cam, check_transforms)) rebuild(cc.cam, cc);
-                    any_custom |= cc.custom_matrices;
                 }
-                cache->has_custom_matrices = any_custom;
             }
             cache->last_tgen = cur_tgen;
             cache->last_ui_tgen = cur_ui_tgen;
@@ -1292,6 +1396,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
         // bone write leaves the hint intact and requires no camera ancestor walk.
         if (built_camera) {
             for (const CullingCam& cc : cache->active_cams) {
+                if (cc.has_custom_world_to_camera) continue;
                 Transform* t = cc.transform;
                 if (!t || (t->world_cache_flags_ & Transform::kAnimatorCameraValid)) continue;
                 ++g_culling_stats.camera_chain_walks;
@@ -1335,7 +1440,9 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             rt.renderer_bounds.assign(rends.size(), AnimatorRuntime::RendererBoundCache{});
         const uint64_t cur_mc_epoch = mesh_cull_epoch();
         const uint64_t cur_mf_cgen = class_generation(ClassID::MeshFilter);
+        const uint64_t cur_sb_epoch = render::detail::g_sprite_bounds_epoch.load(std::memory_order_relaxed);
         const size_t n = rends.size();
+        bool all_quiet = (out_all_quiet != nullptr);
         auto check_at = [&](size_t i) -> bool {
             Object* o = rt.renderer_ptrs[i];
             if (!o) return false;
@@ -1347,13 +1454,22 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                 rt.renderer_bounds[i].valid = false;
                 if (!o) return false;
             }
-            if (o->class_id == ClassID::CanvasRenderer)
+            if (o->class_id == ClassID::CanvasRenderer) {
+                all_quiet = false;
                 return canvas_renderer_visible(static_cast<const render::CanvasRenderer*>(o), *active_cams);
+            }
             if (active_cams->empty()) return false;
             auto* r = static_cast<render::Renderer*>(o);
             if (!r->enabled || !r->game_object || !r->game_object->active_in_hierarchy()) return false;
-            return renderer_visible(o, *active_cams, &rt.renderer_bounds[i], cur_cull_retire, cur_tgen, cur_ui_tgen,
-                                    cur_mc_epoch, cur_mf_cgen);
+            if (renderer_visible(o, *active_cams, &rt.renderer_bounds[i], cur_cull_retire, cur_tgen, cur_ui_tgen,
+                                 cur_qtgen, cur_mc_epoch, cur_mf_cgen, cur_sb_epoch))
+                return true;
+            if (all_quiet) {
+                const auto& bc = rt.renderer_bounds[i];
+                if (!bc.valid || (bc.tf && !(bc.tf->has_changed_flags_ & Transform::kQuietTransform)))
+                    all_quiet = false;
+            }
+            return false;
         };
         const size_t hint = rt.last_visible_renderer < n ? size_t(rt.last_visible_renderer) : 0;
         if (n > 0 && check_at(hint)) return true;
@@ -1364,12 +1480,14 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                 return true;
             }
         }
+        if (out_all_quiet) *out_all_quiet = all_quiet;
         return false;
     }
     for (int32_t id : rends) {
         Object* o = find_object(id);
         if (o && !o->destroying && renderer_visible(o, *active_cams)) return true;
     }
+    if (out_all_quiet) *out_all_quiet = false;
     return false;
 }
 
@@ -1882,14 +2000,24 @@ struct FrameJob {
     size_t first_layer, end_layer, first_clip;
     bool sync_fallback, single;
     bool cull_visual_hint = false;
+    bool cull_completely_hint = false;
     bool defer_human_hint = false;
+    bool cull_hint_all_quiet = false;
+    uint32_t cull_hint_qtgen = 0;
     uint64_t cull_hint_tgen = 0;
     uint64_t cull_hint_ui_tgen = 0;
     uint64_t cull_hint_retire = 0;
+    uint64_t cull_hint_flush = 0;
+    uint64_t cull_hint_id_epoch = 0;
     uint64_t cull_hint_cam_gen = 0;
     uint64_t cull_hint_mc_epoch = 0;
     uint64_t cull_hint_mf_cgen = 0;
+    uint64_t cull_hint_sb_epoch = 0;
     uint64_t cull_hint_canvas_gen = 0;
+    uint64_t cull_hint_active_ep = 0;
+    uint64_t cull_hint_sprite_ep = 0;
+    uint64_t cull_hint_rprop_ep = 0;
+    uint64_t cull_hint_ffield_ep = 0;
     uint32_t sample_cost = 0;
     float base_wd, single_t;
     bool time_invariant;
@@ -1946,6 +2074,9 @@ struct FrameArena {
             job.worker_write_eps = -1.0f;
             job.has_dirty_slots = false;
             job.has_pptr_writes = false;
+            job.cull_visual_hint = false;
+            job.cull_completely_hint = false;
+            job.cull_hint_all_quiet = false;
         }
         for (auto& w : ws) {
             w.references.clear();
@@ -4684,6 +4815,55 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // Revalidation, releasing curve control and mapping bones all change state
     // visible to earlier callbacks. Leave them to this Animator's serial turn.
     if (job && (!rt->bound || rt->revalidate || (a->avatar_id && !rig_ready(a, flush_epoch)))) return false;
+
+    auto record_cull_hint_epochs = [&](FrameJob& j, bool all_quiet) {
+        j.runtime = hold;
+        j.controller = a->controller;
+        j.rig = a->human.get();
+        j.avatar = a->avatar_id;
+        j.state_ver = rt->state_version;
+        j.culling_mode = a->culling_mode;
+        j.cull_hint_all_quiet = all_quiet;
+        j.cull_hint_qtgen = quiet_transform_generation();
+        j.cull_hint_tgen = transform_change_generation();
+        j.cull_hint_ui_tgen = ui_transform_change_generation();
+        j.cull_hint_retire = cull_retire_epoch();
+        j.cull_hint_flush = flush_epoch;
+        j.cull_hint_id_epoch = instance_id_change_epoch();
+        j.cull_hint_cam_gen = class_generation(ClassID::Camera);
+        j.cull_hint_mc_epoch = mesh_cull_epoch();
+        j.cull_hint_mf_cgen = class_generation(ClassID::MeshFilter);
+        j.cull_hint_sb_epoch = render::detail::g_sprite_bounds_epoch.load(std::memory_order_relaxed);
+        j.cull_hint_canvas_gen = canvas_drive_generation();
+        j.cull_hint_active_ep = anim_write_epoch(AnimWriteDomain::Active);
+        j.cull_hint_sprite_ep = anim_write_epoch(AnimWriteDomain::Sprite);
+        j.cull_hint_rprop_ep = anim_write_epoch(AnimWriteDomain::RenderProp);
+        j.cull_hint_ffield_ep = anim_write_epoch(AnimWriteDomain::FloatField);
+    };
+
+    // Fast path for already-bound CullCompletely Animators: avoid EvaluatingScope, parameter_plan,
+    // and ensure_bound overhead when off-screen, and record cull_completely_hint during gather_frame()
+    // so update_mode() does not re-run animator_visible() on the same frame.
+    bool already_visible = false;
+    if (a->culling_mode == 2 && rt->bound && !rt->revalidate && !rt->pending_timeline_release) {
+        bool all_quiet = false;
+        if (!animator_visible(*rt, culling, flush_epoch, job ? &all_quiet : nullptr)) {
+            if (job) {
+                record_cull_hint_epochs(*job, all_quiet);
+                job->cull_completely_hint = true;
+            } else {
+                ++rt->state_version;
+                rt->prebound_only = false;
+                if (a->avatar_id) {
+                    if (HumanRig* human = human_rig(a)) human->begin_pose();
+                }
+                rt->delta_rotation = {0, 0, 0, 1};
+            }
+            return false;
+        }
+        already_visible = true;
+    }
+
     if (rt->compiled_plan && (rt->compiled_plan->is_override || a->controller != rt->compiled_plan->owner)) {
         const auto* plan = parameter_plan(a, *rt, !job);
         if (job && !plan) return false;
@@ -4703,11 +4883,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         rt->delta_rotation = {0, 0, 0, 1};
     }
 
-    bool cull_visual = false, defer_human = false;
+    bool cull_visual = false, defer_human = false, cull_all_quiet = false;
     if (cull_hint && cull_hint->cull_visual_hint) {
         cull_visual = true;
         defer_human = cull_hint->defer_human_hint;
-    } else if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
+    } else if (!already_visible && a->culling_mode != 0 &&
+               !animator_visible(*rt, culling, flush_epoch, job ? &cull_all_quiet : nullptr)) {
         if (a->culling_mode == 2) return false;  // CullCompletely: nothing moves
         const auto skin = human ? offscreen_skin_visibility(*rt) : SkinVisibility::None;
         cull_visual = skin != SkinVisibility::Visible;
@@ -4725,17 +4906,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         // Offscreen state and live holds depend on earlier scene writes. Leave those
         // jobs untouched for the normal serial turn in the commit loop.
         if (cull_visual) {
-            job->runtime = hold;
-            job->culling_mode = a->culling_mode;
+            record_cull_hint_epochs(*job, cull_all_quiet);
             job->cull_visual_hint = true;
             job->defer_human_hint = defer_human;
-            job->cull_hint_tgen = transform_change_generation();
-            job->cull_hint_ui_tgen = ui_transform_change_generation();
-            job->cull_hint_retire = cull_retire_epoch();
-            job->cull_hint_cam_gen = class_generation(ClassID::Camera);
-            job->cull_hint_mc_epoch = mesh_cull_epoch();
-            job->cull_hint_mf_cgen = class_generation(ClassID::MeshFilter);
-            job->cull_hint_canvas_gen = canvas_drive_generation();
             return false;
         }
         if (rt->data->needs_hold_tracking && upper_layer_active()) return false;
@@ -5611,6 +5784,8 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
         job.order = a->update_order();
         job.sync_fallback = true;
         job.cull_visual_hint = false;
+        job.cull_completely_hint = false;
+        job.cull_hint_all_quiet = false;
         job.sample_cost = 0;
         job.dirty_slot_count = 0;
         job.worker_skipped_slots = 0;
@@ -5807,6 +5982,19 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     size_t next_job = 0;
     bool any_callback_ran = false;
     uint64_t first_cb_order = UINT64_MAX;
+    uint64_t cam_clean_tgen = ~uint64_t(0);
+    bool cam_clean_cached = false;
+    auto cameras_transforms_clean = [&]() -> bool {
+        if (!s_culling.valid || s_culling.needs_verify) return false;
+        for (const CullingCam& cc : s_culling.active_cams) {
+            if (cc.has_custom_world_to_camera) continue;
+            if (!cc.transform || cc.transform->is_destroyed() ||
+                cc.transform->creation != cc.transform_creation ||
+                !(cc.transform->world_cache_flags_ & Transform::kAnimatorCameraValid))
+                return false;
+        }
+        return true;
+    };
     while (idx < anims->size()) {
         const auto previous_flush = flush_epoch;
         Animator* a = (*anims)[idx++];
@@ -5843,26 +6031,62 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                         frame->first_callback[which] == UINT64_MAX) {
                         frame->first_callback[which] = first_cb_order;
                     }
-                    const FrameJob* cull_hint = nullptr;
-                    if (!ready && job && job->cull_visual_hint && !any_callback_ran &&
-                        job->runtime.get() == rt && job->culling_mode == a->culling_mode &&
-                        job->cull_hint_tgen == transform_change_generation() &&
-                        job->cull_hint_ui_tgen == ui_transform_change_generation() &&
-                        job->cull_hint_retire == cull_retire_epoch() &&
-                        job->cull_hint_cam_gen == class_generation(ClassID::Camera) &&
-                        job->cull_hint_mc_epoch == mesh_cull_epoch() &&
-                        job->cull_hint_mf_cgen == class_generation(ClassID::MeshFilter) &&
-                        job->cull_hint_canvas_gen == canvas_drive_generation()) {
-                        cull_hint = job;
-                    }
-                    if (ready ? commit_job(*frame, *job, a, delta, time_scale, unscaled)
-                              : evaluate(a, delta, time_scale, unscaled, &s_culling, true, flush_epoch, asset_epoch,
-                                         nullptr, nullptr, cull_hint)) {
-                        if (!any_callback_ran) first_cb_order = last_order;
-                        any_callback_ran = true;
-                        s_culling.needs_verify = true;
-                        flush_epoch = graveyard_flush_epoch();
-                        asset_epoch = anim_asset_retire_epoch();
+                    auto cull_hint_scene_valid = [&](const FrameJob& j) -> bool {
+                        if (any_callback_ran || j.runtime.get() != rt || j.culling_mode != a->culling_mode)
+                            return false;
+                        if (j.cull_hint_ui_tgen != ui_transform_change_generation() ||
+                            j.cull_hint_retire != cull_retire_epoch() ||
+                            j.cull_hint_flush != flush_epoch ||
+                            j.cull_hint_id_epoch != instance_id_change_epoch() ||
+                            j.cull_hint_cam_gen != class_generation(ClassID::Camera) ||
+                            j.cull_hint_mc_epoch != mesh_cull_epoch() ||
+                            j.cull_hint_mf_cgen != class_generation(ClassID::MeshFilter) ||
+                            j.cull_hint_sb_epoch !=
+                                render::detail::g_sprite_bounds_epoch.load(std::memory_order_relaxed) ||
+                            j.cull_hint_canvas_gen != canvas_drive_generation() ||
+                            j.cull_hint_active_ep != anim_write_epoch(AnimWriteDomain::Active) ||
+                            j.cull_hint_sprite_ep != anim_write_epoch(AnimWriteDomain::Sprite) ||
+                            j.cull_hint_rprop_ep != anim_write_epoch(AnimWriteDomain::RenderProp) ||
+                            j.cull_hint_ffield_ep != anim_write_epoch(AnimWriteDomain::FloatField)) {
+                            return false;
+                        }
+                        const uint64_t cur_tgen = transform_change_generation();
+                        if (j.cull_hint_tgen == cur_tgen) return true;
+                        if (!j.cull_hint_all_quiet || j.cull_hint_qtgen == 0 ||
+                            j.cull_hint_qtgen != quiet_transform_generation())
+                            return false;
+                        if (cam_clean_tgen != cur_tgen) {
+                            cam_clean_cached = cameras_transforms_clean();
+                            cam_clean_tgen = cur_tgen;
+                        }
+                        return cam_clean_cached;
+                    };
+                    if (!ready && job && job->cull_completely_hint && a->culling_mode == 2 &&
+                        rt->bound && !rt->revalidate && !rt->evaluating && !rt->pending_timeline_release &&
+                        job->controller == a->controller && job->state_ver == rt->state_version &&
+                        job->avatar == a->avatar_id && job->rig == a->human.get() &&
+                        (!a->avatar_id || rig_ready(a, flush_epoch)) &&
+                        cull_hint_scene_valid(*job)) {
+                        rt->paused.valid = false;
+                        ++rt->state_version;
+                        rt->prebound_only = false;
+                        if (a->human) a->human->begin_pose();
+                        rt->delta_rotation = {0, 0, 0, 1};
+                        ++g_culling_stats.cull_completely_hint_hits;
+                    } else {
+                        const FrameJob* cull_hint = nullptr;
+                        if (!ready && job && job->cull_visual_hint && cull_hint_scene_valid(*job)) {
+                            cull_hint = job;
+                        }
+                        if (ready ? commit_job(*frame, *job, a, delta, time_scale, unscaled)
+                                  : evaluate(a, delta, time_scale, unscaled, &s_culling, true, flush_epoch, asset_epoch,
+                                             nullptr, nullptr, cull_hint)) {
+                            if (!any_callback_ran) first_cb_order = last_order;
+                            any_callback_ran = true;
+                            s_culling.needs_verify = true;
+                            flush_epoch = graveyard_flush_epoch();
+                            asset_epoch = anim_asset_retire_epoch();
+                        }
                     }
                 }
             }

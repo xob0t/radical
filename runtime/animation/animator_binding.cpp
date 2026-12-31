@@ -1727,6 +1727,17 @@ void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) 
     previous.clear();
 }
 
+void register_cull_renderers(uint32_t owner_anim_creation, const std::vector<int32_t>& renderers) {
+    for (int32_t id : renderers) {
+        Object* o = find_object(id);
+        if (!o || o->destroyed || o->destroying) continue;
+        if (o->class_id == ClassID::SpriteRenderer)
+            register_bound_target(owner_anim_creation, o, AnimWriteDomain::Sprite);
+        else if (o->class_id != ClassID::CanvasRenderer)
+            register_bound_target(owner_anim_creation, o, AnimWriteDomain::FloatField);
+    }
+}
+
 void bind(Animator* a, AnimatorRuntime& rt) {
     const auto* av = live_avatar(a);
     rt.bound_avatar_id = av ? av->instance_id : 0;
@@ -1859,6 +1870,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                             mark_shared_if_descendant_has_animator(static_cast<Transform*>(s.target_ptr), root);
                     }
                 }
+                register_cull_renderers(a->creation, bc.renderers);
                 apply_prebound_defs(rt);
                 return;
             }
@@ -1964,6 +1976,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         group_transform_trs_slots(rt);
     }
 
+    register_cull_renderers(a->creation, rt.renderers);
     apply_prebound_defs(rt);
 
     static const bool trace = env_switch("RADICAL_ANIM_TRACE", false);

@@ -25,6 +25,7 @@ namespace radical { class Avatar; }
 
 namespace radical::render {
 class Mesh;
+class Sprite;
 }
 
 namespace radical::anim {
@@ -608,24 +609,39 @@ struct AnimatorRuntime {
     std::vector<PathEntry> path_snapshot;                          // bind-time DFS (hash, id) for lazy rt.paths fill
     std::unordered_map<uint32_t, int32_t> paths;                   // path hash -> Transform instance id
     struct RendererBoundCache {
+        struct SpriteMeta {
+            uint32_t creation = 0;
+            uint32_t bounds_ver = 0;
+        };
         Object* obj = nullptr;
         const Transform* tf = nullptr;
-        const render::Mesh* mesh = nullptr;
+        union {
+            const render::Mesh* mesh = nullptr;
+            const render::Sprite* sprite;
+        };
         uint64_t cull_retire_epoch = 0;
         uint64_t tgen = 0;
         uint64_t ui_tgen = 0;
         uint64_t tf_chain_hash = 0;
-        uint64_t mesh_cull_epoch = 0;
+        union {
+            uint64_t mesh_cull_epoch = 0;
+            uint64_t sprite_bounds_epoch;
+        };
         uint64_t mf_class_gen = 0;
-        uint64_t mesh_rev = 0;
+        union {
+            uint64_t mesh_rev = 0;
+            SpriteMeta sprite_meta;
+        };
         uint32_t tf_creation = 0;
-        int32_t aux_id = 0;  // batch_root_id for MeshRenderer, root_bone_id for SkinnedMeshRenderer
+        uint32_t quiet_tgen = 0;
+        int32_t aux_id = 0;  // batch_root_id (MeshRenderer), root_bone_id (SkinnedMeshRenderer), draw_mode (SpriteRenderer)
         uint16_t first_submesh = 0;
         uint16_t batch_count = 0;
+        uint8_t flip_bits = 0;
         bool has_custom_bounds = false;
         bool mesh_is_dynamic = false;
         bool valid = false;
-        Vector3 lc{0, 0, 0};
+        Vector3 lc{0, 0, 0};  // custom local bounds center (SkinnedMeshRenderer); lc.x/y = cached_size (SpriteRenderer)
         Vector3 le{0, 0, 0};
         Vector3 c{0, 0, 0};
         Vector3 e{0, 0, 0};
