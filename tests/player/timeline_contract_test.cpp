@@ -30,6 +30,7 @@
 #include "player/active.h"
 #include "player/player.h"
 #include "render/sprite.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -174,7 +175,7 @@ void animate() { anim::update(0.0f, 0.0f, 1.0f); }
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     AnimationClip* walk = walk_clip();
 
     // 1. Play -> Stop -> Play again.

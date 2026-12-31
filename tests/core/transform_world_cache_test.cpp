@@ -15,6 +15,7 @@
 #include "core/object.h"
 #include "core/unity_math.h"
 #include "render/renderer.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -631,7 +632,7 @@ void test_set_rotation_cached_parent_and_physics3d_short_circuit() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Keep Transform compact (64-byte inline world cache + 1-byte dirty flag in existing tail padding).
     expect(sizeof(Transform) <= 272, "sizeof(Transform) stays compact");
     std::printf("sizeof(Transform) = %zu bytes\n", sizeof(Transform));

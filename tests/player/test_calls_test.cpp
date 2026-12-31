@@ -3,6 +3,7 @@
 
 #include "core/platform.h"
 #include "player/test_calls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -15,7 +16,7 @@ void expect(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using namespace radical::player::test_calls;
 
 #ifdef _WIN32

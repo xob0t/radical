@@ -21,6 +21,7 @@
 #include "text/layout.h"
 #include "text/raster.h"
 #include "text/sfnt.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::text;
@@ -59,7 +60,7 @@ void second_label(Font* f) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto* font = new Font();
     font->name = "test";
     font->data_bytes = test_fonts::make_ttf();

@@ -11,6 +11,7 @@
 #include "core/profile.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -66,7 +67,7 @@ double ns_per_call(int calls, F f) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     profile::set_main_thread();
     GameObject* level = make("Level");
     GameObject* enemies = make("Enemies", level);

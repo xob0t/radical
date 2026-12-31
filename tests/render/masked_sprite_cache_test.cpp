@@ -37,6 +37,7 @@
 #include "render/sprite.h"
 #include "render/visibility.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -869,7 +870,7 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     RecordingDevice dev;
     set_device_for_test(&dev);
 

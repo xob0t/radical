@@ -7,9 +7,7 @@
 ```sh
 # PC (use a separate build dir to keep default builds fast):
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test \
-  radical_physics3d_queries_test radical_physics3d_rigidbody_test radical_physics3d_triggers_test \
-  radical_physics3d_collisions_test -j2
+cmake --build work/physics3d --target radical radical_physics3d_test radical_runtime_tests -j2
 ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 
 # Standalone VitaSDK cross-link check:

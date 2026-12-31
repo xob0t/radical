@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "scripting/abi.h"
+#include "test_runner.h"
 
 using namespace radical::icalls::abi;
 
@@ -30,7 +31,7 @@ std::vector<Leaf> floats(int n, LeafKind k = LeafKind::Float32, uint32_t step = 
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Homogeneous float aggregates of one to four come back in VFP registers.
     check("Vector2", aapcs_vfp_returns_in_memory(8, floats(2)), false);
     check("Vector3", aapcs_vfp_returns_in_memory(12, floats(3)), false);

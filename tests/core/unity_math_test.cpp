@@ -6,6 +6,7 @@
 
 #include "core/unity_math.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 namespace um = radical::unity_math;
@@ -280,7 +281,7 @@ void edge_cases() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     random_replay_state();
     random_matches_unity();
     matrices();

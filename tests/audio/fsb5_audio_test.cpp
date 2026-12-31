@@ -25,6 +25,7 @@
 #include "audio/decoder.h"
 #include "audio/fsb5.h"
 #include "audio/mixer.h"
+#include "test_runner.h"
 
 using namespace radical::audio;
 
@@ -2595,7 +2596,7 @@ void test_fsb5_xor_bitrev_decryption() {
     }
 }
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_fsb5_multi_subsound();
     test_ima_adpcm();
     test_riff_bounded_io_and_vorbis_clamp();

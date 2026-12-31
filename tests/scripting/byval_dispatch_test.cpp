@@ -28,6 +28,7 @@
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -242,7 +243,7 @@ Animator* event_animator(GameObject* go) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     install_fake_runtime();
 
     // 1. Physics messages (find_message: also OnRenderImage's lookup).

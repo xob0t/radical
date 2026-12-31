@@ -16,6 +16,7 @@
 #include "player/timing.h"
 #include "render/texture_pack_preload.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -343,7 +344,7 @@ void started(const char* clock, bool want_frames) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "fixed-null") == 0)
         started("", true);
     else if (argc > 1 && std::strcmp(argv[1], "fixed-realtime") == 0)

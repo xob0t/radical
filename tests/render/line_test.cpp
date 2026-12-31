@@ -11,6 +11,7 @@
 #include "render/line.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -48,7 +49,7 @@ LineRenderer* make_line(Vector3 at) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     const Vector3 cam_forward{0, 0, 1};  // a 2D camera looking down +z
 
     // 1. Three points along x, world space, width 0.5: the strip, its UVs (Stretch) and winding.

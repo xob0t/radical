@@ -15,6 +15,7 @@
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -36,7 +37,7 @@ bool near_eq(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using SetF = void (*)(intptr_t, float);
     using GetF = float (*)(intptr_t);
     using SetB = void (*)(intptr_t, bool);

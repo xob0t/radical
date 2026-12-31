@@ -17,6 +17,7 @@
 #include "render/sprite.h"
 #include "render/tilemap.h"
 #include "render/visibility.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1505,7 +1506,7 @@ void test_tilemap_6plane_frustum_and_matrix4() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_rectangle_layout();
     test_isometric_and_hexagon_layouts();
     test_cells_assets_and_bounds();

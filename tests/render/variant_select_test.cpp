@@ -15,6 +15,7 @@
 #include "serialize/io.h"
 #include "serialize/typetree.h"
 #include "serialize/value.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -40,7 +41,7 @@ const ProgramVariant* pick(const ShaderData& sd, const StageProgram& p, std::vec
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // BlendModes' sprite grab shader: a blend mode keyword times "multi_compile DUMMY PIXELSNAP_ON".
     ShaderData bm;
     bm.keyword_names = {"BMDarken", "BMMultiply", "BMOverlay", "BMSoftLight", "DUMMY", "PIXELSNAP_ON"};

@@ -9,6 +9,7 @@
 #include "physics3d/world.h"
 #include "listeners.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::physics3d;
@@ -1240,7 +1241,7 @@ void benchmark(bool sync_cases) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     install_methods();
     if (argc == 2 && (std::string(argv[1]) == "--benchmark" || std::string(argv[1]) == "--benchmark-sync")) {
         benchmark(std::string(argv[1]) == "--benchmark-sync");

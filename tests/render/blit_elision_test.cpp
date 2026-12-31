@@ -28,6 +28,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -241,7 +242,7 @@ void clear_rt(gfx::Device* dev, render::RenderTexture* rt, float r, float g, flo
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto* blit_copy = new render::Shader();
     blit_copy->name = "Hidden/BlitCopy";
 

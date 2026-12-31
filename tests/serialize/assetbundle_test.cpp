@@ -30,6 +30,7 @@
 #include "serialize/serialized_file.h"
 #include "serialize/typetree.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -2002,7 +2003,7 @@ void test_icalls_registered() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_multi_bundle_cross_externals_and_streams();
     test_stripped_version_0_0_0_fallback();
     {

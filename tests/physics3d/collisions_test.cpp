@@ -9,6 +9,7 @@
 #include "physics3d/world.h"
 #include "listeners.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::physics3d;
@@ -507,7 +508,7 @@ void exercise() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     install_methods();
     exercise();
     shutdown();

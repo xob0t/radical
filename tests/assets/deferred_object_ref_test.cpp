@@ -27,6 +27,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -1232,7 +1233,7 @@ void write_file(const fs::path& p, const std::vector<uint8_t>& bytes) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     setup_mock_il2cpp();
 
     const fs::path root = fs::temp_directory_path() / "radical_deferred_object_ref_test";

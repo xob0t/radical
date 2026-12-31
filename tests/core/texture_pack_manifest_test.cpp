@@ -16,6 +16,7 @@
 #include "core/xxh3.h"
 #include "render/texture_pack_file.h"
 #include "render/texture_pack_manifest.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render::texture_pack;
@@ -374,7 +375,7 @@ void files() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // SHA-256: FIPS 180-4's examples, and a million 'a's across block boundaries.
     uint8_t d[32];
     sha256("abc", 3, d);

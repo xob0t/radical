@@ -7,6 +7,7 @@
 #include "core/object.h"
 #include "core/unity_math.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 using namespace radical;
 namespace um = radical::unity_math;
@@ -28,7 +29,7 @@ Vector3 normalized(const Vector3& v) { return um::scale(v, 1.0f / um::length(v))
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using LookAtF = void (*)(intptr_t, const Vector3*, const Vector3*);
     auto look_at = reinterpret_cast<LookAtF>(icalls::registered_for_test(
         "UnityEngine.Transform::Internal_LookAt_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)"));

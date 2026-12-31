@@ -19,6 +19,7 @@
 #include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -1242,7 +1243,7 @@ void test_into_texture_y_flip() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_cell_bounds();
     test_sprite_light_grid_parity();
     test_into_texture_y_flip();

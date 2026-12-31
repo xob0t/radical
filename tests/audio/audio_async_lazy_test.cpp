@@ -31,6 +31,7 @@
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -831,7 +832,7 @@ void run_wav_mode() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "realtime";
     if (mode == "deterministic") run_deterministic_mode();
     else if (mode == "wav") run_wav_mode();

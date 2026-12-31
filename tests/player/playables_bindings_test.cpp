@@ -35,6 +35,7 @@
 #include "scripting/managed.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -195,7 +196,7 @@ ManagedSpanWrapper make_span(std::u16string& storage, const char* ascii) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     const bool flip_abi = argc > 1 && std::strcmp(argv[1], "u2020") == 0;
     // In default mode, GetReferenceObject_Injected uses Unity 6 (IL2CPP_TYPE_I -> GCHandle) while
     // GetUserData_Injected uses Unity 2020 (IL2CPP_TYPE_CLASS -> Il2CppObject* wrapper).

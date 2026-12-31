@@ -8,6 +8,7 @@
 #include "core/platform.h"
 #include "player/player.h"
 #include "player/screen.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -22,7 +23,7 @@ void expect(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. Platform contract on PC host.
     expect(!platform::fixed_display(), "PC platform reports fixed_display() == false");
 

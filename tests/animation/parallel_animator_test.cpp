@@ -18,6 +18,7 @@
 #include "render/camera.h"
 #include "render/objects.h"
 #include "render/sprite.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -662,7 +663,7 @@ void benchmark() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     const bool environment = anim::parallel_anim_enabled();
     if (!FrameWorkers::available()) return 77;
     anim::set_parallel_anim_for_test(1);

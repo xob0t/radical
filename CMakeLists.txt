@@ -517,52 +517,122 @@ if(WIN32 OR RADICAL_LINUX_X64)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   # Unit tests of pure engine code (ctest --test-dir build).
   enable_testing()
+
+  # Consolidated native test runners: share the heavy link once per suite instead of linking ~188
+  # separate executables (~57 GiB on Windows MinGW). Each CTest case still executes in its own OS
+  # process via `<runner> --run <name> [args...]`. Tests with special compile/link flags, global
+  # operator new overrides, argv[0] self-spawning, mocked engine symbols, or direct binary callers
+  # opt out via STANDALONE.
+  add_executable(radical_runtime_tests tests/common/test_runner_main.cpp)
+  target_link_libraries(radical_runtime_tests PRIVATE radical_runtime radical_det_math)
+  target_include_directories(radical_runtime_tests PRIVATE tests/common)
+  target_compile_options(radical_runtime_tests PRIVATE -Wall -Wextra -Werror=return-type)
+  if(WIN32)
+    target_link_options(radical_runtime_tests PRIVATE -static)
+  endif()
+
+  add_executable(radical_core_tests tests/common/test_runner_main.cpp)
+  target_link_libraries(radical_core_tests PRIVATE radical_det_math)
+  target_include_directories(radical_core_tests PRIVATE runtime tests/common)
+  target_compile_options(radical_core_tests PRIVATE -Wall -Wextra -Werror=return-type)
+  if(WIN32)
+    target_link_options(radical_core_tests PRIVATE -static)
+  endif()
+
   function(radical_add_test name)
     cmake_parse_arguments(ARG
-      "RUNTIME;BUILD_DIR;NO_DEFAULT_WARNINGS;NO_DEFAULT_INCLUDES;GPU"
+      "RUNTIME;BUILD_DIR;NO_DEFAULT_WARNINGS;NO_DEFAULT_INCLUDES;GPU;STANDALONE"
       "TARGET"
       "SOURCES;LIBS;INCLUDES;DEFINES;COMPILE_OPTIONS;LABELS"
       ${ARGN})
     if(ARG_GPU AND NOT RADICAL_HAS_GPU)
       return()
     endif()
-    set(tgt "${ARG_TARGET}")
-    if(NOT tgt)
-      set(tgt "radical_${name}_test")
-    endif()
-    add_executable(${tgt} ${ARG_SOURCES})
-    target_link_libraries(${tgt} PRIVATE radical_det_math)  # core/unity_math.h's inline functions call it
-    if(ARG_RUNTIME)
-      target_link_libraries(${tgt} PRIVATE radical_runtime)
-    endif()
-    if(NOT ARG_NO_DEFAULT_INCLUDES)
-      if(NOT ARG_RUNTIME)
-        target_include_directories(${tgt} PRIVATE runtime)
+    if(ARG_STANDALONE)
+      set(tgt "${ARG_TARGET}")
+      if(NOT tgt)
+        set(tgt "radical_${name}_test")
       endif()
-      target_include_directories(${tgt} PRIVATE tests/common)
-    endif()
-    if(ARG_INCLUDES)
-      target_include_directories(${tgt} PRIVATE ${ARG_INCLUDES})
-    endif()
-    if(ARG_LIBS)
-      target_link_libraries(${tgt} PRIVATE ${ARG_LIBS})
-    endif()
-    if(ARG_DEFINES)
-      target_compile_definitions(${tgt} PRIVATE ${ARG_DEFINES})
-    endif()
-    if(NOT ARG_NO_DEFAULT_WARNINGS)
-      target_compile_options(${tgt} PRIVATE -Wall -Wextra)
-    endif()
-    if(ARG_COMPILE_OPTIONS)
-      target_compile_options(${tgt} PRIVATE ${ARG_COMPILE_OPTIONS})
-    endif()
-    if(WIN32)
-      target_link_options(${tgt} PRIVATE -static)
+      add_executable(${tgt} ${ARG_SOURCES})
+      target_link_libraries(${tgt} PRIVATE radical_det_math)  # core/unity_math.h's inline functions call it
+      if(ARG_RUNTIME)
+        target_link_libraries(${tgt} PRIVATE radical_runtime)
+      endif()
+      if(NOT ARG_NO_DEFAULT_INCLUDES)
+        if(NOT ARG_RUNTIME)
+          target_include_directories(${tgt} PRIVATE runtime)
+        endif()
+        target_include_directories(${tgt} PRIVATE tests/common)
+      endif()
+      if(ARG_INCLUDES)
+        target_include_directories(${tgt} PRIVATE ${ARG_INCLUDES})
+      endif()
+      if(ARG_LIBS)
+        target_link_libraries(${tgt} PRIVATE ${ARG_LIBS})
+      endif()
+      if(ARG_DEFINES)
+        target_compile_definitions(${tgt} PRIVATE ${ARG_DEFINES})
+      endif()
+      if(NOT ARG_NO_DEFAULT_WARNINGS)
+        target_compile_options(${tgt} PRIVATE -Wall -Wextra)
+      endif()
+      if(ARG_COMPILE_OPTIONS)
+        target_compile_options(${tgt} PRIVATE ${ARG_COMPILE_OPTIONS})
+      endif()
+      if(WIN32)
+        target_link_options(${tgt} PRIVATE -static)
+      endif()
+      set(_cmd ${tgt})
+    else()
+      if(ARG_NO_DEFAULT_WARNINGS OR ARG_NO_DEFAULT_INCLUDES OR ARG_TARGET)
+        message(FATAL_ERROR "radical_add_test(${name}): NO_DEFAULT_WARNINGS/NO_DEFAULT_INCLUDES/TARGET require STANDALONE")
+      endif()
+      if(ARG_RUNTIME)
+        set(runner radical_runtime_tests)
+      else()
+        set(runner radical_core_tests)
+      endif()
+      list(GET ARG_SOURCES 0 _primary_src)
+      get_target_property(_existing_srcs ${runner} SOURCES)
+      if(_primary_src IN_LIST _existing_srcs)
+        message(FATAL_ERROR "radical_add_test(${name}): primary source '${_primary_src}' is already registered in ${runner}; pass STANDALONE")
+      endif()
+      set_property(SOURCE "${_primary_src}" APPEND PROPERTY COMPILE_DEFINITIONS "RADICAL_TEST_RUNNER_NAME=\"${name}\"")
+      foreach(_s IN LISTS ARG_SOURCES)
+        set(_is_new FALSE)
+        if(NOT _s IN_LIST _existing_srcs)
+          target_sources(${runner} PRIVATE "${_s}")
+          list(APPEND _existing_srcs "${_s}")
+          set(_is_new TRUE)
+        endif()
+        if(_is_new AND (_s STREQUAL "${_primary_src}" OR _s MATCHES "^tests/"))
+          if(ARG_INCLUDES)
+            foreach(_inc IN LISTS ARG_INCLUDES)
+              if(IS_ABSOLUTE "${_inc}")
+                set(_abs_inc "${_inc}")
+              else()
+                set(_abs_inc "${CMAKE_CURRENT_SOURCE_DIR}/${_inc}")
+              endif()
+              set_property(SOURCE "${_s}" APPEND PROPERTY INCLUDE_DIRECTORIES "${_abs_inc}")
+            endforeach()
+          endif()
+          if(ARG_DEFINES)
+            set_property(SOURCE "${_s}" APPEND PROPERTY COMPILE_DEFINITIONS ${ARG_DEFINES})
+          endif()
+          if(ARG_COMPILE_OPTIONS)
+            set_property(SOURCE "${_s}" APPEND PROPERTY COMPILE_OPTIONS ${ARG_COMPILE_OPTIONS})
+          endif()
+        endif()
+      endforeach()
+      if(ARG_LIBS)
+        target_link_libraries(${runner} PRIVATE ${ARG_LIBS})
+      endif()
+      set(_cmd ${runner} --run ${name})
     endif()
     if(ARG_BUILD_DIR)
-      add_test(NAME ${name} COMMAND ${tgt} WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+      add_test(NAME ${name} COMMAND ${_cmd} WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     else()
-      add_test(NAME ${name} COMMAND ${tgt})
+      add_test(NAME ${name} COMMAND ${_cmd})
     endif()
     if(ARG_LABELS)
       set_tests_properties(${name} PROPERTIES LABELS "${ARG_LABELS}")
@@ -616,7 +686,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     target_compile_options(radical_test_dn2cpp_gc PRIVATE -O1 -fno-lto)
     radical_add_test(gc_verify
       SOURCES tests/dn2cpp/gc_verify_test.c
-      NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+      NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS STANDALONE
       LIBS radical_test_dn2cpp_gc
       COMPILE_OPTIONS -O1)
     # Forced-GC root survival test under engine-only LTO: the driver compiles and links with -flto=auto
@@ -633,7 +703,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     endif()
     radical_add_test(lto_gc_root
       SOURCES tests/dn2cpp/lto_gc_root_test.cpp tests/dn2cpp/lto_gc_root_static.cpp
-      NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+      NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS STANDALONE
       LIBS ${_lto_gc_lib} Threads::Threads)
     set_source_files_properties(tests/dn2cpp/lto_gc_root_test.cpp PROPERTIES COMPILE_OPTIONS "-O2;-flto=auto")
     set_source_files_properties(tests/dn2cpp/lto_gc_root_static.cpp PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto")
@@ -642,7 +712,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
       if(WIN32)
         radical_add_test(invoke_valuetype
           SOURCES tests/dn2cpp/invoke_valuetype_test.cpp
-          NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+          NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS STANDALONE
           INCLUDES "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core"
           DEFINES DN2CPP_USE_BOEHM_GC
           LIBS radical_test_dn2cpp_gc
@@ -650,7 +720,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
       endif()
       radical_add_test(bridge_thread
         SOURCES tests/dn2cpp/bridge_thread_test.cpp
-        NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+        NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS STANDALONE
         INCLUDES "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core"
         DEFINES DN2CPP_USE_BOEHM_GC
         LIBS radical_test_dn2cpp_gc Threads::Threads
@@ -669,11 +739,13 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(xxhash_link
     SOURCES tests/core/xxhash_link_test.cpp ${xxhash_SOURCE_DIR}/xxhash.c
     INCLUDES ${xxhash_SOURCE_DIR}
-    LIBS -Wl,--whole-archive radical_xxhash -Wl,--no-whole-archive)
+    LIBS -Wl,--whole-archive radical_xxhash -Wl,--no-whole-archive
+    STANDALONE)
   radical_add_test(texture_pack_preload
     SOURCES tests/core/texture_pack_preload_test.cpp runtime/render/texture_pack_preload.cpp
             runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp
-    LIBS radical_native_thread radical_lz4)
+    LIBS radical_native_thread radical_lz4
+    STANDALONE)
   radical_add_test(texture_budget SOURCES tests/core/texture_budget_test.cpp runtime/render/texture_budget.cpp)
   radical_add_test(exception_table SOURCES tests/scripting/exception_table_test.cpp)
   radical_add_test(exception_logging SOURCES tests/scripting/exception_logging_test.cpp RUNTIME BUILD_DIR)
@@ -694,33 +766,37 @@ if(WIN32 OR RADICAL_LINUX_X64)
   target_compile_options(radical_win32_shim_host_check PRIVATE -Wall -Wextra -Wno-unused-function)
   radical_add_test(win32_vita_shim
     SOURCES tests/dn2cpp/win32_vita_shim_test.cpp runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp
-    LIBS radical_native_thread)
+    LIBS radical_native_thread STANDALONE)
   target_compile_definitions(radical_win32_vita_shim_test PRIVATE RADICAL_WIN32_SHIM_HOST_TEST)
   target_include_directories(radical_win32_vita_shim_test PRIVATE runtime/dn2cpp)
   target_compile_options(radical_win32_vita_shim_test PRIVATE -Wno-unused-function)
   radical_add_test(log SOURCES tests/core/log_test.cpp LIBS radical_log BUILD_DIR)
   radical_add_test(profile_frame
     SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp
-    LIBS radical_log)
+    LIBS radical_log STANDALONE)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
-  radical_add_test(cond_var SOURCES tests/core/cond_var_test.cpp LIBS radical_native_thread)
+  radical_add_test(cond_var SOURCES tests/core/cond_var_test.cpp LIBS radical_native_thread STANDALONE)
   radical_add_test(mutex SOURCES tests/core/mutex_test.cpp LIBS radical_native_thread)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   if(WIN32)
-    radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
-    foreach(t object object_cast)
-      radical_add_test(${t}
-        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp
-                runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
-        LIBS radical_log winmm)
-    endforeach()
+    radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts STANDALONE)
+    radical_add_test(object
+      SOURCES tests/core/object_test.cpp runtime/core/object.cpp
+              runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
+      LIBS radical_log winmm STANDALONE)
+    radical_add_test(object_cast
+      SOURCES tests/core/object_cast_test.cpp runtime/core/object.cpp
+              runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
+      LIBS radical_log winmm)
   else()
-    foreach(t object object_cast)
-      radical_add_test(${t}
-        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp
-                runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
-        LIBS radical_log)
-    endforeach()
+    radical_add_test(object
+      SOURCES tests/core/object_test.cpp runtime/core/object.cpp
+              runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
+      LIBS radical_log STANDALONE)
+    radical_add_test(object_cast
+      SOURCES tests/core/object_cast_test.cpp runtime/core/object.cpp
+              runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
+      LIBS radical_log)
   endif()
   radical_add_test(serialize_read_cache
     SOURCES tests/serialize/read_cache_test.cpp
@@ -732,7 +808,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     LIBS radical_serialize)
   radical_add_test(settings
     SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp
-    LIBS radical_serialize)
+    LIBS radical_serialize STANDALONE)
   # Format-22 serialized files, LZ4 UnityFS bundles, TypeTree skipping/renaming and malformed bounds.
   radical_add_test(bundle_and_typetree
     SOURCES tests/serialize/bundle_and_typetree_test.cpp
@@ -760,12 +836,14 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(fsb5_audio
     SOURCES tests/audio/fsb5_audio_test.cpp
     LIBS radical_audio COMPILE_OPTIONS -Wno-unused-parameter)
+  # mixer_test_common.cpp overrides global ::operator new/delete to check allocation counts.
   foreach(audio_suite core streamer priming)
     radical_add_test(audio_mixer_${audio_suite}
       SOURCES tests/audio/mixer_${audio_suite}_test.cpp tests/audio/mixer_test_common.cpp
       INCLUDES tests/audio
       LIBS radical_audio
-      COMPILE_OPTIONS -Wno-unused-parameter)
+      COMPILE_OPTIONS -Wno-unused-parameter
+      STANDALONE)
   endforeach()
   # Streamer and priming are fast (<2s combined) and primarily synchronized via deterministic barriers,
   # but retain brief real-time scheduling / latency smoke checks that should not contend with parallel ctest load.
@@ -790,7 +868,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     SOURCES tests/render/shader_params_test.cpp hosts/common/host_common.cpp
     INCLUDES hosts "${CMAKE_BINARY_DIR}/generated"
     LIBS radical_probes
-    RUNTIME)
+    RUNTIME STANDALONE)
   # Unity 2020's direct managed arguments and return values for shader, material and blit calls.
   radical_add_test(shader_bindings SOURCES tests/render/shader_bindings_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_bindings SOURCES tests/render/mesh_bindings_test.cpp RUNTIME BUILD_DIR)
@@ -810,10 +888,12 @@ if(WIN32 OR RADICAL_LINUX_X64)
     set_tests_properties(legacy_prepass PROPERTIES SKIP_RETURN_CODE 77)
     radical_add_test(camera_depth_opaque SOURCES tests/render/camera_depth_opaque_test.cpp RUNTIME BUILD_DIR GPU)
     set_tests_properties(camera_depth_opaque PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME camera_depth_opaque_far_fallback
-             COMMAND radical_camera_depth_opaque_test far-fallback
-             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-    set_tests_properties(camera_depth_opaque_far_fallback PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+    if(TEST camera_depth_opaque)
+      add_test(NAME camera_depth_opaque_far_fallback
+               COMMAND radical_runtime_tests --run camera_depth_opaque far-fallback
+               WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+      set_tests_properties(camera_depth_opaque_far_fallback PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+    endif()
   endif()
   radical_add_test(lightmap SOURCES tests/render/lightmap_test.cpp RUNTIME BUILD_DIR)
   # Light grid cell clamping, 4-wide NEON chunking parity, GridTexture pool, and CullCache reuse in object_lights().
@@ -866,7 +946,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Unity 6 & Unity 2020 Playables / Timeline / AudioTrack icall bindings and evaluation.
   radical_add_test(playables_bindings SOURCES tests/player/playables_bindings_test.cpp RUNTIME BUILD_DIR)
-  add_test(NAME playables_bindings_u2020 COMMAND radical_playables_bindings_test u2020 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_test(NAME playables_bindings_u2020 COMMAND radical_runtime_tests --run playables_bindings u2020 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
   radical_add_test(timing SOURCES tests/player/timing_test.cpp RUNTIME BUILD_DIR)
   # Test-calls path canonicalization and sandbox boundary checks.
@@ -889,7 +969,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # RenderTexture.graphicsFormat of pooled targets and SystemInfo.graphicsUVStartsAtTop.
   radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR GPU)
   # Descriptor offsets and the GetTemporary return type are cached per managed runtime.
-  radical_add_test(texture_bindings SOURCES tests/render/texture_bindings_test.cpp RUNTIME BUILD_DIR GPU)
+  radical_add_test(texture_bindings SOURCES tests/render/texture_bindings_test.cpp RUNTIME BUILD_DIR GPU STANDALONE)
   if(TARGET radical_texture_bindings_test)
     add_test(NAME texture_bindings_modern COMMAND radical_texture_bindings_test modern WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   endif()
@@ -930,60 +1010,60 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # AudioSource icalls: timeSamples, priority, and the 3D settings (bindings/audio.cpp).
   radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
   add_test(NAME audio_source_icalls_priority_virtualization
-           COMMAND radical_audio_source_icalls_test priority-virtualization
+           COMMAND radical_runtime_tests --run audio_source_icalls priority-virtualization
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # AudioMixer: group volume chains, snapshots and transitions, exposed parameters, group pitch, Play On Awake.
   radical_add_test(audio_mixer SOURCES tests/audio/audio_mixer_test.cpp RUNTIME BUILD_DIR)
   # Who drives the mixer by default (RADICAL_AUDIO_CLOCK): a deterministic run's null mixer follows the frames.
   radical_add_test(audio_clock_default SOURCES tests/audio/audio_clock_default_test.cpp RUNTIME BUILD_DIR)
   add_test(NAME audio_clock_default_fixed_null
-           COMMAND radical_audio_clock_default_test fixed-null
+           COMMAND radical_runtime_tests --run audio_clock_default fixed-null
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME audio_clock_default_fixed_realtime
-           COMMAND radical_audio_clock_default_test fixed-realtime
+           COMMAND radical_runtime_tests --run audio_clock_default fixed-realtime
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME audio_clock_default_policy_overrides
-           COMMAND radical_audio_clock_default_test policy-overrides
+           COMMAND radical_runtime_tests --run audio_clock_default policy-overrides
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # CreateFsb5Clip() sync vs async policies (pre-start, post-start, startup-failure fallbacks), TRACE=1, and handle release.
   radical_add_test(fsb5_clip_policy SOURCES tests/audio/fsb5_clip_policy_test.cpp RUNTIME BUILD_DIR)
   add_test(NAME fsb5_clip_policy_frame_driven
-           COMMAND radical_fsb5_clip_policy_test frame-driven
+           COMMAND radical_runtime_tests --run fsb5_clip_policy frame-driven
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME fsb5_clip_policy_fail_loader
-           COMMAND radical_fsb5_clip_policy_test fail-loader
+           COMMAND radical_runtime_tests --run fsb5_clip_policy fail-loader
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME fsb5_clip_policy_fail_streamer
-           COMMAND radical_fsb5_clip_policy_test fail-streamer
+           COMMAND radical_runtime_tests --run fsb5_clip_policy fail-streamer
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME fsb5_clip_policy_fail_output
-           COMMAND radical_fsb5_clip_policy_test fail-output
+           COMMAND radical_runtime_tests --run fsb5_clip_policy fail-output
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Async lazy AudioClip reads (RADICAL_AUDIO_PRELOAD=0 / preloadAudioData=false): real-time worker deferral, dedup,
   # cancellation/lifetime safety, opt-out, and deterministic/WAV synchronous fallback.
   radical_add_test(audio_async_lazy SOURCES tests/audio/audio_async_lazy_test.cpp RUNTIME BUILD_DIR)
   add_test(NAME audio_async_lazy_deterministic
-           COMMAND radical_audio_async_lazy_test deterministic
+           COMMAND radical_runtime_tests --run audio_async_lazy deterministic
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME audio_async_lazy_wav
-           COMMAND radical_audio_async_lazy_test wav
+           COMMAND radical_runtime_tests --run audio_async_lazy wav
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Run the real mixer against simulated audout on the host. Give this test's device factory
   # its own name so it can link alongside the host's factory in radical_audio.
   radical_add_test(switch_audio
     SOURCES runtime/audio/tests/switch_audio_test.cpp runtime/audio/output_switch.cpp
     INCLUDES runtime/audio/tests LIBS radical_audio DEFINES make_device_output=make_switch_test_output
-    COMPILE_OPTIONS -Wno-unused-parameter)
+    COMPILE_OPTIONS -Wno-unused-parameter STANDALONE)
 
   radical_add_test(switch_input
     SOURCES runtime/input/tests/switch_input_test.cpp runtime/input/input_switch.cpp
             runtime/input/input.cpp runtime/input/script.cpp
-    INCLUDES runtime/input/tests LIBS radical_log)
+    INCLUDES runtime/input/tests LIBS radical_log STANDALONE)
   add_test(NAME switch_input_hidden COMMAND radical_switch_input_test hidden)
   add_test(NAME switch_input_script COMMAND radical_switch_input_test script)
 
   # Legacy Input manager: axis smoothing/snap/deadzone, key transitions, input-script parsing and touch-to-mouse.
-  radical_add_test(input SOURCES tests/input/input_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(input SOURCES tests/input/input_test.cpp RUNTIME BUILD_DIR STANDALONE)
   # localToWorldMatrix counts every ancestor of a deep chain (render/renderer.h transform_local_to_world).
   radical_add_test(deep_transform SOURCES tests/render/deep_transform_test.cpp RUNTIME BUILD_DIR)
   # Transform.LookAt (bindings/core.cpp).
@@ -995,7 +1075,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # Burst shared memory, synchronous Unity Jobs (JobsUtility, JobHandle), and UnsafeUtility helpers.
   radical_add_test(jobs_burst SOURCES tests/core/jobs_burst_test.cpp RUNTIME BUILD_DIR)
   # LineRenderer's strip and icalls (render/line.h).
-  radical_add_test(line_renderer TARGET radical_line_test SOURCES tests/render/line_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(line_renderer SOURCES tests/render/line_test.cpp RUNTIME BUILD_DIR)
   # Mesh assets from a synthetic serialized mesh (render/mesh_decode.h).
   radical_add_test(mesh_decode SOURCES tests/render/mesh_decode_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(ugui_sprite SOURCES tests/render/ugui_sprite_test.cpp RUNTIME BUILD_DIR)
@@ -1007,8 +1087,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(sprite_equiv_mvp_batch SOURCES tests/render/sprite_equiv_mvp_batch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_coalesce_opt SOURCES tests/render/mesh_coalesce_opt_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(dynamic_batch_3d SOURCES tests/render/dynamic_batch_3d_test.cpp RUNTIME BUILD_DIR)
-  add_test(NAME gpu_instancing COMMAND radical_dynamic_batch_3d_test instanced)
-  add_test(NAME gpu_instancing_off COMMAND radical_dynamic_batch_3d_test off)
+  add_test(NAME gpu_instancing COMMAND radical_runtime_tests --run dynamic_batch_3d instanced)
+  add_test(NAME gpu_instancing_off COMMAND radical_runtime_tests --run dynamic_batch_3d off)
   radical_add_test(render_cache_state SOURCES tests/render/render_cache_state_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(render_hotpath SOURCES tests/render/render_hotpath_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(scene_cull SOURCES tests/render/scene_cull_test.cpp RUNTIME BUILD_DIR)
@@ -1022,7 +1102,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   # Streaming header/field reads for large objects (>64 KiB) and mip-by-mip Texture2D upload parity.
   radical_add_test(streaming_read SOURCES tests/serialize/streaming_read_test.cpp RUNTIME BUILD_DIR)
   if(WIN32)
-    add_test(NAME cubemap COMMAND radical_streaming_read_test cubemap WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME cubemap COMMAND radical_runtime_tests --run streaming_read cubemap WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(cubemap PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # The Animator's state machines, clip evaluation, events and root motion, headless (no managed runtime).
@@ -1036,7 +1116,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(crunch_fuzz
     SOURCES tests/render/crunch_fuzz_test.cpp runtime/render/crunch.cpp
     DEFINES _GLIBCXX_ASSERTIONS
-    COMPILE_OPTIONS -fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all)
+    COMPILE_OPTIONS -fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all
+    STANDALONE)
   radical_add_test(bc_decode SOURCES tests/render/bc_decode_test.cpp runtime/render/bc_decode.cpp)
   radical_add_test(image_png SOURCES tests/render/image_png_test.cpp runtime/render/image.cpp BUILD_DIR)
   radical_add_test(texture_mips SOURCES tests/render/texture_mips_test.cpp RUNTIME)
@@ -1051,7 +1132,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     radical_add_test(navmesh_agent SOURCES tests/navigation/agent_test.cpp RUNTIME BUILD_DIR)
   endif()
   if(RADICAL_PHYSICS3D)
-    radical_add_test(physics3d SOURCES tests/physics3d/scene_test.cpp LIBS radical_physics3d)
+    radical_add_test(physics3d SOURCES tests/physics3d/scene_test.cpp LIBS radical_physics3d STANDALONE)
     radical_add_test(physics3d_player SOURCES tests/physics3d/player_test.cpp RUNTIME BUILD_DIR)
     radical_add_test(physics3d_queries SOURCES tests/physics3d/queries_test.cpp RUNTIME BUILD_DIR)
     radical_add_test(physics3d_rigidbody SOURCES tests/physics3d/rigidbody_test.cpp RUNTIME BUILD_DIR)
@@ -1065,7 +1146,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   # playing director, uGUI's hierarchy messages, unsupported paths logging once, and the invokers dn2cpp emits for
   # the methods Unity's native side calls. `ctest -L contract` runs just these.
   # byval_dispatch: the engine's by-value dispatch never picks a by-ref overload.
-  # The test-only seams (tests/common/test_seams.h) are linked into ugui_messages and log_once only, never into radical.
+  # The test-only seams (tests/common/test_seams.h) are linked into radical_runtime_tests only, never into radical.
   radical_add_test(timeline_contract SOURCES tests/player/timeline_contract_test.cpp RUNTIME BUILD_DIR LABELS contract)
   # Legacy text (runtime/text): font files, glyph rasterization, TextGenerator layout, the font's glyph texture.
   radical_add_test(font_raster SOURCES tests/text/font_raster_test.cpp runtime/text/sfnt.cpp runtime/text/raster.cpp

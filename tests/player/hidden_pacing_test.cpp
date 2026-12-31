@@ -11,6 +11,7 @@
 #include "player/player.h"
 #include "player/screen.h"
 #include "player/timing.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -26,7 +27,7 @@ void expect(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     radical::test::set_env("RADICAL_WINDOW", "hidden");
     radical::test::set_env("RADICAL_FIXED_DT", "0");
     state.vsync_count = 1;

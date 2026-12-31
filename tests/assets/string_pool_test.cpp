@@ -17,6 +17,7 @@
 #include "assets/managed_fields.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -351,7 +352,7 @@ std::vector<uint8_t> make_holder_blob(const std::string& s1, const std::string& 
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. Direct utf8_equals_utf16 checks.
     {
         const uint16_t ascii[] = {'h', 'e', 'l', 'l', 'o'};

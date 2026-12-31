@@ -17,6 +17,7 @@
 
 #include "core/cond_var.h"
 #include "core/mutex.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -332,7 +333,7 @@ void bench_uncontended() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::printf("mutex tests\n");
     test_basic();
     test_counter_stress();

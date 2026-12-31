@@ -23,6 +23,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -76,7 +77,7 @@ bool near(double a, double b) { return a - b < 1e-9 && b - a < 1e-9; }
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. Graph lifetime.
     {
         auto* pd = new_director(2.0);

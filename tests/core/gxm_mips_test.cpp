@@ -4,6 +4,7 @@
 
 #include "gfx/gxm/gxm_mips.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -12,7 +13,7 @@ namespace gxm = radical::gfx::gxm;
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // The chain ends where the shorter side reaches 1 (Vita3K's get_upload_mip: bit_width(min(w, h))).
     expect(gxm::chain_levels(1024, 512, 11) == 10, "1024x512 holds 10 of Unity's 11 levels");
     expect(gxm::chain_levels(1024, 1024, 11) == 11, "1024x1024 holds all 11");

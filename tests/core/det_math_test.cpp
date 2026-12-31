@@ -17,6 +17,7 @@
 #include "core/det_math.h"
 #include "core/det_math_digest.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace dm = radical::detmath;
 
@@ -176,7 +177,7 @@ void platform_independent() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     special_values();
     accuracies();
     sin_cos_agree_with_sincos();

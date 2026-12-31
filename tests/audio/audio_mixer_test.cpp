@@ -29,6 +29,7 @@
 #include "core/object.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -651,7 +652,7 @@ void test_bus_tap_and_spectrum(audio::Mixer& m) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
     radical::test::set_env("RADICAL_AUDIO_REVERB", "full");

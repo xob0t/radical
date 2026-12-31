@@ -13,6 +13,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "text/layout.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -161,7 +162,7 @@ bool same(const text::UIVertex& a, const text::UIVertex& b) { return std::memcmp
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     install_fakes();
     using Split = void (*)(Il2CppObject*, Il2CppObject*, Il2CppObject*, Il2CppObject*, Il2CppObject*, Il2CppObject*,
                            Il2CppObject*, Il2CppObject*, Il2CppObject*);

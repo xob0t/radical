@@ -24,6 +24,7 @@
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1511,7 +1512,7 @@ void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     FastPathTrackingDevice dev;
     set_device_for_test(&dev);
     set_canvas_cache_for_test(1);

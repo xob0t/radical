@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "dn2cpp/win32_shim_logic.h"
+#include "test_runner.h"
 
 namespace ws = radical::win32shim;
 
@@ -992,7 +993,7 @@ void test_dir_listing_seeding() {
     }
 }
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_wildcards();
     test_split_find_path();
     test_status_mapping();

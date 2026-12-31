@@ -46,6 +46,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::physics2d;
@@ -143,7 +144,7 @@ void begin() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. A box falls onto the ground and rests there; its Transform follows its body.
     {
         begin();

@@ -13,6 +13,7 @@
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::physics3d;
@@ -700,7 +701,7 @@ void creation() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     const auto missing = load_settings();
     expect(!missing.auto_sync_transforms, "missing manager leaves query auto-sync disabled");
     expect(missing.contact_offset == 0.02f && missing.bounce_threshold == 2.0f &&

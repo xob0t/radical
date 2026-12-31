@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "player/frame_record.h"
+#include "test_runner.h"
 
 using radical::player::FrameRecord;
 
@@ -36,7 +37,7 @@ std::vector<std::string> lines_of(const std::string& path) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     const std::vector<std::string> cols = {"frame", "work_ms", "count"};
     const std::string path = "frame_record_test.tsv";
     {

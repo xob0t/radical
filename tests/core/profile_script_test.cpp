@@ -15,6 +15,7 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -35,7 +36,7 @@ void spin_work() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Distinct synthetic class identities representing two assemblies defining the same class name.
     int cls_enemy_main = 0;
     int cls_enemy_plugin = 0;

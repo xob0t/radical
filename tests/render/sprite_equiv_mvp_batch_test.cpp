@@ -27,6 +27,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1043,7 +1044,7 @@ void test_matrix_fast_paths() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_materials_draw_equivalent();
     test_matrix_fast_paths();
 

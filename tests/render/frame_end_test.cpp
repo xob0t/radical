@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gfx/device.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -35,7 +36,7 @@ long mappings() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     gfx::Device* dev = gfx::device();
     if (!dev) {
         std::printf("SKIP no device\n");

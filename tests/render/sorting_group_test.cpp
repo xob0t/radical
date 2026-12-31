@@ -27,6 +27,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -641,7 +642,7 @@ void test_grouped_comparator_strict_weak_ordering() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     setup_fake_il2cpp();
     test_deserialization_and_icalls();
     test_grouped_comparator_strict_weak_ordering();

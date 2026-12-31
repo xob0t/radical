@@ -9,6 +9,7 @@
 #include <string>
 
 #include "scripting/gc_rules.h"
+#include "test_runner.h"
 
 using namespace radical::gc;
 
@@ -48,7 +49,7 @@ struct Fake {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 4. The frame slice.
     {
         Fake f;

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "gfx/device.h"
+#include "test_runner.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -30,7 +31,7 @@ static bool pixel_is(gfx::Device* dev, gfx::Texture* t, int x, int y, int r, int
     return close_to(px[0], r) && close_to(px[1], g) && close_to(px[2], b);
 }
 
-int main() {
+RADICAL_TEST_MAIN() {
     gfx::Device* dev = gfx::device();
     if (!dev) {
         std::printf("SKIP no device\n");

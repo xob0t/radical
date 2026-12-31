@@ -16,6 +16,7 @@
 #include "player/player.h"
 #include "player/timing.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -33,7 +34,7 @@ bool near(double a, double b) { return std::fabs(a - b) < 1e-6; }
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     radical::test::set_env("RADICAL_FIXED_DT", "1");
     radical::test::set_env("RADICAL_FIXED_DT_AFTER_UPDATE", "0");
     state.fixed_delta_time = 0.016f;  // the project's Fixed Timestep when no game is open

@@ -17,6 +17,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace radical::bindings {
 std::vector<Object*> find_objects_of_type_for_test(Il2CppClass* k);
@@ -43,7 +44,7 @@ GameObject* new_game_object(Transform* parent = nullptr) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     assets::Settings s;
     s.layers.assign(32, "");
     s.layers[0] = "Default";

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include "test_runner.h"
 
 extern "C" {
 const void* CryptoNative_EvpAes128Ecb(void);
@@ -70,7 +71,7 @@ bool run_cipher(const void* cipher, const uint8_t* key, int key_bits, const uint
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // 1. FIPS 197 Appendix C.1: AES-128 ECB
     {
         const uint8_t key[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,

@@ -17,6 +17,7 @@
 #include "core/object.h"
 #include "player/player.h"
 #include "render/ui.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -68,7 +69,7 @@ void resize(RectTransform* rt, Vector2 size) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     render::set_dimensions_change_observer_for_test(observe);
     const Vector2 mid{0.5f, 0.5f}, lo{0, 0}, hi{1, 1};
 

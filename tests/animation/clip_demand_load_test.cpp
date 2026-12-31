@@ -34,6 +34,7 @@
 #include "serialize/pooled_fs.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -499,7 +500,7 @@ void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test::set_env("RADICAL_ANIM_PRELOAD_CURVES", "0");
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const fs::path root = fs::temp_directory_path() / "radical_clip_demand_load_test";

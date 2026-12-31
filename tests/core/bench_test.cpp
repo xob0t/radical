@@ -3,6 +3,7 @@
 #include <string>
 
 #include "player/bench.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -31,7 +32,7 @@ void check_bad(const char* input) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     check_ok("RubCompat.RubBench::Run", "RubCompat", "RubBench", "Run");
     check_ok("A.B.C::DoWork", "A.B", "C", "DoWork");
     check_ok("GlobalClass::Run", "", "GlobalClass", "Run");

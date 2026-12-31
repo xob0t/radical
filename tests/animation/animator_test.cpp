@@ -76,6 +76,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "serialize/asset_db.h"
 #include "serialize/program.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -2130,7 +2131,7 @@ void test_euler_layers() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     for (float x : {0.f, 1e-12f, std::numeric_limits<float>::quiet_NaN(),
                     std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), FLT_MAX}) {
         float q[4] = {x, 0, 0, 0};

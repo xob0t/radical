@@ -34,6 +34,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1319,7 +1320,7 @@ void install_fake_runtime() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     radical::test::set_env("RADICAL_FIXED_DT", "1");
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_WINDOW", "hidden");

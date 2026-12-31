@@ -6,6 +6,7 @@
 #include <map>
 #include <random>
 #include <vector>
+#include "test_runner.h"
 
 namespace {
 using namespace radical::vita;
@@ -1038,7 +1039,7 @@ void auto_budget_size_max_headroom() {
     FakeKernel::remaining = saved_remaining;
 }
 
-int main() {
+RADICAL_TEST_MAIN() {
     check(static_heap_check.committed() == 0 && static_heap_check.indexed_regions() == 0);
     growth();
     large_reuses_existing_tlsf_pool();
@@ -1053,4 +1054,5 @@ int main() {
     allocate_single_available_syscall();
     semantics();
     churn();
+    return 0;
 }

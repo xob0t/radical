@@ -41,6 +41,7 @@
 #include "render/visibility.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -678,7 +679,7 @@ int bench_rooms() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     radical::test::set_env("RADICAL_WINDOW", "hidden");
 
     if (argc == 2 && std::strcmp(argv[1], "--bench-rooms") == 0) return bench_rooms();

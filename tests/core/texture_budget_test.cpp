@@ -7,6 +7,7 @@
 #include <string>
 
 #include "render/texture_budget.h"
+#include "test_runner.h"
 
 using namespace radical::render::texture_budget;
 
@@ -27,7 +28,7 @@ constexpr uint64_t MiB = uint64_t(1) << 20;
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // The largest size on each target.
     expect(max_mib(32) == 4095, "32 bits: at most 4095 MiB (4096 MiB is 2^32 bytes, 0 in a 32-bit size_t)");
     expect(max_mib(64) == (uint64_t(1) << 20), "64 bits: at most 1 TiB");

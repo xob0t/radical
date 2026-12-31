@@ -21,6 +21,7 @@
 #include "serialize/block_cache.h"
 #include "serialize/io.h"
 #include "serialize/serialized_file.h"
+#include "test_runner.h"
 
 using namespace radical::serialize;
 
@@ -1332,7 +1333,7 @@ void soft_alloc_and_vita_plague_restart() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
 #ifdef RADICAL_READ_ORDER_TRACE
     trace_ranges();
 #endif

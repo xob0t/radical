@@ -20,6 +20,7 @@
 #include "test_fonts.h"
 #include "text/raster.h"
 #include "text/sfnt.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::text;
@@ -104,7 +105,7 @@ const std::vector<V> kSquareCcw = {{0, 0}, {500, 0}, {500, 700}, {0, 700}};
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // --- scaling -------------------------------------------------------------------------------------------------
     check(scale_16_16(21, 1000) == 88080, "scale: FT_DivFix(21 * 64, 1000) = %d", scale_16_16(21, 1000));
     check(to_26_6(700, scale_16_16(21, 1000)) == 941, "700 units at 21 px: 941/64 (14.7, rounded), got %d",

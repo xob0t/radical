@@ -30,6 +30,7 @@
 #include "serialize/typetree.h"
 #include "serialize/value.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -3219,7 +3220,7 @@ void test_embedded_typetree_dedup() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_v22_serialized_file_and_program();
     test_lz4_unityfs_bundle();
     test_bundle_cache_boost_oom_and_asset_db_mount();

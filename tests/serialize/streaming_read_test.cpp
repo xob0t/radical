@@ -21,6 +21,7 @@
 #include "serialize/classes.h"
 #include "serialize/io.h"
 #include "test_assert.h"
+#include "test_runner.h"
 #ifdef _WIN32
 #include "test_env.h"
 #include "gfx/d3d11/hlsl.h"
@@ -604,7 +605,7 @@ int test_cubemap() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
 #ifdef _WIN32
     if (argc == 2 && std::strcmp(argv[1], "cubemap") == 0) return test_cubemap();
 #else

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical::data_pack_check;
@@ -171,7 +172,7 @@ void test_pinned_mismatches_and_override() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_hex_parsing();
     test_unpinned_clean_and_metadata_consistency();
     test_pinned_mismatches_and_override();

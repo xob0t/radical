@@ -12,6 +12,7 @@
 #include "core/log.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -195,7 +196,7 @@ bool try_raise(const char* ns, const char* name, const char* msg) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::remove(kLog);
     log_open(kLog);
     install_fake_runtime();

@@ -15,6 +15,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -1670,7 +1671,7 @@ void test_jobs_legacy_vs_unity6_layouts() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_burst_shared_memory();
     test_burst_fallbacks_and_logging();
     test_unsafe_utility_helpers();

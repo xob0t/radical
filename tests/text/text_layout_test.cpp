@@ -16,6 +16,7 @@
 
 #include "test_assert.h"
 #include "text/layout.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::text;
@@ -84,7 +85,7 @@ bool at(const TextLayout& l, size_t v, float x, float y) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Placement: upper left of a 100 x 40 rect around its centre.
     {
         TextLayout l = run(u"AB", base());

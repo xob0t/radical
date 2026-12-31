@@ -52,6 +52,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -3068,7 +3069,7 @@ void test_ring_rollover_during_dynamic_batch_preserves_scratch(SpyDevice& spy) {
     }
 }
 
-int main() {
+RADICAL_TEST_MAIN() {
     SpyDevice spy;
     set_device_for_test(&spy);
     detail::set_dynamic_batching_3d_for_test(0);

@@ -12,6 +12,7 @@
 
 #include "core/sha256.h"
 #include "render/program_source.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -55,7 +56,7 @@ const std::string kHeader = "radical-cg-programs 1\n";
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     g_files = {{"a.vert.cg", "\nvoid main() {}\n"}, {"a.frag.cg", "float4 main() : COLOR { return 1; }\r\n"},
                {"sub/b.frag.cg", "float4 main() : COLOR { return 0; }\n"}, {"empty.cg", " \n\t\n"},
                {"nul.cg", std::string("x\0y", 3)}};

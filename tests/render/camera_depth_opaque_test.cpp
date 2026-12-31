@@ -23,6 +23,7 @@
 #include "render/visibility.h"
 #include "test_env.h"
 #include "gfx/d3d11/hlsl.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -424,7 +425,7 @@ int run_main_tests() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+RADICAL_TEST_MAIN(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "far-fallback") == 0) {
         return run_far_fallback_test();
     }

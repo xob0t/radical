@@ -20,6 +20,7 @@
 #include "serialize/bundle.h"
 #include "test_assert.h"
 #include "test_fonts.h"
+#include "test_runner.h"
 #include "text/font.h"
 #include "text/layout.h"
 #include "text/sfnt.h"
@@ -791,7 +792,7 @@ void test_oom_font_face_eviction() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_font_face_introspection();
     test_reloadable_eviction_and_accounting();
     test_oom_font_face_eviction();

@@ -12,6 +12,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -29,7 +30,7 @@ int64_t key(int32_t layer, int32_t order) { return (int64_t(layer) << 32) + orde
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::vector<SpriteMaskRange> ranges;
     const uint8_t a = sprite_mask_range_bit(ranges, key(2, 99), key(2, 120), 0);
     const uint8_t b = sprite_mask_range_bit(ranges, key(2, 99), key(2, 120), 0);

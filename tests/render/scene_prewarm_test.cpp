@@ -32,6 +32,7 @@
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -190,7 +191,7 @@ GameObject* make_go(int32_t scene_handle, const char* name) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     TrackingDevice dev;
     set_device_for_test(&dev);
 

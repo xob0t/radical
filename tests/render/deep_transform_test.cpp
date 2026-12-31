@@ -9,6 +9,7 @@
 #include "core/object.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 using namespace radical;
 
@@ -40,7 +41,7 @@ std::vector<Transform*> chain(int depth) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     using MatF = void (*)(intptr_t, render::Matrix4*);
     auto l2w = reinterpret_cast<MatF>(icalls::registered_for_test(
         "UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)"));

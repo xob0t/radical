@@ -34,6 +34,7 @@
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#include "test_runner.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -56,7 +57,7 @@ Vector3 norm(Vector3 v) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
 #ifndef __vita__
     {
         Shader shader;

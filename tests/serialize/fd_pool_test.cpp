@@ -18,6 +18,7 @@
 #include "serialize/fd_pool.h"
 #include "test_assert.h"
 #include "serialize/pooled_fs.h"
+#include "test_runner.h"
 
 using radical::serialize::FdPool;
 
@@ -391,7 +392,7 @@ void default_fs_many_open_files() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const std::pair<const char*, void (*)()> tests[] = {
         {"cap_and_lru", cap_and_lru},         {"busy_waits", busy_waits},

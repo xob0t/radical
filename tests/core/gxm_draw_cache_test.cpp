@@ -5,6 +5,7 @@
 #include "gfx/gxm/gxm_secondary.h"
 #include "gfx/gxm/gxm_vertex_key.h"
 #include "gfx/winding.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -523,7 +524,7 @@ void test_invert_culling_effective_winding_and_raster_key() {
     invert_culling = false;
 }
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_rigid_vs_selection();
     test_invert_culling_effective_winding_and_raster_key();
     test_fp_fast_path_and_invalidation();

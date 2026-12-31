@@ -26,6 +26,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "scripting/icalls.h"
+#include "test_runner.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -170,7 +171,7 @@ bool attach_blit_copy_programs(gfx::Device* dev, render::Shader* blit_copy) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto* blit_copy = new render::Shader();
     blit_copy->name = "Hidden/BlitCopy";
 

@@ -28,6 +28,7 @@
 #endif
 
 #include "core/log.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -154,7 +155,7 @@ long test_device(size_t n) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     const std::string path = "log_test.log";
 
     // Several threads at once: every line whole, each thread's lines in its order.

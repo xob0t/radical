@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "player/state_hash_core.h"
+#include "test_runner.h"
 
 using namespace radical::player::state_hash;
 
@@ -62,7 +63,7 @@ std::vector<Entry> sample() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     std::vector<Entry> base = sample();
     sort_entries(base);
     const uint64_t h0 = hash_entries(base);

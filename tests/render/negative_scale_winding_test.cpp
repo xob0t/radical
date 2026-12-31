@@ -26,6 +26,7 @@
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -470,7 +471,7 @@ void test_camera_allow_hdr_direct_and_gl_gpu_projection() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     SpyDevice spy;
     set_device_for_test(&spy);
 

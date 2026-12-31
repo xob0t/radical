@@ -10,6 +10,7 @@
 #include "player/player.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -38,7 +39,7 @@ std::string consume_out_string(ManagedSpanWrapper& out) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     auto set_int = test_icall<bool (*)(ManagedSpanWrapper*, int32_t)>(
         "UnityEngine.PlayerPrefs::TrySetInt_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)");
     auto set_str = test_icall<bool (*)(ManagedSpanWrapper*, ManagedSpanWrapper*)>(

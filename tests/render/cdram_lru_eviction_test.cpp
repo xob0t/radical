@@ -26,6 +26,7 @@
 #include "serialize/asset_db.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -495,7 +496,7 @@ Shader* make_simple_shader(gfx::Device& dev) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     radical::test::TempDir tmp("radical_cdram_lru_eviction_test_");
     const fs::path root = tmp.path();
     const fs::path data_dir = root / "data";

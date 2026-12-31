@@ -7,6 +7,7 @@
 #include "core/object.h"
 #include "render/objects.h"
 #include "render/sprite.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -140,7 +141,7 @@ void test_adaptive() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_continuous();
     test_borders();
     test_adaptive();

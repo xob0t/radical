@@ -52,6 +52,7 @@
 #include "serialize/asset_db.h"
 #include "test_assert.h"
 #include "test_env.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -493,7 +494,7 @@ GameObject* make_go(const char* name, bool persistent = false) {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     MockDevice dev;
     render::set_device_for_test(&dev);
 
