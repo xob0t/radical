@@ -389,9 +389,7 @@ void sort_and_chunk_quiet_slab(QuietBoundsSlab& slab) {
         uint32_t key;
         uint32_t idx;
     };
-    static std::vector<SortRec> scratch_recs;
-    static std::vector<QuietBoundsSlab::Entry> scratch_sorted;
-    scratch_recs.resize(n);
+    std::vector<SortRec> scratch_recs(n);
     for (size_t i = 0; i < n; ++i) {
         const Vector3& c = slab.quiet[i].wc;
         const uint32_t qx = inv_dx > 0.0 ? uint32_t(std::clamp((double(c.x) - min_x) * inv_dx, 0.0, 1023.0)) : 0u;
@@ -402,10 +400,9 @@ void sort_and_chunk_quiet_slab(QuietBoundsSlab& slab) {
     std::sort(scratch_recs.begin(), scratch_recs.end(), [](const SortRec& a, const SortRec& b) {
         return (a.key != b.key) ? (a.key < b.key) : (a.idx < b.idx);
     });
-    scratch_sorted.resize(n);
+    std::vector<QuietBoundsSlab::Entry> scratch_sorted(n);
     for (size_t i = 0; i < n; ++i) scratch_sorted[i] = slab.quiet[scratch_recs[i].idx];
     slab.quiet.swap(scratch_sorted);
-    scratch_sorted.clear();
 
     const size_t n_chunks = (n + QuietBoundsSlab::kChunkSize - 1) / QuietBoundsSlab::kChunkSize;
     slab.chunks.reserve(n_chunks);
@@ -1099,7 +1096,7 @@ void SceneCull::cull_sprites() {
             g_any_sprite_slab_built = true;
             ++g_sprite_quiet_slab_rebuilds;
         } else {
-            slab.clear();
+            slab.release_memory();
             for (size_t i = 0; i < n_slice; ++i) {
                 auto* sr = static_cast<SpriteRenderer*>(slice[i]);
                 if (sr->cull_cache.in_quiet_slab()) sr->cull_cache.set_in_quiet_slab(false);
@@ -1847,7 +1844,7 @@ void SceneCull::cull_meshes() {
             g_any_mesh_slab_built = true;
             ++g_mesh_quiet_slab_rebuilds;
         } else {
-            slab.clear();
+            slab.release_memory();
             for (size_t i = 0; i < n_slice; ++i) {
                 if (slice[i]->class_id == ClassID::MeshRenderer)
                     static_cast<MeshRenderer*>(slice[i])->cull_cache.in_quiet_slab = false;
