@@ -425,6 +425,10 @@ void notify_physics3d_reparent(Transform* t, Transform* old_parent = nullptr) no
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
+// Incremented only when a Transform carrying (or ancestor of) a Physics2D component changes parent,
+// so non-physics VFX/UI reparents and child destroys do not trigger Physics2D full-scene pose_sync() walks.
+uint64_t physics2d_reparent_generation() noexcept;
+uint64_t bump_physics2d_reparent_generation() noexcept;
 // Incremented when an existing Physics2D component is moved from one GameObject to another via add_component().
 uint64_t physics_component_move_generation() noexcept;
 uint64_t bump_physics_component_move_generation() noexcept;
@@ -1080,8 +1084,12 @@ void note_object_reclassified(Object* o) noexcept;
 // Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.
 uint64_t layer_generation();
 void bump_layer_generation();
-// Targeted layer-change notification for a single GameObject: bumps layer_generation() for render/physics2d/ui
-// caches, and invokes the Physics3D layer hook without forcing a global Physics3D full-scene layer rescan.
+// Targeted layer-change notification for a single GameObject: bumps layer_generation() for render/ui
+// caches, and invokes the Physics2D / Physics3D layer hooks without forcing global full-scene layer rescans.
+uint64_t physics2d_layer_generation() noexcept;
+void bump_physics2d_layer_generation() noexcept;
+using Physics2DLayerHook = void (*)(GameObject* go);
+void set_physics2d_layer_hook(Physics2DLayerHook hook);
 uint64_t physics3d_layer_generation() noexcept;
 using Physics3DLayerHook = void (*)(GameObject* go);
 void set_physics3d_layer_hook(Physics3DLayerHook hook);
