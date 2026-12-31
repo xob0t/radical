@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -90,6 +91,25 @@ public:
     // from the common string table (offset -> string), which the schema provides.
     static bool parse_blob(ByteReader& r, uint32_t format, const std::unordered_map<uint32_t, std::string>* common,
                            TypeTree& out);
+
+    // Zero-allocation exact comparison against an embedded type tree blob (starting at node_count).
+    // Validates class_id, node_count, and every node's version, level, type_flags, byte_size,
+    // meta_flag, type string, and name string identically to parse_blob().
+    bool matches_blob(const uint8_t* blob, size_t blob_len, uint32_t format, bool big_endian,
+                      const std::unordered_map<uint32_t, std::string>* common, int32_t expected_class_id) const;
+
+    // Parses an embedded type tree blob and returns a deduplicated shared_ptr<const TypeTree>
+    // from a process-wide thread-safe weak-reference intern cache. On cache hit, advances `r` past
+    // the blob without allocating or recomputing MD4.
+    static std::shared_ptr<const TypeTree> parse_blob_interned(
+        ByteReader& r, uint32_t format, const std::unordered_map<uint32_t, std::string>* common, int32_t class_id);
+
+    struct InternCacheStats {
+        size_t live_entries = 0;
+        size_t bucket_count = 0;
+    };
+    static InternCacheStats intern_cache_stats();
+    static void prune_intern_cache();
 
     HeapBytes memory_bytes() const;
 

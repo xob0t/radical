@@ -288,10 +288,9 @@ bool SerializedFile::parse_type(ByteReader& r, bool is_ref, SerializedType& t) {
     }
     if (enable_type_tree_) {
         if (format_ >= 12 || format_ == 10) {
-            t.tree.reset(new TypeTree());
             const std::unordered_map<uint32_t, std::string>* common = schema_ ? &schema_->common_strings() : nullptr;
-            if (!TypeTree::parse_blob(r, format_, common, *t.tree)) return false;
-            t.tree->class_id = t.class_id;
+            t.tree = TypeTree::parse_blob_interned(r, format_, common, t.class_id);
+            if (!t.tree) return false;
         } else {
             RERROR("serialize", "%s: legacy (pre-blob) type trees are not supported", name_.c_str());
             return false;
@@ -475,7 +474,7 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
     return l;
 }
 
-SerializedFile::MemoryStats SerializedFile::memory_stats() const {
+SerializedFile::MemoryStats SerializedFile::memory_stats(std::unordered_set<const TypeTree*>* seen_trees) const {
     MemoryStats m;
     m.object_count = objects_.size();
     m.index.add(objects_.capacity() * sizeof(ObjectInfo));
@@ -489,10 +488,12 @@ SerializedFile::MemoryStats SerializedFile::memory_stats() const {
     m.types.add(string_heap_bytes(unity_version_));
     m.types.add(string_heap_bytes(effective_unity_version_));
     m.types.add(string_heap_bytes(user_info_));
+    std::unordered_set<const TypeTree*> local_seen;
+    std::unordered_set<const TypeTree*>& seen = seen_trees ? *seen_trees : local_seen;
     auto add_types = [&](const std::vector<SerializedType>& tv) {
         m.types.add(tv.capacity() * sizeof(SerializedType));
         for (const auto& t : tv) {
-            if (t.tree) m.types.add(t.tree->memory_bytes());
+            if (t.tree && seen.insert(t.tree.get()).second) m.types.add(t.tree->memory_bytes());
             m.types.add(t.dependencies.capacity() * sizeof(int32_t));
             m.types.add(string_heap_bytes(t.class_name));
             m.types.add(string_heap_bytes(t.name_space));
