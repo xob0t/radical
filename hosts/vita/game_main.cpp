@@ -410,7 +410,6 @@ GcEventProc GC_get_on_collection_event(void);
 void GC_set_on_collection_event(GcEventProc);
 void* GC_call_with_alloc_lock(GcFn, void*);
 size_t GC_get_total_bytes(void);
-unsigned long GC_get_gc_no(void);
 void GC_set_free_space_divisor(unsigned long value);
 unsigned long GC_get_free_space_divisor(void);
 int GC_is_incremental_mode(void);
@@ -451,6 +450,7 @@ SceInt64 g_gc_busy_us = 0, g_gc_whole_us = 0, g_gc_stop_us = 0;  // when each sp
 unsigned long g_gc_stop_retries0 = 0;  // radical_gc_retry_stats at the open stop's start
 unsigned long long g_gc_stop_retry_us0 = 0;
 GcTotals g_gc;
+std::atomic<uint32_t> g_gc_mark_end_count{0};  // incremented under GC_allocate_lock on kGcMarkEnd
 std::vector<float> g_gc_ms, g_gc_pause_ms;  // each whole collection's time, and each stop's
 // The main thread's, for frames.tsv and the end's line:
 GcTotals g_gc_row;          // the totals at the first frame's start, then each row's
@@ -489,6 +489,7 @@ void on_gc_event(int event) {
             break;
         case kGcMarkEnd:
             g_gc.collections++;
+            g_gc_mark_end_count.fetch_add(1, std::memory_order_release);
             break;
         case kGcReclaimStart:
             gc_span(g_gc_in_reclaim, true, now);
@@ -581,18 +582,40 @@ void log_gc_mode() {
 // Adaptive Boehm GC free_space_divisor (RADICAL_VITA_GC_FREE_SPACE_DIVISOR):
 //   unset / "auto": adjusts based on kernel USER_RW free RAM via radical_vita_gc_free_space_divisor(),
 //                   checked safely on the main thread (outside GC_allocate_lock) at startup,
-//                   post-engine-init, whenever GC_get_gc_no() advances, or every 30 frames.
-//   positive int  : pins GC_free_space_divisor at startup and skips adaptive updates.
+//                   post-engine-init, whenever on_gc_event(kGcMarkEnd) advances g_gc_mark_end_count,
+//                   or every 30 frames.
+//   1..64         : pins GC_free_space_divisor at startup and skips adaptive updates.
+// Reads and writes of GC_free_space_divisor run under GC_call_with_alloc_lock().
 bool g_gc_divisor_adaptive = false;
 unsigned long g_gc_divisor_current = 0;
-unsigned long g_gc_divisor_last_gc_no = 0;
+uint32_t g_gc_divisor_last_mark_count = 0;
+
+void* gc_get_divisor_locked(void* out) {
+    *static_cast<unsigned long*>(out) = GC_get_free_space_divisor();
+    return nullptr;
+}
+
+void* gc_set_divisor_locked(void* arg) {
+    GC_set_free_space_divisor(*static_cast<const unsigned long*>(arg));
+    return nullptr;
+}
+
+unsigned long get_gc_free_space_divisor_locked() {
+    unsigned long value = 0;
+    GC_call_with_alloc_lock(gc_get_divisor_locked, &value);
+    return value;
+}
+
+void set_gc_free_space_divisor_locked(unsigned long target) {
+    GC_call_with_alloc_lock(gc_set_divisor_locked, &target);
+}
 
 void apply_adaptive_gc_divisor(bool log_always) {
     const size_t free_user = vita_gc_free_kernel_bytes();
     const unsigned long target = radical_vita_gc_free_space_divisor(free_user);
     const unsigned long prev = g_gc_divisor_current;
     if (target != prev || log_always) {
-        GC_set_free_space_divisor(target);
+        set_gc_free_space_divisor_locked(target);
         g_gc_divisor_current = target;
         if (log_always) {
             RLOG("gc", "GC free_space_divisor: %lu (auto; kernel user free %.1f MiB)",
@@ -605,37 +628,36 @@ void apply_adaptive_gc_divisor(bool log_always) {
 }
 
 void init_gc_free_space_divisor() {
-    g_gc_divisor_last_gc_no = GC_get_gc_no();
-    g_gc_divisor_current = GC_get_free_space_divisor();
+    g_gc_divisor_last_mark_count = g_gc_mark_end_count.load(std::memory_order_acquire);
+    g_gc_divisor_current = get_gc_free_space_divisor_locked();
     const char* e = std::getenv("RADICAL_VITA_GC_FREE_SPACE_DIVISOR");
-    if (!e || !*e || std::strcmp(e, "auto") == 0) {
+    unsigned long v = 0;
+    const int parsed = radical_vita_parse_gc_divisor(e, &v);
+    if (parsed == RADICAL_VITA_GC_DIVISOR_AUTO) {
         g_gc_divisor_adaptive = true;
         apply_adaptive_gc_divisor(/*log_always=*/true);
         return;
     }
-    errno = 0;
-    char* end = nullptr;
-    const bool starts_digit = std::isdigit(static_cast<unsigned char>(e[0])) != 0;
-    const unsigned long v = starts_digit ? std::strtoul(e, &end, 10) : 0ul;
-    if (!starts_digit || errno == ERANGE || end == e || *end != '\0' || v == 0ul) {
-        RWARN("gc", "RADICAL_VITA_GC_FREE_SPACE_DIVISOR=%s invalid (expected \"auto\" or positive integer); using auto",
-              e);
+    if (parsed != RADICAL_VITA_GC_DIVISOR_PINNED) {
+        RWARN("gc",
+              "RADICAL_VITA_GC_FREE_SPACE_DIVISOR=%s invalid (expected \"auto\" or integer in %lu..%lu); using auto",
+              e ? e : "", RADICAL_VITA_GC_DIVISOR_MIN, RADICAL_VITA_GC_DIVISOR_MAX);
         g_gc_divisor_adaptive = true;
         apply_adaptive_gc_divisor(/*log_always=*/true);
         return;
     }
     g_gc_divisor_adaptive = false;
-    GC_set_free_space_divisor(v);
+    set_gc_free_space_divisor_locked(v);
     g_gc_divisor_current = v;
     RLOG("gc", "GC free_space_divisor: %lu (pinned via RADICAL_VITA_GC_FREE_SPACE_DIVISOR)", v);
 }
 
 void update_gc_divisor_for_free_ram(int frame, bool force = false) {
     if (!g_gc_divisor_adaptive) return;
-    const unsigned long gc_no = GC_get_gc_no();
-    const bool gc_advanced = (gc_no != g_gc_divisor_last_gc_no);
+    const uint32_t mark_count = g_gc_mark_end_count.load(std::memory_order_acquire);
+    const bool gc_advanced = (mark_count != g_gc_divisor_last_mark_count);
     if (!force && !gc_advanced && (frame % 30) != 0) return;
-    g_gc_divisor_last_gc_no = gc_no;
+    g_gc_divisor_last_mark_count = mark_count;
     apply_adaptive_gc_divisor(/*log_always=*/false);
 }
 

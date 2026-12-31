@@ -229,6 +229,42 @@ void test_adaptive_gc_divisor() {
     expect(radical_vita_gc_free_space_divisor(48 * MiB - 1) == 6ul, "free_space_divisor(48 MiB - 1) == 6");
     expect(radical_vita_gc_free_space_divisor(48 * MiB) == 3ul, "free_space_divisor(48 MiB) == 3");
     expect(radical_vita_gc_free_space_divisor(200 * MiB) == 3ul, "free_space_divisor(200 MiB) == 3");
+
+    // Env parser (RADICAL_VITA_GC_FREE_SPACE_DIVISOR): auto, valid 1..64, out-of-range, whitespace, garbage.
+    unsigned long val = 999ul;
+    expect(radical_vita_parse_gc_divisor(nullptr, &val) == RADICAL_VITA_GC_DIVISOR_AUTO && val == 0ul,
+           "parse_gc_divisor(NULL) -> AUTO");
+    val = 999ul;
+    expect(radical_vita_parse_gc_divisor("", &val) == RADICAL_VITA_GC_DIVISOR_AUTO && val == 0ul,
+           "parse_gc_divisor(\"\") -> AUTO");
+    val = 999ul;
+    expect(radical_vita_parse_gc_divisor("auto", &val) == RADICAL_VITA_GC_DIVISOR_AUTO && val == 0ul,
+           "parse_gc_divisor(\"auto\") -> AUTO");
+
+    expect(radical_vita_parse_gc_divisor("1", &val) == RADICAL_VITA_GC_DIVISOR_PINNED && val == 1ul,
+           "parse_gc_divisor(\"1\") -> PINNED 1");
+    expect(radical_vita_parse_gc_divisor("3", &val) == RADICAL_VITA_GC_DIVISOR_PINNED && val == 3ul,
+           "parse_gc_divisor(\"3\") -> PINNED 3");
+    expect(radical_vita_parse_gc_divisor("64", &val) == RADICAL_VITA_GC_DIVISOR_PINNED && val == 64ul,
+           "parse_gc_divisor(\"64\") -> PINNED 64");
+
+    const char* const invalid_cases[] = {
+        "0", "00", "-1", "+3", " 3", "3 ", "\t3", "auto ", "AUTO",
+        "65", "1048576", "99999999999999999999999999999", "3abc", "garbage",
+    };
+    for (const char* s : invalid_cases) {
+        val = 999ul;
+        expect(radical_vita_parse_gc_divisor(s, &val) == RADICAL_VITA_GC_DIVISOR_INVALID && val == 0ul,
+               "parse_gc_divisor rejects invalid/out-of-range input");
+    }
+
+    // NULL out_divisor is allowed for all outcomes.
+    expect(radical_vita_parse_gc_divisor("auto", nullptr) == RADICAL_VITA_GC_DIVISOR_AUTO,
+           "parse_gc_divisor(\"auto\", NULL) -> AUTO");
+    expect(radical_vita_parse_gc_divisor("16", nullptr) == RADICAL_VITA_GC_DIVISOR_PINNED,
+           "parse_gc_divisor(\"16\", NULL) -> PINNED");
+    expect(radical_vita_parse_gc_divisor("65", nullptr) == RADICAL_VITA_GC_DIVISOR_INVALID,
+           "parse_gc_divisor(\"65\", NULL) -> INVALID");
 }
 
 void test_pool_oom_reclaim() {
@@ -374,6 +410,34 @@ void test_pool_oom_reclaim() {
         expect(ctx.user_reqs.size() == 2 && ctx.user_reqs[0] == RADICAL_ARENA_CHUNK &&
                    ctx.user_reqs[1] == 64 * 1024,
                "NULL reclaim preserves exact existing 4 MiB + fallback attempt sequence");
+    }
+
+    // 7. Invalid inputs on radical_arena_alloc_pool(): bytes == 0, SIZE_MAX overflow, pool == nullptr, arena == nullptr.
+    {
+        ReclaimPoolCtx ctx;
+        ctx.user_remaining = 8u << 20;
+        ctx.reclaim_chunks = {1u << 20};
+        RadicalBlockPool pool = {ReclaimPoolCtx::alloc_phy, ReclaimPoolCtx::alloc_usr, &ctx, 0, 0, 0, 0,
+                                 ReclaimPoolCtx::reclaim, &ctx};
+        RadicalMemArena a = {nullptr, nullptr};
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        size_t r = 999;
+
+        expect(radical_arena_alloc_pool(&a, 0, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(0) returns NULL and leaves out_bytes untouched");
+        expect(radical_arena_alloc_pool(&a, max_sz, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(SIZE_MAX) returns NULL and leaves out_bytes untouched");
+        expect(radical_arena_alloc_pool(&a, max_sz - 4094, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(SIZE_MAX - 4094) returns NULL and leaves out_bytes untouched");
+        expect(radical_arena_alloc_pool(nullptr, 64 * 1024, &pool, &r) == nullptr && r == 999,
+               "alloc_pool(NULL arena) returns NULL and leaves out_bytes untouched");
+        expect(ctx.phycont_reqs.empty() && ctx.user_reqs.empty() && ctx.reclaim_calls == 0,
+               "invalid sizes / NULL arena never invoke pool allocators or reclaim");
+
+        expect(radical_arena_alloc_pool(&a, 64 * 1024, nullptr, &r) == nullptr && r == 999,
+               "alloc_pool(small, NULL pool) returns NULL cleanly");
+        expect(radical_arena_alloc_pool(&a, RADICAL_ARENA_CHUNK, nullptr, &r) == nullptr && r == 999,
+               "alloc_pool(large, NULL pool) returns NULL cleanly");
     }
 }
 

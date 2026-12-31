@@ -20,8 +20,18 @@
 #define RADICAL_VITA_GC_DIVISOR_TIGHT 8ul
 #define RADICAL_VITA_GC_DIVISOR_MODERATE_BELOW ((size_t)(48u << 20))
 #define RADICAL_VITA_GC_DIVISOR_TIGHT_BELOW ((size_t)(24u << 20))
+/* Accepted pinned range for RADICAL_VITA_GC_FREE_SPACE_DIVISOR (far below ULONG_MAX / 4096 so
+ * bdwgc's HBLKSIZE * GC_free_space_divisor cannot overflow or divide by zero on 32-bit Vita). */
+#define RADICAL_VITA_GC_DIVISOR_MIN 1ul
+#define RADICAL_VITA_GC_DIVISOR_MAX 64ul
 /* Bounded retry cap for non-blocking C-heap cache reclaim on mandatory GC block-alloc failure. */
 #define RADICAL_BLOCK_POOL_MAX_RECLAIM_ATTEMPTS 16u
+
+typedef enum RadicalVitaGcDivisorParseStatus {
+    RADICAL_VITA_GC_DIVISOR_AUTO = 0,
+    RADICAL_VITA_GC_DIVISOR_PINNED = 1,
+    RADICAL_VITA_GC_DIVISOR_INVALID = -1
+} RadicalVitaGcDivisorParseStatus;
 
 typedef struct RadicalMemArena {
     char *next;
@@ -42,6 +52,34 @@ static inline unsigned long radical_vita_gc_free_space_divisor(size_t free_user_
     if (free_user_bytes < RADICAL_VITA_GC_DIVISOR_MODERATE_BELOW)
         return RADICAL_VITA_GC_DIVISOR_MODERATE;
     return RADICAL_VITA_GC_DIVISOR_NORMAL;
+}
+
+/* Parses RADICAL_VITA_GC_FREE_SPACE_DIVISOR:
+ *   NULL / "" / "auto" -> RADICAL_VITA_GC_DIVISOR_AUTO (*out_divisor = 0 if non-NULL)
+ *   "1".."64" (strict decimal digits, no sign or whitespace) -> RADICAL_VITA_GC_DIVISOR_PINNED
+ *   anything else -> RADICAL_VITA_GC_DIVISOR_INVALID (*out_divisor = 0 if non-NULL) */
+static inline int radical_vita_parse_gc_divisor(const char *str, unsigned long *out_divisor)
+{
+    unsigned long v = 0ul;
+    const char *p;
+    if (out_divisor)
+        *out_divisor = 0ul;
+    if (!str || !*str)
+        return RADICAL_VITA_GC_DIVISOR_AUTO;
+    if (str[0] == 'a' && str[1] == 'u' && str[2] == 't' && str[3] == 'o' && str[4] == '\0')
+        return RADICAL_VITA_GC_DIVISOR_AUTO;
+    for (p = str; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9')
+            return RADICAL_VITA_GC_DIVISOR_INVALID;
+        v = v * 10ul + (unsigned long)(*p - '0');
+        if (v > RADICAL_VITA_GC_DIVISOR_MAX)
+            return RADICAL_VITA_GC_DIVISOR_INVALID;
+    }
+    if (v < RADICAL_VITA_GC_DIVISOR_MIN)
+        return RADICAL_VITA_GC_DIVISOR_INVALID;
+    if (out_divisor)
+        *out_divisor = v;
+    return RADICAL_VITA_GC_DIVISOR_PINNED;
 }
 
 /* Given the kernel's free phycont bytes at startup, return how many bytes the GC may claim while
