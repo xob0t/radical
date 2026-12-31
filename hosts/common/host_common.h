@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "core/mutex.h"
 #include "gfx/gxm/shader_cache.h"
 #include "scripting/il2cpp_api.h"
 
@@ -73,7 +74,7 @@ template <class String>
 class PluginPathCache {
 public:
     const typename String::value_type* intern(const String& path) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<platform::Mutex> lock(mutex_);
         for (const String& existing : paths_) {
             if (existing == path) return existing.c_str();
         }
@@ -82,7 +83,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    platform::Mutex mutex_;
     std::deque<String> paths_;
 };
 
