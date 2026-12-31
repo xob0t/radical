@@ -43,6 +43,8 @@ uint64_t sprite_quiet_slab_rebuild_count_for_test();
 uint64_t mesh_quiet_slab_rebuild_count_for_test();
 size_t quiet_slab_heap_bytes_for_test();
 void reset_quiet_slab_stats_for_test();
+// Test-only probe reporting whether the last non-empty SceneCull::sort_into() used packed 24B SortKeys.
+bool last_cull_used_packed_keys_for_test();
 // RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
 bool scan_prefetch_enabled();
 // RADICAL_TBDR_OPAQUE_SORT: on PowerVR SGX543 (TBDR with hardware HSR; default on Vita, off on PC so
@@ -684,7 +686,9 @@ struct TransformWorldCache {
         }
     }
 
-    void begin_pass(bool persistent, int64_t frame_stamp, bool allow_reset_or_sweep = true) {
+    // Returns true when `defer_sweep` is true and a stale-slot sweep is due (caller must run sweep_stale()).
+    bool begin_pass(bool persistent, int64_t frame_stamp, bool allow_reset_or_sweep = true,
+                    bool defer_sweep = false) {
         const uint64_t tgen = transform_change_generation();
         const uint64_t ui_tgen = ui_transform_change_generation();
         invalidated_in_pass = false;
@@ -698,11 +702,11 @@ struct TransformWorldCache {
             }
             last_transform_gen = tgen;
             last_ui_transform_gen = ui_tgen;
-            return;
+            return false;
         }
         if (frame_stamp > 0 && frame_stamp == last_frame_stamp && tgen == last_transform_gen &&
             ui_tgen == last_ui_transform_gen) {
-            return;  // same render_frame() and no Transform changed between cameras: keep pass_stamp
+            return false;  // same render_frame() and no Transform changed between cameras: keep pass_stamp
         }
         last_frame_stamp = frame_stamp;
         last_transform_gen = tgen;
@@ -712,7 +716,7 @@ struct TransformWorldCache {
                 reset_all();
                 last_transform_gen = tgen;
                 last_ui_transform_gen = ui_tgen;
-                return;
+                return false;
             }
             if (use_inline_slots) tcache_epoch = new_inline_epoch();
             for (HotEntry& e : hot) e.checked_stamp = 0;
@@ -722,9 +726,11 @@ struct TransformWorldCache {
             if (passes_since_sweep < 256u) ++passes_since_sweep;
             if (passes_since_sweep >= 256u && hot.size() > 4096u) {
                 passes_since_sweep = 0;
+                if (defer_sweep) return true;
                 sweep_stale();
             }
         }
+        return false;
     }
 
     uint32_t lookup_slot(const Transform* t) const {

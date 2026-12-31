@@ -648,6 +648,9 @@ public:
     static constexpr uint8_t kSubtreeHasQuiet = 1u << 3;
     static constexpr uint8_t kBoneWatched = 1u << 4;
     static constexpr uint8_t kQuietBanned = 1u << 5;
+    // Transient flag set on active SortingGroup Transforms during a camera cull pass (scene_collect.cpp)
+    // and always cleared before after_cull or camera return. Excluded from kTransformChangeSlowMask.
+    static constexpr uint8_t kHasActiveSortingGroup = 1u << 6;
     static constexpr uint8_t kTransformChangeSlowMask =
         kSubtreeHasCleanChanged | kQuietTransform | kSubtreeHasQuiet | kBoneWatched;
     mutable uint8_t has_changed_flags_ = kHasChanged;
