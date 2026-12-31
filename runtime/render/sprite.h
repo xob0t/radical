@@ -185,6 +185,9 @@ public:
     std::unique_ptr<Rare> rare_;
     // O(1) slot in sprite.cpp's active-renderer layer buckets (-1 when not listed).
     int32_t active_slot = -1;
+    // O(1) slot in scene_collect.cpp's per-layer QuietBoundsSlab (owned by ActiveRendererTable::mutex):
+    // 0 = not in a slab; > 0 = slab.quiet[slot - 1]; < 0 = slab.dynamic[-1 - slot].
+    int32_t quiet_slab_slot = 0;
     int8_t active_layer = -1;
     int8_t light_probe_usage = 1;       // LightProbeUsage.BlendProbes
     int8_t reflection_probe_usage = 1;  // ReflectionProbeUsage.BlendProbes

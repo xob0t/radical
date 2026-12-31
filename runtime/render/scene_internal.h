@@ -38,9 +38,10 @@ bool quiet_slab_enabled();
 void set_quiet_slab_for_test(int mode);
 // Drops and frees all cached quiet-AABB culling slabs (safe across scene/test resets).
 void clear_quiet_bounds_slabs();
-// Test-only slab rebuild counters and reset helper.
+// Test-only slab rebuild counters, heap-byte probe, and reset helper.
 uint64_t sprite_quiet_slab_rebuild_count_for_test();
 uint64_t mesh_quiet_slab_rebuild_count_for_test();
+size_t quiet_slab_heap_bytes_for_test();
 void reset_quiet_slab_stats_for_test();
 // RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
 bool scan_prefetch_enabled();
@@ -317,6 +318,93 @@ struct CachedLayerList {
     }
 };
 
+// Per-layer spatially-ordered quiet-AABB culling slab.
+// Active renderers in a layer >= 64 are partitioned into:
+// - `quiet`: stationary renderers with validated finite AABBs, sorted by 3D quantized Morton code
+//   and grouped into 32-entry chunks with conservative bounding boxes so off-screen chunks reject
+//   32 renderers with a single AABB check without touching Renderer/Transform/Sprite memory.
+// - `dynamic`: moving, warming-up, newly-added, custom-bounds, unbounded, skinned, static-batched,
+//   or banned renderers processed by the standard per-renderer loop.
+// Membership (`quiet[i].r`, `dynamic`, `tombstones`, `built`, and `Renderer::quiet_slab_slot`) is
+// maintained incrementally in O(1) under the owning ActiveRendererTable::mutex.
+struct QuietBoundsSlab {
+    static constexpr size_t kMinLayerSize = 64;
+    static constexpr size_t kMinQuietToBuild = 16;
+    static constexpr size_t kChunkSize = 32;
+    static constexpr uint32_t kPromoteCheckIntervalFrames = 16;
+
+    struct Entry {
+        Vector3 wc;
+        Vector3 we;
+        Renderer* r;
+    };
+    struct Chunk {
+        Vector3 c;
+        Vector3 e;
+        uint32_t begin;
+        uint32_t end;
+    };
+    static_assert(sizeof(Entry) == (sizeof(void*) == 4 ? 28 : 32), "QuietBoundsSlab::Entry compact layout");
+    static_assert(sizeof(Chunk) == 32, "QuietBoundsSlab::Chunk fits one 32B cache line");
+
+    std::vector<Entry> quiet;
+    std::vector<Chunk> chunks;
+    std::vector<Renderer*> dynamic;
+
+    size_t tombstones = 0;
+    bool built = false;
+    bool needs_rebuild = false;
+    uint64_t bounds_epoch = 0;
+    uint64_t slab_gen = 0;
+    uint32_t quiet_tgen = 0;
+    uint32_t tcache_epoch = 0;
+    uint32_t last_promote_check_frame = 0;
+
+    static int32_t encode_quiet_slot(size_t qi) noexcept { return int32_t(qi) + 1; }
+    static int32_t encode_dynamic_slot(size_t di) noexcept { return -1 - int32_t(di); }
+    static size_t decode_quiet_slot(int32_t slot) noexcept { return size_t(slot - 1); }
+    static size_t decode_dynamic_slot(int32_t slot) noexcept { return size_t(-1 - slot); }
+
+    static void clear_renderer_slab_state(Renderer* r) noexcept {
+        r->quiet_slab_slot = 0;
+        if (r->class_id == ClassID::SpriteRenderer)
+            static_cast<SpriteRenderer*>(r)->cull_cache.set_in_quiet_slab(false);
+        else if (r->class_id == ClassID::MeshRenderer)
+            static_cast<MeshRenderer*>(r)->cull_cache.in_quiet_slab = false;
+    }
+
+    bool needs_compaction() const noexcept {
+        return tombstones > 0 &&
+               (tombstones * 4 >= quiet.size() || quiet.size() - tombstones < kMinQuietToBuild);
+    }
+
+    size_t heap_bytes() const noexcept {
+        return quiet.capacity() * sizeof(Entry) + chunks.capacity() * sizeof(Chunk) +
+               dynamic.capacity() * sizeof(Renderer*);
+    }
+
+    void clear_renderer_links() noexcept {
+        for (Entry& e : quiet) {
+            if (!e.r) continue;
+            clear_renderer_slab_state(e.r);
+            e.r = nullptr;
+        }
+        for (Renderer* r : dynamic) {
+            if (r) clear_renderer_slab_state(r);
+        }
+    }
+
+    void release_memory_locked() {
+        clear_renderer_links();
+        std::vector<Entry>().swap(quiet);
+        std::vector<Chunk>().swap(chunks);
+        std::vector<Renderer*>().swap(dynamic);
+        tombstones = 0;
+        built = false;
+        needs_rebuild = false;
+    }
+};
+
 // O(1)-maintained layer buckets of active, enabled, non-prefab scene Renderers of one ClassID.
 // Updated via hooks on GameObject activity flips, component attach/unlink, Renderer enabled /
 // force_rendering_off changes, and Renderer teardown.
@@ -326,12 +414,29 @@ struct ActiveRendererTable {
     uint64_t layer_struct_gen[32]{};
     std::atomic<uint32_t> non_empty_mask{0};
     std::atomic<uint64_t> synced_layer_gen{0};
+    QuietBoundsSlab* quiet_slabs = nullptr;
 
-    void clear_quiet_slab_flag(Renderer* r) {
-        if (r->class_id == ClassID::SpriteRenderer)
-            static_cast<SpriteRenderer*>(r)->cull_cache.set_in_quiet_slab(false);
-        else if (r->class_id == ClassID::MeshRenderer)
-            static_cast<MeshRenderer*>(r)->cull_cache.in_quiet_slab = false;
+    explicit ActiveRendererTable(QuietBoundsSlab* slabs = nullptr) : quiet_slabs(slabs) {}
+
+    void add_to_layer_locked(Renderer* r, int layer) {
+        auto& bucket = by_layer[layer];
+        r->active_slot = int32_t(bucket.size());
+        r->active_layer = int8_t(layer);
+        bucket.push_back(r);
+        ++layer_struct_gen[layer];
+        non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) | (1u << layer),
+                             std::memory_order_release);
+        if (quiet_slabs && quiet_slabs[layer].built) {
+            QuietBoundsSlab& slab = quiet_slabs[layer];
+            r->quiet_slab_slot = QuietBoundsSlab::encode_dynamic_slot(slab.dynamic.size());
+            slab.dynamic.push_back(r);
+            if (r->class_id == ClassID::SpriteRenderer)
+                static_cast<SpriteRenderer*>(r)->cull_cache.set_in_quiet_slab(false);
+            else if (r->class_id == ClassID::MeshRenderer)
+                static_cast<MeshRenderer*>(r)->cull_cache.in_quiet_slab = false;
+        } else {
+            QuietBoundsSlab::clear_renderer_slab_state(r);
+        }
     }
 
     void remove_locked(Renderer* r) {
@@ -344,8 +449,31 @@ struct ActiveRendererTable {
         last->active_slot = int32_t(idx);
         bucket.pop_back();
         ++layer_struct_gen[layer];
-        if (bucket.empty()) non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) & ~(1u << layer), std::memory_order_release);
-        clear_quiet_slab_flag(r);
+        if (quiet_slabs && quiet_slabs[layer].built) {
+            QuietBoundsSlab& slab = quiet_slabs[layer];
+            const int32_t slot = r->quiet_slab_slot;
+            if (slot > 0) {
+                const size_t qi = QuietBoundsSlab::decode_quiet_slot(slot);
+                if (qi < slab.quiet.size() && slab.quiet[qi].r == r) {
+                    slab.quiet[qi].r = nullptr;
+                    ++slab.tombstones;
+                }
+            } else if (slot < 0) {
+                const size_t di = QuietBoundsSlab::decode_dynamic_slot(slot);
+                if (di < slab.dynamic.size() && slab.dynamic[di] == r) {
+                    Renderer* dlast = slab.dynamic.back();
+                    slab.dynamic[di] = dlast;
+                    dlast->quiet_slab_slot = slot;
+                    slab.dynamic.pop_back();
+                }
+            }
+            if (bucket.empty()) slab.release_memory_locked();
+        }
+        QuietBoundsSlab::clear_renderer_slab_state(r);
+        if (bucket.empty()) {
+            non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) & ~(1u << layer),
+                                 std::memory_order_release);
+        }
         r->active_slot = -1;
         r->active_layer = -1;
     }
@@ -364,12 +492,7 @@ struct ActiveRendererTable {
             if (r->active_layer == layer) return;
             remove_locked(r);
         }
-        auto& bucket = by_layer[layer];
-        r->active_slot = int32_t(bucket.size());
-        r->active_layer = int8_t(layer);
-        bucket.push_back(r);
-        ++layer_struct_gen[layer];
-        non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) | (1u << layer), std::memory_order_release);
+        add_to_layer_locked(r, layer);
     }
 
     void sync_layers_locked() {
@@ -391,13 +514,7 @@ struct ActiveRendererTable {
                 const int target = go->layer & 31;
                 if (target != layer) {
                     remove_locked(r);
-                    auto& dst = by_layer[target];
-                    r->active_slot = int32_t(dst.size());
-                    r->active_layer = int8_t(target);
-                    dst.push_back(r);
-                    ++layer_struct_gen[target];
-                    non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) | (1u << target),
-                                         std::memory_order_release);
+                    add_to_layer_locked(r, target);
                     continue;
                 }
                 i++;
@@ -429,6 +546,8 @@ struct ActiveRendererTable {
     }
 };
 
+extern QuietBoundsSlab g_sprite_slabs[32];
+extern QuietBoundsSlab g_mesh_slabs[32];
 extern ActiveRendererTable g_active_sprites;
 extern ActiveRendererTable g_active_meshes;
 extern ActiveRendererTable g_active_shapes;

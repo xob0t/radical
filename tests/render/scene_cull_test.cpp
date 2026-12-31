@@ -28,6 +28,7 @@
 #include "render/renderer.h"
 #include "render/scene_internal.h"
 #include "render/sprite.h"
+#include "render/ui.h"
 #include "render/visibility.h"
 #include "test_assert.h"
 #include "test_runner.h"
@@ -753,6 +754,474 @@ void test_tcache_sweep_eviction_reveal() {
     }
 }
 
+    // 6. Incremental dynamic add/remove/destroy and quiet tombstone with ZERO slab rebuilds.
+void test_incremental_add_remove_zero_rebuilds() {
+    SceneScope sc;
+    Sprite* sp = make_sprite(sc, 1.0f, 1.0f);
+    Mesh* mesh = make_box_mesh(sc, {0, 0, 0}, {0.5f, 0.5f, 0.5f});
+    Material* mat_sp = make_mat(sc, 3000);
+    Material* mat_mr = make_mat(sc, 2000);
+    Camera* cam = make_camera(sc, {0.0f, 0.0f, -10.0f}, true, 6.0f, 1u << 0);
+
+    std::vector<GameObject*> quiet_sp_gos;
+    std::vector<SpriteRenderer*> quiet_srs;
+    std::vector<GameObject*> quiet_mr_gos;
+    std::vector<MeshRenderer*> quiet_mrs;
+
+    for (int i = 0; i < 120; ++i) {
+        const float x = (i < 10) ? float(i - 5) * 0.8f : 25.0f + float(i % 12);
+        const float y = (i < 10) ? 0.0f : float(i / 12);
+        auto* go_s = sc.track_go(new GameObject());
+        auto* ts = new Transform();
+        go_s->add_component(ts);
+        ts->set_local_position({x, y, 0.0f});
+        auto* sr = new SpriteRenderer();
+        sr->sprite = sp;
+        sr->set_shared_material(0, mat_sp);
+        go_s->add_component(sr);
+        go_s->set_active_self(true);
+        quiet_sp_gos.push_back(go_s);
+        quiet_srs.push_back(sr);
+
+        auto* go_m = sc.track_go(new GameObject());
+        auto* tm = new Transform();
+        go_m->add_component(tm);
+        tm->set_local_position({x, y + 1.0f, 2.0f});
+        auto* mf = new MeshFilter();
+        mf->shared_mesh = mesh;
+        auto* mr = new MeshRenderer();
+        mr->set_shared_material(0, mat_mr);
+        go_m->add_component(mf);
+        go_m->add_component(mr);
+        go_m->set_active_self(true);
+        quiet_mr_gos.push_back(go_m);
+        quiet_mrs.push_back(mr);
+    }
+
+    detail::reset_quiet_slab_stats_for_test();
+    detail::set_quiet_slab_for_test(1);
+    for (int f = 0; f < 6; ++f) {
+        advance_frame();
+        (void)cull_capture(cam, g_test_frame_stamp);
+    }
+    const uint64_t sp_rebuilds0 = detail::sprite_quiet_slab_rebuild_count_for_test();
+    const uint64_t mr_rebuilds0 = detail::mesh_quiet_slab_rebuild_count_for_test();
+    expect(sp_rebuilds0 >= 1 && mr_rebuilds0 >= 1, "incremental: initial sprite & mesh slabs built");
+    expect(quiet_srs[0]->cull_cache.in_quiet_slab() && quiet_mrs[0]->cull_cache.in_quiet_slab,
+           "incremental: visible static renderers entered quiet slab");
+
+    // 1. Add a visible dynamic SpriteRenderer and MeshRenderer on the same layer: 0 rebuilds!
+    auto* dyn_sp_go = sc.track_go(new GameObject());
+    auto* dyn_sp_tf = new Transform();
+    dyn_sp_go->add_component(dyn_sp_tf);
+    dyn_sp_tf->set_local_position({0.5f, -1.0f, 0.0f});
+    auto* dyn_sr = new SpriteRenderer();
+    dyn_sr->sprite = sp;
+    dyn_sr->set_shared_material(0, mat_sp);
+    dyn_sp_go->add_component(dyn_sr);
+    dyn_sp_go->set_active_self(true);
+
+    auto* dyn_mr_go = sc.track_go(new GameObject());
+    auto* dyn_mr_tf = new Transform();
+    dyn_mr_go->add_component(dyn_mr_tf);
+    dyn_mr_tf->set_local_position({-0.5f, -1.0f, 2.0f});
+    auto* dyn_mf = new MeshFilter();
+    dyn_mf->shared_mesh = mesh;
+    auto* dyn_mr = new MeshRenderer();
+    dyn_mr->set_shared_material(0, mat_mr);
+    dyn_mr_go->add_component(dyn_mf);
+    dyn_mr_go->add_component(dyn_mr);
+    dyn_mr_go->set_active_self(true);
+
+    advance_frame();
+    auto vis = cull_capture(cam, g_test_frame_stamp);
+    expect(contains_obj(vis, dyn_sr) && contains_obj(vis, dyn_mr),
+           "incremental: newly added dynamic sprite & mesh immediately visible");
+    expect_eq(detail::sprite_quiet_slab_rebuild_count_for_test(), sp_rebuilds0,
+              "incremental: adding dynamic sprite triggers 0 slab rebuilds");
+    expect_eq(detail::mesh_quiet_slab_rebuild_count_for_test(), mr_rebuilds0,
+              "incremental: adding dynamic mesh triggers 0 slab rebuilds");
+
+    // 2. Toggle dynamic renderers off/on repeatedly + spawn/destroy transient objects (bumping gy_epoch): 0 rebuilds!
+    for (int iter = 0; iter < 5; ++iter) {
+        set_renderer_enabled(dyn_sr, false);
+        set_renderer_enabled(dyn_mr, false);
+        advance_frame();
+        vis = cull_capture(cam, g_test_frame_stamp);
+        expect(!contains_obj(vis, dyn_sr) && !contains_obj(vis, dyn_mr),
+               "incremental: disabled dynamic sprite & mesh immediately culled");
+
+        auto* tmp_go = sc.track_go(new GameObject());
+        auto* tmp_tf = new Transform();
+        tmp_go->add_component(tmp_tf);
+        tmp_tf->set_local_position({0.0f, 0.0f, 0.0f});
+        auto* tmp_sr = new SpriteRenderer();
+        tmp_sr->sprite = sp;
+        tmp_sr->set_shared_material(0, mat_sp);
+        tmp_go->add_component(tmp_sr);
+        tmp_go->set_active_self(true);
+        advance_frame();
+        vis = cull_capture(cam, g_test_frame_stamp);
+        expect(contains_obj(vis, tmp_sr), "incremental: transient sprite visible before destroy");
+        sc.destroy_go_now(tmp_go);  // retires + flush_graveyard()!
+
+        set_renderer_enabled(dyn_sr, true);
+        set_renderer_enabled(dyn_mr, true);
+        advance_frame();
+        vis = cull_capture(cam, g_test_frame_stamp);
+        expect(contains_obj(vis, dyn_sr) && contains_obj(vis, dyn_mr) && !contains_obj(vis, tmp_sr),
+               "incremental: re-enabled dynamic visible and destroyed transient gone");
+    }
+
+    // 3. Destroy visible QUIET renderers (tombstone path) + flush_graveyard(), then keep rendering: 0 rebuilds!
+    SpriteRenderer* dead_quiet_sr = quiet_srs[0];
+    MeshRenderer* dead_quiet_mr = quiet_mrs[0];
+    sc.destroy_go_now(quiet_sp_gos[0]);
+    sc.destroy_go_now(quiet_mr_gos[0]);
+    // Also disable (tombstone) and re-enable another quiet sprite/mesh.
+    set_renderer_enabled(quiet_srs[1], false);
+    set_renderer_enabled(quiet_mrs[1], false);
+
+    advance_frame();
+    vis = cull_capture(cam, g_test_frame_stamp);
+    expect(!contains_obj(vis, dead_quiet_sr) && !contains_obj(vis, dead_quiet_mr),
+           "incremental: destroyed quiet renderers tombstoned and never dereferenced");
+    expect(!contains_obj(vis, quiet_srs[1]) && !contains_obj(vis, quiet_mrs[1]),
+           "incremental: disabled quiet renderers tombstoned");
+    expect(contains_obj(vis, quiet_srs[2]) && contains_obj(vis, quiet_mrs[2]),
+           "incremental: untouched quiet renderers remain visible");
+    expect_eq(detail::sprite_quiet_slab_rebuild_count_for_test(), sp_rebuilds0,
+              "incremental: 0 sprite slab rebuilds across dynamic toggles, graveyard flushes, and quiet tombstones");
+    expect_eq(detail::mesh_quiet_slab_rebuild_count_for_test(), mr_rebuilds0,
+              "incremental: 0 mesh slab rebuilds across dynamic toggles, graveyard flushes, and quiet tombstones");
+
+    // Verify bit-identical parity against quiet-slab OFF!
+    detail::set_quiet_slab_for_test(0);
+    const auto vis_off = cull_capture(cam, g_test_frame_stamp);
+    detail::set_quiet_slab_for_test(1);
+    expect(vis == vis_off, "incremental: visible list and sort order bit-identical to slab OFF");
+}
+
+// 7. Moving 1 quiet transform (on same layer or different layer) surgically demotes ONLY that renderer
+//    to slab.dynamic with 0 full Morton-sort rebuilds and exact visibility.
+void test_surgical_demote_on_quiet_transform_move() {
+    SceneScope sc;
+    Sprite* sp = make_sprite(sc, 1.0f, 1.0f);
+    Sprite* sp_asym = make_sprite(sc, 4.0f, 1.0f, {0.0f, 0.5f});
+    Mesh* mesh = make_box_mesh(sc, {0, 0, 0}, {0.5f, 0.5f, 0.5f});
+    Material* mat_sp = make_mat(sc, 3000);
+    Material* mat_mr = make_mat(sc, 2000);
+    Camera* cam_all = make_camera(sc, {0.0f, 0.0f, -10.0f}, true, 5.0f, (1u << 0) | (1u << 1));
+
+    std::vector<SpriteRenderer*> l0_srs, l1_srs;
+    std::vector<MeshRenderer*> l0_mrs, l1_mrs;
+    auto populate_layer = [&](int layer, int count, std::vector<SpriteRenderer*>& srs,
+                              std::vector<MeshRenderer*>& mrs) {
+        for (int i = 0; i < count; ++i) {
+            const bool vis_init = (i < 8);
+            const float x = vis_init ? float(i - 4) * 0.9f : 20.0f + float(i % 10);
+            const float y = vis_init ? float(layer) * 1.5f : float(i / 10);
+            auto* go_s = sc.track_go(new GameObject());
+            go_s->layer = layer;
+            auto* ts = new Transform();
+            go_s->add_component(ts);
+            ts->set_local_position({x, y, 0.0f});
+            auto* sr = new SpriteRenderer();
+            sr->sprite = (i == 9) ? sp_asym : sp;
+            sr->set_shared_material(0, mat_sp);
+            go_s->add_component(sr);
+            go_s->set_active_self(true);
+            srs.push_back(sr);
+
+            auto* go_m = sc.track_go(new GameObject());
+            go_m->layer = layer;
+            auto* tm = new Transform();
+            go_m->add_component(tm);
+            tm->set_local_position({x, y - 0.5f, 2.0f});
+            auto* mf = new MeshFilter();
+            mf->shared_mesh = mesh;
+            auto* mr = new MeshRenderer();
+            mr->set_shared_material(0, mat_mr);
+            go_m->add_component(mf);
+            go_m->add_component(mr);
+            go_m->set_active_self(true);
+            mrs.push_back(mr);
+        }
+    };
+    populate_layer(0, 120, l0_srs, l0_mrs);
+    populate_layer(1, 80, l1_srs, l1_mrs);
+    // Place l0_srs[9] (sp_asym: [5.5, 9.5]) just outside +5 so set_flip_x brings it in.
+    l0_srs[9]->game_object->transform()->set_local_position({5.5f, 0.0f, 0.0f});
+    bump_layer_generation();
+
+    detail::reset_quiet_slab_stats_for_test();
+    detail::set_quiet_slab_for_test(1);
+    for (int f = 0; f < 6; ++f) {
+        advance_frame();
+        (void)cull_capture(cam_all, g_test_frame_stamp);
+    }
+    const uint64_t sp_rebuilds0 = detail::sprite_quiet_slab_rebuild_count_for_test();
+    const uint64_t mr_rebuilds0 = detail::mesh_quiet_slab_rebuild_count_for_test();
+    expect(sp_rebuilds0 >= 2 && mr_rebuilds0 >= 2, "surgical demote: both layers built slabs");
+    expect(l0_srs[15]->cull_cache.in_quiet_slab() && l0_mrs[15]->cull_cache.in_quiet_slab &&
+               l1_srs[15]->cull_cache.in_quiet_slab() && l1_mrs[15]->cull_cache.in_quiet_slab,
+           "surgical demote: targets initially in quiet slabs");
+
+    // Move 1 off-screen quiet sprite & 1 quiet mesh on Layer 0 into view.
+    l0_srs[15]->game_object->transform()->set_local_position({0.25f, 0.25f, 0.0f});
+    l0_mrs[15]->game_object->transform()->set_local_position({-0.25f, 0.25f, 2.0f});
+    // Also mutate flip_x on l0_srs[9] (bumps g_sprite_quiet_slab_gen).
+    l0_srs[9]->set_flip_x(true);
+
+    advance_frame();
+    auto vis = cull_capture(cam_all, g_test_frame_stamp);
+    expect_eq(detail::sprite_quiet_slab_rebuild_count_for_test(), sp_rebuilds0,
+              "surgical demote: moving Layer 0 quiet sprite + flip_x causes 0 slab rebuilds");
+    expect_eq(detail::mesh_quiet_slab_rebuild_count_for_test(), mr_rebuilds0,
+              "surgical demote: moving Layer 0 quiet mesh causes 0 slab rebuilds");
+    expect(!l0_srs[15]->cull_cache.in_quiet_slab() && !l0_mrs[15]->cull_cache.in_quiet_slab &&
+               !l0_srs[9]->cull_cache.in_quiet_slab(),
+           "surgical demote: moved/mutated renderers demoted out of quiet slab");
+    expect(l0_srs[0]->cull_cache.in_quiet_slab() && l0_mrs[0]->cull_cache.in_quiet_slab &&
+               l1_srs[15]->cull_cache.in_quiet_slab() && l1_mrs[15]->cull_cache.in_quiet_slab,
+           "surgical demote: untouched renderers on same & other layer remain in quiet slab");
+
+    const CapturedItem* hit_sp = find_obj(vis, l0_srs[15]);
+    const CapturedItem* hit_mr = find_obj(vis, l0_mrs[15]);
+    expect(hit_sp != nullptr && std::fabs(hit_sp->world_pos.x - 0.25f) < 1e-4f,
+           "surgical demote: moved sprite visible at exact new position");
+    expect(hit_mr != nullptr && std::fabs(hit_mr->world_pos.x - (-0.25f)) < 1e-4f,
+           "surgical demote: moved mesh visible at exact new position");
+    expect(contains_obj(vis, l0_srs[9]), "surgical demote: flip_x mutated sprite immediately visible");
+
+    // Now move 1 quiet sprite & 1 quiet mesh on Layer 1 (different layer from Layer 0).
+    l1_srs[15]->game_object->transform()->set_local_position({1.0f, -1.0f, 0.0f});
+    l1_mrs[15]->game_object->transform()->set_local_position({-1.0f, -1.0f, 2.0f});
+    advance_frame();
+    vis = cull_capture(cam_all, g_test_frame_stamp);
+    expect_eq(detail::sprite_quiet_slab_rebuild_count_for_test(), sp_rebuilds0,
+              "surgical demote: moving Layer 1 quiet sprite causes 0 slab rebuilds on either layer");
+    expect_eq(detail::mesh_quiet_slab_rebuild_count_for_test(), mr_rebuilds0,
+              "surgical demote: moving Layer 1 quiet mesh causes 0 slab rebuilds on either layer");
+    expect(contains_obj(vis, l1_srs[15]) && contains_obj(vis, l1_mrs[15]),
+           "surgical demote: Layer 1 moved renderers visible at new positions");
+    expect(l0_srs[0]->cull_cache.in_quiet_slab() && l0_mrs[0]->cull_cache.in_quiet_slab,
+           "surgical demote: Layer 0 quiet renderers untouched by Layer 1 move");
+
+    detail::set_quiet_slab_for_test(0);
+    const auto vis_off = cull_capture(cam_all, g_test_frame_stamp);
+    detail::set_quiet_slab_for_test(1);
+    expect(vis == vis_off, "surgical demote: visible list bit-identical to slab OFF");
+}
+
+// 8. Tombstone compaction triggers cleanly once tombstones >= quiet.size() / 4 and respects
+//    RADICAL_CULL_QUIET_SLAB=0 kill-switch parity.
+void test_tombstone_compaction_and_kill_switch_parity() {
+    SceneScope sc;
+    Sprite* sp = make_sprite(sc, 1.0f, 1.0f);
+    Mesh* mesh = make_box_mesh(sc, {0, 0, 0}, {0.5f, 0.5f, 0.5f});
+    Material* mat_sp = make_mat(sc, 3000);
+    Material* mat_mr = make_mat(sc, 2000);
+    Camera* cam = make_camera(sc, {0.0f, 0.0f, -10.0f}, true, 12.0f, 1u << 0);
+
+    std::vector<SpriteRenderer*> srs;
+    std::vector<MeshRenderer*> mrs;
+    for (int i = 0; i < 100; ++i) {
+        const float x = float((i % 10) - 5) * 1.5f;
+        const float y = float((i / 10) - 5) * 1.5f;
+        auto* go_s = sc.track_go(new GameObject());
+        auto* ts = new Transform();
+        go_s->add_component(ts);
+        ts->set_local_position({x, y, 0.0f});
+        auto* sr = new SpriteRenderer();
+        sr->sprite = sp;
+        sr->set_shared_material(0, mat_sp);
+        go_s->add_component(sr);
+        go_s->set_active_self(true);
+        srs.push_back(sr);
+
+        auto* go_m = sc.track_go(new GameObject());
+        auto* tm = new Transform();
+        go_m->add_component(tm);
+        tm->set_local_position({x, y, 2.0f});
+        auto* mf = new MeshFilter();
+        mf->shared_mesh = mesh;
+        auto* mr = new MeshRenderer();
+        mr->set_shared_material(0, mat_mr);
+        go_m->add_component(mf);
+        go_m->add_component(mr);
+        go_m->set_active_self(true);
+        mrs.push_back(mr);
+    }
+
+    detail::reset_quiet_slab_stats_for_test();
+    detail::set_quiet_slab_for_test(1);
+    for (int f = 0; f < 6; ++f) {
+        advance_frame();
+        (void)cull_capture(cam, g_test_frame_stamp);
+    }
+    const uint64_t sp_rebuilds0 = detail::sprite_quiet_slab_rebuild_count_for_test();
+    const uint64_t mr_rebuilds0 = detail::mesh_quiet_slab_rebuild_count_for_test();
+    expect(sp_rebuilds0 >= 1 && mr_rebuilds0 >= 1, "compaction: initial slabs built (100 entries each)");
+
+    // Tombstone 24 out of 100 (24 * 4 = 96 < 100): must NOT rebuild.
+    for (int i = 0; i < 24; ++i) {
+        set_renderer_enabled(srs[size_t(i)], false);
+        set_renderer_enabled(mrs[size_t(i)], false);
+    }
+    advance_frame();
+    auto vis_24 = cull_capture(cam, g_test_frame_stamp);
+    expect_eq(detail::sprite_quiet_slab_rebuild_count_for_test(), sp_rebuilds0,
+              "compaction: 24/100 tombstones trigger 0 sprite slab rebuilds");
+    expect_eq(detail::mesh_quiet_slab_rebuild_count_for_test(), mr_rebuilds0,
+              "compaction: 24/100 tombstones trigger 0 mesh slab rebuilds");
+    expect(!contains_obj(vis_24, srs[23]) && contains_obj(vis_24, srs[24]),
+           "compaction: exact visibility with 24 tombstones");
+
+    // Tombstone the 25th out of 100 (25 * 4 = 100 >= 100): must trigger compaction rebuild!
+    set_renderer_enabled(srs[24], false);
+    set_renderer_enabled(mrs[24], false);
+    advance_frame();
+    const auto vis_25_on = cull_capture(cam, g_test_frame_stamp);
+    expect_eq(detail::sprite_quiet_slab_rebuild_count_for_test(), sp_rebuilds0 + 1,
+              "compaction: 25/100 tombstones triggers exactly 1 sprite slab compaction rebuild");
+    expect_eq(detail::mesh_quiet_slab_rebuild_count_for_test(), mr_rebuilds0 + 1,
+              "compaction: 25/100 tombstones triggers exactly 1 mesh slab compaction rebuild");
+    expect(srs[25]->cull_cache.in_quiet_slab() && mrs[25]->cull_cache.in_quiet_slab,
+           "compaction: remaining live entries re-entered compacted quiet slab");
+
+    // Kill-switch parity (RADICAL_CULL_QUIET_SLAB=0).
+    detail::set_quiet_slab_for_test(0);
+    const auto vis_25_off = cull_capture(cam, g_test_frame_stamp);
+    detail::set_quiet_slab_for_test(1);
+    expect(vis_25_on == vis_25_off, "compaction: compacted slab output bit-identical to kill-switch OFF");
+}
+
+// 9. Multi-camera parity (MainCamera + SecondaryCamera + HudCamera Canvas-only in same frame)
+//    and clear_quiet_bounds_slabs() / full scene unload zero memory retention.
+void test_multicamera_hud_and_unload_cleanup() {
+    SceneScope sc;
+    Sprite* sp = make_sprite(sc, 1.0f, 1.0f);
+    Mesh* mesh = make_box_mesh(sc, {0, 0, 0}, {0.5f, 0.5f, 0.5f});
+    Material* mat_sp = make_mat(sc, 3000);
+    Material* mat_mr = make_mat(sc, 2000);
+
+    Camera* cam_main = make_camera(sc, {0.0f, 0.0f, -10.0f}, true, 6.0f, 1u << 0);
+    Camera* cam_mini = make_camera(sc, {3.0f, 2.0f, -10.0f}, true, 8.0f, 1u << 0);
+    Camera* cam_hud = make_camera(sc, {0.0f, 0.0f, -10.0f}, true, 5.0f, 1u << 5);
+
+    // Add a SortingGroup on Layer 0 so SortingGroup skipping on Canvas-only HudCamera is exercised.
+    auto* sg_go = sc.track_go(new GameObject());
+    sg_go->layer = 0;
+    sg_go->add_component(new Transform());
+    auto* sg = new SortingGroup();
+    sg->sorting_order = 5;
+    sg_go->add_component(sg);
+    sg_go->set_active_self(true);
+
+    // Add a ScreenSpaceCamera Canvas on Layer 5 targeting cam_hud.
+    auto* hud_go = sc.track_go(new GameObject());
+    hud_go->layer = 5;
+    hud_go->add_component(new Transform());
+    auto* hud_canvas = new Canvas();
+    hud_canvas->render_mode = 1;  // ScreenSpaceCamera
+    hud_canvas->world_camera = cam_hud;
+    hud_go->add_component(hud_canvas);
+    hud_go->set_active_self(true);
+
+    std::vector<SpriteRenderer*> srs;
+    std::vector<GameObject*> sp_gos;
+    for (int i = 0; i < 100; ++i) {
+        auto* go = sc.track_go(new GameObject());
+        go->layer = 0;
+        auto* t = new Transform();
+        go->add_component(t);
+        t->set_local_position({float((i % 10) - 5) * 1.2f, float((i / 10) - 5) * 1.2f, 0.0f});
+        auto* sr = new SpriteRenderer();
+        sr->sprite = sp;
+        sr->set_shared_material(0, mat_sp);
+        go->add_component(sr);
+        go->set_active_self(true);
+        sp_gos.push_back(go);
+        srs.push_back(sr);
+    }
+    for (int i = 0; i < 100; ++i) {
+        auto* go = sc.track_go(new GameObject());
+        go->layer = 0;
+        auto* t = new Transform();
+        go->add_component(t);
+        t->set_local_position({float((i % 10) - 5) * 1.2f, float((i / 10) - 5) * 1.2f, 2.0f});
+        auto* mf = new MeshFilter();
+        mf->shared_mesh = mesh;
+        auto* mr = new MeshRenderer();
+        mr->set_shared_material(0, mat_mr);
+        go->add_component(mf);
+        go->add_component(mr);
+        go->set_active_self(true);
+    }
+    bump_layer_generation();
+
+    detail::reset_quiet_slab_stats_for_test();
+    detail::set_quiet_slab_for_test(1);
+    for (int f = 0; f < 6; ++f) {
+        advance_frame();
+        (void)cull_capture(cam_main, g_test_frame_stamp);
+        (void)cull_capture(cam_mini, g_test_frame_stamp);
+        (void)cull_capture(cam_hud, g_test_frame_stamp);
+    }
+    const uint64_t sp_rebuilds0 = detail::sprite_quiet_slab_rebuild_count_for_test();
+    expect(detail::quiet_slab_heap_bytes_for_test() > 0, "multicamera: quiet slabs allocated heap memory");
+
+    // Mutate scene: destroy 1 quiet sprite, move 1 quiet sprite, then render all 3 cameras in same frame!
+    sc.destroy_go_now(sp_gos[0]);
+    srs[1]->game_object->transform()->set_local_position({0.1f, 0.1f, 0.0f});
+    advance_frame();
+    const auto on_main = cull_capture(cam_main, g_test_frame_stamp);
+    const auto on_mini = cull_capture(cam_mini, g_test_frame_stamp);
+    const auto on_hud = cull_capture(cam_hud, g_test_frame_stamp);
+    expect_eq(detail::sprite_quiet_slab_rebuild_count_for_test(), sp_rebuilds0,
+              "multicamera: 0 slab rebuilds across 3 cameras in same frame after destroy + move");
+
+    detail::set_quiet_slab_for_test(0);
+    const auto off_main = cull_capture(cam_main, g_test_frame_stamp);
+    const auto off_mini = cull_capture(cam_mini, g_test_frame_stamp);
+    const auto off_hud = cull_capture(cam_hud, g_test_frame_stamp);
+    detail::set_quiet_slab_for_test(1);
+    expect(on_main == off_main, "multicamera: MainCamera bit-identical to slab OFF");
+    expect(on_mini == off_mini, "multicamera: MiniMapCamera bit-identical to slab OFF");
+    expect(on_hud == off_hud && contains_obj(on_hud, hud_canvas),
+           "multicamera: Canvas-only HudCamera bit-identical to slab OFF and renders HUD canvas");
+
+    // Rebuild slabs, then verify explicit clear_quiet_bounds_slabs() releases 100% of slab heap memory
+    // and clears renderer slab slots cleanly.
+    for (int f = 0; f < 6; ++f) {
+        advance_frame();
+        (void)cull_capture(cam_main, g_test_frame_stamp);
+    }
+    expect(detail::quiet_slab_heap_bytes_for_test() > 0 && srs[5]->quiet_slab_slot != 0,
+           "cleanup: slabs active before clear_quiet_bounds_slabs()");
+    detail::clear_quiet_bounds_slabs();
+    expect_eq(detail::quiet_slab_heap_bytes_for_test(), size_t(0),
+              "cleanup: clear_quiet_bounds_slabs() frees all slab memory");
+    expect_eq(srs[5]->quiet_slab_slot, 0, "cleanup: clear_quiet_bounds_slabs() resets renderer quiet_slab_slot");
+    expect(!srs[5]->cull_cache.in_quiet_slab(), "cleanup: clear_quiet_bounds_slabs() resets in_quiet_slab");
+
+    // Rebuild slabs again, then destroy all scene GameObjects (simulating scene unload) WITHOUT calling
+    // clear_quiet_bounds_slabs(): ActiveRendererTable::remove_locked() must free all slab memory on empty layer!
+    for (int f = 0; f < 6; ++f) {
+        advance_frame();
+        (void)cull_capture(cam_main, g_test_frame_stamp);
+    }
+    expect(detail::quiet_slab_heap_bytes_for_test() > 0, "unload cleanup: slabs rebuilt before scene unload");
+    for (GameObject* go : sc.gos) {
+        if (go && !go->is_destroyed()) player::destroy_immediate(go);
+    }
+    sc.gos.clear();
+    flush_graveyard();
+    expect_eq(detail::quiet_slab_heap_bytes_for_test(), size_t(0),
+              "unload cleanup: destroying all scene renderers releases 100% of slab heap memory");
+}
+
 }  // namespace
 
 RADICAL_TEST_MAIN() {
@@ -761,6 +1230,10 @@ RADICAL_TEST_MAIN() {
     test_mesh_quiet_slab_invalidations();
     test_animated_sprites_no_slab_thrash();
     test_tcache_sweep_eviction_reveal();
+    test_incremental_add_remove_zero_rebuilds();
+    test_surgical_demote_on_quiet_transform_move();
+    test_tombstone_compaction_and_kill_switch_parity();
+    test_multicamera_hud_and_unload_cleanup();
     detail::set_quiet_slab_for_test(-1);
     detail::clear_quiet_bounds_slabs();
     return radical::test::summary("scene_cull");
