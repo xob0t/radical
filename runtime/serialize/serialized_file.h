@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "serialize/block_cache.h"
@@ -37,7 +38,7 @@ struct SerializedType {
     bool has_script_id = false;
     uint8_t script_id[16] = {};
     uint8_t old_type_hash[16] = {};
-    std::unique_ptr<TypeTree> tree;  // embedded type tree, when the file has them
+    std::shared_ptr<const TypeTree> tree;  // embedded type tree, deduplicated across files when present
     std::vector<int32_t> dependencies;  // 21+: indices into ref types
     // ref types only (format 20+): the managed class this entry describes
     std::string class_name, name_space, assembly_name;
@@ -164,7 +165,7 @@ public:
         size_t object_count = 0;
         bool has_read_cache = false;
     };
-    MemoryStats memory_stats() const;
+    MemoryStats memory_stats(std::unordered_set<const TypeTree*>* seen_trees = nullptr) const;
     // True when the underlying IFile has its own block cache (e.g. a UnityFS Bundle entry) and bypasses BlockCache.
     bool is_self_cached() const { return file_ && file_->self_cached(); }
     // Total memory of the process-wide bounded read-ahead cache shared by all SerializedFiles.

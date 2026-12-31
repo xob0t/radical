@@ -381,19 +381,21 @@ bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, se
         }
     }
 
-    meta_ = serialize::unity::AssetBundle{};
-    if (!main_file_ || !ab_info || !db.load(serialize::ObjectHandle{main_file_, ab_info}, meta_)) {
+    main_asset_ = {};
+    serialize::unity::AssetBundle meta;
+    if (!main_file_ || !ab_info || !db.load(serialize::ObjectHandle{main_file_, ab_info}, meta)) {
         RERROR("assetbundle", "Failed to load AssetBundle manifest (class 142) from '%s'", label.c_str());
         db.unmount_bundle(bundle_, /*close_files=*/true);
         detach_bundle();
         return false;
     }
 
-    if (!meta_.name.empty()) name = meta_.name;
-    else if (!meta_.asset_bundle_name.empty()) name = meta_.asset_bundle_name;
+    main_asset_ = meta.main_asset.asset;
+    if (!meta.name.empty()) name = meta.name;
+    else if (!meta.asset_bundle_name.empty()) name = meta.asset_bundle_name;
     else name = file_base_name(source_path);
 
-    is_streamed_scene_ = meta_.is_streamed_scene;
+    is_streamed_scene_ = meta.is_streamed_scene;
     container_.clear();
     scenes_.clear();
     by_path_.clear();
@@ -401,9 +403,9 @@ bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, se
     by_stem_.clear();
 
     // Detect streamed-scene bundles even if an older Unity version omitted m_IsStreamedSceneAssetBundle.
-    if (!is_streamed_scene_ && !meta_.container.empty()) {
+    if (!is_streamed_scene_ && !meta.container.empty()) {
         bool all_unity_scenes = true;
-        for (const auto& ce : meta_.container) {
+        for (const auto& ce : meta.container) {
             if (!ce.info.asset.null() || !ends_with_str(normalize_slash_lower(ce.path), ".unity")) {
                 all_unity_scenes = false;
                 break;
@@ -416,13 +418,13 @@ bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, se
     size_t unique_scene_count = 0;
     if (is_streamed_scene_) {
         std::unordered_set<std::string> count_seen;
-        for (const auto& ce : meta_.container) {
+        for (const auto& ce : meta.container) {
             std::string lower = strip_leading_slashes(normalize_slash_lower(ce.path));
             if (!lower.empty() && count_seen.insert(lower).second) ++unique_scene_count;
         }
     }
     const std::string manifest_name = main_file_ ? main_file_->name() : std::string();
-    for (const auto& ce : meta_.container) {
+    for (const auto& ce : meta.container) {
         std::string lower = strip_leading_slashes(normalize_slash_lower(ce.path));
         if (is_streamed_scene_) {
             if (!lower.empty() && seen_scenes.insert(lower).second) {
@@ -431,7 +433,7 @@ bool AssetBundle::init_from_bundle(std::shared_ptr<serialize::Bundle> bundle, se
                 se.lower_path = lower;
                 se.name = scene_short_name(ce.path);
                 se.lower_name = normalize_slash_lower(se.name);
-                se.file_name = resolve_bundle_scene_file(*bundle_, meta_, manifest_name, name.str(),
+                se.file_name = resolve_bundle_scene_file(*bundle_, meta, manifest_name, name.str(),
                                                          unique_scene_count, se.path, se.lower_path, se.name,
                                                          se.lower_name);
                 scenes_.push_back(std::move(se));
@@ -494,8 +496,8 @@ bool AssetBundle::contains(const std::string& raw_name) const {
 }
 
 serialize::ObjectHandle AssetBundle::main_asset_handle(serialize::AssetDatabase& db) const {
-    if (!main_file_ || meta_.main_asset.asset.null()) return {};
-    return db.resolve(main_file_, meta_.main_asset.asset);
+    if (!main_file_ || main_asset_.null()) return {};
+    return db.resolve(main_file_, main_asset_);
 }
 
 std::vector<serialize::ObjectHandle> AssetBundle::find_asset_handles(const std::string& raw_name,

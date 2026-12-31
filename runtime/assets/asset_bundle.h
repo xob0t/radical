@@ -78,6 +78,7 @@ public:
         bundle_.reset();
         db_ = nullptr;
         main_file_ = nullptr;
+        main_asset_ = {};
         file_offset_ = 0;
         canonical_path_.clear();
         container_.clear();
@@ -96,7 +97,7 @@ private:
     std::shared_ptr<serialize::Bundle> bundle_;
     serialize::AssetDatabase* db_ = nullptr;
     serialize::SerializedFile* main_file_ = nullptr;
-    serialize::unity::AssetBundle meta_;
+    serialize::unity::PPtr main_asset_;
     bool is_streamed_scene_ = false;
     std::vector<ContainerEntry> container_;
     std::vector<SceneEntry> scenes_;
