@@ -3687,6 +3687,37 @@ int main() {
         expect(near(child->transform()->local_position.x, 7.0f),
                "active index: re-enabled Animator evaluates again");
 
+        // A scene's serialized Animator order need not match the order a subtree becomes active.
+        {
+            auto* root = make_go("scene", nullptr);
+            root->set_active_self(false);
+            auto* first = make_go("first", root->transform());
+            auto* second = make_go("second", root->transform());
+            auto* first_target = make_go("target", first->transform());
+            auto* second_target = make_go("target", second->transform());
+            first_target->set_active_self(false);
+            second_target->set_active_self(false);
+            auto* second_anim = new Animator();
+            auto* first_anim = new Animator();
+            first_anim->from_scene_file = second_anim->from_scene_file = true;
+            first_anim->controller = second_anim->controller = simple_ctrl(act_clip("On", "target"));
+            second->add_component(second_anim);
+            first->add_component(first_anim);
+            root->set_active_self(true);
+            step(1, 0.1f);
+            expect(first_target->active_self() && second_target->active_self() &&
+                       first_target->activation_seq < second_target->activation_seq,
+                   "scene Animators activated together evaluate in subtree activation order");
+            retire_object(first_anim);
+            retire_object(second_anim);
+            retire_object(first_target);
+            retire_object(second_target);
+            retire_object(first);
+            retire_object(second);
+            retire_object(root);
+            flush_graveyard();
+        }
+
         // 5. Mid-pass activation: earlier Animator activating a later-creation inactive GameObject
         //    evaluates the later Animator on the SAME frame (matching full-table creation order),
         //    while an earlier-creation inactive GameObject waits for the next frame.
@@ -3727,6 +3758,18 @@ int main() {
         step(1, 0.1f);
         expect(near(early_go->transform()->local_position.x, 11.0f),
                "active index: earlier-creation Animator evaluates on the following frame");
+
+        // A serialized controller registers when activated, even if it was loaded before the driver.
+        anim::set_controller(driver_a, drv_late_ctrl);
+        early_go->set_active_self(false);
+        step(1, 0.1f);
+        expect(!early_go->active_in_hierarchy(), "scene controller starts inactive");
+        early_a->from_scene_file = true;
+        early_go->transform()->set_local_position({0, 0, 0});
+        anim::set_controller(driver_a, simple_ctrl(act_clip("ActivateScene", "early_go")));
+        step(1, 0.1f);
+        expect(early_go->active_in_hierarchy() && near(early_go->transform()->local_position.x, 11.0f),
+               "active index: scene Animator registered mid-pass uses its new activation order");
 
         // 6. Retiring a detached Animator that still had was_active=true cleans up its index slot.
         retire_object(parent);  // unlinks child? parent unlink only affects parent's components

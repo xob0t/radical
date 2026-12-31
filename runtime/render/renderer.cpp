@@ -1610,7 +1610,7 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
             } else if (d.kind == Drawable::ParticleR) {
                 if (d.transparent) continue;
                 const auto* pr = static_cast<const Renderer*>(d.obj);
-                if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off) continue;
+                if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->shadow_casting_mode == 3) continue;
                 if (check_mat(pr->active_material_0(), pr)) return true;
             }
         }
@@ -1634,7 +1634,7 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
         if (!((mask >> (go->layer & 31)) & 1u)) continue;
         auto* pr = particles::renderer_of(ps);
         if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
-            pr->persistent_asset)
+            pr->shadow_casting_mode == 3 || pr->persistent_asset)
             continue;
         if (check_mat(pr->active_material_0(), pr)) return true;
     }

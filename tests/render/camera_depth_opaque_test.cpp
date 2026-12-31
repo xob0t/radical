@@ -20,6 +20,7 @@
 #include "render/shader.h"
 #include "render/skinning.h"
 #include "render/sprite.h"
+#include "render/visibility.h"
 #include "test_env.h"
 #include "gfx/d3d11/hlsl.h"
 
@@ -276,9 +277,11 @@ int run_main_tests() {
 
     const int32_t depth_id = property_id("_CameraDepthTexture");
     Texture* bound_tex = nullptr;
-    auto render_with_depth_blit = [&](const char* label) {
+    auto render_with_depth_blit = [&](const char* label, bool hide_before_draw = false) {
         bound_tex = nullptr;
         CameraHooks hooks;
+        if (hide_before_draw)
+            hooks.pre_render = [&](Camera*) { set_renderer_shadow_casting_mode(top_right_mr, 3); };
         hooks.image_effect_count = [](Camera*) { return 1; };
         hooks.image_effect = [&](Camera*, int, RenderTexture* src, RenderTexture*) {
             if (const PropValue* pv = global_properties().find(depth_id)) bound_tex = pv->texture();
@@ -299,19 +302,21 @@ int run_main_tests() {
     // Bottom-right quadrant (y=16 = v=0.25 = bottom of view): background -> color=0, far plane=255.
     check_pixel(dev, post_out, 48, 16, 0, 255, 255, 2, "empty bottom-right holds far plane (Linear01Depth 1.0)");
 
-    // 2. ShadowCastingMode.Off (0) still writes camera depth; ShadowsOnly (3) does NOT.
+    // 2. Check the scene renderer and a queued copy in the bottom-right quadrant independently.
+    Matrix4 bottom_right = Matrix4::identity();
+    bottom_right.at(1, 3) = -6.0f;
     top_right_mr->shadow_casting_mode = 0;
+    queue_mesh(top_right_mesh, 0, bottom_right, &opaque_mat, 0, cam, nullptr, 0);
     render_with_depth_blit("shadow_mode_off");
     check_pixel(dev, post_out, 48, 48, 255, 128, 255, 4, "ShadowCastingMode.Off still writes into _CameraDepthTexture");
+    check_pixel(dev, post_out, 48, 16, 255, 128, 255, 4, "queued mesh with shadows off writes color and depth");
 
-    top_right_mr->shadow_casting_mode = 3;
+    render_with_depth_blit("shadow_mode_in_pre_render", true);
+    check_pixel(dev, post_out, 48, 48, 0, 255, 255, 2, "ShadowsOnly in OnPreRender hides the culled mesh");
+    queue_mesh(top_right_mesh, 0, bottom_right, &opaque_mat, 0, cam, nullptr, 3);
     render_with_depth_blit("shadow_mode_shadows_only");
-    // Depth is far plane (G=255) regardless of forward color draw.
-    {
-        std::vector<uint8_t> px;
-        const bool ok = dev->read_pixels(post_out.color.get(), 48, 48, 1, 1, px) && px.size() == 4 && px[1] >= 253;
-        expect(ok, "ShadowCastingMode.ShadowsOnly is excluded from _CameraDepthTexture");
-    }
+    check_pixel(dev, post_out, 48, 48, 0, 255, 255, 2, "ShadowsOnly renderer leaves camera color and depth clear");
+    check_pixel(dev, post_out, 48, 16, 0, 255, 255, 2, "queued ShadowsOnly mesh leaves camera color and depth clear");
     top_right_mr->enabled = false;
 
     // 3. SkinnedMeshRenderer writes depth at its bone-deformed world position (bottom-right at z = 5 -> 0.25 -> 64).

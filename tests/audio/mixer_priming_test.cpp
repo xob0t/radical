@@ -88,7 +88,7 @@ void prime_tests() {
     }
     {
         // A primed clip's first Play opens from memory: the voice starts at the next DSP block, bit-exact.
-        auto bytes = std::make_shared<LoggedBytes>(bank);
+        auto bytes = std::make_shared<HoldBytes>(bank);
         auto clip = deferred("primed", bytes, spec.samples);
         RtRig rig(44100);
         rig.mixer.prime_clip(clip);
@@ -112,7 +112,7 @@ void prime_tests() {
     {
         // A stream whose start is in memory doesn't wait for the streams that play to be half full: with one starved
         // by a slow disk (150 ms a read), a first play of a clip whose start is cached sounds within a pass.
-        auto slow = std::make_shared<LoggedBytes>(bank);
+        auto slow = std::make_shared<HoldBytes>(bank);
         std::string err;
         ClipAudio::set_read_ahead(4096, 8 << 20);  // the header alone: its refills read the disk
         auto starved = ClipAudio::load("starved", slow, LoadType::Streaming, &err);
@@ -143,9 +143,9 @@ void prime_tests() {
         // A Play of a clip still queued to be primed reads it for the play, ahead of the primes queued before it.
         RtRig rig(44100);
         std::vector<std::shared_ptr<ClipAudio>> clips;
+        auto bytes = std::make_shared<HoldBytes>(make_bank(BankSpec()));
+        bytes->delay_ms = 25;
         for (int i = 0; i < 40; i++) {
-            auto bytes = std::make_shared<LoggedBytes>(make_bank(BankSpec()));
-            bytes->delay_ms = 25;
             clips.push_back(deferred("queued", bytes, 1000 + i));  // the last is primed last
             rig.mixer.prime_clip(clips.back());
         }
@@ -162,6 +162,7 @@ void prime_tests() {
         check(clips.back()->ready() && !clips.back()->primed() && primed < 10 && waited < 0.5,
               "a Play of the last of 40 clips queued to be primed (25 ms a read): read for the play in %.0f ms, %d "
               "primed before it", waited * 1000, primed);
+        bytes->delay_ms = 0;  // The ordering check is over. Drain the same queue without simulated disk latency.
         wait_for([&] { return rig.mixer.prime_stats().primed + rig.mixer.prime_stats().played_first == 40; });
         const Mixer::PrimeStats ps = rig.mixer.prime_stats();
         check(ps.primed == 39 && ps.played_first == 1, "then the other 39 are primed (%llu), and it isn't read again (%llu "

@@ -1111,6 +1111,57 @@ struct AnimationEventBlittable {
 static_assert(sizeof(AnimationEventBlittable) == 56 + 6 * sizeof(void*),
               "UnityEngine.AnimationEventBlittable layout");
 
+std::string gchandle_to_utf8(intptr_t handle) {
+    if (!handle) return {};
+    Il2CppObject* obj = il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(handle));
+    return obj ? managed::to_utf8(reinterpret_cast<Il2CppString*>(obj)) : std::string{};
+}
+
+int32_t gchandle_to_object_id(intptr_t handle) {
+    if (!handle) return 0;
+    Il2CppObject* obj = il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(handle));
+    if (!obj) return 0;
+    Object* native = object_from_ptr(managed::cached_ptr(obj));
+    return (native && !native->destroying) ? native->instance_id : 0;
+}
+
+anim::Event event_from_blittable(const AnimationEventBlittable& b) {
+    anim::Event e;
+    e.time = b.time;
+    e.function = gchandle_to_utf8(b.function_name);
+    e.string_param = gchandle_to_utf8(b.string_param);
+    e.object_instance_id = gchandle_to_object_id(b.object_param);
+    e.float_param = b.float_param;
+    e.int_param = b.int_param;
+    e.message_options = b.message_options;
+    return e;
+}
+
+anim::Event event_from_managed(Il2CppObject* obj) {
+    anim::Event e;
+    if (!obj) return e;
+    Il2CppClass* k = il2cpp::il2cpp_object_get_class(obj);
+    if (k && std::strcmp(il2cpp::il2cpp_class_get_name(k), "AnimationEventBlittable") == 0) {
+        AnimationEventBlittable b{};
+        std::memcpy(&b, reinterpret_cast<const uint8_t*>(obj) + managed::object_header_size(), sizeof(b));
+        return event_from_blittable(b);
+    }
+    managed::instance_field(obj, "m_Time", &e.time);
+    Il2CppString* fn = nullptr;
+    if (managed::instance_field(obj, "m_FunctionName", &fn) && fn) e.function = managed::to_utf8(fn);
+    Il2CppString* sp = nullptr;
+    if (managed::instance_field(obj, "m_StringParameter", &sp) && sp) e.string_param = managed::to_utf8(sp);
+    Il2CppObject* op = nullptr;
+    if (managed::instance_field(obj, "m_ObjectReferenceParameter", &op) && op) {
+        if (Object* native = object_from_ptr(managed::cached_ptr(op)); native && !native->destroying)
+            e.object_instance_id = native->instance_id;
+    }
+    managed::instance_field(obj, "m_FloatParameter", &e.float_param);
+    managed::instance_field(obj, "m_IntParameter", &e.int_param);
+    managed::instance_field(obj, "m_MessageOptions", &e.message_options);
+    return e;
+}
+
 void resolve_curve_type(Il2CppReflectionType* type, int32_t& out_type_id, Il2CppClass*& out_script_class) {
     out_type_id = 0;
     out_script_class = nullptr;
@@ -1345,6 +1396,78 @@ RADICAL_ICALL("UnityEngine.AnimationClip::set_wrapMode_Injected(System.IntPtr,Un
 }
 RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_wrapMode(UnityEngine.WrapMode)", animation_clip_set_wrap_mode_direct,
                    animation_clip_set_wrap_mode, int32_t)
+
+RADICAL_ICALL("UnityEngine.AnimationClip::get_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              animation_clip_get_local_bounds, (intptr_t self, bindings::Bounds* ret)) {
+    AnimationClip* c = clip(self);
+    if (ret) *ret = c ? bindings::Bounds{c->local_bounds_center, c->local_bounds_extents} : bindings::Bounds{};
+}
+RADICAL_ICALL("UnityEngine.AnimationClip::set_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              animation_clip_set_local_bounds, (intptr_t self, bindings::Bounds* value)) {
+    if (AnimationClip* c = clip(self); c && value) {
+        c->local_bounds_center = value->center;
+        c->local_bounds_extents = value->extents;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.AnimationClip::AddEventInternal_Injected(System.IntPtr,System.Object)", void,
+              animation_clip_add_event, (intptr_t self, Il2CppObject* evt)) {
+    AnimationClip* c = clip(self);
+    if (!c || !evt) return;
+    c->add_event(event_from_managed(evt));
+}
+RADICAL_DIRECT_VOID1("UnityEngine.AnimationClip::AddEventInternal(System.Object)", animation_clip_add_event_direct,
+                     animation_clip_add_event, Il2CppObject*)
+
+RADICAL_ICALL("UnityEngine.AnimationClip::SetEventsInternal_Injected(System.IntPtr,System.Void*,System.Int32)", void,
+              animation_clip_set_events, (intptr_t self, const void* data, int32_t length)) {
+    AnimationClip* c = clip(self);
+    if (!c) return;
+    std::vector<anim::Event> evs;
+    if (data && length > 0) {
+        const auto* arr = static_cast<const AnimationEventBlittable*>(data);
+        evs.reserve(size_t(length));
+        for (int32_t i = 0; i < length; ++i) evs.push_back(event_from_blittable(arr[i]));
+    }
+    c->set_events(std::move(evs));
+}
+
+RADICAL_ICALL("UnityEngine.AnimationClip::GetEventsInternal_Injected(System.IntPtr,System.IntPtr&,System.Int32&)", void,
+              animation_clip_get_events, (intptr_t self, intptr_t* out_values, int32_t* out_size)) {
+    if (out_values) *out_values = 0;
+    if (out_size) *out_size = 0;
+    AnimationClip* c = clip(self);
+    if (!c || !out_values || !out_size) return;
+    const auto& d = c->ensure_bindings();
+    if (!d || d->events.empty()) return;
+    const auto& evs = d->events;
+    auto* buf = new AnimationEventBlittable[evs.size()]();
+    for (size_t i = 0; i < evs.size(); ++i) {
+        const anim::Event& e = evs[i];
+        buf[i].time = e.time;
+        if (!e.function.empty()) {
+            Il2CppString* s = il2cpp::il2cpp_string_new(e.function.c_str());
+            buf[i].function_name = reinterpret_cast<intptr_t>(il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(s), false));
+        }
+        if (!e.string_param.empty()) {
+            Il2CppString* s = il2cpp::il2cpp_string_new(e.string_param.c_str());
+            buf[i].string_param = reinterpret_cast<intptr_t>(il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(s), false));
+        }
+        Object* obj = nullptr;
+        if (e.object_instance_id != 0) obj = find_object(e.object_instance_id);
+        else obj = d->resolve(e.object_file_id, e.object_path_id);
+        if (obj && !obj->destroying) {
+            if (Il2CppObject* w = managed::wrapper_of(obj))
+                buf[i].object_param = reinterpret_cast<intptr_t>(il2cpp::il2cpp_gchandle_new(w, false));
+        }
+        buf[i].float_param = e.float_param;
+        buf[i].int_param = e.int_param;
+        buf[i].message_options = e.message_options;
+    }
+    *out_values = reinterpret_cast<intptr_t>(buf);
+    *out_size = int32_t(evs.size());
+}
+
 RADICAL_ICALL("UnityEngine.AnimationEventBlittable::FreeEventsInternal(System.IntPtr)", void,
               animation_event_blittable_free, (intptr_t value)) {
     delete[] reinterpret_cast<AnimationEventBlittable*>(value);

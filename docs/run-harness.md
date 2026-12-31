@@ -59,6 +59,7 @@ For checks without a launch, `common.verified_dn2cpp_assembly(game, PACK, PACKAG
 | `RADICAL_LOG_FIELDS=1`, `RADICAL_LOG_SCENE_DUMP=1` | Per-MonoBehaviour field dumps / per-GameObject scene dumps (verbose, off by default) | `runtime/assets/scene.cpp` |
 | `RADICAL_LOG_SYNC=1` | Synchronous log writes (only for chasing unhandled crashes) | `runtime/core/log.cpp` |
 | `RADICAL_LOG_COALESCE_MS=<ms>` | Coalesces async `radical.log` Info/Warn writes over `<ms>` ms (default `0` PC, `5000` Vita; `Error`/`RESULT`/`log_flush`/`log_close` still flush immediately) | `runtime/core/log.cpp`, `hosts/vita/game_main.cpp` |
+| `RADICAL_GFX=null` | Skip D3D11 device creation for logic-only probes. Omit for graphics tests. | `runtime/gfx/d3d11/device_d3d11.cpp` |
 | `RADICAL_FRAMES=0\|1` | Enables/disables writing `frames.tsv` (default `1` on PC and automated Vita runs, `0` on interactive Vita LiveArea launches) | `runtime/player/player.cpp`, `hosts/vita/game_main.cpp` |
 | `RADICAL_MEM_LOG=1` | Full `I mem` object walk every 300 frames (default: O(1) periodic summary, full walk at shutdown) | `runtime/player/stats.cpp` |
 | `RADICAL_GPU_PROFILE=1\|gpu\|gpu-split` | `1`: writes `gpu-profile.tsv` (D3D11 timestamps on PC, GXM submit counters on Vita). Vita `gpu`/`gpu-split`: hardware scene times (`RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`) | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
@@ -71,6 +72,7 @@ For checks without a launch, `common.verified_dn2cpp_assembly(game, PACK, PACKAG
 | `RADICAL_PHYSICS2D_LOG=1` | Logs all Physics2D trigger/collision events including Stay (default: first 64 Enter/Exit) | `runtime/physics2d/world.cpp` |
 | `RADICAL_PHYSICS2D_QUERY_LAYERS=0` | Disables Box2D tree layer-bit pruning for A/B | `runtime/physics2d/query.cpp` |
 | `RADICAL_ICALL_COUNT=0\|1` | Wraps implemented icalls in counting thunks (default `1` PC, `0` Vita; stubs always counted) | `runtime/scripting/icalls.cpp` |
+| `RADICAL_ICALL_REPORT=0` | Skip writing `icall-report.txt` at shutdown (enabled by default) | `runtime/player/report.cpp` |
 | `RADICAL_ICALL_TRACE=<file>` | Win64 main-thread normalized icall trace (`RADICAL_ICALL_TRACE_FRAMES=a-b`, `RADICAL_ICALL_TRACE_MODE=hash`); compared via `tools/recovered/compare.py` | `runtime/scripting/trace.cpp` |
 | `RADICAL_FIRST_USE_TRACE=<file>`, `RADICAL_FIRST_USE=<file\|none>` | Records / loads first-use preload list (default `<data>/radical-first-use.txt` if present) | `runtime/player/first_use.cpp` |
 | `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: invokes allowlisted static methods (`RADICAL_TEST_CALLS_ALLOW=<sigs\|@file>`), `frame <n> load-scene <idx>`, or `frame <n> gc-collect` after checking sandboxed saves (Vita requires `--vita-test-controls`) | `runtime/player/test_calls.h` |

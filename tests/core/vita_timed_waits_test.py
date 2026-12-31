@@ -169,6 +169,10 @@ def vita_active_per_line(cleaned: str) -> list[bool]:
 
 
 def scan_source(rel_path: str, text: str, known_wake_vars: set[str] | None = None) -> list[str]:
+    # Comment stripping only replaces characters with spaces. Each match needs one of these literals.
+    if not any(s in text for s in ("timed_mutex", "timedwait", "timedlock", "try_lock_", "sleep_until",
+                                   "condition_variable", "wait_for", "wait_until")):
+        return []
     cleaned = strip_comments_and_strings(text)
     vita_lines = vita_active_per_line(cleaned)
     wake_vars = set(WAKE_SIGNAL_DECL_RE.findall(cleaned))
@@ -411,7 +415,10 @@ def main(argv: list[str]) -> int:
             if p.is_file() and p.suffix in SOURCE_EXTS:
                 all_files.append(p)
                 if p.suffix in {".h", ".hpp"}:
-                    cleaned = strip_comments_and_strings(p.read_text(encoding="utf-8", errors="replace"))
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                    if "WakeSignal" not in text:
+                        continue
+                    cleaned = strip_comments_and_strings(text)
                     header_wake_vars |= set(WAKE_SIGNAL_DECL_RE.findall(cleaned))
 
     errors: list[str] = []

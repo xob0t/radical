@@ -1,6 +1,35 @@
 # The engine gate
 
-`tools/gate/gate.py` A/Bs an engine change against a base across every registered game (`tools/gate/verdict.py`, tests in `tools/tests/test_gate*.py`), writing `report.md`, `report.json`, and run folders under `work/gate/<stamp>/` and exiting 0 only when all checks pass.
+Run the Windows engine tests from the repository root with the [conformance fixtures](conformance.md) in place.
+
+```sh
+python -I tools/test.py                  # incremental build, native tests and Unity conformance
+python -I tools/test.py physics2d-exit   # focus on one probe during development
+```
+
+The tests use synthetic inputs and checked-in Unity reference results. A game install, port checkout and second engine build are unnecessary.
+
+The PC gate covers native tests, host and CLI checks, and Unity conformance. When changing the compiler or bridge, also run `ctest --test-dir build-test -L contract --output-on-failure` for the separate dn2cpp compilation tests and check for skipped prerequisites. Platform-specific checks such as `physics3d_vita_neon` and tooling tests remain separate.
+
+## PR policy
+
+- For **engine changes**, run `python -I tools/test.py` before opening the PR. Add a regression test for bug fixes. Include test results, prerequisites and any coverage gaps in the PR.
+- For **tooling and build scripts**, run the affected tests (for example, `python -I -m unittest discover -s tools/tests`) and exercise the changed commands. Also run the engine suite if the change affects runtime behaviour.
+- For **documentation and comments**, check the changed instructions and links.
+
+## Engine fixes from ports
+
+Open shared fixes against [xob0t/radical](https://github.com/xob0t/radical) on `main`. Keep game-specific changes in the port and cross-link related PRs. Give reviewers a way to reproduce the bug without owning the game.
+
+Reduce the first difference to a small test with synthetic inputs. For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) with a Unity-recorded golden. For a device-only issue, a small hardware probe with expected readings may be the clearest demonstration.
+
+Include the command to run the test, any prerequisites, and what failed before the fix and passed afterward. Report the [relevant gate results](#pr-policy) and any coverage gaps. The port's gameplay observations can help explain the impact.
+
+## Optional port compatibility checks
+
+Use these for port releases or to investigate a specific game's behaviour. Port results and batch status never block engine merges. A difference from an older engine build can be an intentional correction toward Unity.
+
+`tools/gate/gate.py` compares two engine builds across registered games. It writes `report.md`, `report.json` and run folders under `work/gate/<stamp>/` and exits 0 only when all checks pass.
 
 ```sh
 python -I tools/gate/gate.py                                     # WORKTREE vs origin/main, fast tier
@@ -18,46 +47,23 @@ python -I tools/gate/gate.py --no-base-cache | --verify-base-cache | --list
 - **DIFF:** Both sides exited 0 and are complete, but differ (reports first differing frame; intentional moves are explained in the PR).
 - **FAIL:** Nonzero exit, timeout, missing log/state records/shots, or missing `expect` trace substring (incomplete evidence FAILs even if both sides lack it; incomplete base runs are never cached).
 
-## PR policy
-
-Use your branch's merge-base with `origin/main` (`--tier smoke` while iterating). Before opening a PR, choose the highest applicable row:
-
-| Change | Evidence for review |
-|---|---|
-| Documentation or comments only | Check changed instructions and links. No game runs. |
-| Tooling or build scripts | `--tier tooling` (tool tests + Vita check when GameAssembly inputs change) and exercise changed commands. |
-| Pure moves, header splits, mechanical refactors | Build affected targets and run relevant unit tests. Explain why behaviour is unchanged. |
-| Local behaviour fix | Fast gate + focused regression test (+ Unity conformance probe for Unity behaviour differences). |
-| Rendering, timing, physics, animation, script ordering | Fast gate + affected longer routes (`--also-routes`) in the same invocation. |
-| Core runtime semantics, GC, AOT, broad/uncertain impact | Full gate before merge. |
-
-Include the gate table, route rationale, and any expected DIFFs in the PR. A reduced Colab result cannot establish rendering parity. Without an active integration batch runner, retain full gates for behaviour changes.
-
-## Engine fixes from ports
-
-Open shared fixes against [xob0t/radical](https://github.com/xob0t/radical) on `main`. Keep game-specific changes in the port and cross-link related PRs. Give reviewers a way to reproduce the bug without owning the game.
-
-Reduce the first difference to a small test with synthetic inputs. For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) with a Unity-recorded golden. For a device-only issue, a small hardware probe with expected readings may be the clearest demonstration.
-
-Include the command to run the test, any prerequisites, and what failed before the fix and passed afterward. Report the [relevant gate results](#pr-policy) and any coverage gaps. The port's gameplay observations can help explain the impact.
-
-## Checks without game runs
+## Additional port checks without game runs
 
 - **Vita check (`--vita on|off`):** Runs each game's `vita.build` stages through `dn2cpp` ARMv7 transpile (`recover repair link il2cpp`, never `vpk`) in `gate-src`. Runs in `full`, and in `tooling`/`smoke`/`fast` when GameAssembly inputs or the `dn2cpp` pin change (cached under `<cache>/vita/<game>/<key>.json`).
 - **Tool tests (`--tool-tests on|off`):** Runs `python -I -m unittest discover` across `tools/tests` and every `tools/**/tests` in `gate-tools` (runs in `tooling` and `full`; cached under `<cache>/tool-tests/<key>.json` keyed by `TOOL_TEST_INPUTS` in `gate.py`). For Windows host startup checks, run `ctest --test-dir build -R "^host_refusal$" --output-on-failure`.
 
 ## Integration batches
 
-One integration PC runs a full gate hourly when `main` changes, sharing `work/gate-batch/state.json` across worktrees:
+For optional monitoring, an integration PC can compare registered ports across changes to `main`. Worktrees share the monitoring checkpoint in `work/gate-batch/state.json`.
 
 ```sh
 git fetch origin main
 python -I tools/gate/batch.py --init <last-verified-main-sha>  # once
 python -I tools/gate/batch.py                                  # scheduled run
-python -I tools/gate/batch.py --status                         # check before merging PRs
+python -I tools/gate/batch.py --status                         # inspect the monitoring checkpoint
 ```
 
-- Any confirmed DIFF, build error, missing evidence, or instability blocks the checkpoint and pauses landings (`tools/orch/merge.py` enforces this; use `merge.py land --batch-fix <blocked-sha>` for a single corrective PR).
+- Any confirmed DIFF, build error, missing evidence, or instability pauses the compatibility monitor at that checkpoint until reviewed.
 - For an intentional DIFF after review: `python -I tools/gate/batch.py --accept <exact-blocked-sha>` (errors/`expect` FAILs cannot be accepted).
 - After landing a fix: `python -I tools/gate/batch.py --retry` (pass repeatable `--port-ref <game>=<sha>` if a paired port format bump broke the old engine baseline).
 

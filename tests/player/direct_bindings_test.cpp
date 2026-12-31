@@ -453,7 +453,8 @@ void canvas_renderer() {
     expect(data && !data->alpha_texture && data->texture == color, "null clears just the alpha texture");
 
     // Model a List<Vector3> with unused capacity. Unity passes the array and count separately.
-    Vector3 vertices[8] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    constexpr uint32_t capacity = 8;
+    Vector3 vertices[capacity] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
     List list{{0, klass(list_type), 0}, reinterpret_cast<Il2CppArray*>(vertices), 3};
     auto* array = extract(reinterpret_cast<Il2CppObject*>(&list));
     expect(array == list.items && list.size == 3, "list extraction preserves backing array identity");
@@ -465,7 +466,10 @@ void canvas_renderer() {
         "System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
     if (g_failures) return;
     auto* source = new render::Mesh();
-    upload(wrap(source), 0, 0, 3, array, 8, 0, list.size, 0);
+    auto prev_len = il2cpp::il2cpp_array_length;
+    il2cpp::il2cpp_array_length = [](Il2CppArray*) { return capacity; };
+    upload(wrap(source), 0, 0, 3, array, capacity, 0, list.size, 0);
+    il2cpp::il2cpp_array_length = prev_len;
     const uint32_t indices[] = {0, 1, 2};
     source->set_indices(0, 0, indices, 3, true, 0);
     mesh(self, wrap(source));
@@ -2170,6 +2174,10 @@ void animation_clip_and_legacy_u2020() {
     auto get_legacy = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_legacy()");
     auto set_legacy = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.AnimationClip::set_legacy(System.Boolean)");
     auto set_wrap = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.AnimationClip::set_wrapMode(UnityEngine.WrapMode)");
+    auto get_bounds = test_icall<void (*)(intptr_t, bindings::Bounds*)>(
+        "UnityEngine.AnimationClip::get_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)");
+    auto set_bounds = test_icall<void (*)(intptr_t, bindings::Bounds*)>(
+        "UnityEngine.AnimationClip::set_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)");
     auto has_gen_root = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_hasGenericRootTransform()");
     auto has_motion = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_hasMotionCurves()");
     auto has_root_curves = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_hasRootCurves()");
@@ -2209,6 +2217,11 @@ void animation_clip_and_legacy_u2020() {
     auto* native_clip = object_cast<AnimationClip>(managed::cached_ptr(clip_obj));
     expect(native_clip != nullptr && get_empty(clip_obj), "Internal_CreateAnimationClip binds a new empty clip");
     if (!native_clip) return;
+
+    bindings::Bounds bounds{{1, 2, 3}, {4, 5, 6}}, actual{};
+    set_bounds(reinterpret_cast<intptr_t>(native_clip), &bounds);
+    get_bounds(reinterpret_cast<intptr_t>(native_clip), &actual);
+    expect(actual.center.y == 2 && actual.extents.z == 6, "AnimationClip localBounds round-trip");
 
     set_fps(clip_obj, 30.0f);
     set_legacy(clip_obj, true);

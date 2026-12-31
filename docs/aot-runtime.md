@@ -36,7 +36,7 @@ git -C work/dn2cpp apply ../../tools/dn2cpp-radical/dn2cpp-radical.patch
 **To bump the pin (one PR, zero behaviour change):**
 1. Create a separate `work/dn2cpp` worktree in your Radical worktree (never modify the main checkout's `work/dn2cpp`), commit the current patch on the old base, and `git rebase <target>`.
 2. Drop hunks covered upstream, regenerate `tools/dn2cpp-radical/dn2cpp-radical.patch`, update `DN2CPP_BASE` in `tools/recovered/vita.py`, and re-apply cleanly (`pinned: True`).
-3. Rebuild `tools/dn2cpp-radical/RadicalDn2Cpp.csproj -c Release -p:Dn2CppRoot=<checkout>`, run `cmake --build build`, `ctest` (including `dn2cpp_bridge`, `native_invokers`, `float_semantics`, and rebuilt `unity_conformance`), and pass `tools/gate/gate.py --tier full`.
+3. Rebuild `tools/dn2cpp-radical/RadicalDn2Cpp.csproj -c Release -p:Dn2CppRoot=<checkout>` and the [conformance assemblies](conformance.md) with the new pin. Run `python -I tools/test.py` and `ctest --test-dir build-test -L contract --output-on-failure`. Check that `dn2cpp_bridge`, `native_invokers` and `float_semantics` ran.
 
 ## Verification and PC build caching
 

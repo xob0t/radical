@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -72,6 +74,8 @@ void probe(const std::string& when) {
 }
 
 bool write(const std::string& path) {
+    if (const char* enabled = std::getenv("RADICAL_ICALL_REPORT"); enabled && std::strcmp(enabled, "0") == 0)
+        return true;
     std::FILE* f = std::fopen(path.c_str(), "w");
     if (!f) {
         RERROR("report", "cannot write %s", path.c_str());

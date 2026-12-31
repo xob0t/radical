@@ -802,7 +802,7 @@ RADICAL_ICALL("UnityEngine.Renderer::get_shadowCastingMode_Injected(System.IntPt
 
 RADICAL_ICALL("UnityEngine.Renderer::set_shadowCastingMode_Injected(System.IntPtr,UnityEngine.Rendering.ShadowCastingMode)",
               void, renderer_set_cast, (intptr_t self, int32_t v)) {
-    if (auto* r = object_cast<Renderer>(self)) r->shadow_casting_mode = v;
+    set_renderer_shadow_casting_mode(object_cast<Renderer>(self), v);
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_receiveShadows_Injected(System.IntPtr)", bool, renderer_get_receive,

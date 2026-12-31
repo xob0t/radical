@@ -22,7 +22,7 @@ The Unity editor: --unity, RADICAL_UNITY_EDITOR, else the version's standard ins
 build): --cecil, else the vita-port-kit's (VITA_PORT_KIT_HOME, else %LOCALAPPDATA%/vita-port-kit).
 
 `test` exits 0 when every run matches its golden and every xfail run differs, 1 otherwise, and 77 (ctest's skip) when
-nothing could run: no player or no Radical build of it.
+nothing could run: no player or no Radical build of it. With --strict, even one skipped test fails.
 """
 
 import argparse
@@ -36,9 +36,15 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from assembly_inputs import GA_INPUTS  # noqa: E402
+
 SUITE = ROOT / "tests" / "conformance"
 UNITY_SRC = SUITE / "unity"
 GOLDENS = SUITE / "goldens"
@@ -77,7 +83,8 @@ def main_checkout():
 # A case file's fields (docs/conformance.md, "How a run works"); its id is the file's name.
 CASE_FIELDS = {"probe": str, "case": str, "fps": int, "ulps": int, "build": str, "golden": str, "graphics": bool,
                "xfail": str, "opt_in": bool, "pose": bool}
-BUILDS = ("default", "mono")
+BUILDS = {"default": [], "mono": ["--dn2cpp-float-semantics", "mono"]}
+BUILD_ARGS = ["--backend", "dn2cpp", "--arch", "x64"]
 
 
 def runs():
@@ -365,7 +372,7 @@ def variants(r):
 
 
 def build_dir(a, variant):
-    return a.work / f"radical-{variant}"
+    return getattr(a, "build_root", a.work) / f"radical-{variant}"
 
 
 def game_assembly(a, variant):
@@ -376,17 +383,22 @@ def managed_files(player):
     return {f"{MANAGED}/{f.name}": sha256(f) for f in sorted((player / MANAGED).glob("*.dll"))}
 
 
-def write_pack(a, player, variant):
-    """The game pack for the player as it is (docs/game-pack.md): its Managed/*.dll pinned by SHA-256."""
+def player_pack(player):
+    """Portable build inputs, excluding the checkout-specific install path."""
     files = managed_files(player)
     stamp = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:12]
-    pack = {
+    return {
         "format": 1,
         "name": "unity-conformance",
-        "game": {"scripting": "mono", "managed_dir": MANAGED, "install": str(player),
+        "game": {"scripting": "mono", "managed_dir": MANAGED,
                  "builds": [{"name": f"conformance player {stamp}", "files": files}]},
         "assemblies": [{"name": n} for n in PACK_ASSEMBLIES],
     }
+
+
+def write_pack(a, player, variant):
+    pack = player_pack(player)
+    pack["game"]["install"] = str(player)
     out = build_dir(a, variant) / "pack"
     out.mkdir(parents=True, exist_ok=True)
     text = json.dumps(pack, indent=2) + "\n"
@@ -394,16 +406,57 @@ def write_pack(a, player, variant):
     return out
 
 
-def cmd_build(a):
+def assembly_key(player):
+    """Include local edits, the pinned compiler and patch, and the player's managed inputs."""
+    h = hashlib.sha256(json.dumps([player_pack(player), BUILD_ARGS, BUILDS], sort_keys=True).encode())
+    h.update((player / STAMP).read_bytes())
+    files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                                     "--", *GA_INPUTS], cwd=ROOT)
+    for name in sorted(files.decode().split("\0")):
+        if name and (ROOT / name).is_file():
+            h.update(name.encode() + b"\0" + (ROOT / name).read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def cmd_build(a, *, needed=None, leases=None):
     player = find_player(a)
-    todo = ["default", "mono"] if a.variant == "all" else [a.variant]
+    key = assembly_key(player)
+    todo = needed if needed is not None else (BUILDS if a.variant == "all" else [a.variant])
+    pinned = os.environ.get("RADICAL_DN2CPP_UNPINNED") != "1"
+
+    def reusable(v):
+        stamp = build_dir(a, v) / "assembly.sha256"
+        if not game_assembly(a, v).is_file() or not (build_dir(a, v) / "pack/game-pack.json").is_file():
+            return False
+        try:
+            return stamp.read_text() == key
+        except FileNotFoundError:
+            return False
+
+    # A prepared main checkout can serve every worktree. Only read its builds, never its run directory.
+    if needed and pinned and a.work == ROOT / "work" / project_dir():
+        a.build_root = main_checkout() / "work" / project_dir()
+        if all(reusable(v) for v in todo):
+            # Windows keeps a shared stamp open for all readers. A build must unlink it before writing.
+            if leases is not None and a.build_root != a.work:
+                for v in todo:
+                    try:
+                        stamp = leases.enter_context((build_dir(a, v) / "assembly.sha256").open())
+                    except FileNotFoundError:
+                        fail("shared fixture changed during setup, rerun the tests")
+                    if stamp.read() != key:
+                        fail("shared fixture changed during setup, rerun the tests")
+            return
+        a.build_root = a.work
     for v in todo:
+        stamp = build_dir(a, v) / "assembly.sha256"
+        if needed is not None and pinned and reusable(v):
+            continue
+        stamp.unlink(missing_ok=True)
         pack = write_pack(a, player, v)
         cmd = [sys.executable, "-I", str(ROOT / "tools" / "recovered" / "build.py"), "--pack", str(pack),
-               "--work", str(build_dir(a, v)), "--game", str(player), "--backend", "dn2cpp", "--arch", "x64",
-               "--cecil", str(cecil(a.cecil))]
-        if v == "mono":
-            cmd += ["--dn2cpp-float-semantics", "mono"]
+               "--work", str(build_dir(a, v)), "--game", str(player), *BUILD_ARGS,
+               "--cecil", str(cecil(a.cecil)), *BUILDS[v]]
         print(f"build {v}: tools/recovered/build.py (log {build_dir(a, v) / 'build.log'}) ...", flush=True)
         t = time.time()
         env = dict(os.environ)
@@ -415,7 +468,26 @@ def cmd_build(a):
         if rc != 0:
             tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
             fail(f"build {v} failed ({rc}), {log}:\n" + "\n".join(tail))
+        if pinned:
+            stamp.write_text(key)
         print(f"build {v}: {game_assembly(a, v)} ({time.time() - t:.0f} s)")
+
+
+def prepare(a, leases):
+    """Cold start the selected fixtures only. Explicit player and schema overrides are authoritative."""
+    if os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1":
+        fail("unset RADICAL_DN2CPP_UNPINNED for the engine gate")
+    cases = [r for r in pick(a.ids) if a.ids or a.all or not r.get("opt_in")]
+    player_var = "RADICAL_CONFORMANCE_2020_PLAYER" if a.unity_2020 else "RADICAL_CONFORMANCE_PLAYER"
+    if a.player or os.environ.get(player_var):
+        find_player(a)
+    elif not find_player(a, required=False):
+        cmd_player(a)
+    if not a.schemas and not any((root / "work" / "typetrees" / f"{UNITY_VERSION}.bin").is_file()
+                                 for root in (ROOT, main_checkout())):
+        if subprocess.call([sys.executable, "-I", ROOT / "tools/typetrees/gen_schema.py", UNITY_VERSION], cwd=ROOT):
+            fail(f"could not generate {UNITY_VERSION} schema")
+    cmd_build(a, needed=sorted({variants(r) for r in cases}), leases=leases)
 
 
 # ---- test: radical.exe runs each probe and compares ------------------------------------------------------------------
@@ -555,9 +627,9 @@ def differences(golden, got, ulps=0, limit=12, pose=False):
             diffs.append(i)
         elif not same_line(gl, rl, ulps):
             diffs.append(i)
-    if pose:
-        print(f"    {joints} joint samples, max distance {max_distance:.9g}, max angle {max_angle:.9g} degrees")
     lines = []
+    if pose and diffs:
+        lines.append(f"    {joints} joint samples, max distance {max_distance:.9g}, max angle {max_angle:.9g} degrees")
     for i in diffs[:limit]:
         gl = g[i] if i < len(g) else "(none)"
         rl = r[i] if i < len(r) else "(none)"
@@ -572,37 +644,43 @@ def cmd_test(a):
     exe = radical_exe(a.radical_exe)
     sch = schemas(a.schemas)
     current = managed_files(player)
-    results = {"pass": [], "fail": [], "xfail": [], "xpass": [], "skip": []}
-    for r in pick(a.ids):
-        if r.get("opt_in") and not a.ids:
-            continue
-        rid, variant = r["id"], variants(r)
-        golden_file = GOLDENS / f"{r.get('golden', rid)}.txt"
+    cases = [r for r in pick(a.ids) if a.ids or a.all or not r.get("opt_in")]
+    results = Counter()
+    # Check each build once before launching its cases. Each probe owns a separate process and run directory.
+    ready = {}
+    for variant in sorted({variants(r) for r in cases}):
         ga = game_assembly(a, variant)
         pack = build_dir(a, variant) / "pack" / "game-pack.json"
-        if not golden_file.is_file():
-            print(f"  {rid}: FAIL: no golden {golden_file.name} (conformance.py goldens {rid})")
-            results["fail"].append(rid)
-            continue
         if not ga.is_file() or not pack.is_file():
-            print(f"  {rid}: skipped: no Radical build '{variant}' (conformance.py build --variant {variant})")
-            results["skip"].append(rid)
+            print(f"  skipped: no Radical build '{variant}' (conformance.py build --variant {variant})")
+            results["skip"] += sum(variants(r) == variant for r in cases)
             continue
-        built = json.loads(pack.read_text(encoding="utf-8"))["game"]["builds"][0]["files"]
-        if built != current:
-            print(f"  {rid}: FAIL: Radical build '{variant}' is of another player (conformance.py build "
-                  f"--variant {variant})")
-            results["fail"].append(rid)
-            continue
+        if json.loads(pack.read_text(encoding="utf-8"))["game"]["builds"][0]["files"] != current:
+            fail(f"Radical build '{variant}' is of another player (conformance.py build --variant {variant})")
+        ready[variant] = ga
+
+    # Keep local debug settings for ad hoc runs, but never let them change gate results.
+    base_env = {k: v for k, v in os.environ.items() if not (a.strict and k.upper().startswith("RADICAL_"))}
+
+    def run(r):
+        rid = r["id"]
+        ga = ready[variants(r)]
+        golden_file = GOLDENS / f"{r.get('golden', rid)}.txt"
+        if not golden_file.is_file():
+            return "fail", f"no golden {golden_file.name} (conformance.py goldens {rid})"
         run_dir = a.work / "runs" / rid
         if run_dir.exists():
             shutil.rmtree(run_dir)
         run_dir.mkdir(parents=True)
         out = run_dir / "out.txt"
         golden = golden_file.read_text(encoding="utf-8")
-        frames = len([l for l in golden.splitlines() if l.startswith("frame ")]) + 40
-        frames = max(frames, 200)
-        env = dict(os.environ, RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_FIXED_DT=str(r["fps"]))
+        frames = max(200, 40 + sum(l.startswith("frame ") for l in golden.splitlines()))
+        env = dict(base_env, RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_FIXED_DT=str(r["fps"]))
+        if a.strict:
+            env.update(RADICAL_FRAMES="0", RADICAL_ICALL_REPORT="0", RADICAL_ICALL_COUNT="0",
+                       RADICAL_LOG_COALESCE_MS="1000")
+        if a.strict and not r.get("graphics"):
+            env["RADICAL_GFX"] = "null"
         cmd = [str(exe), "--game", str(player), "--game-assembly", str(ga), "--work", str(run_dir / "work"),
                "--schemas", str(sch), "--frames", str(frames), "--",
                "-conf-probe", r["probe"], "-conf-case", r.get("case", "default"), "-conf-out", str(out)]
@@ -614,38 +692,33 @@ def cmd_test(a):
                 rc = "timeout"
         # The probe flushes END before shutdown. Even a matching file can precede a crash.
         if rc != 0:
-            print(f"  {rid}: FAIL (exit {rc}, {run_dir})")
-            results["fail"].append(rid)
-            continue
+            return "fail", f"exit {rc}, {run_dir}"
         got = out.read_text(encoding="utf-8") if out.is_file() else ""
         bad = check_output(got)
         if bad:
-            print(f"  {rid}: FAIL ({run_dir})")
-            print("\n".join(bad[:12]))
-            results["fail"].append(rid)
-            continue
+            return "fail", f"{run_dir}\n" + "\n".join(bad[:12])
         n, lines = differences(golden, got, r.get("ulps", 0), limit=1 if "frame tick=" in golden else 12,
                                pose=r.get("pose", False))
-        if n and "frame tick=" in golden:
-            lines.extend(trajectory_summary(golden, got))
         if "xfail" in r:
             if n:
-                print(f"  {rid}: xfail ({n} lines differ): {r['xfail']}")
-                results["xfail"].append(rid)
-            else:
-                print(f"  {rid}: XPASS: matches Unity now; remove its xfail in cases/{rid}.json")
-                results["xpass"].append(rid)
-            continue
-        if n == 0:
-            print(f"  {rid}: pass")
-            results["pass"].append(rid)
-        else:
-            print(f"  {rid}: FAIL ({n} lines differ, {run_dir})")
-            print("\n".join(lines))
-            results["fail"].append(rid)
-    summary = ", ".join(f"{len(v)} {k}" for k, v in results.items() if v)
-    print(f"conformance: {summary}")
-    if results["fail"] or results["xpass"]:
+                return "xfail", r["xfail"]
+            return "xpass", f"matches Unity now; remove its xfail in cases/{rid}.json"
+        if not n:
+            return "pass", ""
+        if "frame tick=" in golden:
+            lines.extend(trajectory_summary(golden, got))
+        return "fail", f"{n} lines differ, {run_dir}\n" + "\n".join(lines)
+
+    selected = [r for r in cases if variants(r) in ready]
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=a.jobs) as pool:
+        for r, (status, msg) in zip(selected, pool.map(run, selected)):
+            results[status] += 1
+            if status in ("fail", "xpass") or a.ids:
+                print(f"  {r['id']}: {status.upper()}" + (f": {msg}" if msg else ""), flush=True)
+    summary = ", ".join(f"{n} {k}" for k, n in results.items())
+    print(f"conformance {UNITY_VERSION}: {summary or 'no cases'} ({time.monotonic() - start:.2f} s)")
+    if results["fail"] or results["xpass"] or (a.strict and results["skip"]):
         sys.exit(1)
     if not (results["pass"] or results["xfail"]):
         sys.exit(SKIP)
@@ -799,7 +872,12 @@ def main(argv=None):
     ap.add_argument("--variant", choices=["default", "mono", "all"], help="build: which Radical build")
     ap.add_argument("--radical-exe", help="test: radical.exe (default: build/radical.exe)")
     ap.add_argument("--schemas", help="test: the type-tree schemas folder")
+    ap.add_argument("--all", action="store_true", help="test: include opt-in physics and navigation probes")
+    ap.add_argument("--strict", action="store_true", help="test: fail on missing fixtures and skips")
+    ap.add_argument("--jobs", type=int, default=4, help="test: parallel Radical processes (default 4)")
     a = ap.parse_args(argv)
+    if a.jobs < 1:
+        ap.error("--jobs must be positive")
     if a.unity_2020:
         use_2020()
     if a.variant is None:
@@ -807,8 +885,16 @@ def main(argv=None):
     if a.work is None:
         a.work = ROOT / "work" / project_dir()
     a.work = a.work.resolve()
-    {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list,
-     "check": cmd_check, "docs": cmd_docs}[a.command](a)
+    try:
+        with ExitStack() as leases:
+            if a.command == "test" and a.strict:
+                prepare(a, leases)
+            {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list,
+             "check": cmd_check, "docs": cmd_docs}[a.command](a)
+    except SystemExit as exc:
+        if a.strict and exc.code == SKIP:
+            sys.exit(1)
+        raise
 
 
 if __name__ == "__main__":

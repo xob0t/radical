@@ -169,7 +169,7 @@ def main(argv=None):
             if missing:
                 raise ValueError("missing gate definitions or installs for " + ", ".join(sorted(missing)))
             result["ports"] = ports
-            # Pause landings as soon as the difference repeats, even during a lengthy bisection.
+            # Report a confirmed difference while the compatibility bisection is still running.
             edges = run_batch(folder, commits, registry, ports, lambda: save(path, {**result, "bisecting": True}))
             if edges:
                 result["edges"] = edges
