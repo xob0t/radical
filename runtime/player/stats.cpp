@@ -56,6 +56,7 @@
 #include "scripting/managed.h"
 #include "serialize/block_cache.h"
 #include "serialize/pooled_fs.h"
+#include "text/font.h"
 
 namespace radical::player::stats {
 
@@ -494,6 +495,9 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
             h.add(string_heap_bytes(t->bytes));
             break;
         }
+        case ClassID::Font:
+            h.add(static_cast<const text::Font*>(o)->native_bytes());
+            break;
         case ClassID::AudioClip: {
             const auto* c = static_cast<const AudioClip*>(o);
             h.add(sizeof(AudioClip));
@@ -772,7 +776,7 @@ void log_memory(const char* when) {
     RLOG("mem",
          "%s: private %s, working set %s, GC heap %s (used %s); objects %zu: "
          "GameObject %d, MonoBehaviour %d, Mesh %d, Texture2D %d, RenderTexture %d, Material %d, Shader %d, "
-         "AudioSource %d, AudioClip %d; Texture2D %.1f MiB CPU + %.1f MiB device, texture pack pages %.1f MiB device, "
+         "AudioSource %d, AudioClip %d, Font %d; Texture2D %.1f MiB CPU + %.1f MiB device, texture pack pages %.1f MiB device, "
          "RenderTexture %.1f MiB device, "
          "Mesh %.2f MiB CPU + %.2f MiB device; Mesh objects %.2f MiB native (%zu heap blocks, %.2f MiB with heap "
          "overhead), mesh blobs %zu (%zu uploaded), %.2f MiB with heap overhead; geometry pool %zu + %zu buffers, %.2f "
@@ -782,6 +786,7 @@ void log_memory(const char* when) {
          live_objs.size(), count[ClassID::GameObject],
          count[ClassID::MonoBehaviour], count[ClassID::Mesh], count[ClassID::Texture2D], count[ClassID::RenderTexture],
          count[ClassID::Material], count[ClassID::Shader], count[ClassID::AudioSource], count[ClassID::AudioClip],
+         count[ClassID::Font],
          mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(render::texture_pack::resident_bytes())), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)),
          mib(double(mesh_native.requested)), mesh_native.blocks, mib(double(mesh_native.cost)), blobs.blobs,
          blobs.uploaded, mib(double(blobs.heap.cost)), gv.pages, gi.pages, mib(double(gv.capacity + gi.capacity)),
