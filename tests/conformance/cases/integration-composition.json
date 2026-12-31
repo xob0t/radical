@@ -1,0 +1,5 @@
+{
+  "probe": "integration-composition",
+  "fps": 50,
+  "graphics": true
+}

@@ -1,0 +1,7 @@
+BEGIN integration-composition default
+frame tick=1 x16=4,0,0 x24=2,2,0 x31=0,2,0 x40=0,0,0 x56=0,0,0
+frame tick=2 x16=4,0,0 x24=4,0,0 x31=0,2,0 x40=0,0,0 x56=0,0,0
+frame tick=3 x16=4,0,0 x24=4,0,0 x31=0,2,0 x40=0,4,0 x56=0,0,0
+frame tick=4 x16=4,0,0 x24=4,0,0 x31=0,2,0 x40=0,4,0 x56=0,0,4
+frame tick=5 x16=4,0,0 x24=4,0,0 x31=0,2,0 x40=0,4,0 x56=0,0,0
+END

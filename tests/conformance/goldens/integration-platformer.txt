@@ -1,0 +1,38 @@
+BEGIN integration-platformer default
+frame tick=5 lift=p:0 x=p:-2000 y=p:10800 shownY=p:11200 vx=p:0 vy=p:-20000 floor=- stays=0 state=Air pose=p:10000
+frame tick=10 lift=p:0 x=p:-2000 y=p:7600 shownY=p:8400 vx=p:0 vy=p:-40000 floor=- stays=0 state=Air pose=p:10000
+frame tick=15 lift=p:0 x=p:-2000 y=p:2400 shownY=p:3600 vx=p:0 vy=p:-60000 floor=- stays=0 state=Air pose=p:10000
+enter tick=16 other=Lift normal=p:0,p:10000
+frame tick=20 lift=p:200 x=p:-1968 y=p:2639 shownY=p:2633 vx=p:1600 vy=p:0 floor=Lift stays=4 state=Ground pose=p:0
+frame tick=25 lift=p:1200 x=p:-1328 y=p:2649 shownY=p:2648 vx=p:9600 vy=p:0 floor=Lift stays=9 state=Ground pose=p:0
+frame tick=30 lift=p:2200 x=p:-60 y=p:2650 shownY=p:2650 vx=p:23400 vy=p:0 floor=Lift stays=14 state=Ground pose=p:0
+frame tick=35 lift=p:3200 x=p:2280 y=p:2650 shownY=p:2650 vx=p:23400 vy=p:0 floor=Lift stays=19 state=Ground pose=p:0
+frame tick=40 lift=p:4000 x=p:4620 y=p:2650 shownY=p:2650 vx=p:23400 vy=p:0 floor=Lift stays=24 state=Ground pose=p:0
+frame tick=42 lift=p:4000 x=p:5888 y=p:4870 shownY=p:2650 vx=p:40000 vy=p:111000 floor=Lift stays=26 state=Ground pose=p:0
+exit tick=43 other=Lift
+enter tick=45 other=Ledge normal=p:0,p:-10000
+frame tick=45 lift=p:4000 x=p:8288 y=p:11050 shownY=p:9070 vx=p:40000 vy=p:99000 floor=- stays=26 state=Air pose=p:10000
+exit tick=49 other=Ledge
+frame tick=50 lift=p:4000 x=p:12288 y=p:19750 shownY=p:18170 vx=p:40000 vy=p:79000 floor=- stays=26 state=Air pose=p:10000
+enter tick=55 other=Ceiling normal=p:0,p:-10000
+frame tick=55 lift=p:4000 x=p:15816 y=p:24960 shownY=p:25270 vx=p:16400 vy=p:0 floor=- stays=26 state=Air pose=p:10000
+exit tick=58 other=Ceiling
+frame tick=60 lift=p:4000 x=p:17456 y=p:23749 shownY=p:24149 vx=p:16400 vy=p:-20000 floor=- stays=26 state=Air pose=p:10000
+frame tick=65 lift=p:4000 x=p:19096 y=p:20549 shownY=p:21349 vx=p:16400 vy=p:-40000 floor=- stays=26 state=Air pose=p:10000
+frame tick=70 lift=p:4000 x=p:20736 y=p:15349 shownY=p:16549 vx=p:16400 vy=p:-60000 floor=- stays=26 state=Air pose=p:10000
+enter tick=71 other=Ledge normal=p:0,p:10000
+frame tick=75 lift=p:4000 x=p:20736 y=p:15637 shownY=p:15629 vx=p:0 vy=p:0 floor=Ledge stays=30 state=Ground pose=p:0
+frame tick=80 lift=p:4000 x=p:20736 y=p:15649 shownY=p:15648 vx=p:0 vy=p:0 floor=Ledge stays=35 state=Ground pose=p:0
+frame tick=85 lift=p:4000 x=p:20736 y=p:15650 shownY=p:15650 vx=p:0 vy=p:0 floor=Ledge stays=40 state=Ground pose=p:0
+frame tick=90 lift=p:4000 x=p:20736 y=p:15650 shownY=p:15650 vx=p:0 vy=p:0 floor=Ledge stays=45 state=Ground pose=p:0
+exit tick=92 other=Ledge
+frame tick=92 lift=p:4000 x=p:20736 y=p:15570 shownY=p:15650 vx=p:0 vy=p:-4000 floor=- stays=46 state=Air pose=p:10000
+frame tick=95 lift=p:4000 x=p:20736 y=p:14850 shownY=p:15170 vx=p:0 vy=p:-16000 floor=- stays=46 state=Air pose=p:10000
+frame tick=100 lift=p:4000 x=p:20736 y=p:12050 shownY=p:12770 vx=p:0 vy=p:-36000 floor=- stays=46 state=Air pose=p:10000
+frame tick=105 lift=p:4000 x=p:20736 y=p:7250 shownY=p:8370 vx=p:0 vy=p:-56000 floor=- stays=46 state=Air pose=p:10000
+frame tick=110 lift=p:4000 x=p:20736 y=p:450 shownY=p:1970 vx=p:0 vy=p:-76000 floor=- stays=46 state=Air pose=p:10000
+trigger tick=113 other=Pit
+respawn tick=114
+frame tick=115 lift=p:4000 x=p:0 y=p:7760 shownY=p:7920 vx=p:0 vy=p:-8000 floor=- stays=46 state=Air pose=p:10000
+frame tick=120 lift=p:4000 x=p:0 y=p:5760 shownY=p:6320 vx=p:0 vy=p:-28000 floor=- stays=46 state=Air pose=p:10000
+END
