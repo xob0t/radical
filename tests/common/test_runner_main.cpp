@@ -31,10 +31,16 @@ void print_usage(const char* argv0) {
 }  // namespace
 
 void register_test(const char* name, EntryFn fn) {
+    if (!name || !*name || !fn) {
+        std::fprintf(stderr, "Invalid test registration in runner (empty name or null entry)\n");
+        std::fflush(stderr);
+        std::abort();
+    }
     auto& entries = registry();
     for (const auto& e : entries) {
         if (e.name == name) {
             std::fprintf(stderr, "Duplicate test registered in runner: %s\n", name);
+            std::fflush(stderr);
             std::abort();
         }
     }
@@ -46,13 +52,14 @@ void register_test(const char* name, EntryFn fn) {
 int main(int argc, char** argv) {
     using namespace radical::test_runner;
     auto& entries = registry();
+    const char* argv0 = (argc > 0 && argv && argv[0]) ? argv[0] : "radical_tests";
 
-    if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
-        print_usage(argv[0]);
+    if (argc >= 2 && argv[1] && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
+        print_usage(argv0);
         return 0;
     }
 
-    if (argc == 2 && std::strcmp(argv[1], "--list") == 0) {
+    if (argc == 2 && argv[1] && std::strcmp(argv[1], "--list") == 0) {
         std::vector<const char*> names;
         names.reserve(entries.size());
         for (const auto& e : entries) names.push_back(e.name.c_str());
@@ -61,7 +68,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (argc >= 3 && std::strcmp(argv[1], "--run") == 0) {
+    if (argc >= 3 && argv[1] && argv[2] && std::strcmp(argv[1], "--run") == 0) {
         const char* target = argv[2];
         for (const auto& e : entries) {
             if (e.name == target) {
@@ -77,6 +84,6 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    print_usage(argv[0]);
+    print_usage(argv0);
     return 2;
 }

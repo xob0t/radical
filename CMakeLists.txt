@@ -584,8 +584,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
       endif()
       set(_cmd ${tgt})
     else()
-      if(ARG_NO_DEFAULT_WARNINGS OR ARG_NO_DEFAULT_INCLUDES)
-        message(FATAL_ERROR "radical_add_test(${name}): NO_DEFAULT_WARNINGS/NO_DEFAULT_INCLUDES require STANDALONE")
+      if(ARG_NO_DEFAULT_WARNINGS OR ARG_NO_DEFAULT_INCLUDES OR ARG_TARGET)
+        message(FATAL_ERROR "radical_add_test(${name}): NO_DEFAULT_WARNINGS/NO_DEFAULT_INCLUDES/TARGET require STANDALONE")
       endif()
       if(ARG_RUNTIME)
         set(runner radical_runtime_tests)
@@ -593,8 +593,11 @@ if(WIN32 OR RADICAL_LINUX_X64)
         set(runner radical_core_tests)
       endif()
       list(GET ARG_SOURCES 0 _primary_src)
-      set_property(SOURCE "${_primary_src}" APPEND PROPERTY COMPILE_DEFINITIONS "RADICAL_TEST_RUNNER_NAME=\"${name}\"")
       get_target_property(_existing_srcs ${runner} SOURCES)
+      if(_primary_src IN_LIST _existing_srcs)
+        message(FATAL_ERROR "radical_add_test(${name}): primary source '${_primary_src}' is already registered in ${runner}; pass STANDALONE")
+      endif()
+      set_property(SOURCE "${_primary_src}" APPEND PROPERTY COMPILE_DEFINITIONS "RADICAL_TEST_RUNNER_NAME=\"${name}\"")
       foreach(_s IN LISTS ARG_SOURCES)
         set(_is_new FALSE)
         if(NOT _s IN_LIST _existing_srcs)
@@ -833,12 +836,14 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(fsb5_audio
     SOURCES tests/audio/fsb5_audio_test.cpp
     LIBS radical_audio COMPILE_OPTIONS -Wno-unused-parameter)
+  # mixer_test_common.cpp overrides global ::operator new/delete to check allocation counts.
   foreach(audio_suite core streamer priming)
     radical_add_test(audio_mixer_${audio_suite}
       SOURCES tests/audio/mixer_${audio_suite}_test.cpp tests/audio/mixer_test_common.cpp
       INCLUDES tests/audio
       LIBS radical_audio
-      COMPILE_OPTIONS -Wno-unused-parameter)
+      COMPILE_OPTIONS -Wno-unused-parameter
+      STANDALONE)
   endforeach()
   # Streamer and priming are fast (<2s combined) and primarily synchronized via deterministic barriers,
   # but retain brief real-time scheduling / latency smoke checks that should not contend with parallel ctest load.
@@ -1141,7 +1146,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   # playing director, uGUI's hierarchy messages, unsupported paths logging once, and the invokers dn2cpp emits for
   # the methods Unity's native side calls. `ctest -L contract` runs just these.
   # byval_dispatch: the engine's by-value dispatch never picks a by-ref overload.
-  # The test-only seams (tests/common/test_seams.h) are linked into ugui_messages and log_once only, never into radical.
+  # The test-only seams (tests/common/test_seams.h) are linked into radical_runtime_tests only, never into radical.
   radical_add_test(timeline_contract SOURCES tests/player/timeline_contract_test.cpp RUNTIME BUILD_DIR LABELS contract)
   # Legacy text (runtime/text): font files, glyph rasterization, TextGenerator layout, the font's glyph texture.
   radical_add_test(font_raster SOURCES tests/text/font_raster_test.cpp runtime/text/sfnt.cpp runtime/text/raster.cpp
