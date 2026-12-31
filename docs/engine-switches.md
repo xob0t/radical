@@ -88,7 +88,7 @@ On Vita, `RADICAL_SHADER_CACHE=<path|none>` overrides the precompiled GXP cache 
 
 - New switches default **on**, read via `env_switch`, log once when disabled, and are documented here in the same PR.
 - Verify equivalence under `RADICAL_FIXED_DT` + `RADICAL_STATE_HASH=1` + screenshots via `tools/state_diff.py` ([run-harness.md](run-harness.md#state-hash)).
-- Retire a switch in its own PR (after checking all ports' scripts/docs) with a full gate and performance evidence.
+- Retire a switch in its own PR with `python -I tools/test.py` results and performance evidence. Flag the removal for ports that use it.
 
 ## GXM shader buffers
 

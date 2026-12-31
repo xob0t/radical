@@ -52,6 +52,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "tools"))
 import local_config  # noqa: E402
+from assembly_inputs import BRIDGE_INPUTS, GA_INPUTS  # noqa: E402
 
 sys.path.insert(0, str(HERE))
 # The comparison of two runs' facts and the report: pure, no files or processes (verdict.py). Imported by name so
@@ -64,10 +65,6 @@ IDLE = 0x00000040 | 0x08000000 if os.name == "nt" else 0  # IDLE_PRIORITY_CLASS 
 EXE = "radical.exe" if os.name == "nt" else "radical"
 # Radical's trees a radical.exe is built from, and the ones a port's dn2cpp GameAssembly is built from.
 EXE_INPUTS = ("CMakeLists.txt", "runtime", "hosts")
-# The bridge includes mutex.h (which includes thread_sema.h) and the dn2cpp patch includes cond_var.h.
-BRIDGE_INPUTS = ("runtime/dn2cpp", "runtime/core/mutex.h", "runtime/core/thread_sema.h", "runtime/core/cond_var.h")
-GA_INPUTS = (*BRIDGE_INPUTS, "runtime/scripting/il2cpp_api.h", "tools/recovered", "tools/dn2cpp-radical",
-             "tools/api.json", "tools/port_locate.py")
 # The tool suites also check the engine class table, configure Vita CMake fragments, exercise the bridge build
 # and package shader caches against precompile_shaders.SHADER_SOURCE_FILES.
 TOOL_TEST_INPUTS = (

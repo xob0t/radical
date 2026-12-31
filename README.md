@@ -47,6 +47,8 @@ This repository contains no game files. Radical reads your own copy of the game 
 
 Use the linked port to prepare your game, then build and run Radical on [Windows](AGENTS.md#build-and-run), [Linux](docs/linux.md) or [PS Vita](docs/vita-game.md).
 
+To test the engine without a game, follow the [test setup](docs/conformance.md) and run `python -I tools/test.py`. The [engine gate](docs/gate.md) compares Radical with behaviour recorded in Unity.
+
 ### Start a new port
 
 Give your coding agent https://github.com/xob0t/radical and the path to the installed game directory.

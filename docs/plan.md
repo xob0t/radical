@@ -10,7 +10,7 @@ The [game ports](../README.md#game-ports) exercise data conversion, IL2CPP recov
 
 1. **3D parity & Vita budgets:** continue expanding 3D subsystem parity and frame-time / memory budgets across Physics3D, NavMesh, legacy deferred lighting/shadows, skinned meshes, and cubemaps.
 2. **2D/3D parity & Vita budgets:** Vita frame-time and memory optimization; uGUI/TMP layout and SDF edge cases; remaining Physics2D joints/effectors and `CompositeCollider2D`; ParticleSystem 3D collisions / trails; clean-room DXBC-to-Cg shader translation.
-3. **Shipped ports:** keep registered games passing the [engine gate](gate.md) and use [port benchmarks](port-vita.md#measure-on-vita) to identify frame-time spikes.
+3. **Engine parity:** turn bugs discovered in ports into [game-independent tests](gate.md#engine-fixes-from-ports) and use [port benchmarks](port-vita.md#measure-on-vita) to identify frame-time spikes.
 4. **Linux & Switch hosts:** headless Linux engine, DXVK-native offscreen D3D11, and `--arch linux-x64` `GameAssembly.so` builds are landed ([linux.md](linux.md); windowed desktop / Steam Deck host planned); experimental Switch homebrew (`--arch switch-arm64`) is under bringup ([switch.md](switch.md)).
 
 ## Managed code

@@ -1075,6 +1075,10 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(log_once
     SOURCES tests/core/log_once_test.cpp tests/common/test_seams.cpp RUNTIME BUILD_DIR LABELS contract)
   radical_add_test(byval_dispatch SOURCES tests/scripting/byval_dispatch_test.cpp RUNTIME BUILD_DIR LABELS contract)
+  # tools/test.py runs all native tests, including the extra invocations registered with add_test.
+  get_property(radical_native_tests DIRECTORY PROPERTY TESTS)
+  set_property(TEST ${radical_native_tests} APPEND PROPERTY LABELS native)
+
   # Transpiles a synthetic fixture with tools/dn2cpp-radical (trim on and off, with and without a preserve list) and
   # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
   find_program(RADICAL_TEST_PYTHON NAMES python3 python)

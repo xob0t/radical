@@ -2649,6 +2649,9 @@ void D3D11Device::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flu
 Device* device() {
     if (!g_tried) {
         g_tried = true;
+        // Headless logic probes use the same path as a build without a graphics backend.
+        const char* gfx = std::getenv("RADICAL_GFX");
+        if (gfx && std::strcmp(gfx, "null") == 0) return nullptr;
         auto* d = new D3D11Device();
         g_device = d;
         if (!d->init(g_width, g_height, g_title.c_str())) {

@@ -2,6 +2,22 @@
 
 Game-independent probes run once in Unity to record checked-in **goldens** (`tests/conformance/goldens/`), then run in Radical and compare line by line. Unity is used only as the oracle to build the player and record goldens; Radical runs without Unity.
 
+## Run the engine gate on Windows
+
+```sh
+python -I tools/test.py                  # all native tests and both Unity suites
+python -I tools/test.py physics2d-exit   # all cases of one probe
+python -I tools/test.py animator-play    # one case (exact IDs take precedence)
+```
+
+The command builds incrementally in `build-test/` with Physics3D and NavMesh enabled. A focused run builds only the host and runs the requested cases. The full run includes opt-in cases and fails if a required fixture is unavailable. The runner compares each execution with Unity's recordings. It never writes goldens.
+
+For the first run, use the [PC build tools](build.md) and [pinned dn2cpp setup](aot-runtime.md#setup-and-updating-the-dn2cpp-pin). Supply the two players described below or install Unity 6000.3.23f1 and 2020.3.49f1 so the command can build missing players in batch mode. It generates missing schemas and builds the required GameAssembly variants. Run once in the main checkout to share its prepared players, schemas and matching assemblies across worktrees. Run output stays local to each worktree.
+
+The runner launches up to four hidden processes at a time. Each case starts with fresh managed globals, clocks and scene state. Logic cases skip D3D11 initialization. Mark a case `graphics: true` if it needs the renderer. To reproduce a failure, rerun its ID and inspect `work/conformance/runs/<id>/` (or `work/conformance-2020/runs/<id>/`).
+
+## Fixture commands
+
 ```sh
 python -I tools/conformance/conformance.py player     # Unity editor builds probes player (needs Unity)
 python -I tools/conformance/conformance.py goldens    # Unity player records goldens (needs Unity)

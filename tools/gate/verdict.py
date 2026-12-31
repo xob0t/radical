@@ -1,4 +1,4 @@
-"""The engine gate's verdicts: two runs' facts (gate.collect) compared into PASS / DIFF / FAIL, the --replay and Colab
+"""Port compatibility verdicts: two runs' facts (gate.collect) compared into PASS / DIFF / FAIL, the --replay and Colab
 rows, and the markdown report. Pure: no files, processes, caches or locks; gate.py runs things and imports these by
 name (gate.compare, gate.report_md, ... stay importable from gate). docs/gate.md says what each result means.
 """
@@ -206,7 +206,7 @@ def check_notes(c):
 def report_md(rows, meta):
     title = (f"{meta['base']}, {meta['replay']} runs of each route" if meta.get("replay")
              else f"{meta['candidate']} vs {meta['base']}")
-    out = [f"### Engine gate: {title} ({meta['tier']} tier)", "",
+    out = [f"### Port compatibility: {title} ({meta['tier']} tier)", "",
            "| Game | Route | Frames | Result | First diff | " + ("Death (each run)" if meta.get("replay")
                                                                   else "Death (base → cand)") + " | Notes |",
            "|---|---|---:|---|---:|---|---|"]
