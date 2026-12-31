@@ -732,6 +732,61 @@ void test_audiosource_light_and_playback_time() {
         flush_graveyard();
     }
 
+    // 2b2. Square Light cookie (cookie_size=10, cookie_size_y=0 sentinel) blending m_CookieSize2D.y
+    //      halfway toward 20 must capture bind-time default 10 (not 0) and evaluate to 15.
+    {
+        GameObject* go = make_go("light-cookie-size-y-blend", nullptr);
+        auto* l = new render::Light();
+        l->type = render::Light::Directional;
+        l->cookie_size = 10.0f;
+        l->cookie_size_y = 0.0f;  // square sentinel
+        go->add_component(l);
+
+        auto y20_data = std::make_shared<anim::ClipData>();
+        y20_data->constants.push_back(20.0f);
+        anim::Binding by{};
+        by.attribute = h("m_CookieSize2D.y");
+        by.type_id = int(ClassID::Light);
+        by.curves = 1;
+        by.first_curve = 0;
+        y20_data->bindings.push_back(by);
+
+        auto* clip_rest = make_clip("CookieYRest", 1.0f, true, std::make_shared<anim::ClipData>());
+        auto* clip_y20 = make_clip("CookieY20", 1.0f, true, y20_data);
+
+        anim::StateMachine sm;
+        sm.states.push_back(state("Rest", 0));
+        sm.states.push_back(state("Y20", 1));
+        sm.default_state = 0;
+
+        auto* c = make_ctrl({clip_rest, clip_y20}, {}, {sm}, {anim::Layer{}});
+        finalize_ctrl(c);
+        auto* an = new Animator();
+        go->add_component(an);
+        an->controller = c;
+        an->ensure_initialized();
+
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->effective_cookie_size_y(), 10.0f),
+               "Light m_CookieSize2D.y starts at square effective default 10.0");
+
+        anim::cross_fade(an, h("Y20"), 1.0f, 0, 0, 0, true);
+        anim::update(0.5f, 0.5f, 1.0f);
+        expect(near(l->cookie_size_y, 15.0f) && near(l->effective_cookie_size_y(), 15.0f),
+               "Light square cookie blended halfway to m_CookieSize2D.y=20 evaluates to 15.0 (not 10.0)");
+
+        anim::play(an, h("Rest"), 0, 0.0f, false);
+        anim::update(0.1f, 0.1f, 1.0f);
+        expect(near(l->effective_cookie_size_y(), 10.0f),
+               "Light WriteDefaults restores m_CookieSize2D.y bind-time default 10.0");
+
+        player::destroy_immediate(go);
+        retire_object(c);
+        retire_object(clip_rest);
+        retire_object(clip_y20);
+        flush_graveyard();
+    }
+
     // 2c. Light setter guards: NaN/+Inf/-Inf rejection on float/intensity/enum setters and enum range clamping.
     {
         GameObject* go = make_go("light-guards", nullptr);

@@ -152,15 +152,15 @@ struct SpyDevice final : gfx::Device {
 };
 
 Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool forward_lit = false,
-                         bool extra_pass = false, const char* ps_transform = nullptr) {
+                         bool extra_pass = false, const char* ps_transform = nullptr, bool forward_add = false) {
     auto* sh = new Shader();
     sh->data = std::make_shared<ShaderData>();
     sh->data->render_queue = 2000;
     SubShader sub;
     if (disable_batching) sub.tags["DisableBatching"] = "True";
-    auto make_pass = [&]() {
+    auto make_pass = [&](const char* light_mode) {
         ShaderPass pass;
-        if (forward_lit) pass.tags["LightMode"] = "ForwardBase";
+        if (light_mode) pass.tags["LightMode"] = light_mode;
         {
             ProgramVariant vs;
             vs.materialized = true;
@@ -211,8 +211,9 @@ Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool for
         }
         return pass;
     };
-    sub.passes.push_back(make_pass());
-    if (extra_pass) sub.passes.push_back(make_pass());
+    sub.passes.push_back(make_pass(forward_lit ? "ForwardBase" : nullptr));
+    if (extra_pass) sub.passes.push_back(make_pass(forward_lit ? "ForwardBase" : nullptr));
+    if (forward_add) sub.passes.push_back(make_pass("ForwardAdd"));
     sh->data->subshaders.push_back(std::move(sub));
     return sh;
 }
@@ -723,6 +724,67 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         retire_object(lgo);
         retire_object(mat_lit);
         retire_object(sh_lit);
+        flush_graveyard();
+    }
+
+    // G2) Directional-cookie-only scene (zero local lights): transparent meshes with ForwardAdd MUST NOT batch
+    //     across the additive pass, while opaque meshes still batch cleanly.
+    {
+        Shader* sh_dc = make_test_shader(dev, false, /*forward_lit=*/true, /*extra_pass=*/false, nullptr,
+                                         /*forward_add=*/true);
+        Material* mat_dc = new Material();
+        mat_dc->shader = sh_dc;
+
+        auto* dgo = new GameObject();
+        auto* dtr = new Transform();
+        dgo->add_component(dtr);
+        auto* dir = new Light();
+        dir->type = Light::Directional;
+        dir->intensity = 1.5f;
+        auto* dc_tex = new Texture2D();
+        dc_tex->reinitialize(4, 4, false, 0xffffffffu);
+        dir->cookie_id = dc_tex->instance_id;
+        dgo->add_component(dir);
+        note_light_changed(dir);
+        begin_camera_lighting();
+
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_dc, {0.0f, 0.0f, 0.0f}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_dc, {2.0f, 0.0f, 0.0f}));
+
+        // Transparent: ForwardBase + ForwardAdd(DIRECTIONAL_COOKIE) must remain per-object (2 * 2 = 4 draws).
+        mat_dc->render_queue = 3000;
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 163);
+        expect_eq(dev.draws.size(), size_t(4),
+                  "directional-cookie-only transparent meshes do not batch across ForwardAdd (4 draws)");
+
+        // Opaque: ForwardBase + ForwardAdd(DIRECTIONAL_COOKIE) batches cleanly (1 base + 1 add = 2 draws).
+        mat_dc->render_queue = 2000;
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 164);
+        expect_eq(dev.draws.size(), size_t(2),
+                  "directional-cookie-only opaque meshes still batch cleanly (1 base + 1 add = 2 draws)");
+
+        // Removing the cookie leaves a single ForwardBase directional light (add_count == 0): transparent batches.
+        dir->cookie_id = 0;
+        note_light_changed(dir);
+        begin_camera_lighting();
+        mat_dc->render_queue = 3000;
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 165);
+        expect_eq(dev.draws.size(), size_t(1),
+                  "cookie-less directional transparent meshes batch cleanly when add_count == 0 (1 draw)");
+
+        for (auto& o : objs) destroy_mesh_obj(o);
+        dc_tex->tex.reset();
+        retire_object(dc_tex);
+        retire_object(dgo);
+        retire_object(mat_dc);
+        retire_object(sh_dc);
+        flush_graveyard();
+        note_light_changed();
+        begin_camera_lighting();
     }
 
     // H) Multi-pass Forward shader exclusion (preserves per-object pass ordering).
