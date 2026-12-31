@@ -30,6 +30,7 @@
 #include "render/sprite.h"
 #include "render/visibility.h"
 #include "test_assert.h"
+#include "test_runner.h"
 
 namespace {
 
@@ -754,7 +755,7 @@ void test_tcache_sweep_eviction_reveal() {
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     test_parity_sprites_and_meshes();
     test_sprite_quiet_slab_invalidations();
     test_mesh_quiet_slab_invalidations();

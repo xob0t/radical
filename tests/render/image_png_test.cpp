@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "render/image.h"
+#include "test_runner.h"
 
 namespace image = radical::render::image;
 
@@ -191,7 +192,7 @@ void check_roundtrip_stored(int w, int h, const char* label, bool also_test_writ
 
 }  // namespace
 
-int main() {
+RADICAL_TEST_MAIN() {
     // Minimal 1x1 image (single stored block, both first and final).
     check_roundtrip_stored(1, 1, "1x1", true);
 
