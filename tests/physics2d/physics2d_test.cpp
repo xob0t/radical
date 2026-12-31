@@ -396,13 +396,24 @@ RADICAL_TEST_MAIN() {
         steps(1);
         set_body_velocity(rb, {0, 10});
         float top = -100;
+        int disabled_enters = 0, enabled_enters = 0, exits = 0;
         for (int i = 0; i < 150; i++) {
             steps(1);
+            for (const Event& e : last_events()) {
+                if (e.kind == EventKind::CollisionEnter) {
+                    if (e.enabled) enabled_enters++;
+                    else disabled_enters++;
+                } else if (e.kind == EventKind::CollisionExit) {
+                    exits++;
+                }
+            }
             top = std::max(top, ball->transform()->position().y);
         }
         const float y = ball->transform()->position().y;
         expect(top > 2.5f, "the ball rises through the platform from below");
         expect(std::fabs(y - 2.5f) < 0.05f, ("then rests on top (y " + std::to_string(y) + ")").c_str());
+        expect(disabled_enters == 1 && exits >= 1 && enabled_enters == 1,
+               "one-way pass-through reports disabled CollisionEnter/Exit, then enabled CollisionEnter on landing");
         // Without one-way, the ball can't come up from below.
         destroy(ball);
         eff->use_one_way = false;

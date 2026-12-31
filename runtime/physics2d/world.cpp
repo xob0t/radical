@@ -97,6 +97,7 @@ struct SkippedStay {
     float friction = 0, bounciness = 0;
     uint32_t contact_begin = 0, contact_count = 0;
     bool trigger = false;
+    bool enabled = true;
 };
 std::vector<SkippedStay> g_skipped_stays;
 std::vector<ContactPoint> g_skipped_contacts;
@@ -4251,14 +4252,15 @@ struct CollisionContactRef {
 };
 std::vector<CollisionContactRef> g_coll_refs;
 
-// Touching, enabled contacts of Box2D, grouped per collider pair.
+// Touching contacts of Box2D, grouped per collider pair (including PreSolve-disabled contacts such as one-way
+// PlatformEffector2D pass-throughs, which Unity still reports to OnCollision*2D with Collision2D.enabled == false).
 void find_collision_pairs(std::vector<Pair>& out) {
     static profile::Counter* p_coll = nullptr;
     profile::Scope timed(physics_counter(p_coll, "physics2d: collision_pairs"));
     g_coll_refs.clear();
     uint32_t seq = 0;
     for (b2Contact* ct = g_world->GetContactList(); ct; ct = ct->GetNext()) {
-        if (!ct->IsTouching() || !ct->IsEnabled()) continue;
+        if (!ct->IsTouching()) continue;
         Collider2D* ca = detail::collider_of(ct->GetFixtureA());
         Collider2D* cb = detail::collider_of(ct->GetFixtureB());
         if (!ca || !cb || ca == cb) continue;
@@ -4291,10 +4293,14 @@ void find_collision_pairs(std::vector<Pair>& out) {
 // Build contacts only for an Enter or awake Stay. The sorted Box2D contacts are unchanged between
 // find_collision_pairs and make_events. No callback runs until all events are complete.
 void fill_collision_into(std::vector<ContactPoint>& contacts, Vector2& velocity_a, Vector2& velocity_b,
-                         bool& presolve_velocity, float& friction, float& bounciness, const Pair& p) {
+                         bool& presolve_velocity, float& friction, float& bounciness, bool& enabled, const Pair& p) {
+    bool saw_contact = false;
+    bool any_enabled = false;
     for (size_t j = p.first_contact; j < g_coll_refs.size() && g_coll_refs[j].key == p.key; j++) {
         const CollisionContactRef& ref = g_coll_refs[j];
         b2Contact* ct = ref.ct;
+        saw_contact = true;
+        if (ct->IsEnabled()) any_enabled = true;
         const bool a_first = ref.ca->instance_id == p.a;
         if (!presolve_velocity) {
             auto pv = g_presolve.find(ct);
@@ -4325,10 +4331,12 @@ void fill_collision_into(std::vector<ContactPoint>& contacts, Vector2& velocity_
             contacts.push_back(cp);
         }
     }
+    if (saw_contact) enabled = any_enabled;
 }
 
 void fill_collision(Event& e, const Pair& p) {
-    fill_collision_into(e.contacts, e.velocity_a, e.velocity_b, e.presolve_velocity, e.friction, e.bounciness, p);
+    fill_collision_into(e.contacts, e.velocity_a, e.velocity_b, e.presolve_velocity, e.friction, e.bounciness, e.enabled,
+                        p);
 }
 
 Collider2D* live_collider(int32_t id) {
@@ -4564,7 +4572,7 @@ void make_events(std::vector<Pair>& now) {
                         if (!triggers) {
                             s.contact_begin = uint32_t(g_skipped_contacts.size());
                             fill_collision_into(g_skipped_contacts, s.velocity_a, s.velocity_b, presolve, s.friction,
-                                                s.bounciness, p);
+                                                s.bounciness, s.enabled, p);
                             s.contact_count = uint32_t(g_skipped_contacts.size()) - s.contact_begin;
                         }
                         if (sa && sb) {
@@ -4859,6 +4867,7 @@ void dispatch() {
                 ev.velocity_b = s.velocity_b;
                 ev.friction = s.friction;
                 ev.bounciness = s.bounciness;
+                ev.enabled = s.enabled;
                 if (s.contact_count > 0) {
                     const auto* base = g_skipped_contacts.data() + s.contact_begin;
                     ev.contacts.assign(base, base + s.contact_count);
