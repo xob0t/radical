@@ -2,14 +2,19 @@
 // AddComponent and Instantiate. Read through compiled FieldTables so unused modules and fields are skipped in bulk
 // without allocating a serialize::Value tree; missing fields keep Unity's defaults.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 
 #include "assets/assets.h"
+#include "core/env_switch.h"
 #include "core/log.h"
+#include "core/mutex.h"
 #include "particles/particles.h"
 #include "player/player.h"
 #include "scripting/managed.h"
@@ -1218,6 +1223,831 @@ void apply_config(ser::ObjectHandle h, const ParticleSystemData& d, SystemConfig
     c.trails_enabled = d.trail.enabled;
 }
 
+// --- SystemConfig vector trimming, content hashing, exact equality, and weak-ref interning ----------------------
+
+template <class T>
+void shrink_vec(std::vector<T>& v) {
+    if (v.empty()) {
+        if (v.capacity() > 0) std::vector<T>().swap(v);
+    } else if (v.capacity() > v.size()) {
+        v.shrink_to_fit();
+    }
+}
+
+void trim_curve(Curve& c) {
+    shrink_vec(c.keys);
+    shrink_vec(c.segs);
+}
+
+void trim_min_max_curve(MinMaxCurve& c) {
+    if (!c.curves) return;
+    auto& cv = c.curves.ensure();
+    trim_curve(cv.max_curve);
+    if (cv.min_curve) trim_curve(cv.min_curve.ensure());
+}
+
+void trim_system_config(SystemConfig& c) {
+    trim_min_max_curve(c.main.start_delay);
+    trim_min_max_curve(c.main.start_lifetime);
+    trim_min_max_curve(c.main.start_speed);
+    trim_min_max_curve(c.main.start_size);
+    trim_min_max_curve(c.main.start_size_y);
+    trim_min_max_curve(c.main.start_size_z);
+    trim_min_max_curve(c.main.start_rotation_x);
+    trim_min_max_curve(c.main.start_rotation_y);
+    trim_min_max_curve(c.main.start_rotation);
+    trim_min_max_curve(c.main.gravity_modifier);
+
+    trim_min_max_curve(c.emission.rate_over_time);
+    trim_min_max_curve(c.emission.rate_over_distance);
+    shrink_vec(c.emission.bursts);
+    for (Burst& b : c.emission.bursts) trim_min_max_curve(b.count);
+
+    trim_min_max_curve(c.shape.radius.speed);
+    trim_min_max_curve(c.shape.arc.speed);
+
+    if (c.velocity) {
+        VelocityModule& v = c.velocity.ensure();
+        trim_min_max_curve(v.x);
+        trim_min_max_curve(v.y);
+        trim_min_max_curve(v.z);
+        trim_min_max_curve(v.orbital_x);
+        trim_min_max_curve(v.orbital_y);
+        trim_min_max_curve(v.orbital_z);
+        trim_min_max_curve(v.offset_x);
+        trim_min_max_curve(v.offset_y);
+        trim_min_max_curve(v.offset_z);
+        trim_min_max_curve(v.radial);
+        trim_min_max_curve(v.speed_modifier);
+    }
+    if (c.limit_velocity) {
+        LimitVelocityModule& l = c.limit_velocity.ensure();
+        trim_min_max_curve(l.x);
+        trim_min_max_curve(l.y);
+        trim_min_max_curve(l.z);
+        trim_min_max_curve(l.magnitude);
+        trim_min_max_curve(l.drag);
+    }
+    if (c.force) {
+        ForceModule& f = c.force.ensure();
+        trim_min_max_curve(f.x);
+        trim_min_max_curve(f.y);
+        trim_min_max_curve(f.z);
+    }
+    if (c.inherit_velocity) {
+        trim_min_max_curve(c.inherit_velocity.ensure().curve);
+    }
+    if (c.size) {
+        SizeModule& s = c.size.ensure();
+        trim_min_max_curve(s.x);
+        trim_min_max_curve(s.y);
+        trim_min_max_curve(s.z);
+    }
+    if (c.size_by_speed) {
+        SizeBySpeedModule& s = c.size_by_speed.ensure();
+        trim_min_max_curve(s.x);
+        trim_min_max_curve(s.y);
+        trim_min_max_curve(s.z);
+    }
+    if (c.rotation) {
+        RotationModule& r = c.rotation.ensure();
+        trim_min_max_curve(r.x);
+        trim_min_max_curve(r.y);
+        trim_min_max_curve(r.z);
+    }
+    if (c.rotation_by_speed) {
+        RotationBySpeedModule& r = c.rotation_by_speed.ensure();
+        trim_min_max_curve(r.x);
+        trim_min_max_curve(r.y);
+        trim_min_max_curve(r.z);
+    }
+    if (c.noise) {
+        NoiseModule& n = c.noise.ensure();
+        trim_min_max_curve(n.strength);
+        trim_min_max_curve(n.strength_y);
+        trim_min_max_curve(n.strength_z);
+        trim_min_max_curve(n.scroll_speed);
+        trim_min_max_curve(n.position_amount);
+        trim_min_max_curve(n.rotation_amount);
+        trim_min_max_curve(n.size_amount);
+    }
+    if (c.texture_sheet) {
+        TextureSheetModule& ts = c.texture_sheet.ensure();
+        trim_min_max_curve(ts.frame_over_time);
+        trim_min_max_curve(ts.start_frame);
+        shrink_vec(ts.sprite_ids);
+    }
+    if (c.sub_emitters) {
+        shrink_vec(c.sub_emitters.ensure().emitters);
+    }
+    if (c.collision) {
+        CollisionModule& col = c.collision.ensure();
+        trim_min_max_curve(col.dampen);
+        trim_min_max_curve(col.bounce);
+        trim_min_max_curve(col.lifetime_loss);
+        shrink_vec(col.plane_ids);
+    }
+    if (c.trigger) {
+        shrink_vec(c.trigger.ensure().collider_ids);
+    }
+}
+
+inline uint32_t float_bits(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+inline bool float_bit_eq(float a, float b) { return float_bits(a) == float_bits(b); }
+
+inline bool vec2_bit_eq(const Vector2& a, const Vector2& b) {
+    return float_bit_eq(a.x, b.x) && float_bit_eq(a.y, b.y);
+}
+
+inline bool vec3_bit_eq(const Vector3& a, const Vector3& b) {
+    return float_bit_eq(a.x, b.x) && float_bit_eq(a.y, b.y) && float_bit_eq(a.z, b.z);
+}
+
+inline bool color_bit_eq(const Color& a, const Color& b) {
+    return float_bit_eq(a.r, b.r) && float_bit_eq(a.g, b.g) && float_bit_eq(a.b, b.b) && float_bit_eq(a.a, b.a);
+}
+
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+struct ConfigHasher {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    static constexpr uint64_t kPrime = 0x100000001b3ULL;
+
+    void u64(uint64_t v) {
+        h ^= v;
+        h *= kPrime;
+    }
+    void u32(uint32_t v) { u64(uint64_t(v)); }
+    void i32(int32_t v) { u64(uint64_t(uint32_t(v))); }
+    void u8(uint8_t v) { u64(uint64_t(v)); }
+    void b(bool v) { u64(v ? 1ULL : 0ULL); }
+    void f32(float v) { u32(float_bits(v)); }
+    void v2(const Vector2& v) {
+        f32(v.x);
+        f32(v.y);
+    }
+    void v3(const Vector3& v) {
+        f32(v.x);
+        f32(v.y);
+        f32(v.z);
+    }
+    void col(const Color& c) {
+        f32(c.r);
+        f32(c.g);
+        f32(c.b);
+        f32(c.a);
+    }
+    void keyframe(const NativeKeyframe& k) {
+        f32(k.time);
+        f32(k.value);
+        f32(k.in_tangent);
+        f32(k.out_tangent);
+        i32(k.weighted_mode);
+        f32(k.in_weight);
+        f32(k.out_weight);
+    }
+    void seg(const Curve::Seg& s) {
+        f32(s.t0);
+        f32(s.inv_dt);
+        f32(s.c0);
+        f32(s.c1);
+        f32(s.c2);
+        f32(s.c3);
+    }
+    void curve(const Curve& c) {
+        u64(uint64_t(c.keys.size()));
+        for (const NativeKeyframe& k : c.keys) keyframe(k);
+        u64(uint64_t(c.segs.size()));
+        for (const Curve::Seg& s : c.segs) seg(s);
+        f32(c.first_time);
+        f32(c.last_time);
+        f32(c.first_value);
+        f32(c.last_value);
+    }
+    void mm_curve(const MinMaxCurve& c) {
+        u8(c.mode);
+        f32(c.scalar);
+        f32(c.min_scalar);
+        b(bool(c.curves));
+        if (const auto* cv = c.curves.raw()) {
+            curve(cv->max_curve);
+            b(bool(cv->min_curve));
+            if (const auto* mc = cv->min_curve.raw()) curve(*mc);
+        }
+    }
+    void gradient(const Gradient& g) {
+        for (int i = 0; i < 8; ++i) col(g.colors[i]);
+        for (int i = 0; i < 8; ++i) f32(g.color_times[i]);
+        for (int i = 0; i < 8; ++i) f32(g.alphas[i]);
+        for (int i = 0; i < 8; ++i) f32(g.alpha_times[i]);
+        u8(g.color_count);
+        u8(g.alpha_count);
+        u8(g.mode);
+    }
+    void mm_gradient(const MinMaxGradient& g) {
+        u8(g.mode);
+        col(g.min_color);
+        col(g.max_color);
+        b(bool(g.gradients));
+        if (const auto* gr = g.gradients.raw()) {
+            gradient(gr->max_gradient);
+            b(bool(gr->min_gradient));
+            if (const auto* mg = gr->min_gradient.raw()) gradient(*mg);
+        }
+    }
+    void multi_mode(const MultiModeValue& m) {
+        f32(m.value);
+        i32(m.mode);
+        f32(m.spread);
+        mm_curve(m.speed);
+    }
+    void i32_vec(const std::vector<int32_t>& vec) {
+        u64(uint64_t(vec.size()));
+        for (int32_t id : vec) i32(id);
+    }
+    uint64_t finish() const { return splitmix64(h); }
+};
+
+uint64_t system_config_hash(const SystemConfig& c) {
+    ConfigHasher h;
+
+    // MainModule
+    const MainModule& m = c.main;
+    h.f32(m.duration);
+    h.b(m.looping);
+    h.b(m.prewarm);
+    h.b(m.play_on_awake);
+    h.b(m.auto_random_seed);
+    h.b(m.use_unscaled_time);
+    h.b(m.size3d);
+    h.b(m.rotation3d);
+    h.mm_curve(m.start_delay);
+    h.mm_curve(m.start_lifetime);
+    h.mm_curve(m.start_speed);
+    h.mm_curve(m.start_size);
+    h.mm_curve(m.start_size_y);
+    h.mm_curve(m.start_size_z);
+    h.mm_curve(m.start_rotation_x);
+    h.mm_curve(m.start_rotation_y);
+    h.mm_curve(m.start_rotation);
+    h.f32(m.flip_rotation);
+    h.mm_gradient(m.start_color);
+    h.mm_curve(m.gravity_modifier);
+    h.i32(m.max_particles);
+    h.i32(m.simulation_space);
+    h.i32(m.custom_space_id);
+    h.i32(m.scaling_mode);
+    h.f32(m.simulation_speed);
+    h.i32(m.stop_action);
+    h.i32(m.emitter_velocity_mode);
+    h.v3(m.custom_emitter_velocity);
+    h.i32(m.culling_mode);
+    h.u32(m.random_seed);
+
+    // EmissionModule
+    const EmissionModule& em = c.emission;
+    h.b(em.enabled);
+    h.mm_curve(em.rate_over_time);
+    h.mm_curve(em.rate_over_distance);
+    h.u64(uint64_t(em.bursts.size()));
+    for (const Burst& bu : em.bursts) {
+        h.f32(bu.time);
+        h.mm_curve(bu.count);
+        h.i32(bu.cycles);
+        h.f32(bu.interval);
+        h.f32(bu.probability);
+    }
+
+    // ShapeModule
+    const ShapeModule& sh = c.shape;
+    h.b(sh.enabled);
+    h.i32(sh.type);
+    h.f32(sh.angle);
+    h.f32(sh.length);
+    h.v3(sh.box_thickness);
+    h.f32(sh.radius_thickness);
+    h.f32(sh.donut_radius);
+    h.v3(sh.position);
+    h.v3(sh.rotation);
+    h.v3(sh.scale);
+    h.multi_mode(sh.radius);
+    h.multi_mode(sh.arc);
+    h.f32(sh.random_direction);
+    h.f32(sh.spherical_direction);
+    h.f32(sh.random_position);
+    h.b(sh.align_to_direction);
+    h.i32(sh.sprite_id);
+    h.i32(sh.sprite_renderer_id);
+    h.i32(sh.texture_id);
+    h.i32(sh.mesh_id);
+    h.i32(sh.mesh_renderer_id);
+    h.i32(sh.skinned_mesh_renderer_id);
+    h.i32(sh.mesh_shape_type);
+    h.i32(sh.mesh_material_index);
+    h.f32(sh.mesh_normal_offset);
+    h.b(sh.use_mesh_material_index);
+    h.b(sh.use_mesh_colors);
+
+    // Optional modules presence mask + contents
+    const uint32_t opt_mask =
+        (c.velocity ? (1u << 0) : 0u) | (c.limit_velocity ? (1u << 1) : 0u) | (c.force ? (1u << 2) : 0u) |
+        (c.inherit_velocity ? (1u << 3) : 0u) | (c.color ? (1u << 4) : 0u) | (c.color_by_speed ? (1u << 5) : 0u) |
+        (c.size ? (1u << 6) : 0u) | (c.size_by_speed ? (1u << 7) : 0u) | (c.rotation ? (1u << 8) : 0u) |
+        (c.rotation_by_speed ? (1u << 9) : 0u) | (c.noise ? (1u << 10) : 0u) | (c.texture_sheet ? (1u << 11) : 0u) |
+        (c.sub_emitters ? (1u << 12) : 0u) | (c.collision ? (1u << 13) : 0u) | (c.trigger ? (1u << 14) : 0u);
+    h.u32(opt_mask);
+
+    if (const auto* v = c.velocity.raw()) {
+        h.b(v->enabled);
+        h.b(v->world_space);
+        h.mm_curve(v->x);
+        h.mm_curve(v->y);
+        h.mm_curve(v->z);
+        h.mm_curve(v->orbital_x);
+        h.mm_curve(v->orbital_y);
+        h.mm_curve(v->orbital_z);
+        h.mm_curve(v->offset_x);
+        h.mm_curve(v->offset_y);
+        h.mm_curve(v->offset_z);
+        h.mm_curve(v->radial);
+        h.mm_curve(v->speed_modifier);
+    }
+    if (const auto* l = c.limit_velocity.raw()) {
+        h.b(l->enabled);
+        h.b(l->separate_axes);
+        h.b(l->world_space);
+        h.mm_curve(l->x);
+        h.mm_curve(l->y);
+        h.mm_curve(l->z);
+        h.mm_curve(l->magnitude);
+        h.mm_curve(l->drag);
+        h.f32(l->dampen);
+        h.b(l->multiply_drag_by_size);
+        h.b(l->multiply_drag_by_velocity);
+    }
+    if (const auto* f = c.force.raw()) {
+        h.b(f->enabled);
+        h.b(f->world_space);
+        h.b(f->randomize_per_frame);
+        h.mm_curve(f->x);
+        h.mm_curve(f->y);
+        h.mm_curve(f->z);
+    }
+    if (const auto* iv = c.inherit_velocity.raw()) {
+        h.b(iv->enabled);
+        h.i32(iv->mode);
+        h.mm_curve(iv->curve);
+    }
+    if (const auto* cm = c.color.raw()) {
+        h.b(cm->enabled);
+        h.mm_gradient(cm->gradient);
+    }
+    if (const auto* cm = c.color_by_speed.raw()) {
+        h.b(cm->enabled);
+        h.mm_gradient(cm->gradient);
+        h.v2(cm->range);
+    }
+    if (const auto* s = c.size.raw()) {
+        h.b(s->enabled);
+        h.b(s->separate_axes);
+        h.mm_curve(s->x);
+        h.mm_curve(s->y);
+        h.mm_curve(s->z);
+    }
+    if (const auto* s = c.size_by_speed.raw()) {
+        h.b(s->enabled);
+        h.b(s->separate_axes);
+        h.mm_curve(s->x);
+        h.mm_curve(s->y);
+        h.mm_curve(s->z);
+        h.v2(s->range);
+    }
+    if (const auto* r = c.rotation.raw()) {
+        h.b(r->enabled);
+        h.b(r->separate_axes);
+        h.mm_curve(r->x);
+        h.mm_curve(r->y);
+        h.mm_curve(r->z);
+    }
+    if (const auto* r = c.rotation_by_speed.raw()) {
+        h.b(r->enabled);
+        h.b(r->separate_axes);
+        h.mm_curve(r->x);
+        h.mm_curve(r->y);
+        h.mm_curve(r->z);
+        h.v2(r->range);
+    }
+    if (const auto* n = c.noise.raw()) {
+        h.b(n->enabled);
+        h.b(n->separate_axes);
+        h.b(n->damping);
+        h.mm_curve(n->strength);
+        h.mm_curve(n->strength_y);
+        h.mm_curve(n->strength_z);
+        h.f32(n->frequency);
+        h.i32(n->octaves);
+        h.f32(n->octave_multiplier);
+        h.f32(n->octave_scale);
+        h.mm_curve(n->scroll_speed);
+        h.mm_curve(n->position_amount);
+        h.mm_curve(n->rotation_amount);
+        h.mm_curve(n->size_amount);
+    }
+    if (const auto* ts = c.texture_sheet.raw()) {
+        // Hash serialized config fields only; exclude mutable cache_* fields.
+        h.b(ts->enabled);
+        h.i32(ts->mode);
+        h.i32(ts->time_mode);
+        h.f32(ts->fps);
+        h.mm_curve(ts->frame_over_time);
+        h.mm_curve(ts->start_frame);
+        h.v2(ts->speed_range);
+        h.i32(ts->tiles_x);
+        h.i32(ts->tiles_y);
+        h.i32(ts->animation_type);
+        h.i32(ts->row_mode);
+        h.i32(ts->row_index);
+        h.f32(ts->cycles);
+        h.f32(ts->flip_u);
+        h.f32(ts->flip_v);
+        h.i32_vec(ts->sprite_ids);
+    }
+    if (const auto* sub = c.sub_emitters.raw()) {
+        h.b(sub->enabled);
+        h.u64(uint64_t(sub->emitters.size()));
+        for (const SubEmitter& se : sub->emitters) {
+            h.i32(se.system_id);
+            h.i32(se.type);
+            h.i32(se.properties);
+            h.f32(se.probability);
+        }
+    }
+    if (const auto* col = c.collision.raw()) {
+        h.b(col->enabled);
+        h.i32(col->type);
+        h.i32(col->mode);
+        h.mm_curve(col->dampen);
+        h.mm_curve(col->bounce);
+        h.mm_curve(col->lifetime_loss);
+        h.f32(col->min_kill_speed);
+        h.f32(col->max_kill_speed);
+        h.f32(col->radius_scale);
+        h.u32(col->collides_with);
+        h.i32(col->max_collision_shapes);
+        h.i32(col->quality);
+        h.f32(col->voxel_size);
+        h.b(col->send_collision_messages);
+        h.b(col->enable_dynamic_colliders);
+        h.b(col->interior_collisions);
+        h.f32(col->collider_force);
+        h.b(col->multiply_collider_force_by_particle_size);
+        h.b(col->multiply_collider_force_by_particle_speed);
+        h.b(col->multiply_collider_force_by_collision_angle);
+        h.i32_vec(col->plane_ids);
+    }
+    if (const auto* trig = c.trigger.raw()) {
+        h.b(trig->enabled);
+        h.i32(trig->inside);
+        h.i32(trig->outside);
+        h.i32(trig->enter);
+        h.i32(trig->exit);
+        h.i32(trig->collider_query_mode);
+        h.f32(trig->radius_scale);
+        h.i32_vec(trig->collider_ids);
+    }
+
+    h.b(c.trails_enabled);
+    return h.finish();
+}
+
+bool keyframe_eq(const NativeKeyframe& a, const NativeKeyframe& b) {
+    return float_bit_eq(a.time, b.time) && float_bit_eq(a.value, b.value) &&
+           float_bit_eq(a.in_tangent, b.in_tangent) && float_bit_eq(a.out_tangent, b.out_tangent) &&
+           a.weighted_mode == b.weighted_mode && float_bit_eq(a.in_weight, b.in_weight) &&
+           float_bit_eq(a.out_weight, b.out_weight);
+}
+
+bool seg_eq(const Curve::Seg& a, const Curve::Seg& b) {
+    return float_bit_eq(a.t0, b.t0) && float_bit_eq(a.inv_dt, b.inv_dt) && float_bit_eq(a.c0, b.c0) &&
+           float_bit_eq(a.c1, b.c1) && float_bit_eq(a.c2, b.c2) && float_bit_eq(a.c3, b.c3);
+}
+
+bool curve_eq(const Curve& a, const Curve& b) {
+    if (a.keys.size() != b.keys.size() || a.segs.size() != b.segs.size() ||
+        !float_bit_eq(a.first_time, b.first_time) || !float_bit_eq(a.last_time, b.last_time) ||
+        !float_bit_eq(a.first_value, b.first_value) || !float_bit_eq(a.last_value, b.last_value)) {
+        return false;
+    }
+    for (size_t i = 0; i < a.keys.size(); ++i)
+        if (!keyframe_eq(a.keys[i], b.keys[i])) return false;
+    for (size_t i = 0; i < a.segs.size(); ++i)
+        if (!seg_eq(a.segs[i], b.segs[i])) return false;
+    return true;
+}
+
+bool mm_curve_eq(const MinMaxCurve& a, const MinMaxCurve& b) {
+    if (a.mode != b.mode || !float_bit_eq(a.scalar, b.scalar) || !float_bit_eq(a.min_scalar, b.min_scalar) ||
+        bool(a.curves) != bool(b.curves)) {
+        return false;
+    }
+    if (!a.curves) return true;
+    const auto& ac = *a.curves.raw();
+    const auto& bc = *b.curves.raw();
+    if (!curve_eq(ac.max_curve, bc.max_curve) || bool(ac.min_curve) != bool(bc.min_curve)) return false;
+    return !ac.min_curve || curve_eq(*ac.min_curve.raw(), *bc.min_curve.raw());
+}
+
+bool gradient_eq(const Gradient& a, const Gradient& b) {
+    if (a.color_count != b.color_count || a.alpha_count != b.alpha_count || a.mode != b.mode) return false;
+    for (int i = 0; i < 8; ++i) {
+        if (!color_bit_eq(a.colors[i], b.colors[i]) || !float_bit_eq(a.color_times[i], b.color_times[i]) ||
+            !float_bit_eq(a.alphas[i], b.alphas[i]) || !float_bit_eq(a.alpha_times[i], b.alpha_times[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool mm_gradient_eq(const MinMaxGradient& a, const MinMaxGradient& b) {
+    if (a.mode != b.mode || !color_bit_eq(a.min_color, b.min_color) || !color_bit_eq(a.max_color, b.max_color) ||
+        bool(a.gradients) != bool(b.gradients)) {
+        return false;
+    }
+    if (!a.gradients) return true;
+    const auto& ag = *a.gradients.raw();
+    const auto& bg = *b.gradients.raw();
+    if (!gradient_eq(ag.max_gradient, bg.max_gradient) || bool(ag.min_gradient) != bool(bg.min_gradient))
+        return false;
+    return !ag.min_gradient || gradient_eq(*ag.min_gradient.raw(), *bg.min_gradient.raw());
+}
+
+bool multi_mode_eq(const MultiModeValue& a, const MultiModeValue& b) {
+    return float_bit_eq(a.value, b.value) && a.mode == b.mode && float_bit_eq(a.spread, b.spread) &&
+           mm_curve_eq(a.speed, b.speed);
+}
+
+bool system_config_equals(const SystemConfig& a, const SystemConfig& b) {
+    if (a.trails_enabled != b.trails_enabled) return false;
+    if (bool(a.velocity) != bool(b.velocity) || bool(a.limit_velocity) != bool(b.limit_velocity) ||
+        bool(a.force) != bool(b.force) || bool(a.inherit_velocity) != bool(b.inherit_velocity) ||
+        bool(a.color) != bool(b.color) || bool(a.color_by_speed) != bool(b.color_by_speed) ||
+        bool(a.size) != bool(b.size) || bool(a.size_by_speed) != bool(b.size_by_speed) ||
+        bool(a.rotation) != bool(b.rotation) || bool(a.rotation_by_speed) != bool(b.rotation_by_speed) ||
+        bool(a.noise) != bool(b.noise) || bool(a.texture_sheet) != bool(b.texture_sheet) ||
+        bool(a.sub_emitters) != bool(b.sub_emitters) || bool(a.collision) != bool(b.collision) ||
+        bool(a.trigger) != bool(b.trigger)) {
+        return false;
+    }
+
+    // MainModule
+    const MainModule& am = a.main;
+    const MainModule& bm = b.main;
+    if (!float_bit_eq(am.duration, bm.duration) || am.looping != bm.looping || am.prewarm != bm.prewarm ||
+        am.play_on_awake != bm.play_on_awake || am.auto_random_seed != bm.auto_random_seed ||
+        am.use_unscaled_time != bm.use_unscaled_time || am.size3d != bm.size3d || am.rotation3d != bm.rotation3d ||
+        !mm_curve_eq(am.start_delay, bm.start_delay) || !mm_curve_eq(am.start_lifetime, bm.start_lifetime) ||
+        !mm_curve_eq(am.start_speed, bm.start_speed) || !mm_curve_eq(am.start_size, bm.start_size) ||
+        !mm_curve_eq(am.start_size_y, bm.start_size_y) || !mm_curve_eq(am.start_size_z, bm.start_size_z) ||
+        !mm_curve_eq(am.start_rotation_x, bm.start_rotation_x) ||
+        !mm_curve_eq(am.start_rotation_y, bm.start_rotation_y) || !mm_curve_eq(am.start_rotation, bm.start_rotation) ||
+        !float_bit_eq(am.flip_rotation, bm.flip_rotation) || !mm_gradient_eq(am.start_color, bm.start_color) ||
+        !mm_curve_eq(am.gravity_modifier, bm.gravity_modifier) || am.max_particles != bm.max_particles ||
+        am.simulation_space != bm.simulation_space || am.custom_space_id != bm.custom_space_id ||
+        am.scaling_mode != bm.scaling_mode || !float_bit_eq(am.simulation_speed, bm.simulation_speed) ||
+        am.stop_action != bm.stop_action || am.emitter_velocity_mode != bm.emitter_velocity_mode ||
+        !vec3_bit_eq(am.custom_emitter_velocity, bm.custom_emitter_velocity) || am.culling_mode != bm.culling_mode ||
+        am.random_seed != bm.random_seed) {
+        return false;
+    }
+
+    // EmissionModule
+    const EmissionModule& ae = a.emission;
+    const EmissionModule& be = b.emission;
+    if (ae.enabled != be.enabled || !mm_curve_eq(ae.rate_over_time, be.rate_over_time) ||
+        !mm_curve_eq(ae.rate_over_distance, be.rate_over_distance) || ae.bursts.size() != be.bursts.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < ae.bursts.size(); ++i) {
+        const Burst& ab = ae.bursts[i];
+        const Burst& bb = be.bursts[i];
+        if (!float_bit_eq(ab.time, bb.time) || !mm_curve_eq(ab.count, bb.count) || ab.cycles != bb.cycles ||
+            !float_bit_eq(ab.interval, bb.interval) || !float_bit_eq(ab.probability, bb.probability)) {
+            return false;
+        }
+    }
+
+    // ShapeModule
+    const ShapeModule& as = a.shape;
+    const ShapeModule& bs = b.shape;
+    if (as.enabled != bs.enabled || as.type != bs.type || !float_bit_eq(as.angle, bs.angle) ||
+        !float_bit_eq(as.length, bs.length) || !vec3_bit_eq(as.box_thickness, bs.box_thickness) ||
+        !float_bit_eq(as.radius_thickness, bs.radius_thickness) || !float_bit_eq(as.donut_radius, bs.donut_radius) ||
+        !vec3_bit_eq(as.position, bs.position) || !vec3_bit_eq(as.rotation, bs.rotation) ||
+        !vec3_bit_eq(as.scale, bs.scale) || !multi_mode_eq(as.radius, bs.radius) || !multi_mode_eq(as.arc, bs.arc) ||
+        !float_bit_eq(as.random_direction, bs.random_direction) ||
+        !float_bit_eq(as.spherical_direction, bs.spherical_direction) ||
+        !float_bit_eq(as.random_position, bs.random_position) || as.align_to_direction != bs.align_to_direction ||
+        as.sprite_id != bs.sprite_id || as.sprite_renderer_id != bs.sprite_renderer_id ||
+        as.texture_id != bs.texture_id || as.mesh_id != bs.mesh_id || as.mesh_renderer_id != bs.mesh_renderer_id ||
+        as.skinned_mesh_renderer_id != bs.skinned_mesh_renderer_id || as.mesh_shape_type != bs.mesh_shape_type ||
+        as.mesh_material_index != bs.mesh_material_index ||
+        !float_bit_eq(as.mesh_normal_offset, bs.mesh_normal_offset) ||
+        as.use_mesh_material_index != bs.use_mesh_material_index || as.use_mesh_colors != bs.use_mesh_colors) {
+        return false;
+    }
+
+    if (const auto* av = a.velocity.raw()) {
+        const auto& bv = *b.velocity.raw();
+        if (av->enabled != bv.enabled || av->world_space != bv.world_space || !mm_curve_eq(av->x, bv.x) ||
+            !mm_curve_eq(av->y, bv.y) || !mm_curve_eq(av->z, bv.z) || !mm_curve_eq(av->orbital_x, bv.orbital_x) ||
+            !mm_curve_eq(av->orbital_y, bv.orbital_y) || !mm_curve_eq(av->orbital_z, bv.orbital_z) ||
+            !mm_curve_eq(av->offset_x, bv.offset_x) || !mm_curve_eq(av->offset_y, bv.offset_y) ||
+            !mm_curve_eq(av->offset_z, bv.offset_z) || !mm_curve_eq(av->radial, bv.radial) ||
+            !mm_curve_eq(av->speed_modifier, bv.speed_modifier)) {
+            return false;
+        }
+    }
+    if (const auto* al = a.limit_velocity.raw()) {
+        const auto& bl = *b.limit_velocity.raw();
+        if (al->enabled != bl.enabled || al->separate_axes != bl.separate_axes || al->world_space != bl.world_space ||
+            !mm_curve_eq(al->x, bl.x) || !mm_curve_eq(al->y, bl.y) || !mm_curve_eq(al->z, bl.z) ||
+            !mm_curve_eq(al->magnitude, bl.magnitude) || !mm_curve_eq(al->drag, bl.drag) ||
+            !float_bit_eq(al->dampen, bl.dampen) || al->multiply_drag_by_size != bl.multiply_drag_by_size ||
+            al->multiply_drag_by_velocity != bl.multiply_drag_by_velocity) {
+            return false;
+        }
+    }
+    if (const auto* af = a.force.raw()) {
+        const auto& bf = *b.force.raw();
+        if (af->enabled != bf.enabled || af->world_space != bf.world_space ||
+            af->randomize_per_frame != bf.randomize_per_frame || !mm_curve_eq(af->x, bf.x) ||
+            !mm_curve_eq(af->y, bf.y) || !mm_curve_eq(af->z, bf.z)) {
+            return false;
+        }
+    }
+    if (const auto* aiv = a.inherit_velocity.raw()) {
+        const auto& biv = *b.inherit_velocity.raw();
+        if (aiv->enabled != biv.enabled || aiv->mode != biv.mode || !mm_curve_eq(aiv->curve, biv.curve)) return false;
+    }
+    if (const auto* acm = a.color.raw()) {
+        const auto& bcm = *b.color.raw();
+        if (acm->enabled != bcm.enabled || !mm_gradient_eq(acm->gradient, bcm.gradient)) return false;
+    }
+    if (const auto* acm = a.color_by_speed.raw()) {
+        const auto& bcm = *b.color_by_speed.raw();
+        if (acm->enabled != bcm.enabled || !mm_gradient_eq(acm->gradient, bcm.gradient) ||
+            !vec2_bit_eq(acm->range, bcm.range)) {
+            return false;
+        }
+    }
+    if (const auto* asz = a.size.raw()) {
+        const auto& bsz = *b.size.raw();
+        if (asz->enabled != bsz.enabled || asz->separate_axes != bsz.separate_axes || !mm_curve_eq(asz->x, bsz.x) ||
+            !mm_curve_eq(asz->y, bsz.y) || !mm_curve_eq(asz->z, bsz.z)) {
+            return false;
+        }
+    }
+    if (const auto* asz = a.size_by_speed.raw()) {
+        const auto& bsz = *b.size_by_speed.raw();
+        if (asz->enabled != bsz.enabled || asz->separate_axes != bsz.separate_axes || !mm_curve_eq(asz->x, bsz.x) ||
+            !mm_curve_eq(asz->y, bsz.y) || !mm_curve_eq(asz->z, bsz.z) || !vec2_bit_eq(asz->range, bsz.range)) {
+            return false;
+        }
+    }
+    if (const auto* ar = a.rotation.raw()) {
+        const auto& br = *b.rotation.raw();
+        if (ar->enabled != br.enabled || ar->separate_axes != br.separate_axes || !mm_curve_eq(ar->x, br.x) ||
+            !mm_curve_eq(ar->y, br.y) || !mm_curve_eq(ar->z, br.z)) {
+            return false;
+        }
+    }
+    if (const auto* ar = a.rotation_by_speed.raw()) {
+        const auto& br = *b.rotation_by_speed.raw();
+        if (ar->enabled != br.enabled || ar->separate_axes != br.separate_axes || !mm_curve_eq(ar->x, br.x) ||
+            !mm_curve_eq(ar->y, br.y) || !mm_curve_eq(ar->z, br.z) || !vec2_bit_eq(ar->range, br.range)) {
+            return false;
+        }
+    }
+    if (const auto* an = a.noise.raw()) {
+        const auto& bn = *b.noise.raw();
+        if (an->enabled != bn.enabled || an->separate_axes != bn.separate_axes || an->damping != bn.damping ||
+            !mm_curve_eq(an->strength, bn.strength) || !mm_curve_eq(an->strength_y, bn.strength_y) ||
+            !mm_curve_eq(an->strength_z, bn.strength_z) || !float_bit_eq(an->frequency, bn.frequency) ||
+            an->octaves != bn.octaves || !float_bit_eq(an->octave_multiplier, bn.octave_multiplier) ||
+            !float_bit_eq(an->octave_scale, bn.octave_scale) || !mm_curve_eq(an->scroll_speed, bn.scroll_speed) ||
+            !mm_curve_eq(an->position_amount, bn.position_amount) ||
+            !mm_curve_eq(an->rotation_amount, bn.rotation_amount) || !mm_curve_eq(an->size_amount, bn.size_amount)) {
+            return false;
+        }
+    }
+    if (const auto* ats = a.texture_sheet.raw()) {
+        // Compare serialized config fields only; exclude mutable cache_* fields.
+        const auto& bts = *b.texture_sheet.raw();
+        if (ats->enabled != bts.enabled || ats->mode != bts.mode || ats->time_mode != bts.time_mode ||
+            !float_bit_eq(ats->fps, bts.fps) || !mm_curve_eq(ats->frame_over_time, bts.frame_over_time) ||
+            !mm_curve_eq(ats->start_frame, bts.start_frame) || !vec2_bit_eq(ats->speed_range, bts.speed_range) ||
+            ats->tiles_x != bts.tiles_x || ats->tiles_y != bts.tiles_y || ats->animation_type != bts.animation_type ||
+            ats->row_mode != bts.row_mode || ats->row_index != bts.row_index ||
+            !float_bit_eq(ats->cycles, bts.cycles) || !float_bit_eq(ats->flip_u, bts.flip_u) ||
+            !float_bit_eq(ats->flip_v, bts.flip_v) || ats->sprite_ids != bts.sprite_ids) {
+            return false;
+        }
+    }
+    if (const auto* asub = a.sub_emitters.raw()) {
+        const auto& bsub = *b.sub_emitters.raw();
+        if (asub->enabled != bsub.enabled || asub->emitters.size() != bsub.emitters.size()) return false;
+        for (size_t i = 0; i < asub->emitters.size(); ++i) {
+            const SubEmitter& x = asub->emitters[i];
+            const SubEmitter& y = bsub.emitters[i];
+            if (x.system_id != y.system_id || x.type != y.type || x.properties != y.properties ||
+                !float_bit_eq(x.probability, y.probability)) {
+                return false;
+            }
+        }
+    }
+    if (const auto* acol = a.collision.raw()) {
+        const auto& bcol = *b.collision.raw();
+        if (acol->enabled != bcol.enabled || acol->type != bcol.type || acol->mode != bcol.mode ||
+            !mm_curve_eq(acol->dampen, bcol.dampen) || !mm_curve_eq(acol->bounce, bcol.bounce) ||
+            !mm_curve_eq(acol->lifetime_loss, bcol.lifetime_loss) ||
+            !float_bit_eq(acol->min_kill_speed, bcol.min_kill_speed) ||
+            !float_bit_eq(acol->max_kill_speed, bcol.max_kill_speed) ||
+            !float_bit_eq(acol->radius_scale, bcol.radius_scale) || acol->collides_with != bcol.collides_with ||
+            acol->max_collision_shapes != bcol.max_collision_shapes || acol->quality != bcol.quality ||
+            !float_bit_eq(acol->voxel_size, bcol.voxel_size) ||
+            acol->send_collision_messages != bcol.send_collision_messages ||
+            acol->enable_dynamic_colliders != bcol.enable_dynamic_colliders ||
+            acol->interior_collisions != bcol.interior_collisions ||
+            !float_bit_eq(acol->collider_force, bcol.collider_force) ||
+            acol->multiply_collider_force_by_particle_size != bcol.multiply_collider_force_by_particle_size ||
+            acol->multiply_collider_force_by_particle_speed != bcol.multiply_collider_force_by_particle_speed ||
+            acol->multiply_collider_force_by_collision_angle != bcol.multiply_collider_force_by_collision_angle ||
+            acol->plane_ids != bcol.plane_ids) {
+            return false;
+        }
+    }
+    if (const auto* atrig = a.trigger.raw()) {
+        const auto& btrig = *b.trigger.raw();
+        if (atrig->enabled != btrig.enabled || atrig->inside != btrig.inside || atrig->outside != btrig.outside ||
+            atrig->enter != btrig.enter || atrig->exit != btrig.exit ||
+            atrig->collider_query_mode != btrig.collider_query_mode ||
+            !float_bit_eq(atrig->radius_scale, btrig.radius_scale) || atrig->collider_ids != btrig.collider_ids) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Immortal heap-allocated registry (matching TypeTreeInternCache in serialize/typetree.cpp) so static
+// destruction order across translation units never destroys the mutex or map while ParticleSystems tear down.
+struct SystemConfigInternCache {
+    platform::Mutex mu;
+    std::unordered_map<uint64_t, std::vector<std::weak_ptr<SystemConfig>>> buckets;
+    uint32_t inserts_since_sweep = 0;
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+};
+
+SystemConfigInternCache& system_config_intern_cache() {
+    static SystemConfigInternCache* cache = new SystemConfigInternCache();
+    return *cache;
+}
+
+std::atomic<int> g_intern_override{-1};
+
+bool system_config_intern_enabled() {
+    const int ov = g_intern_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = env_switch("RADICAL_PARTICLES_INTERN_CONFIG", true);
+    return on;
+}
+
+void sweep_expired_locked(SystemConfigInternCache& cache) {
+    for (auto it = cache.buckets.begin(); it != cache.buckets.end();) {
+        auto& vec = it->second;
+        size_t dst = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (!vec[i].expired()) {
+                if (dst != i) vec[dst] = std::move(vec[i]);
+                ++dst;
+            }
+        }
+        vec.resize(dst);
+        if (vec.empty()) it = cache.buckets.erase(it);
+        else ++it;
+    }
+}
+
 Object* load_system(ser::ObjectHandle h) {
     auto d = std::make_unique<ParticleSystemData>();
     if (!assets::db().load_into(h, kParticleSystemTable, d.get())) return nullptr;
@@ -1226,8 +2056,11 @@ Object* load_system(ser::ObjectHandle h) {
     // Adopted before reading PPtrs: a sub-emitter or custom space may point back here.
     assets::adopt(h, ps);
     const u::PPtr go_ptr = d->game_object;
-    apply_config(h, *d, ps->edit());
+    SystemConfig cfg;
+    apply_config(h, *d, cfg);
     d.reset();
+    ps->config = intern_system_config(std::move(cfg));
+    ++ps->geometry_version;
     assets::attach_game_object(h, go_ptr);
     return ps;
 }
@@ -1388,5 +2221,141 @@ void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int3
         },
         const_cast<std::unordered_map<int32_t, int32_t>*>(&ids));
 }
+
+std::shared_ptr<SystemConfig> default_system_config() {
+    static const std::shared_ptr<SystemConfig>* kDefault = [] {
+        auto* sp = new std::shared_ptr<SystemConfig>(std::make_shared<SystemConfig>());
+        (*sp)->interned = true;
+        return sp;
+    }();
+    return *kDefault;
+}
+
+std::shared_ptr<SystemConfig> intern_system_config(SystemConfig&& cfg) {
+    trim_system_config(cfg);
+    if (!system_config_intern_enabled()) {
+        cfg.interned = false;
+        return std::make_shared<SystemConfig>(std::move(cfg));
+    }
+
+    const uint64_t key = system_config_hash(cfg);
+    SystemConfigInternCache& cache = system_config_intern_cache();
+
+    // Snapshot live candidates under a short lock (zero heap allocation in the common <= 4 case),
+    // then run exact field-by-field comparison outside the mutex.
+    std::shared_ptr<SystemConfig> fast[4];
+    size_t fast_n = 0;
+    std::vector<std::shared_ptr<SystemConfig>> extra;
+    {
+        std::lock_guard<platform::Mutex> lock(cache.mu);
+        auto it = cache.buckets.find(key);
+        if (it != cache.buckets.end()) {
+            auto& vec = it->second;
+            size_t dst = 0;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (auto sp = vec[i].lock()) {
+                    if (dst != i) vec[dst] = std::move(vec[i]);
+                    ++dst;
+                    if (fast_n < 4) fast[fast_n++] = std::move(sp);
+                    else extra.push_back(std::move(sp));
+                }
+            }
+            vec.resize(dst);
+            if (vec.empty()) cache.buckets.erase(it);
+        }
+    }
+
+    for (size_t i = 0; i < fast_n; ++i) {
+        if (system_config_equals(*fast[i], cfg)) {
+            cache.hits.fetch_add(1, std::memory_order_relaxed);
+            return std::move(fast[i]);
+        }
+    }
+    for (auto& cand : extra) {
+        if (system_config_equals(*cand, cfg)) {
+            cache.hits.fetch_add(1, std::memory_order_relaxed);
+            return std::move(cand);
+        }
+    }
+
+    auto result = std::make_shared<SystemConfig>(std::move(cfg));
+    result->interned = true;
+    {
+        std::lock_guard<platform::Mutex> lock(cache.mu);
+        auto& vec = cache.buckets[key];
+        size_t dst = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (auto sp = vec[i].lock()) {
+                if (system_config_equals(*sp, *result)) {
+                    // Another thread inserted an identical config concurrently; return canonical instance.
+                    if (dst != i) vec[dst] = std::move(vec[i]);
+                    ++dst;
+                    for (size_t j = i + 1; j < vec.size(); ++j) {
+                        if (!vec[j].expired()) {
+                            if (dst != j) vec[dst] = std::move(vec[j]);
+                            ++dst;
+                        }
+                    }
+                    vec.resize(dst);
+                    cache.hits.fetch_add(1, std::memory_order_relaxed);
+                    return sp;
+                }
+                if (dst != i) vec[dst] = std::move(vec[i]);
+                ++dst;
+            }
+        }
+        vec.resize(dst);
+        vec.push_back(result);
+        cache.misses.fetch_add(1, std::memory_order_relaxed);
+
+        if (++cache.inserts_since_sweep >= 256) {
+            cache.inserts_since_sweep = 0;
+            sweep_expired_locked(cache);
+        }
+    }
+    return result;
+}
+
+SystemConfigCacheStats system_config_cache_stats() {
+    SystemConfigInternCache& cache = system_config_intern_cache();
+    std::lock_guard<platform::Mutex> lock(cache.mu);
+    SystemConfigCacheStats s;
+    s.bucket_count = cache.buckets.size();
+    s.hits = cache.hits.load(std::memory_order_relaxed);
+    s.misses = cache.misses.load(std::memory_order_relaxed);
+    for (const auto& kv : cache.buckets) {
+        for (const auto& wp : kv.second) {
+            if (wp.expired()) ++s.expired_entries;
+            else ++s.live_entries;
+        }
+    }
+    return s;
+}
+
+HeapBytes system_config_cache_memory() {
+    SystemConfigInternCache& cache = system_config_intern_cache();
+    std::lock_guard<platform::Mutex> lock(cache.mu);
+    HeapBytes h = unordered_heap_bytes(cache.buckets);
+    for (const auto& kv : cache.buckets) h.add(vector_heap_bytes(kv.second));
+    return h;
+}
+
+void prune_system_config_cache() {
+    SystemConfigInternCache& cache = system_config_intern_cache();
+    std::lock_guard<platform::Mutex> lock(cache.mu);
+    cache.inserts_since_sweep = 0;
+    sweep_expired_locked(cache);
+}
+
+void clear_system_config_cache_for_test() {
+    SystemConfigInternCache& cache = system_config_intern_cache();
+    std::lock_guard<platform::Mutex> lock(cache.mu);
+    cache.buckets.clear();
+    cache.inserts_since_sweep = 0;
+    cache.hits.store(0, std::memory_order_relaxed);
+    cache.misses.store(0, std::memory_order_relaxed);
+}
+
+void set_system_config_intern_for_test(int mode) { g_intern_override.store(mode, std::memory_order_relaxed); }
 
 }  // namespace radical::particles

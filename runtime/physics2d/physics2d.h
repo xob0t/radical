@@ -763,6 +763,17 @@ void note_delivered_callback(EventKind kind, int32_t self_col_id, int32_t other_
 // stats log's breakdown).
 HeapBytes step_cache_memory();
 
+// Read-only C-heap estimate for Box2D world internals + physics2d registries (for stats.cpp).
+struct WorldMemoryStats {
+    HeapBytes heap;
+    int32_t bodies = 0;
+    int32_t fixtures = 0;
+    int32_t joints = 0;
+    int32_t contacts = 0;
+    int32_t proxies = 0;
+};
+WorldMemoryStats world_memory_stats();
+
 }  // namespace radical::physics2d
 
 namespace radical {

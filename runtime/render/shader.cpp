@@ -3713,4 +3713,158 @@ void set_frame_shader_cache_c_heap_probe_for_test(int64_t (*probe)(), size_t min
     c.min_free_c_heap = probe ? min_free_bytes : FrameSegmentCache::kDefaultMinFreeCHeapBytes;
 }
 
+namespace {
+
+template <class MapOrSet>
+void add_tree_container_nodes(const MapOrSet& c, HeapBytes& h) {
+    // Red-black tree node: 3 pointers (parent/left/right) + color word + value_type.
+    h.add_repeated(c.size(), 3 * sizeof(void*) + sizeof(size_t) + sizeof(typename MapOrSet::value_type));
+}
+
+void add_string_map_bytes(const std::map<std::string, std::string>& m, HeapBytes& h) {
+    add_tree_container_nodes(m, h);
+    for (const auto& kv : m) {
+        h.add(string_heap_bytes(kv.first));
+        h.add(string_heap_bytes(kv.second));
+    }
+}
+
+void add_cb_layouts_bytes(const std::vector<CBLayout>& cbs, HeapBytes& h) {
+    h.add(vector_heap_bytes(cbs));
+    for (const CBLayout& cb : cbs) {
+        h.add(string_heap_bytes(cb.name));
+        h.add(vector_heap_bytes(cb.params));
+        for (const CBParam& cp : cb.params) h.add(string_heap_bytes(cp.name));
+    }
+}
+
+void add_tex_bindings_bytes(const std::vector<TexBinding>& texs, HeapBytes& h) {
+    h.add(vector_heap_bytes(texs));
+    for (const TexBinding& tb : texs) h.add(string_heap_bytes(tb.name));
+}
+
+void add_shader_blob_bytes(const std::shared_ptr<const ShaderBlob>& blob,
+                           std::unordered_set<const void*>& seen_shared, HeapBytes& h) {
+    if (!blob || !seen_shared.insert(blob.get()).second) return;
+    h.add(sizeof(ShaderBlob));
+    h.add(vector_heap_bytes(blob->compressed));
+    for (const auto& cs : blob->compressed) h.add(vector_heap_bytes(cs.data));
+    h.add(vector_heap_bytes(blob->entries));
+    h.add(vector_heap_bytes(blob->cached_data));
+}
+
+void add_stage_common_bytes(const std::shared_ptr<const StageCommonParams>& common,
+                            std::unordered_set<const void*>& seen_shared, HeapBytes& h) {
+    if (!common || !seen_shared.insert(common.get()).second) return;
+    h.add(sizeof(StageCommonParams));
+    add_cb_layouts_bytes(common->cbs, h);
+    h.add(vector_heap_bytes(common->cb_bindings));
+    for (const auto& b : common->cb_bindings) h.add(string_heap_bytes(b.first));
+    add_tex_bindings_bytes(common->textures, h);
+    h.add(vector_heap_bytes(common->samplers));
+}
+
+void add_program_variant_fields(const ProgramVariant& v, std::unordered_set<const void*>& seen_shared, HeapBytes& h) {
+    h.add(vector_heap_bytes(v.keywords));
+    add_cb_layouts_bytes(v.cbs, h);
+    add_tex_bindings_bytes(v.textures, h);
+    h.add(vector_heap_bytes(v.samplers));
+    h.add(string_heap_bytes(v.key.shader));
+    h.add(vector_heap_bytes(v.key.keywords));
+    for (const std::string& kw : v.key.keywords) h.add(string_heap_bytes(kw));
+    h.add(vector_heap_bytes(v.layout.constants));
+    for (const auto& c : v.layout.constants) h.add(string_heap_bytes(c.name));
+    h.add(vector_heap_bytes(v.layout.textures));
+    for (const auto& t : v.layout.textures) h.add(string_heap_bytes(t.name));
+    add_tree_container_nodes(v.cg_alternates, h);
+    for (const auto& kv : v.cg_alternates) {
+        h.add(vector_heap_bytes(kv.first.second));
+        for (const std::string& s : kv.first.second) h.add(string_heap_bytes(s));
+    }
+    add_tree_container_nodes(v.cg_pairs, h);
+    add_tree_container_nodes(v.reported_no_cg, h);
+    if (v.deferred && seen_shared.insert(v.deferred.get()).second) {
+        const auto& def = *v.deferred;
+        h.add(sizeof(ProgramVariant::Deferred));
+        h.add(string_heap_bytes(def.shader));
+        h.add(vector_heap_bytes(def.keyword_names));
+        for (const std::string& kw : def.keyword_names) h.add(string_heap_bytes(kw));
+        add_shader_blob_bytes(def.blob, seen_shared, h);
+        add_stage_common_bytes(def.common, seen_shared, h);
+    }
+}
+
+void add_stage_program_bytes(const StageProgram& sp, std::unordered_set<const void*>& seen_shared, HeapBytes& h) {
+    h.add(vector_heap_bytes(sp.variants));
+    for (const ProgramVariant& v : sp.variants) add_program_variant_fields(v, seen_shared, h);
+    if (sp.cache && seen_shared.insert(sp.cache.get()).second) {
+        h.add(sizeof(VariantCache));
+        std::lock_guard<platform::Mutex> lk(sp.cache->lock);
+        h.add(unordered_heap_bytes(sp.cache->chosen));
+        for (const auto& kv : sp.cache->chosen) h.add(string_heap_bytes(kv.first));
+    }
+    if (sp.lazy && seen_shared.insert(sp.lazy.get()).second) {
+        const StageProgram::LazyTable& lt = *sp.lazy;
+        h.add(sizeof(StageProgram::LazyTable));
+        h.add(vector_heap_bytes(lt.raw_subprogs));
+        h.add(vector_heap_bytes(lt.raw_param_indices));
+        h.add(vector_heap_bytes(lt.compact_entries));
+        h.add(vector_heap_bytes(lt.compact_kws));
+        h.add(string_heap_bytes(lt.shader));
+        add_shader_blob_bytes(lt.blob, seen_shared, h);
+        add_stage_common_bytes(lt.common, seen_shared, h);
+        std::lock_guard<platform::Mutex> lk(lt.lock);
+        if (!lt.materialized.empty()) {
+            h.add(lt.materialized.size() * sizeof(ProgramVariant));
+            for (const ProgramVariant& v : lt.materialized) add_program_variant_fields(v, seen_shared, h);
+        }
+        h.add(unordered_heap_bytes(lt.by_slot));
+    }
+}
+
+}  // namespace
+
+void add_shader_data_memory(const ShaderData* sd, std::unordered_set<const void*>& seen_shared, HeapBytes& out) {
+    if (!sd || !seen_shared.insert(sd).second) return;
+    out.add(sizeof(ShaderData));
+    out.add(string_heap_bytes(sd->name));
+    out.add(string_heap_bytes(sd->fallback));
+    out.add(vector_heap_bytes(sd->properties));
+    for (const ShaderProperty& p : sd->properties) {
+        out.add(string_heap_bytes(p.name));
+        out.add(string_heap_bytes(p.default_texture));
+    }
+    out.add(vector_heap_bytes(sd->property_index));
+    out.add(vector_heap_bytes(sd->keyword_names));
+    for (const std::string& kw : sd->keyword_names) out.add(string_heap_bytes(kw));
+    out.add(vector_heap_bytes(sd->keyword_flags));
+    out.add(vector_heap_bytes(sd->subshaders));
+    for (const SubShader& sub : sd->subshaders) {
+        add_string_map_bytes(sub.tags, out);
+        out.add(vector_heap_bytes(sub.passes));
+        for (const ShaderPass& pass : sub.passes) {
+            out.add(string_heap_bytes(pass.name));
+            out.add(string_heap_bytes(pass.use_name));
+            out.add(string_heap_bytes(pass.grab_name));
+            add_string_map_bytes(pass.tags, out);
+            add_stage_program_bytes(pass.vs, seen_shared, out);
+            add_stage_program_bytes(pass.ps, seen_shared, out);
+        }
+    }
+}
+
+HeapBytes frame_shader_cache_memory() {
+    auto& c = frame_segment_cache();
+    std::lock_guard<platform::Mutex> lk(c.mu);
+    HeapBytes h;
+    h.add(vector_heap_bytes(c.slots));
+    for (const auto& slot : c.slots) {
+        if (slot.data) {
+            h.add(sizeof(std::vector<uint8_t>));
+            h.add(vector_heap_bytes(*slot.data));
+        }
+    }
+    return h;
+}
+
 }  // namespace radical::render

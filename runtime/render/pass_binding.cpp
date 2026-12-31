@@ -10202,4 +10202,104 @@ void apply_engine_stencil(gfx::PipelineState& st, const StencilOverride* overrid
     }
 }
 
+namespace {
+
+void add_pass_draw_plan_bytes(const Material::PassDrawPlan* p, std::unordered_set<const void*>& seen_shared,
+                              HeapBytes& h) {
+    if (!p) return;
+    h.add(sizeof(Material::PassDrawPlan));
+    if (p->layout && seen_shared.insert(p->layout.get()).second) {
+        const auto& l = *p->layout;
+        h.add(sizeof(Material::PassDrawPlan::Layout));
+        h.add(vector_heap_bytes(l.per_cam_env_patches));
+        h.add(vector_heap_bytes(l.per_time_env_patches));
+        h.add(vector_heap_bytes(l.per_ambient_patches));
+        h.add(vector_heap_bytes(l.per_draw_env_patches));
+        h.add(vector_heap_bytes(l.per_light_patches));
+        h.add(vector_heap_bytes(l.mat_patches));
+        h.add(vector_heap_bytes(l.mat_st_patches));
+        h.add(vector_heap_bytes(l.inline_samplers));
+        h.add(vector_heap_bytes(l.global_patches));
+        h.add(vector_heap_bytes(l.read_props));
+        h.add(vector_heap_bytes(l.state_props));
+        h.add(vector_heap_bytes(l.param_index));
+    }
+    h.add(vector_heap_bytes(p->cbs));
+    for (const auto& cb : p->cbs) {
+        h.add(vector_heap_bytes(cb.bytes));
+        if (cb.ovr_cache) {
+            h.add(sizeof(Material::PassDrawPlan::StageCB::OvrCache));
+            for (const auto& e : cb.ovr_cache->slots) h.add(vector_heap_bytes(e.bytes));
+        }
+    }
+    h.add(vector_heap_bytes(p->borrowed_cbs));
+    h.add(vector_heap_bytes(p->texel_patches));
+    h.add(vector_heap_bytes(p->textures));
+    h.add(vector_heap_bytes(p->mat_state_deps));
+    h.add(vector_heap_bytes(p->global_deps));
+    h.add(vector_heap_bytes(p->global_state_deps));
+}
+
+void add_pass_cache_plans(const Material::PassCache& pc, std::unordered_set<const void*>& seen_shared, HeapBytes& h) {
+    add_pass_draw_plan_bytes(pc.plan_direct.get(), seen_shared, h);
+    add_pass_draw_plan_bytes(pc.plan_sprite.get(), seen_shared, h);
+    add_pass_draw_plan_bytes(pc.plan_particle.get(), seen_shared, h);
+    add_pass_draw_plan_bytes(pc.plan_particle_tex.get(), seen_shared, h);
+}
+
+}  // namespace
+
+void add_material_pass_cache_memory(const Material* m, std::unordered_set<const void*>& seen_shared, HeapBytes& out) {
+    if (!m || !m->pass_cache_) return;
+    const Material::PassCaches& pc = *m->pass_cache_;
+    out.add(sizeof(Material::PassCaches));
+    out.add(string_heap_bytes(pc.slot1_extra_kw));
+    for (const auto& slot : pc.slots) add_pass_cache_plans(slot, seen_shared, out);
+    if (pc.lit) {
+        out.add(sizeof(Material::LitPasses));
+        for (const auto& e : pc.lit->entries) add_pass_cache_plans(e, seen_shared, out);
+    }
+    if (pc.legacy_prepass) {
+        const auto& lp = *pc.legacy_prepass;
+        out.add(sizeof(Material::LegacyPrepassCache));
+        add_pass_cache_plans(lp.base_pc, seen_shared, out);
+        for (const auto& fs : lp.finals) {
+            if (!fs) continue;
+            out.add(sizeof(Material::LegacyPrepassCache::FinalSlot));
+            add_pass_cache_plans(fs->pc, seen_shared, out);
+            if (fs->index && seen_shared.insert(fs->index.get()).second) {
+                out.add(sizeof(Material::LegacyPrepassCache::FinalIndex));
+                out.add(vector_heap_bytes(fs->index->tex_override_kind));
+                out.add(vector_heap_bytes(fs->index->lm_st_slots));
+                out.add(vector_heap_bytes(fs->index->lm_hdr_slots));
+            }
+        }
+    }
+    if (pc.multi_pass) {
+        out.add(sizeof(Material::MultiPassCache));
+        for (const auto& mp : pc.multi_pass->passes) add_pass_cache_plans(mp, seen_shared, out);
+    }
+    if (pc.forward_lightmap) {
+        const auto& fl = *pc.forward_lightmap;
+        out.add(sizeof(Material::ForwardLightmapCache));
+        for (const auto& ms : fl.masks) {
+            if (!ms) continue;
+            out.add(sizeof(Material::ForwardLightmapCache::MaskSlot));
+            for (const auto& ps : ms->passes) {
+                add_pass_cache_plans(ps.pc, seen_shared, out);
+                if (ps.index && seen_shared.insert(ps.index.get()).second) {
+                    out.add(sizeof(Material::ForwardLightmapCache::LmIndex));
+                    out.add(vector_heap_bytes(ps.index->tex_override_kind));
+                    out.add(vector_heap_bytes(ps.index->lm_st_slots));
+                    out.add(vector_heap_bytes(ps.index->lm_hdr_slots));
+                }
+            }
+        }
+    }
+    if (pc.blit_pass) {
+        out.add(sizeof(Material::BlitPassCache));
+        for (const auto& bp : pc.blit_pass->passes) add_pass_cache_plans(bp.pc, seen_shared, out);
+    }
+}
+
 }  // namespace radical::render

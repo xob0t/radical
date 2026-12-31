@@ -2886,7 +2886,7 @@ void prewarm(ParticleSystem* ps) {
 // --- ParticleSystem -----------------------------------------------------------------------------------------------
 
 ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegister{}) {
-    config = std::make_shared<SystemConfig>();
+    config = default_system_config();
     {
         std::lock_guard<platform::Mutex> lock(g_pending_mutex);
         g_pending.push_back(this);
@@ -3065,7 +3065,11 @@ void ParticleSystem::release_all_cached_gradient_handles() const {
 
 SystemConfig& ParticleSystem::edit() {
     if (!config) config = std::make_shared<SystemConfig>();
-    if (config.use_count() > 1) config = std::make_shared<SystemConfig>(*config);
+    if (config.use_count() > 1 || config->interned) {
+        auto copy = std::make_shared<SystemConfig>(*config);
+        copy->interned = false;
+        config = std::move(copy);
+    }
     ++geometry_version;
     return *config;
 }

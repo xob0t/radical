@@ -25,8 +25,10 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "core/math.h"
 #include "core/object_fwd.h"
 
@@ -294,5 +296,23 @@ void reset_culling_cache_stats();
 // GameObject. Runs even when no managed runtime is loaded.
 using EventObserver = void (*)(GameObject* go, const Event& e);
 void set_event_observer_for_test(EventObserver observer);
+
+// Read-only C-heap accounting for stats.cpp (only invoked inside log_memory()).
+struct MemoryStats {
+    HeapBytes runtimes;          // live Animator::runtime instances
+    HeapBytes bind_caches;       // live Animator::bind_cache instances (deduplicated)
+    HeapBytes timelines;         // live Animator::timeline instances
+    HeapBytes controller_plans;  // CompiledControllerBindings + ParameterCurvePlan (deduplicated)
+    HeapBytes pools;             // pooled AnimatorRuntime + EvalScratch
+    size_t runtime_count = 0;
+    size_t bind_cache_count = 0;
+    size_t timeline_count = 0;
+    size_t controller_plan_count = 0;
+};
+void add_animator_memory(const Animator* a, std::unordered_set<const void*>& seen_shared, HeapBytes& out,
+                         MemoryStats* breakdown = nullptr);
+void add_controller_plan_memory(const RuntimeAnimatorController* ctrl, std::unordered_set<const void*>& seen_shared,
+                                HeapBytes& out, MemoryStats* breakdown = nullptr);
+HeapBytes pool_memory_bytes();
 
 }  // namespace radical::anim
