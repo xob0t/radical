@@ -286,63 +286,6 @@ inline uint32_t material_shader_sort_id(const Material* mat) {
 
 inline uint32_t material_sort_id(const Material* mat) { return mat ? mat->creation : 0u; }
 
-// Per-layer spatially-ordered quiet-AABB culling slab.
-// Active renderers in a layer >= 64 are partitioned into:
-// - `quiet`: stationary renderers with validated finite AABBs, sorted by 3D quantized Morton code
-//   and grouped into 32-entry chunks with conservative bounding boxes so off-screen chunks reject
-//   32 renderers with a single AABB check without touching Renderer/Transform/Sprite memory.
-// - `dynamic`: moving, warming-up, custom-bounds, unbounded, skinned, static-batched, or banned
-//   renderers processed by the standard per-renderer loop.
-struct QuietBoundsSlab {
-    static constexpr size_t kMinLayerSize = 64;
-    static constexpr size_t kMinQuietToBuild = 16;
-    static constexpr size_t kChunkSize = 32;
-
-    struct Entry {
-        Vector3 wc;
-        Vector3 we;
-        Renderer* r;
-    };
-    struct Chunk {
-        Vector3 c;
-        Vector3 e;
-        uint32_t begin;
-        uint32_t end;
-    };
-    static_assert(sizeof(Entry) == (sizeof(void*) == 4 ? 28 : 32), "QuietBoundsSlab::Entry compact layout");
-    static_assert(sizeof(Chunk) == 32, "QuietBoundsSlab::Chunk fits one 32B cache line");
-
-    std::vector<Entry> quiet;
-    std::vector<Chunk> chunks;
-    std::vector<Renderer*> dynamic;
-
-    bool built = false;
-    bool needs_rebuild = false;
-    uint64_t struct_gen = 0;
-    uint64_t gy_epoch = 0;
-    uint64_t bounds_epoch = 0;
-    uint64_t slab_gen = 0;
-    uint32_t quiet_tgen = 0;
-    uint32_t tcache_epoch = 0;
-    uint32_t last_promote_frame = 0;
-
-    void clear() {
-        quiet.clear();
-        chunks.clear();
-        dynamic.clear();
-        built = false;
-        needs_rebuild = false;
-    }
-
-    void release_memory() {
-        std::vector<Entry>().swap(quiet);
-        std::vector<Chunk>().swap(chunks);
-        std::vector<Renderer*>().swap(dynamic);
-        built = false;
-        needs_rebuild = false;
-    }
-};
-
 inline bool finite_bounded_aabb(const Vector3& wc, const Vector3& we) noexcept {
     constexpr float kMaxCoord = 1e18f;
     if (!std::isfinite(wc.x) || !std::isfinite(wc.y) || !std::isfinite(wc.z) || !std::isfinite(we.x) ||
@@ -443,8 +386,6 @@ void sort_and_chunk_quiet_slab(QuietBoundsSlab& slab) {
     }
 }
 
-QuietBoundsSlab g_sprite_slabs[32];
-QuietBoundsSlab g_mesh_slabs[32];
 bool g_any_sprite_slab_built = false;
 bool g_any_mesh_slab_built = false;
 int g_quiet_slab_override = -1;
@@ -452,12 +393,14 @@ uint64_t g_sprite_quiet_slab_rebuilds = 0;
 uint64_t g_mesh_quiet_slab_rebuilds = 0;
 
 void release_all_sprite_slabs() {
-    for (auto& s : g_sprite_slabs) s.release_memory();
+    std::lock_guard<platform::Mutex> lock(g_active_sprites.mutex);
+    for (auto& s : g_sprite_slabs) s.release_memory_locked();
     g_any_sprite_slab_built = false;
 }
 
 void release_all_mesh_slabs() {
-    for (auto& s : g_mesh_slabs) s.release_memory();
+    std::lock_guard<platform::Mutex> lock(g_active_meshes.mutex);
+    for (auto& s : g_mesh_slabs) s.release_memory_locked();
     g_any_mesh_slab_built = false;
 }
 
@@ -556,38 +499,40 @@ void SceneCull::init_sorting_groups() {
 
     // Resolve one active SortingGroup per Transform (if multiple exist on one GameObject,
     // honor GameObject::components order to match find_enclosing_sorting_group).
+    // Compact into `active_sgs` in-place (unique_n <= loop index) to avoid per-camera allocations.
     sg_by_transform.reserve(active_sgs.size() * 2);
-    std::vector<SortingGroup*> unique_sgs;
-    unique_sgs.reserve(active_sgs.size());
-    for (SortingGroup* sg : active_sgs) {
+    size_t unique_n = 0;
+    for (size_t i = 0; i < active_sgs.size(); ++i) {
+        SortingGroup* sg = active_sgs[i];
         GameObject* go = sg->game_object;
         Transform* t = go ? go->transform() : nullptr;
         if (!t) continue;
         auto it = sg_by_transform.find(t);
         if (it != sg_by_transform.end()) {
-            const SortingGroup* existing = unique_sgs[size_t(it->second)];
+            const SortingGroup* existing = active_sgs[size_t(it->second)];
             for (const Component* c : go->components) {
                 if (c == existing) break;
                 if (c == sg) {
-                    unique_sgs[size_t(it->second)] = sg;
+                    active_sgs[size_t(it->second)] = sg;
                     break;
                 }
             }
             continue;
         }
-        const int32_t idx = int32_t(unique_sgs.size());
+        const int32_t idx = int32_t(unique_n);
         sg_by_transform.emplace(t, idx);
-        unique_sgs.push_back(sg);
+        active_sgs[unique_n++] = sg;
     }
-    if (unique_sgs.empty()) return;
+    active_sgs.resize(unique_n);
+    if (unique_n == 0) return;
 
     has_active_sorting_groups = true;
     all_keys_packed = false;
-    const size_t n = unique_sgs.size();
+    const size_t n = unique_n;
     sort_groups.resize(n);
 
     for (size_t i = 0; i < n; ++i) {
-        SortingGroup* sg = unique_sgs[i];
+        SortingGroup* sg = active_sgs[i];
         SortGroupNode& node = sort_groups[i];
         node.sorting_layer_order = sorting_layer_order_cached(uint32_t(sg->sorting_layer_id));
         node.sorting_order = sg->sorting_order;
@@ -943,6 +888,37 @@ void SceneCull::cull_sprites() {
         return;
     }
 
+    auto is_sprite_quiet_eligible = [&](const SpriteRenderer* sr) -> bool {
+        if (!sr || !draws_in_camera(sr) || sr->has_custom_bounds) return false;
+        const Sprite* sp = sr->sprite;
+        if (!sp) return false;
+        const GameObject* go = sr->game_object;
+        if (!go) return false;
+        const SpriteRenderer::CullCache& cc = sr->cull_cache;
+        if (cc.quiet_slab_banned() || !cc.has_extents) return false;
+        const bool fast_ep = (cc.graveyard_epoch == gy_epoch);
+        if (cc.sprite != sp) return false;
+        if (!fast_ep && cc.sprite_creation != sp->creation) return false;
+        if (cc.sprite_bounds_epoch != sb_epoch && cc.sprite_bounds_ver != sp->bounds_ver) return false;
+        const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
+        if (cc.draw_mode != sr->draw_mode || cc.flip_bits != flip_bits) return false;
+        if (sr->draw_mode != 0 && (cc.cached_size.x != sr->size.x || cc.cached_size.y != sr->size.y)) return false;
+        const Transform* live_tf = fast_ep ? cc.transform : go->transform();
+        if (!live_tf || live_tf != cc.transform || live_tf->game_object != go ||
+            (!fast_ep && live_tf->creation != cc.transform_creation))
+            return false;
+        if (!(live_tf->has_changed_flags_ & Transform::kQuietTransform)) return false;
+        if (!(live_tf->world_cache_flags_ & Transform::kTcacheWorldValid)) return false;
+        if (live_tf->render_world_epoch != tcache.tcache_epoch) return false;
+        const uint32_t tslot = live_tf->render_world_slot;
+        if (tslot >= tcache.hot.size()) return false;
+        const auto& he = tcache.hot[tslot];
+        if (he.key != live_tf || he.creation != live_tf->creation || he.world_ver != cc.world_ver ||
+            he.local_ver != live_tf->transform_version || he.parent != live_tf->parent)
+            return false;
+        return finite_bounded_aabb(cc.wc, cc.we);
+    };
+
     const uint64_t cur_slab_gen = g_sprite_quiet_slab_gen.load(std::memory_order_acquire);
     uint64_t layer_sgen[32];
     uint32_t slice_begin[32];
@@ -959,42 +935,43 @@ void SceneCull::cull_sprites() {
             const int layer = __builtin_ctz(m);
             m &= m - 1;
             const auto& bucket = g_active_sprites.by_layer[layer];
-            const uint64_t sg = g_active_sprites.layer_struct_gen[layer];
-            layer_sgen[layer] = sg;
+            layer_sgen[layer] = g_active_sprites.layer_struct_gen[layer];
             QuietBoundsSlab& slab = g_sprite_slabs[layer];
             if (bucket.size() >= QuietBoundsSlab::kMinLayerSize && slab.built && !slab.needs_rebuild &&
-                validation != 0 && cur_qtgen != 0 && slab.struct_gen == sg && slab.gy_epoch == gy_epoch &&
-                slab.bounds_epoch == sb_epoch && slab.slab_gen == cur_slab_gen && slab.quiet_tgen == cur_qtgen &&
-                slab.tcache_epoch == tcache.tcache_epoch) {
-                valid_slab_mask |= (1u << layer);
-            } else {
-                slice_begin[layer] = uint32_t(active_buf.size());
-                active_buf.insert(active_buf.end(), bucket.begin(), bucket.end());
-                slice_end[layer] = uint32_t(active_buf.size());
+                validation != 0 && cur_qtgen != 0 && slab.bounds_epoch == sb_epoch &&
+                slab.tcache_epoch == tcache.tcache_epoch && !slab.needs_compaction()) {
+                if (slab.quiet_tgen != cur_qtgen || slab.slab_gen != cur_slab_gen) {
+                    const size_t nq = slab.quiet.size();
+                    for (size_t qi = 0; qi < nq; ++qi) {
+                        Renderer* r = slab.quiet[qi].r;
+                        if (!r) continue;
+                        auto* sr = static_cast<SpriteRenderer*>(r);
+                        if (!sr->cull_cache.in_quiet_slab() || !is_sprite_quiet_eligible(sr)) {
+                            slab.quiet[qi].r = nullptr;
+                            ++slab.tombstones;
+                            sr->cull_cache.set_in_quiet_slab(false);
+                            sr->quiet_slab_slot = QuietBoundsSlab::encode_dynamic_slot(slab.dynamic.size());
+                            slab.dynamic.push_back(sr);
+                        }
+                    }
+                    slab.quiet_tgen = cur_qtgen;
+                    slab.slab_gen = cur_slab_gen;
+                }
+                if (!slab.needs_compaction()) {
+                    valid_slab_mask |= (1u << layer);
+                    continue;
+                }
             }
+            if (bucket.size() < QuietBoundsSlab::kMinLayerSize &&
+                (slab.built || !slab.quiet.empty() || !slab.dynamic.empty())) {
+                slab.release_memory_locked();
+            }
+            slice_begin[layer] = uint32_t(active_buf.size());
+            active_buf.insert(active_buf.end(), bucket.begin(), bucket.end());
+            slice_end[layer] = uint32_t(active_buf.size());
         }
     }
     if (active_mask == 0) return;
-
-    auto is_sprite_quiet_eligible = [&](const SpriteRenderer* sr) -> bool {
-        if (!sr || !draws_in_camera(sr) || sr->has_custom_bounds) return false;
-        const Sprite* sp = sr->sprite;
-        if (!sp) return false;
-        const GameObject* go = sr->game_object;
-        if (!go) return false;
-        const SpriteRenderer::CullCache& cc = sr->cull_cache;
-        if (cc.quiet_slab_banned() || !cc.has_extents) return false;
-        if (cc.quiet_tgen != cur_qtgen || cur_qtgen == 0u) return false;
-        if (cc.graveyard_epoch != gy_epoch) return false;
-        if (cc.sprite != sp || cc.sprite_bounds_epoch != sb_epoch) return false;
-        const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
-        if (cc.draw_mode != sr->draw_mode || cc.flip_bits != flip_bits) return false;
-        if (sr->draw_mode != 0 && (cc.cached_size.x != sr->size.x || cc.cached_size.y != sr->size.y)) return false;
-        if (!cc.transform || cc.transform->game_object != go) return false;
-        if ((cc.validated_pass_stamp >> 32) != tcache.tcache_epoch) return false;
-        if (cc.transform->render_world_epoch != tcache.tcache_epoch) return false;
-        return finite_bounded_aabb(cc.wc, cc.we);
-    };
 
     uint32_t m = active_mask;
     while (m) {
@@ -1010,7 +987,7 @@ void SceneCull::cull_sprites() {
                 if (!frustum.intersects_aabb(ch.c, ch.e)) continue;
                 for (uint32_t ei = ch.begin; ei < ch.end; ++ei) {
                     const auto& e = entries[ei];
-                    if (!frustum.intersects_aabb(e.wc, e.we)) continue;
+                    if (!e.r || !frustum.intersects_aabb(e.wc, e.we)) continue;
                     auto* sr = static_cast<SpriteRenderer*>(e.r);
                     if (!draws_in_camera(sr)) continue;
                     const Sprite* sp = sr->sprite;
@@ -1025,6 +1002,7 @@ void SceneCull::cull_sprites() {
                     } else {
                         tslot = tcache.resolve_idx(t);
                     }
+                    cc.graveyard_epoch = gy_epoch;
                     cc.validated_pass_stamp = validation;
                     Material* mat = sr->active_material_0();
                     if (!mat) mat = default_sprite_material();
@@ -1046,14 +1024,17 @@ void SceneCull::cull_sprites() {
             }
             if (!slab.dynamic.empty()) {
                 cull_sprite_slice(slab.dynamic.data(), slab.dynamic.size(), false);
-                size_t newly_quiet = 0;
-                for (Renderer* r : slab.dynamic) {
-                    if (is_sprite_quiet_eligible(static_cast<const SpriteRenderer*>(r))) ++newly_quiet;
-                }
-                if (newly_quiet > 0 &&
-                    (newly_quiet >= 32u ||
-                     (cur_frame - slab.last_promote_frame >= 4u && newly_quiet * 4u >= slab.dynamic.size()))) {
-                    slab.needs_rebuild = true;
+                if (!slab.needs_rebuild &&
+                    (cur_frame - slab.last_promote_check_frame) >= QuietBoundsSlab::kPromoteCheckIntervalFrames) {
+                    slab.last_promote_check_frame = cur_frame;
+                    size_t newly_quiet = 0;
+                    for (Renderer* r : slab.dynamic) {
+                        if (is_sprite_quiet_eligible(static_cast<const SpriteRenderer*>(r))) ++newly_quiet;
+                    }
+                    if (newly_quiet >= QuietBoundsSlab::kMinQuietToBuild &&
+                        (newly_quiet >= 32u || newly_quiet * 4u >= slab.dynamic.size())) {
+                        slab.needs_rebuild = true;
+                    }
                 }
             }
             continue;
@@ -1062,7 +1043,6 @@ void SceneCull::cull_sprites() {
         Renderer* const* slice = active_buf.data() + slice_begin[layer];
         const size_t n_slice = slice_end[layer] - slice_begin[layer];
         if (n_slice < QuietBoundsSlab::kMinLayerSize) {
-            if (slab.built || !slab.quiet.empty() || !slab.dynamic.empty()) slab.release_memory();
             cull_sprite_slice(slice, n_slice, true);
             continue;
         }
@@ -1075,34 +1055,50 @@ void SceneCull::cull_sprites() {
             }
         }
         if (quiet_count >= QuietBoundsSlab::kMinQuietToBuild) {
-            slab.quiet.clear();
-            slab.dynamic.clear();
-            slab.quiet.reserve(quiet_count);
-            slab.dynamic.reserve(n_slice - quiet_count);
+            QuietBoundsSlab next;
+            next.quiet.reserve(quiet_count);
+            next.dynamic.reserve(n_slice - quiet_count);
             for (size_t i = 0; i < n_slice; ++i) {
                 auto* sr = static_cast<SpriteRenderer*>(slice[i]);
                 if (is_sprite_quiet_eligible(sr)) {
-                    sr->cull_cache.set_in_quiet_slab(true);
-                    slab.quiet.push_back({sr->cull_cache.wc, sr->cull_cache.we, sr});
+                    next.quiet.push_back({sr->cull_cache.wc, sr->cull_cache.we, sr});
                 } else {
-                    sr->cull_cache.set_in_quiet_slab(false);
-                    slab.dynamic.push_back(sr);
+                    next.dynamic.push_back(sr);
                 }
             }
-            sort_and_chunk_quiet_slab(slab);
-            slab.built = true;
-            slab.needs_rebuild = false;
-            slab.struct_gen = layer_sgen[layer];
-            slab.gy_epoch = gy_epoch;
-            slab.bounds_epoch = sb_epoch;
-            slab.slab_gen = cur_slab_gen;
-            slab.quiet_tgen = cur_qtgen;
-            slab.tcache_epoch = tcache.tcache_epoch;
-            slab.last_promote_frame = cur_frame;
-            g_any_sprite_slab_built = true;
-            ++g_sprite_quiet_slab_rebuilds;
+            sort_and_chunk_quiet_slab(next);
+            std::lock_guard<platform::Mutex> lock(g_active_sprites.mutex);
+            if (g_active_sprites.layer_struct_gen[layer] == layer_sgen[layer]) {
+                slab.clear_renderer_links();
+                slab.quiet.swap(next.quiet);
+                slab.chunks.swap(next.chunks);
+                slab.dynamic.swap(next.dynamic);
+                for (size_t qi = 0; qi < slab.quiet.size(); ++qi) {
+                    auto* sr = static_cast<SpriteRenderer*>(slab.quiet[qi].r);
+                    sr->quiet_slab_slot = QuietBoundsSlab::encode_quiet_slot(qi);
+                    sr->cull_cache.set_in_quiet_slab(true);
+                }
+                for (size_t di = 0; di < slab.dynamic.size(); ++di) {
+                    auto* sr = static_cast<SpriteRenderer*>(slab.dynamic[di]);
+                    sr->quiet_slab_slot = QuietBoundsSlab::encode_dynamic_slot(di);
+                    sr->cull_cache.set_in_quiet_slab(false);
+                }
+                slab.tombstones = 0;
+                slab.built = true;
+                slab.needs_rebuild = false;
+                slab.bounds_epoch = sb_epoch;
+                slab.slab_gen = cur_slab_gen;
+                slab.quiet_tgen = cur_qtgen;
+                slab.tcache_epoch = tcache.tcache_epoch;
+                slab.last_promote_check_frame = cur_frame;
+                g_any_sprite_slab_built = true;
+                ++g_sprite_quiet_slab_rebuilds;
+            } else if (slab.built || !slab.quiet.empty() || !slab.dynamic.empty()) {
+                slab.release_memory_locked();
+            }
         } else {
-            slab.release_memory();
+            std::lock_guard<platform::Mutex> lock(g_active_sprites.mutex);
+            if (slab.built || !slab.quiet.empty() || !slab.dynamic.empty()) slab.release_memory_locked();
             for (size_t i = 0; i < n_slice; ++i) {
                 auto* sr = static_cast<SpriteRenderer*>(slice[i]);
                 if (sr->cull_cache.in_quiet_slab()) sr->cull_cache.set_in_quiet_slab(false);
@@ -1702,6 +1698,34 @@ void SceneCull::cull_meshes() {
         return;
     }
 
+    auto is_mesh_quiet_eligible = [&](const Renderer* r) -> bool {
+        if (!r || r->class_id != ClassID::MeshRenderer) return false;
+        const auto* rigid = static_cast<const MeshRenderer*>(r);
+        if (!draws_in_camera(rigid) || rigid->has_custom_bounds || rigid->batch_count != 0) return false;
+        const GameObject* go = rigid->game_object;
+        if (!go) return false;
+        const MeshRenderer::CullCache& cc = rigid->cull_cache;
+        if (!cc.valid || !cc.has_bounds || !cc.has_extents || cc.mesh_is_dynamic || cc.tf_is_null) return false;
+        if (!cc.mesh) return false;
+        if (cc.mesh_cull_epoch != mc_epoch) return false;
+        if (cc.cached_first_submesh != rigid->first_submesh || cc.cached_batch_count != 0) return false;
+        const bool fast_ep = (cc.graveyard_epoch == gy_epoch);
+        const Transform* live_tf = fast_ep ? cc.render_tf : go->transform();
+        if (!live_tf || live_tf != cc.render_tf || live_tf->game_object != go ||
+            (!fast_ep && live_tf->creation != cc.tf_creation))
+            return false;
+        if (!(live_tf->has_changed_flags_ & Transform::kQuietTransform)) return false;
+        if (!(live_tf->world_cache_flags_ & Transform::kTcacheWorldValid)) return false;
+        if (live_tf->render_world_epoch != tcache.tcache_epoch) return false;
+        const uint32_t tslot = live_tf->render_world_slot;
+        if (tslot >= tcache.hot.size()) return false;
+        const auto& he = tcache.hot[tslot];
+        if (he.key != live_tf || he.creation != live_tf->creation || he.world_ver != cc.world_ver ||
+            he.local_ver != live_tf->transform_version || he.parent != live_tf->parent)
+            return false;
+        return finite_bounded_aabb(cc.wc, cc.we);
+    };
+
     const uint64_t cur_slab_gen = g_mesh_quiet_slab_gen.load(std::memory_order_acquire);
     uint64_t layer_sgen[32];
     uint32_t slice_begin[32];
@@ -1718,40 +1742,43 @@ void SceneCull::cull_meshes() {
             const int layer = __builtin_ctz(m);
             m &= m - 1;
             const auto& bucket = g_active_meshes.by_layer[layer];
-            const uint64_t sg = g_active_meshes.layer_struct_gen[layer];
-            layer_sgen[layer] = sg;
+            layer_sgen[layer] = g_active_meshes.layer_struct_gen[layer];
             QuietBoundsSlab& slab = g_mesh_slabs[layer];
             if (bucket.size() >= QuietBoundsSlab::kMinLayerSize && slab.built && !slab.needs_rebuild &&
-                validation != 0 && cur_qtgen != 0 && slab.struct_gen == sg && slab.gy_epoch == gy_epoch &&
-                slab.bounds_epoch == mc_epoch && slab.slab_gen == cur_slab_gen && slab.quiet_tgen == cur_qtgen &&
-                slab.tcache_epoch == tcache.tcache_epoch) {
-                valid_slab_mask |= (1u << layer);
-            } else {
-                slice_begin[layer] = uint32_t(active_buf.size());
-                active_buf.insert(active_buf.end(), bucket.begin(), bucket.end());
-                slice_end[layer] = uint32_t(active_buf.size());
+                validation != 0 && cur_qtgen != 0 && slab.bounds_epoch == mc_epoch &&
+                slab.tcache_epoch == tcache.tcache_epoch && !slab.needs_compaction()) {
+                if (slab.quiet_tgen != cur_qtgen || slab.slab_gen != cur_slab_gen) {
+                    const size_t nq = slab.quiet.size();
+                    for (size_t qi = 0; qi < nq; ++qi) {
+                        Renderer* r = slab.quiet[qi].r;
+                        if (!r) continue;
+                        auto* rigid = static_cast<MeshRenderer*>(r);
+                        if (!rigid->cull_cache.in_quiet_slab || !is_mesh_quiet_eligible(rigid)) {
+                            slab.quiet[qi].r = nullptr;
+                            ++slab.tombstones;
+                            rigid->cull_cache.in_quiet_slab = false;
+                            rigid->quiet_slab_slot = QuietBoundsSlab::encode_dynamic_slot(slab.dynamic.size());
+                            slab.dynamic.push_back(rigid);
+                        }
+                    }
+                    slab.quiet_tgen = cur_qtgen;
+                    slab.slab_gen = cur_slab_gen;
+                }
+                if (!slab.needs_compaction()) {
+                    valid_slab_mask |= (1u << layer);
+                    continue;
+                }
             }
+            if (bucket.size() < QuietBoundsSlab::kMinLayerSize &&
+                (slab.built || !slab.quiet.empty() || !slab.dynamic.empty())) {
+                slab.release_memory_locked();
+            }
+            slice_begin[layer] = uint32_t(active_buf.size());
+            active_buf.insert(active_buf.end(), bucket.begin(), bucket.end());
+            slice_end[layer] = uint32_t(active_buf.size());
         }
     }
     if (active_mask == 0) return;
-
-    auto is_mesh_quiet_eligible = [&](const Renderer* r) -> bool {
-        if (!r || r->class_id != ClassID::MeshRenderer) return false;
-        const auto* rigid = static_cast<const MeshRenderer*>(r);
-        if (!draws_in_camera(rigid) || rigid->has_custom_bounds || rigid->batch_count != 0) return false;
-        const GameObject* go = rigid->game_object;
-        if (!go) return false;
-        const MeshRenderer::CullCache& cc = rigid->cull_cache;
-        if (!cc.valid || !cc.has_bounds || !cc.has_extents || cc.mesh_is_dynamic || cc.tf_is_null) return false;
-        if (!cc.mesh) return false;
-        if (cc.quiet_tgen != cur_qtgen || cur_qtgen == 0u) return false;
-        if (cc.graveyard_epoch != gy_epoch || cc.mesh_cull_epoch != mc_epoch) return false;
-        if (cc.cached_first_submesh != rigid->first_submesh || cc.cached_batch_count != 0) return false;
-        if (!cc.render_tf || cc.render_tf->game_object != go) return false;
-        if ((cc.validated_pass_stamp >> 32) != tcache.tcache_epoch) return false;
-        if (cc.render_tf->render_world_epoch != tcache.tcache_epoch) return false;
-        return finite_bounded_aabb(cc.wc, cc.we);
-    };
 
     uint32_t m = active_mask;
     while (m) {
@@ -1767,7 +1794,7 @@ void SceneCull::cull_meshes() {
                 if (!frustum.intersects_aabb(ch.c, ch.e)) continue;
                 for (uint32_t ei = ch.begin; ei < ch.end; ++ei) {
                     const auto& e = entries[ei];
-                    if (!frustum.intersects_aabb(e.wc, e.we)) continue;
+                    if (!e.r || !frustum.intersects_aabb(e.wc, e.we)) continue;
                     auto* rigid = static_cast<MeshRenderer*>(e.r);
                     if (!draws_in_camera(rigid)) continue;
                     MeshRenderer::CullCache& cc = rigid->cull_cache;
@@ -1780,20 +1807,24 @@ void SceneCull::cull_meshes() {
                     } else {
                         islot = tcache.resolve_idx(t);
                     }
+                    cc.graveyard_epoch = gy_epoch;
                     cc.validated_pass_stamp = validation;
                     emit_rigid(rigid, islot);
                 }
             }
             if (!slab.dynamic.empty()) {
                 cull_mesh_slice(slab.dynamic.data(), slab.dynamic.size(), false);
-                size_t newly_quiet = 0;
-                for (Renderer* r : slab.dynamic) {
-                    if (is_mesh_quiet_eligible(r)) ++newly_quiet;
-                }
-                if (newly_quiet > 0 &&
-                    (newly_quiet >= 32u ||
-                     (cur_frame - slab.last_promote_frame >= 4u && newly_quiet * 4u >= slab.dynamic.size()))) {
-                    slab.needs_rebuild = true;
+                if (!slab.needs_rebuild &&
+                    (cur_frame - slab.last_promote_check_frame) >= QuietBoundsSlab::kPromoteCheckIntervalFrames) {
+                    slab.last_promote_check_frame = cur_frame;
+                    size_t newly_quiet = 0;
+                    for (Renderer* r : slab.dynamic) {
+                        if (is_mesh_quiet_eligible(r)) ++newly_quiet;
+                    }
+                    if (newly_quiet >= QuietBoundsSlab::kMinQuietToBuild &&
+                        (newly_quiet >= 32u || newly_quiet * 4u >= slab.dynamic.size())) {
+                        slab.needs_rebuild = true;
+                    }
                 }
             }
             continue;
@@ -1802,7 +1833,6 @@ void SceneCull::cull_meshes() {
         Renderer* const* slice = active_buf.data() + slice_begin[layer];
         const size_t n_slice = slice_end[layer] - slice_begin[layer];
         if (n_slice < QuietBoundsSlab::kMinLayerSize) {
-            if (slab.built || !slab.quiet.empty() || !slab.dynamic.empty()) slab.release_memory();
             cull_mesh_slice(slice, n_slice, true);
             continue;
         }
@@ -1815,36 +1845,52 @@ void SceneCull::cull_meshes() {
             }
         }
         if (quiet_count >= QuietBoundsSlab::kMinQuietToBuild) {
-            slab.quiet.clear();
-            slab.dynamic.clear();
-            slab.quiet.reserve(quiet_count);
-            slab.dynamic.reserve(n_slice - quiet_count);
+            QuietBoundsSlab next;
+            next.quiet.reserve(quiet_count);
+            next.dynamic.reserve(n_slice - quiet_count);
             for (size_t i = 0; i < n_slice; ++i) {
                 Renderer* r = slice[i];
                 if (is_mesh_quiet_eligible(r)) {
                     auto* rigid = static_cast<MeshRenderer*>(r);
-                    rigid->cull_cache.in_quiet_slab = true;
-                    slab.quiet.push_back({rigid->cull_cache.wc, rigid->cull_cache.we, rigid});
+                    next.quiet.push_back({rigid->cull_cache.wc, rigid->cull_cache.we, rigid});
                 } else {
-                    if (r->class_id == ClassID::MeshRenderer)
-                        static_cast<MeshRenderer*>(r)->cull_cache.in_quiet_slab = false;
-                    slab.dynamic.push_back(r);
+                    next.dynamic.push_back(r);
                 }
             }
-            sort_and_chunk_quiet_slab(slab);
-            slab.built = true;
-            slab.needs_rebuild = false;
-            slab.struct_gen = layer_sgen[layer];
-            slab.gy_epoch = gy_epoch;
-            slab.bounds_epoch = mc_epoch;
-            slab.slab_gen = cur_slab_gen;
-            slab.quiet_tgen = cur_qtgen;
-            slab.tcache_epoch = tcache.tcache_epoch;
-            slab.last_promote_frame = cur_frame;
-            g_any_mesh_slab_built = true;
-            ++g_mesh_quiet_slab_rebuilds;
+            sort_and_chunk_quiet_slab(next);
+            std::lock_guard<platform::Mutex> lock(g_active_meshes.mutex);
+            if (g_active_meshes.layer_struct_gen[layer] == layer_sgen[layer]) {
+                slab.clear_renderer_links();
+                slab.quiet.swap(next.quiet);
+                slab.chunks.swap(next.chunks);
+                slab.dynamic.swap(next.dynamic);
+                for (size_t qi = 0; qi < slab.quiet.size(); ++qi) {
+                    auto* rigid = static_cast<MeshRenderer*>(slab.quiet[qi].r);
+                    rigid->quiet_slab_slot = QuietBoundsSlab::encode_quiet_slot(qi);
+                    rigid->cull_cache.in_quiet_slab = true;
+                }
+                for (size_t di = 0; di < slab.dynamic.size(); ++di) {
+                    Renderer* r = slab.dynamic[di];
+                    r->quiet_slab_slot = QuietBoundsSlab::encode_dynamic_slot(di);
+                    if (r->class_id == ClassID::MeshRenderer)
+                        static_cast<MeshRenderer*>(r)->cull_cache.in_quiet_slab = false;
+                }
+                slab.tombstones = 0;
+                slab.built = true;
+                slab.needs_rebuild = false;
+                slab.bounds_epoch = mc_epoch;
+                slab.slab_gen = cur_slab_gen;
+                slab.quiet_tgen = cur_qtgen;
+                slab.tcache_epoch = tcache.tcache_epoch;
+                slab.last_promote_check_frame = cur_frame;
+                g_any_mesh_slab_built = true;
+                ++g_mesh_quiet_slab_rebuilds;
+            } else if (slab.built || !slab.quiet.empty() || !slab.dynamic.empty()) {
+                slab.release_memory_locked();
+            }
         } else {
-            slab.release_memory();
+            std::lock_guard<platform::Mutex> lock(g_active_meshes.mutex);
+            if (slab.built || !slab.quiet.empty() || !slab.dynamic.empty()) slab.release_memory_locked();
             for (size_t i = 0; i < n_slice; ++i) {
                 if (slice[i]->class_id == ClassID::MeshRenderer)
                     static_cast<MeshRenderer*>(slice[i])->cull_cache.in_quiet_slab = false;
@@ -2244,6 +2290,18 @@ void clear_quiet_bounds_slabs() {
 
 uint64_t sprite_quiet_slab_rebuild_count_for_test() { return g_sprite_quiet_slab_rebuilds; }
 uint64_t mesh_quiet_slab_rebuild_count_for_test() { return g_mesh_quiet_slab_rebuilds; }
+size_t quiet_slab_heap_bytes_for_test() {
+    size_t bytes = 0;
+    {
+        std::lock_guard<platform::Mutex> lock(g_active_sprites.mutex);
+        for (const auto& s : g_sprite_slabs) bytes += s.heap_bytes();
+    }
+    {
+        std::lock_guard<platform::Mutex> lock(g_active_meshes.mutex);
+        for (const auto& s : g_mesh_slabs) bytes += s.heap_bytes();
+    }
+    return bytes;
+}
 void reset_quiet_slab_stats_for_test() {
     g_sprite_quiet_slab_rebuilds = 0;
     g_mesh_quiet_slab_rebuilds = 0;
@@ -2336,7 +2394,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     bool have_trails = true;
     bool have_canvases = false;
     bool have_tilemaps = false;
-    const bool have_particles = !nonempty_particles.empty();
+    bool have_particles = !nonempty_particles.empty();
     if (use_fast) {
         have_sprites = !g_active_sprites.empty_in_mask(mask);
         have_meshes = !g_active_meshes.empty_in_mask(mask);
@@ -2347,6 +2405,17 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         have_shapes = !g_active_shapes.empty_in_mask(mask);
         have_lines = !g_active_lines.empty_in_mask(mask);
         have_trails = !g_active_trails.empty_in_mask(mask);
+        if (have_particles) {
+            have_particles = false;
+            for (const particles::ParticleSystem* ps : nonempty_particles) {
+                if (!ps || ps->is_destroyed() || ps->particles.empty()) continue;
+                const GameObject* go = ps->game_object;
+                if (go && !go->is_destroyed() && !go->persistent_asset && ((mask >> (go->layer & 31)) & 1u)) {
+                    have_particles = true;
+                    break;
+                }
+            }
+        }
         // O(1) lock-free early-out when nothing active matches this camera's culling mask.
         if (!have_sprites && !have_meshes && !have_canvases && !have_particles && !have_tilemaps && !have_shapes &&
             !have_lines && !have_trails)
@@ -2511,7 +2580,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     const uint64_t cull_tgen = transform_change_generation();
     const uint64_t cull_ui_tgen = ui_transform_change_generation();
     const uint32_t cull_pass_stamp = tcache.pass_stamp;
-    cull.init_sorting_groups();
+    // CanvasC drawables never participate in SortingGroup hierarchies; skip SortingGroup setup on Canvas-only cameras.
+    if (have_sprites || have_meshes || have_shapes || have_lines || have_trails || have_particles || have_tilemaps)
+        cull.init_sorting_groups();
     if (have_sprites) cull.cull_sprites();
     if (have_meshes) cull.cull_meshes();
     if (have_shapes) cull.cull_shapes();

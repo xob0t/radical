@@ -1071,8 +1071,10 @@ bool cull_cache_enabled() {
     return on != 0;
 }
 
-ActiveRendererTable g_active_sprites;
-ActiveRendererTable g_active_meshes;
+QuietBoundsSlab g_sprite_slabs[32];
+QuietBoundsSlab g_mesh_slabs[32];
+ActiveRendererTable g_active_sprites(g_sprite_slabs);
+ActiveRendererTable g_active_meshes(g_mesh_slabs);
 ActiveRendererTable g_active_shapes;
 ActiveRendererTable g_active_lines;
 ActiveRendererTable g_active_trails;
@@ -1225,6 +1227,7 @@ void MeshFilter::on_retire() {
                 mr->cull_cache.valid = false;
                 mr->cull_cache.mesh_filter = nullptr;
                 mr->cull_cache.mesh = nullptr;
+                mr->note_bounds_changed();
             }
         }
     }
