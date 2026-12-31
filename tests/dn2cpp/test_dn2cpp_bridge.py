@@ -532,6 +532,12 @@ def check_bridge(p, csc, roslyn_csc, cli, fw, work, runtime_build):
                  f"{'found' if 'self-test: the check found' in out else 'not found'}")
     print(f"BARRIER CHECK PASSED: {collections} collections, no missed barrier, self-test found")
 
+    # 5c. Isolated --trim-reflection (ReflectionTrimLevel.Conservative) regression test for
+    #     Type.IsAssignableFrom and sibling type-hierarchy queries on reflection-trimmed open
+    #     generic definitions (e.g. Enumerable+CastICollectionIterator<TResult> and custom
+    #     trimmed generic hierarchies), reusing rt_build.
+    check_trimmed_open_generic_assignability(p, roslyn_csc, cli, fw, work, rt_build, env)
+
     # 6. Verify the binary file produced by BinaryFormatter parses cleanly with Radical's MS-NRBF reader!
     if not bf_file.is_file():
         sys.exit(f"FAIL: BinaryFormatter test did not write {bf_file}")
@@ -932,6 +938,355 @@ public static class Program
                                    "ti_System_SerializableAttribute", r"SerializableAttribute__ctor_m\d+")
 
     print("isolated pseudo-custom-attribute checks OK (no-bloat, scan-order, bound-filter, secondary-dll, late-generic)")
+
+
+def check_trimmed_open_generic_assignability(p, roslyn_csc, cli, fw, work, rt_build, env):
+    """End-to-end --trim-reflection (Conservative) regression test for Type.IsAssignableFrom
+    and sibling type-hierarchy queries on reflection-trimmed open generic definitions."""
+    tg_dir = work / "trimmed-open-generic"
+    tg_dir.mkdir(parents=True, exist_ok=True)
+    lib_cs = tg_dir / "TrimmedOpenGenericLib.cs"
+    lib_dll = tg_dir / "TrimmedOpenGenericLib.dll"
+    app_cs = tg_dir / "TrimmedOpenGenericApp.cs"
+    app_dll = tg_dir / "TrimmedOpenGenericApp.dll"
+    gen_dir = tg_dir / "gen"
+
+    lib_cs.write_text(r"""
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace TrimmedOpenGenericLib
+{
+    public class MyBase { }
+    public class UnrelatedBase { }
+    public interface IMyInterface { }
+    public interface IUnrelatedInterface { }
+    public interface IMyGenericItf<T> { }
+    public interface ICovariantItf<out T> { }
+    public interface IConstraint { }
+
+    public class TrimmedBase<T> : MyBase, IMyInterface, IMyGenericItf<T>, ICovariantItf<T>
+    {
+        public T Value;
+    }
+
+    public class TrimmedDerived<T> : TrimmedBase<T>
+    {
+    }
+
+    public class TrimmedDirect<T> : IMyInterface, IMyGenericItf<T>, ICovariantItf<T>
+    {
+    }
+
+    public class TrimmedConstrained<T> : TrimmedBase<T> where T : MyBase, IConstraint
+    {
+    }
+
+    public class TrimmedClassParam<T> : TrimmedBase<T> where T : class
+    {
+    }
+
+    public class TrimmedStructParam<T> : TrimmedBase<T> where T : struct
+    {
+    }
+
+    public interface ITrimmedSub<T> : IMyGenericItf<T>, IMyInterface { }
+
+    public class TrimmedSubImpl<T> : ITrimmedSub<T>
+    {
+    }
+
+    public class ConstrainedArg : MyBase, IConstraint { }
+
+    public static class Factory
+    {
+        public static object MakeDerived() => new TrimmedDerived<int>();
+        public static object MakeDirect() => new TrimmedDirect<string>();
+        public static object MakeConstrained() => new TrimmedConstrained<ConstrainedArg>();
+        public static object MakeClassParam() => new TrimmedClassParam<string>();
+        public static object MakeStructParam() => new TrimmedStructParam<int>();
+        public static object MakeSubImpl() => new TrimmedSubImpl<int>();
+        public static object MakeLinqCastIterator()
+        {
+            ICollection<object> list = new List<object> { 1, 2, 3 };
+            return Enumerable.Cast<int>(list);
+        }
+    }
+}
+""", encoding="utf-8")
+
+    app_cs.write_text(r"""
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using TrimmedOpenGenericLib;
+
+namespace TrimmedOpenGenericApp
+{
+    public static class Probe
+    {
+        private static string CheckThrowsPnse(string label, Action action)
+        {
+            try
+            {
+                action();
+                return "FAIL(" + label + ": did not throw PNSE)";
+            }
+            catch (PlatformNotSupportedException)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return "FAIL(" + label + ": wrong exception " + ex.GetType().FullName + ": " + ex.Message + ")";
+            }
+        }
+
+        private static string Require(bool cond, string label)
+        {
+            return cond ? null : "FAIL(" + label + ")";
+        }
+
+        public static string Run()
+        {
+            object derivedObj = Factory.MakeDerived();
+            object directObj = Factory.MakeDirect();
+            object constrainedObj = Factory.MakeConstrained();
+            object classParamObj = Factory.MakeClassParam();
+            object structParamObj = Factory.MakeStructParam();
+            object subImplObj = Factory.MakeSubImpl();
+            object linqCastObj = Factory.MakeLinqCastIterator();
+
+            Type derivedDef = derivedObj.GetType().GetGenericTypeDefinition();
+            Type directDef = directObj.GetType().GetGenericTypeDefinition();
+            Type constrainedDef = constrainedObj.GetType().GetGenericTypeDefinition();
+            Type classParamDef = classParamObj.GetType().GetGenericTypeDefinition();
+            Type structParamDef = structParamObj.GetType().GetGenericTypeDefinition();
+            Type subImplDef = subImplObj.GetType().GetGenericTypeDefinition();
+            Type linqCastDef = linqCastObj.GetType().GetGenericTypeDefinition();
+
+            // 1. Full AppDomain.GetAssemblies() -> Assembly.GetTypes() sweep (the
+            //    Newtonsoft.Json.UnityConverters.UnityConverterInitializer.FindConverters pattern).
+            bool sawDerived = false, sawDirect = false, sawConstrained = false, sawLinqCast = false;
+            object probeObj = new object();
+            foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type[] types = asm.GetTypes();
+                for (int i = 0; i < types.Length; i++)
+                {
+                    Type t = types[i];
+                    if (t == derivedDef) sawDerived = true;
+                    if (t == directDef) sawDirect = true;
+                    if (t == constrainedDef) sawConstrained = true;
+                    if (t == linqCastDef) sawLinqCast = true;
+                    try
+                    {
+                        _ = typeof(UnrelatedBase).IsAssignableFrom(t);
+                        _ = typeof(MyBase).IsAssignableFrom(t);
+                        _ = typeof(IMyInterface).IsAssignableFrom(t);
+                        _ = typeof(IUnrelatedInterface).IsAssignableFrom(t);
+                        _ = t.IsAssignableTo(typeof(UnrelatedBase));
+                        _ = t.IsAssignableTo(typeof(MyBase));
+                        _ = t.IsAssignableTo(typeof(IMyInterface));
+                        _ = t.IsSubclassOf(typeof(UnrelatedBase));
+                        _ = t.IsSubclassOf(typeof(MyBase));
+                        _ = t.IsInstanceOfType(probeObj);
+                        _ = t.BaseType;
+                        _ = t.GetInterfaces();
+                    }
+                    catch (Exception ex)
+                    {
+                        return "FAIL(sweep on " + t.FullName + ": " + ex.GetType().FullName + ": " + ex.Message + ")";
+                    }
+                }
+            }
+            string err;
+            if ((err = Require(sawDerived, "sweep saw TrimmedDerived`1")) != null) return err;
+            if ((err = Require(sawDirect, "sweep saw TrimmedDirect`1")) != null) return err;
+            if ((err = Require(sawConstrained, "sweep saw TrimmedConstrained`1")) != null) return err;
+            if ((err = Require(sawLinqCast, "sweep saw Linq Cast iterator def")) != null) return err;
+
+            // 2. Exact .NET answers for TrimmedDerived<T> : TrimmedBase<T> : MyBase, IMyInterface, IMyGenericItf<T>, ICovariantItf<T>.
+            if ((err = Require(typeof(MyBase).IsAssignableFrom(derivedDef), "MyBase <- TrimmedDerived`1")) != null) return err;
+            if ((err = Require(!typeof(UnrelatedBase).IsAssignableFrom(derivedDef), "!UnrelatedBase <- TrimmedDerived`1")) != null) return err;
+            if ((err = Require(typeof(IMyInterface).IsAssignableFrom(derivedDef), "IMyInterface <- TrimmedDerived`1")) != null) return err;
+            if ((err = Require(!typeof(IUnrelatedInterface).IsAssignableFrom(derivedDef), "!IUnrelatedInterface <- TrimmedDerived`1")) != null) return err;
+            if ((err = Require(derivedDef.IsAssignableTo(typeof(MyBase)), "TrimmedDerived`1 -> MyBase")) != null) return err;
+            if ((err = Require(!derivedDef.IsAssignableTo(typeof(UnrelatedBase)), "!TrimmedDerived`1 -> UnrelatedBase")) != null) return err;
+            if ((err = Require(derivedDef.IsAssignableTo(typeof(IMyInterface)), "TrimmedDerived`1 -> IMyInterface")) != null) return err;
+            if ((err = Require(derivedDef.IsSubclassOf(typeof(MyBase)), "TrimmedDerived`1 IsSubclassOf MyBase")) != null) return err;
+            if ((err = Require(!derivedDef.IsSubclassOf(typeof(UnrelatedBase)), "!TrimmedDerived`1 IsSubclassOf UnrelatedBase")) != null) return err;
+            if ((err = Require(derivedDef.IsSubclassOf(typeof(object)), "TrimmedDerived`1 IsSubclassOf object")) != null) return err;
+            if ((err = Require(!derivedDef.IsInstanceOfType(derivedObj), "!TrimmedDerived`1.IsInstanceOfType(derivedObj)")) != null) return err;
+            if ((err = Require(!typeof(ICovariantItf<int>).IsAssignableFrom(derivedDef), "!ICovariantItf<int> <- TrimmedDerived`1")) != null) return err;
+
+            Type derivedBase = derivedDef.BaseType;
+            if ((err = Require(derivedBase != null && derivedBase.IsGenericType, "TrimmedDerived`1.BaseType is generic")) != null) return err;
+            if ((err = Require(derivedBase.IsAssignableFrom(derivedDef), "BaseType <- TrimmedDerived`1")) != null) return err;
+            if ((err = Require(derivedDef.IsSubclassOf(derivedBase), "TrimmedDerived`1 IsSubclassOf BaseType")) != null) return err;
+            if ((err = Require(derivedBase.BaseType == typeof(MyBase), "BaseType.BaseType == MyBase")) != null) return err;
+            if ((err = Require(derivedDef.GetInterface("IMyInterface") == typeof(IMyInterface), "TrimmedDerived`1.GetInterface")) != null) return err;
+            if ((err = Require(derivedDef.FindInterfaces((itf, _) => itf == typeof(IMyInterface), null).Length == 1, "TrimmedDerived`1.FindInterfaces")) != null) return err;
+
+            // 3. TrimmedDirect<T> directly implementing interfaces (base = object, no generic base class).
+            if ((err = Require(!typeof(MyBase).IsAssignableFrom(directDef), "!MyBase <- TrimmedDirect`1")) != null) return err;
+            if ((err = Require(typeof(IMyInterface).IsAssignableFrom(directDef), "IMyInterface <- TrimmedDirect`1")) != null) return err;
+            if ((err = Require(!typeof(IUnrelatedInterface).IsAssignableFrom(directDef), "!IUnrelatedInterface <- TrimmedDirect`1")) != null) return err;
+            if ((err = Require(directDef.BaseType == typeof(object), "TrimmedDirect`1.BaseType == object")) != null) return err;
+            Type[] directItfs = directDef.GetInterfaces();
+            Type directGenItf = null;
+            for (int i = 0; i < directItfs.Length; i++)
+                if (directItfs[i].IsGenericType && directItfs[i].GetGenericTypeDefinition() == typeof(IMyGenericItf<>))
+                    directGenItf = directItfs[i];
+            if ((err = Require(directGenItf != null, "TrimmedDirect`1.GetInterfaces contains IMyGenericItf<T>")) != null) return err;
+            if ((err = Require(directGenItf.IsAssignableFrom(directDef), "IMyGenericItf<T> <- TrimmedDirect`1")) != null) return err;
+
+            // 4. Trimmed generic interface hierarchy (ITrimmedSub<T> : IMyGenericItf<T>, IMyInterface).
+            Type[] subImplItfs = subImplDef.GetInterfaces();
+            Type subItfDef = null;
+            for (int i = 0; i < subImplItfs.Length; i++)
+                if (subImplItfs[i].IsGenericType && subImplItfs[i].Name == "ITrimmedSub`1")
+                    subItfDef = subImplItfs[i].GetGenericTypeDefinition();
+            if ((err = Require(subItfDef != null, "found ITrimmedSub`1")) != null) return err;
+            if ((err = Require(typeof(IMyInterface).IsAssignableFrom(subItfDef), "IMyInterface <- ITrimmedSub`1")) != null) return err;
+            if ((err = Require(typeof(IMyInterface).IsAssignableFrom(subImplDef), "IMyInterface <- TrimmedSubImpl`1")) != null) return err;
+            if ((err = Require(subItfDef.BaseType == null, "ITrimmedSub`1.BaseType == null")) != null) return err;
+
+            // 5. Real CoreLib/System.Linq Cast iterator open generic definition.
+            if ((err = Require(!typeof(UnrelatedBase).IsAssignableFrom(linqCastDef), "!UnrelatedBase <- linqCastDef")) != null) return err;
+            if ((err = Require(typeof(IEnumerable).IsAssignableFrom(linqCastDef), "IEnumerable <- linqCastDef")) != null) return err;
+            if ((err = Require(!linqCastDef.IsSubclassOf(typeof(UnrelatedBase)), "!linqCastDef IsSubclassOf UnrelatedBase")) != null) return err;
+            if ((err = Require(linqCastDef.BaseType != null, "linqCastDef.BaseType != null")) != null) return err;
+
+            // 6. Arrays of trimmed generic parameters: non-constraint queries succeed, constraint-dependent ones fail closed.
+            Type paramT = constrainedDef.GetGenericArguments()[0];
+            Type classParamT = classParamDef.GetGenericArguments()[0];
+            Type structParamT = structParamDef.GetGenericArguments()[0];
+            if ((err = Require(typeof(IEnumerable).IsAssignableFrom(paramT.MakeArrayType()), "IEnumerable <- T[]")) != null) return err;
+            if ((err = Require(typeof(Array).IsAssignableFrom(paramT.MakeArrayType()), "Array <- T[]")) != null) return err;
+            if ((err = Require(!typeof(UnrelatedBase).IsAssignableFrom(paramT.MakeArrayType()), "!UnrelatedBase <- T[]")) != null) return err;
+            if ((err = Require(!typeof(int[]).IsAssignableFrom(paramT.MakeArrayType()), "!int[] <- T[]")) != null) return err;
+            if ((err = Require(typeof(object[]).IsAssignableFrom(classParamT.MakeArrayType()), "object[] <- classT[]")) != null) return err;
+            if ((err = Require(!typeof(object[]).IsAssignableFrom(structParamT.MakeArrayType()), "!object[] <- structT[]")) != null) return err;
+            if ((err = Require(!typeof(MyBase[]).IsAssignableFrom(structParamT.MakeArrayType()), "!MyBase[] <- structT[]")) != null) return err;
+
+            // 7. Identity / object queries on trimmed generic parameter succeed.
+            if ((err = Require(typeof(object).IsAssignableFrom(paramT), "object <- T")) != null) return err;
+            if ((err = Require(paramT.IsAssignableFrom(paramT), "T <- T")) != null) return err;
+            if ((err = Require(paramT.IsSubclassOf(typeof(object)), "T IsSubclassOf object")) != null) return err;
+            if ((err = Require(!paramT.IsSubclassOf(paramT), "!T IsSubclassOf T")) != null) return err;
+            if ((err = Require(!paramT.IsAssignableFrom(typeof(MyBase)), "!T <- MyBase")) != null) return err;
+
+            // 8. Fail-closed checks on trimmed generic parameter constraints (repeated to ensure no state=3 poisoning).
+            if ((err = CheckThrowsPnse("GetGenericParameterConstraints #1", () => paramT.GetGenericParameterConstraints())) != null) return err;
+            if ((err = CheckThrowsPnse("GetGenericParameterConstraints #2", () => paramT.GetGenericParameterConstraints())) != null) return err;
+            if ((err = CheckThrowsPnse("paramT.BaseType", () => { _ = paramT.BaseType; })) != null) return err;
+            if ((err = CheckThrowsPnse("paramT.GetInterfaces", () => { _ = paramT.GetInterfaces(); })) != null) return err;
+            if ((err = CheckThrowsPnse("IConstraint <- paramT #1", () => { _ = typeof(IConstraint).IsAssignableFrom(paramT); })) != null) return err;
+            if ((err = CheckThrowsPnse("IConstraint <- paramT #2", () => { _ = typeof(IConstraint).IsAssignableFrom(paramT); })) != null) return err;
+            if ((err = CheckThrowsPnse("MyBase <- paramT", () => { _ = typeof(MyBase).IsAssignableFrom(paramT); })) != null) return err;
+            if ((err = CheckThrowsPnse("paramT.IsSubclassOf(MyBase)", () => { _ = paramT.IsSubclassOf(typeof(MyBase)); })) != null) return err;
+            if ((err = CheckThrowsPnse("ICovariantItf<MyBase> <- TrimmedConstrained`1", () => { _ = typeof(ICovariantItf<MyBase>).IsAssignableFrom(constrainedDef); })) != null) return err;
+            if ((err = CheckThrowsPnse("MyBase[] <- classT[]", () => { _ = typeof(MyBase[]).IsAssignableFrom(classParamT.MakeArrayType()); })) != null) return err;
+            if ((err = CheckThrowsPnse("object[] <- paramT[]", () => { _ = typeof(object[]).IsAssignableFrom(paramT.MakeArrayType()); })) != null) return err;
+
+            // 9. Post-refusal sanity: constrainedDef hierarchy queries still work with no poisoned state.
+            if ((err = Require(typeof(MyBase).IsAssignableFrom(constrainedDef), "post-refusal MyBase <- TrimmedConstrained`1")) != null) return err;
+            if ((err = Require(!typeof(UnrelatedBase).IsAssignableFrom(constrainedDef), "post-refusal !UnrelatedBase <- TrimmedConstrained`1")) != null) return err;
+            if ((err = Require(typeof(IMyInterface).IsAssignableFrom(constrainedDef), "post-refusal IMyInterface <- TrimmedConstrained`1")) != null) return err;
+
+            return "TRIMMED_OPEN_GENERIC_OK";
+        }
+    }
+}
+""", encoding="utf-8")
+
+    fw_refs = [
+        f"-r:{fw / 'System.Private.CoreLib.dll'}",
+        f"-r:{fw / 'System.Runtime.dll'}",
+        f"-r:{fw / 'System.Linq.dll'}",
+        f"-r:{fw / 'System.Collections.dll'}",
+    ]
+    run([p.dotnet, roslyn_csc, "-nologo", "-target:library", "-nostdlib", *fw_refs, f"-out:{lib_dll}", lib_cs],
+        "roslyn csc TrimmedOpenGenericLib.cs", CSC_TIMEOUT, env=env)
+    run([p.dotnet, roslyn_csc, "-nologo", "-target:library", "-nostdlib", *fw_refs, f"-r:{lib_dll}", f"-out:{app_dll}", app_cs],
+        "roslyn csc TrimmedOpenGenericApp.cs", CSC_TIMEOUT, env=env)
+
+    # Transpile with --trim-reflection (ReflectionTrimLevel.Conservative).
+    # TrimmedOpenGenericLib is a referenced assembly (not AppModule), so its generic
+    # definitions are trimmed (DN2CPP_TF_METADATA_STRIPPED, parameterMetadataAvailable=false).
+    run([
+        p.dotnet, "--fx-version", fw.name, cli, app_dll,
+        "-r", lib_dll, "--auto-ref", "--no-ildiet", "--trim-reflection", "-o", gen_dir,
+    ], "transpile TrimmedOpenGenericApp (--trim-reflection)", TRANSPILE_TIMEOUT, env=env)
+
+    gen_text = _read_gen_text(gen_dir)
+    for sym in (
+        "gendef_TrimmedOpenGenericLib_TrimmedDerived_1",
+        "gendef_TrimmedOpenGenericLib_TrimmedDirect_1",
+        "gendef_TrimmedOpenGenericLib_TrimmedConstrained_1",
+    ):
+        m = re.search(rf"const Dn2CppTypeInfo {re.escape(sym)}\s*=\s*\{{([^;]+)\}};", gen_text)
+        if not m:
+            sys.exit(f"FAIL (trimmed-open-generic): missing {sym} in generated C++")
+        if "DN2CPP_TF_METADATA_STRIPPED" not in m.group(1):
+            sys.exit(f"FAIL (trimmed-open-generic): expected {sym} to have DN2CPP_TF_METADATA_STRIPPED so the test exercises trimming")
+    if not re.search(r"gendef_\S*CastICollectionIterator\S*\s*=\s*\{[^;]*DN2CPP_TF_METADATA_STRIPPED", gen_text):
+        sys.exit("FAIL (trimmed-open-generic): expected a trimmed System.Linq.Enumerable+CastICollectionIterator`1 gendef in generated C++")
+
+    inc_flags = [
+        f"-I{ROOT / 'runtime' / 'dn2cpp'}",
+        f"-I{p.dn2cpp / 'runtime' / 'core'}",
+        f"-I{p.dn2cpp / 'third_party' / 'bdwgc-upstream' / 'include'}",
+        f"-I{gen_dir}",
+    ]
+    common_flags = [
+        "-std=gnu++17", *build.DN2CPP_PC_OPT_DEFAULT.split(), "-fexceptions", "-Wno-invalid-offsetof",
+        "-fno-strict-overflow", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
+        "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
+        "-DRADICAL_DN2CPP_BUILD_DLL", "-pipe", "-Wa,-mbig-obj",
+    ]
+    objs = []
+    for src in [
+        ROOT / "runtime" / "dn2cpp" / "dn2cpp_radical.cpp",
+        ROOT / "runtime" / "dn2cpp" / "dn2cpp_nrbf.cpp",
+        *sorted(gen_dir.glob("generated*.cpp")),
+    ]:
+        obj = tg_dir / (src.stem + ".o")
+        run(["g++", *common_flags, *inc_flags, "-c", src, "-o", obj], f"g++ (trimmed) {src.name}", 900)
+        objs.append(obj)
+
+    probe_dll = tg_dir / "TrimmedOpenGeneric.dll"
+    run([
+        "g++", "-shared", "-static-libgcc", "-static-libstdc++",
+        "-o", probe_dll,
+        *objs,
+        rt_build / "libdn2cpp_runtime.a",
+        rt_build / "libdn2cpp_gc.a",
+        "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
+        "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
+        "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
+    ], "link TrimmedOpenGeneric.dll", 600)
+
+    probe_host = tg_dir / "probe_host.exe"
+    run([
+        "g++", "-std=c++17", "-O1", "-static", f"-I{ROOT / 'runtime'}",
+        ROOT / "tests" / "dn2cpp" / "float_probe_host.cpp",
+        ROOT / "runtime" / "scripting" / "il2cpp_api.cpp",
+        ROOT / "runtime" / "core" / "log.cpp",
+        ROOT / "runtime" / "core" / "native_thread.cpp",
+        "-o", probe_host,
+    ], "g++ float_probe_host.cpp (trimmed)", 600)
+
+    res = run([probe_host, probe_dll, "TrimmedOpenGenericApp", "Probe"],
+              "TrimmedOpenGenericApp.Probe.Run()", 120)
+    out = res.stdout.strip()
+    if out != "TRIMMED_OPEN_GENERIC_OK":
+        sys.exit(f"FAIL (trimmed-open-generic): got {out!r}, stderr={res.stderr!r}")
+    print("trimmed open generic assignability + sibling hierarchy checks OK")
 
 
 if __name__ == "__main__":

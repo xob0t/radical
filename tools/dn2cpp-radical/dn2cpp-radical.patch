@@ -21,10 +21,69 @@ index 2b512f1..c1ad16d 100644
              # No GC_THREADS — the wasm build is single-threaded; upstream's
              # EMSCRIPTEN arm #errors under it, the Unity fork's does not, but
 diff --git a/runtime/core/dn2cpp_casts.cpp b/runtime/core/dn2cpp_casts.cpp
-index f53a4e2..13695fa 100644
+index f53a4e2..12e113c 100644
 --- a/runtime/core/dn2cpp_casts.cpp
 +++ b/runtime/core/dn2cpp_casts.cpp
-@@ -1485,6 +1485,16 @@ void dn2cpp_array_check_element_type(const Dn2CppTypeInfo* value, const Dn2CppTy
+@@ -1061,6 +1061,11 @@ static int32_t dn2cpp_array_elem_assignable(const Dn2CppTypeInfo* se, const Dn2C
+         return 0;
+     if (de == &dn2cpp_object_type)
+         return 1; // every reference element is assignable to object
++    // When se is a class-constrained formal parameter tested against a non-object
++    // target, dn2cpp_type_reference_argument returned via the class attribute alone
++    // without completing se's constraints. Complete (or fail closed) before walking.
++    if ((se->flags & DN2CPP_TF_GENERICPARAM) != 0)
++        dn2cpp_type_ensure_formal_parameter_assignability(se);
+     // An array is a reference argument: its shape and element compatibility are
+     // the same inside a variant interface as in a standalone array cast.
+     if ((se->flags & DN2CPP_TF_ARRAY) != 0 && (de->flags & DN2CPP_TF_ARRAY) != 0)
+@@ -1312,6 +1317,8 @@ static int32_t dn2cpp_isinst_walk(const Dn2CppTypeInfo* st, const Dn2CppTypeInfo
+     if ((st->flags & DN2CPP_TF_VALUETYPE) != 0 && (ti->flags & DN2CPP_TF_VALUETYPE) == 0
+         && ti->name != nullptr && std::strcmp(ti->name, "System.ValueType") == 0)
+         return 1;
++    if ((st->flags & DN2CPP_TF_GENERICPARAM) != 0)
++        dn2cpp_type_ensure_formal_parameter_assignability(st);
+     for (const Dn2CppTypeInfo* t = st; t != nullptr; t = t->base)
+         if (t == ti || dn2cpp_rows_carry(t, ti))
+             return 1;
+@@ -1345,14 +1352,35 @@ static int32_t dn2cpp_isinst_walk(const Dn2CppTypeInfo* st, const Dn2CppTypeInfo
+             return 1;
+     if (dn2cpp_wellknown_self_generic_itf(st, ti) != 0)
+         return 1;
+-    // Definition shells keep invariant hot relations; their symbolic base is cold.
+-    // No executable object carries a definition handle as its header type.
++    // Definition shells keep invariant hot relations; their symbolic base and
++    // interfaces are cold. No executable object carries a definition handle as
++    // its header type.
+     if ((st->flags & DN2CPP_TF_GENERICDEF) != 0)
+     {
+         const auto* base = dn2cpp_type_reflection_base(st);
+         dn2cpp_type_ensure_metadata_assignability(base);
+         if (base != nullptr && base != st && dn2cpp_typeinfo_assignable(base, ti) != 0)
+             return 1;
++        if ((ti->flags & DN2CPP_TF_INTERFACE) != 0 && st->reflection().genericMetadata != nullptr)
++        {
++            int32_t count = 0;
++            const auto* entries = dn2cpp_type_definition_interfaces(st, &count);
++            const bool variantTarget = dn2cpp_itf_is_variant(ti) != 0;
++            for (int32_t i = 0; i < count; i++)
++            {
++                const Dn2CppTypeInfo* itf = entries[i].itf;
++                if (itf == nullptr)
++                    continue;
++                if (itf == ti)
++                    return 1;
++                if (variantTarget && itf->genericDef == ti->genericDef)
++                {
++                    dn2cpp_type_ensure_metadata_assignability(itf);
++                    if (dn2cpp_itf_variant_match(itf, ti))
++                        return 1;
++                }
++            }
++        }
+     }
+     return 0;
+ }
+@@ -1485,6 +1513,16 @@ void dn2cpp_array_check_element_type(const Dn2CppTypeInfo* value, const Dn2CppTy
          dn2cpp_throw_of(&dn2cpp_array_type_mismatch_exception_type);
  }
  
@@ -41,7 +100,7 @@ index f53a4e2..13695fa 100644
  // ---- castclass/isinst with an NFI-mapped target ----------------------------
  // (CultureInfo / NumberFormatInfo — the managed
  // types the transpiler lowers to `const Dn2CppNumberFormatInfo*`.) The source
-@@ -1541,6 +1551,8 @@ const Dn2CppNumberFormatInfo* dn2cpp_nfi_isinst(Dn2CppObject* o, int32_t kind,
+@@ -1541,6 +1579,8 @@ const Dn2CppNumberFormatInfo* dn2cpp_nfi_isinst(Dn2CppObject* o, int32_t kind,
  
  Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const void* value, size_t size)
  {
@@ -50,7 +109,7 @@ index f53a4e2..13695fa 100644
      auto* obj = static_cast<Dn2CppObject*>(dn2cpp_alloc(sizeof(Dn2CppObject) + size));
      obj->type = ti;
      // Only payloads narrower than a pointer rule out references by size alone.
-@@ -1557,7 +1569,7 @@ Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const void* value, size_t siz
+@@ -1557,7 +1597,7 @@ Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const void* value, size_t siz
  
  Dn2CppObject* dn2cpp_box_large_no_refs(const Dn2CppTypeInfo* ti, const void* value, size_t size)
  {
@@ -59,7 +118,7 @@ index f53a4e2..13695fa 100644
      obj->type = ti;
      std::memcpy(obj + 1, value, size);
      return obj;
-@@ -1588,7 +1600,7 @@ static bool dn2cpp_unbox_compatible(const Dn2CppTypeInfo* st, const Dn2CppTypeIn
+@@ -1588,7 +1628,7 @@ static bool dn2cpp_unbox_compatible(const Dn2CppTypeInfo* st, const Dn2CppTypeIn
      return su->name != nullptr && du->name != nullptr && std::strcmp(su->name, du->name) == 0;
  }
  
@@ -69,7 +128,7 @@ index f53a4e2..13695fa 100644
      if (obj == nullptr)
          dn2cpp_throw_null_reference();
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index 6415605..e95548e 100644
+index 6415605..492391c 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
 @@ -36,12 +36,13 @@
@@ -124,7 +183,16 @@ index 6415605..e95548e 100644
  };
  
  struct Dn2CppMDArray : Dn2CppObject
-@@ -3880,6 +3900,14 @@ void dn2cpp_gc_set_incremental_default(int on);
+@@ -2156,6 +2176,8 @@ bool dn2cpp_type_metadata_only(const Dn2CppTypeInfo* ti);
+ void dn2cpp_type_ensure_metadata_relations(const Dn2CppTypeInfo* ti);
+ const Dn2CppTypeInfo* dn2cpp_type_reflection_base(const Dn2CppTypeInfo* ti);
+ void dn2cpp_type_ensure_metadata_assignability(const Dn2CppTypeInfo* ti);
++void dn2cpp_type_ensure_formal_parameter_assignability(const Dn2CppTypeInfo* ti);
++const Dn2CppInterfaceEntry* dn2cpp_type_definition_interfaces(const Dn2CppTypeInfo* type, int32_t* count);
+ Dn2CppType* dn2cpp_type_make_generic(Dn2CppType* def, Dn2CppArrayRef* args);
+ // Optionally publish the generated image's static AOT generic lookup ranges.
+ void dn2cpp_install_aot_generic_ranges(const uint32_t* ranges);
+@@ -3880,6 +3902,14 @@ void dn2cpp_gc_set_incremental_default(int on);
  // dn2cpp_runtime_init. Passing 0 or 1 selects the mode, while any other value
  // clears the override. The platform's force-off policy still applies last.
  void dn2cpp_gc_set_incremental_startup_override(int on);
@@ -139,7 +207,7 @@ index 6415605..e95548e 100644
  // Enable manual finalizer-drain mode (default off). When off, a dedicated
  // background thread runs managed Finalize() bodies. When on, that thread is never
  // started; the ring is instead drained on whatever thread calls
-@@ -4018,7 +4046,7 @@ int64_t dn2cpp_gc_free_bytes();
+@@ -4018,7 +4048,7 @@ int64_t dn2cpp_gc_free_bytes();
  int64_t dn2cpp_gc_allocated_bytes_current_thread();
  int64_t dn2cpp_gc_total_allocated_bytes();
  
@@ -148,7 +216,7 @@ index 6415605..e95548e 100644
  
  inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
  {
-@@ -4045,14 +4073,14 @@ inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
+@@ -4045,14 +4075,14 @@ inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
  //
  // Every trap first asks dn2cpp_reflective_slot_check with the function it was entered
  // through, so a slot reflection enters directly reports its stripped body instead.
@@ -167,7 +235,7 @@ index 6415605..e95548e 100644
  // The receiver-scanning form entered through a per-signature trap thunk. The emitter
  // gives each trapped slot a thunk carrying the slot's exact C++ signature — a wasm
  // call_indirect checks the callee's type immediate, so the shared symbol above dies
-@@ -4061,7 +4089,7 @@ inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
+@@ -4061,7 +4091,7 @@ inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
  // (the compiler owns any hidden struct-return buffer below it). `slotFn` is the thunk's
  // own address: the candidate scan matches slots holding it, so the report stays as
  // precise as the shared form's.
@@ -176,7 +244,7 @@ index 6415605..e95548e 100644
  // The per-signature vtable trap thunks of the image, registered by the generated init
  // prologue. For the callers that must recognise a trapped slot WITHOUT calling it
  // (dn2cpp_exception_message's override probe); one image, one registration.
-@@ -4077,8 +4105,8 @@ bool dn2cpp_is_vcall_trap(const void* fn);
+@@ -4077,8 +4107,8 @@ bool dn2cpp_is_vcall_trap(const void* fn);
  void dn2cpp_reflective_slot_check(const void* slotFn, const Dn2CppTypeInfo* receiver = nullptr);
  
  // Throws a managed OverflowException (catchable), unlike dn2cpp_fail.
@@ -187,7 +255,7 @@ index 6415605..e95548e 100644
  
  // ThrowHelper trap intrinsics. The BCL's System.ThrowHelper dead-throw closures
  // (Span<T> bounds checks, Slice argument checks, …) are intrinsic-mapped to
-@@ -4112,45 +4140,45 @@ inline void dn2cpp_run_initializer(void (*initializer)())
+@@ -4112,45 +4142,45 @@ inline void dn2cpp_run_initializer(void (*initializer)())
  // passes propagateFailure to reach main's unhandled-exception handler before Main runs.
  void dn2cpp_cctor_run_startup(void (*ensure)(), const char* type, bool propagateFailure = false);
  
@@ -251,7 +319,7 @@ index 6415605..e95548e 100644
  {
      if constexpr (std::is_same_v<T, double>)
          dn2cpp_throw_min_max_r8(min, max);
-@@ -4163,41 +4191,41 @@ template <typename T>
+@@ -4163,41 +4193,41 @@ template <typename T>
          dn2cpp_throw_min_max_uint(static_cast<uint64_t>(min), static_cast<uint64_t>(max),
              static_cast<int32_t>(sizeof(T)));
  }
@@ -307,7 +375,7 @@ index 6415605..e95548e 100644
  // DN2CPP_TF_LAYOUT_UNKNOWN guard: a type whose CLR layout extent the emitter could not
  // model carries a meaningless instanceSize of 1, which no reader may hand to managed
  // code as a size or use as an element stride. Called by exactly those readers —
-@@ -4210,42 +4238,42 @@ void dn2cpp_require_layout(const Dn2CppTypeInfo* ti);
+@@ -4210,42 +4240,42 @@ void dn2cpp_require_layout(const Dn2CppTypeInfo* ti);
  // decodes the reflection row, so a hot path evaluates it once at bind time.
  void dn2cpp_require_allocation_supported(const Dn2CppTypeInfo* ti);
  bool dn2cpp_allocation_unsupported(const Dn2CppTypeInfo* ti);
@@ -363,7 +431,7 @@ index 6415605..e95548e 100644
  
  // A managed Type subclass has its own fields after the object header.
  inline const Dn2CppTypeInfo* dn2cpp_type_info_or_null(const Dn2CppType* t)
-@@ -4268,54 +4296,54 @@ inline const Dn2CppTypeInfo* dn2cpp_type_require(const Dn2CppType* t)
+@@ -4268,54 +4298,54 @@ inline const Dn2CppTypeInfo* dn2cpp_type_require(const Dn2CppType* t)
  // Generic typed trap (throw a bare managed exception of `ti`). Shared so the
  // per-namespace intrinsic units (e.g. intrinsics/dn2cpp_system_io.cpp) can raise
  // the matching .NET exception type without pulling in its construction IL.
@@ -433,7 +501,7 @@ index 6415605..e95548e 100644
      Dn2CppString* arg, const char* paramName, Dn2CppObject* actual, Dn2CppString* actualText);
  
  
-@@ -4466,6 +4494,39 @@ inline TTo dn2cpp_convert_to_integer_native(TFrom v)
+@@ -4466,6 +4496,39 @@ inline TTo dn2cpp_convert_to_integer_native(TFrom v)
          if (!DN2CPP_IS_KNOWN_CONSTANT(v))
              return dn2cpp_trunc_sat<TTo>(v);
      }
@@ -473,7 +541,7 @@ index 6415605..e95548e 100644
  #endif
      // 2^(bits-1) for signed / 2^bits for unsigned targets: TTo's max itself may
      // round when converted to TFrom, but a power of two is always exact.
-@@ -4829,7 +4890,7 @@ struct Dn2CppShadowFrame
+@@ -4829,7 +4892,7 @@ struct Dn2CppShadowFrame
      ~Dn2CppShadowFrame() { s->depth--; }
  };
  
@@ -482,7 +550,7 @@ index 6415605..e95548e 100644
  {
      if (obj == nullptr)
          dn2cpp_throw_null_reference();
-@@ -4843,7 +4904,7 @@ struct Dn2CppShadowFrame
+@@ -4843,7 +4906,7 @@ struct Dn2CppShadowFrame
  // re-raise a STORED exception through dn2cpp_throw — the interpreter's rethrow
  // opcode and faulted/canceled Task propagation. IL rethrow in AOT code lowers
  // to a bare C++ `throw;` and never comes through here.
@@ -491,7 +559,7 @@ index 6415605..e95548e 100644
  
  // The exception a finally or fault handler re-raises after its body. One
  // trivially destructible pointer, so a region emits no cleanup: a handler body
-@@ -5184,16 +5245,24 @@ void* dn2cpp_alloc_atomic(size_t size);
+@@ -5184,16 +5247,24 @@ void* dn2cpp_alloc_atomic(size_t size);
  // Whether a block, given by its first byte, came from dn2cpp_alloc_atomic. The calloc
  // fallback cannot tell and has no collector that would scan: false.
  bool dn2cpp_gc_is_atomic(const void* block);
@@ -520,7 +588,7 @@ index 6415605..e95548e 100644
  //
  // Barrier every managed-reference store rather than reasoning about the
  // target's colour: a just-allocated object is not reliably white, since mark
-@@ -5201,7 +5270,61 @@ void dn2cpp_free_pinned(void* p);
+@@ -5201,7 +5272,61 @@ void dn2cpp_free_pinned(void* p);
  // re-dirties an already-marked one depends on where the compiler kept the
  // pointer — and stops happening at all under GC_ALL_INTERIOR_POINTERS.
  #if defined(DN2CPP_USE_BOEHM_GC) && !defined(GC_DISABLE_INCREMENTAL)
@@ -582,7 +650,7 @@ index 6415605..e95548e 100644
  inline void dn2cpp_gc_write_barrier_if_heap(void* address)
  {
  #if defined(__GNUC__) || defined(__clang__)
-@@ -5252,16 +5375,21 @@ inline void dn2cpp_store_release(T* slot, std::remove_cv_t<T> value)
+@@ -5252,16 +5377,21 @@ inline void dn2cpp_store_release(T* slot, std::remove_cv_t<T> value)
  template <typename T>
  inline void dn2cpp_gc_store_ref(T** slot, T* value)
  {
@@ -607,7 +675,7 @@ index 6415605..e95548e 100644
  }
  
  // Reference-bearing bulk moves must use this rather than raw memmove. References moved
-@@ -5377,10 +5505,10 @@ const Dn2CppTypeInfo* dn2cpp_dispatch_interface_of(const Dn2CppTypeInfo* t, cons
+@@ -5377,10 +5507,10 @@ const Dn2CppTypeInfo* dn2cpp_dispatch_interface_of(const Dn2CppTypeInfo* t, cons
  // (class, interface, method) descriptor and its own address baked in — exact even on
  // a metadata-stripped image. _anon is kept for the rare slot the emitter has neither a
  // signature nor a descriptor for. Each asks dn2cpp_reflective_slot_check first.
@@ -622,7 +690,7 @@ index 6415605..e95548e 100644
  Dn2CppObject* dn2cpp_isinst(Dn2CppObject* obj, const Dn2CppTypeInfo* ti);
  // The pure (source type-info, target type-info) decision behind dn2cpp_isinst,
  // cached per pair: base chain + interface rows, generic variance, and the array
-@@ -5426,7 +5554,7 @@ Dn2CppObject* dn2cpp_box_large_no_refs(const Dn2CppTypeInfo* ti, const void* val
+@@ -5426,7 +5556,7 @@ Dn2CppObject* dn2cpp_box_large_no_refs(const Dn2CppTypeInfo* ti, const void* val
  template <size_t Size, typename Source>
  DN2CPP_NOINLINE Dn2CppObject* dn2cpp_box_fixed(const Dn2CppTypeInfo* ti, Source source)
  {
@@ -631,7 +699,7 @@ index 6415605..e95548e 100644
      obj->type = ti;
      if constexpr (std::is_pointer_v<Source>)
          std::memcpy(obj + 1, source, Size);
-@@ -5451,11 +5579,16 @@ DN2CPP_FORCE_INLINE Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const T*
+@@ -5451,11 +5581,16 @@ DN2CPP_FORCE_INLINE Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const T*
      else
          return dn2cpp_box_large_no_refs(ti, value, sizeof(T));
  }
@@ -650,7 +718,7 @@ index 6415605..e95548e 100644
  // unbox.any Nullable<U> of a non-null box: its U payload, which the box must hold
  // exactly, else InvalidCastException naming Nullable<U>.
  void* dn2cpp_unbox_nullable(Dn2CppObject* obj, const Dn2CppTypeInfo* u);
-@@ -6737,17 +6870,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
+@@ -6737,17 +6872,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
          dn2cpp_throw_argument_null_param("callBack");
      auto* item = static_cast<Dn2CppThreadPoolValueState<T>*>(
          dn2cpp_alloc(sizeof(Dn2CppThreadPoolValueState<T>)));
@@ -671,7 +739,7 @@ index 6415605..e95548e 100644
      return dn2cpp_threadpool_queue(del, nullptr);
  }
  // ThreadPool.UnsafeQueueUserWorkItem(IThreadPoolWorkItem, bool) — fire-and-forget
-@@ -7714,9 +7847,9 @@ inline uint32_t dn2cpp_hashhelpers_fastmod(uint32_t value, uint32_t divisor, uin
+@@ -7714,9 +7849,9 @@ inline uint32_t dn2cpp_hashhelpers_fastmod(uint32_t value, uint32_t divisor, uin
  // when the check is present and fires.
  inline void dn2cpp_bounds_check(Dn2CppArray* arr, int32_t index)
  {
@@ -683,7 +751,7 @@ index 6415605..e95548e 100644
          dn2cpp_throw_index_out_of_range();
  }
  
-@@ -8020,6 +8153,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
+@@ -8020,6 +8155,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
      return arr->data[index];
  }
  
@@ -699,7 +767,7 @@ index 6415605..e95548e 100644
  // Writable SZ byrefs require exact element identity. Each entry sequences bounds
  // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
  inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
-@@ -8028,11 +8170,15 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
+@@ -8028,11 +8172,15 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -715,7 +783,7 @@ index 6415605..e95548e 100644
  
  // Reference stores use the actual element identity on both SZ and MD layouts.
  inline void dn2cpp_array_check_store_ref(Dn2CppObject* arr, Dn2CppObject* value)
-@@ -8040,8 +8186,8 @@ inline void dn2cpp_array_check_store_ref(Dn2CppObject* arr, Dn2CppObject* value)
+@@ -8040,8 +8188,8 @@ inline void dn2cpp_array_check_store_ref(Dn2CppObject* arr, Dn2CppObject* value)
      if (value == nullptr)
          return;
      const Dn2CppTypeInfo* element = arr->type->elementType;
@@ -726,7 +794,7 @@ index 6415605..e95548e 100644
  }
  
  // Bounds-check opt-outs still enforce the array's actual reference element type.
-@@ -8465,7 +8611,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
+@@ -8465,7 +8613,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -2254,7 +2322,7 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-index 163165a..e73df23 100644
+index 163165a..6f28586 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 @@ -16,6 +16,7 @@
@@ -2932,7 +3000,84 @@ index 163165a..e73df23 100644
          }
      }
      return nullptr;
-@@ -5464,6 +5774,12 @@ Dn2CppMethodRef* dn2cpp_type_get_method_full(Dn2CppType* t, Dn2CppString* name,
+@@ -3998,10 +4308,17 @@ static void dn2cpp_constraint_interfaces(const Dn2CppTypeInfo* type,
+ 
+ // Definition relations substitute the owner's formal parameters, never a canonical
+ // executable specialization. Published vectors are immutable for concurrent readers.
++// Type-hierarchy metadata (base and declared interfaces) is retained on genericMetadata
++// even when member/constraint metadata is stripped, matching DN2CPP_TF_METADATA_STRIPPED's
++// contract for non-generic and closed-generic types.
+ static const Dn2CppInterfaceEntry* dn2cpp_definition_interfaces(const Dn2CppTypeInfo* type, int32_t* count)
+ {
++    if (type == nullptr || type->reflection().genericMetadata == nullptr)
++    {
++        *count = 0;
++        return nullptr;
++    }
+     std::lock_guard<std::recursive_mutex> lock(g_formal_types_mtx);
+-    dn2cpp_require_metadata(type);
+     static auto& cache = dn2cpp_never_destroyed<std::unordered_map<const Dn2CppTypeInfo*, std::vector<Dn2CppInterfaceEntry>>>();
+     auto found = cache.find(type);
+     if (found == cache.end())
+@@ -4015,6 +4332,11 @@ static const Dn2CppInterfaceEntry* dn2cpp_definition_interfaces(const Dn2CppType
+     return found->second.data();
+ }
+ 
++const Dn2CppInterfaceEntry* dn2cpp_type_definition_interfaces(const Dn2CppTypeInfo* type, int32_t* count)
++{
++    return dn2cpp_definition_interfaces(type, count);
++}
++
+ static void dn2cpp_complete_formal_type(Dn2CppFormalType* node)
+ {
+     if (node->parameter && !node->constraintsAvailable)
+@@ -4195,6 +4517,12 @@ static void dn2cpp_complete_metadata_assignability(const Dn2CppTypeInfo* ti,
+     if (ti == nullptr || std::find(visited.begin(), visited.end(), ti) != visited.end())
+         return;
+     visited.push_back(ti);
++    // Defer formal generic parameter completion until an assignability query
++    // actually inspects that parameter's constraints (as the source type, or
++    // through array covariance / generic variance). Completing a formal base
++    // or interface (e.g. Iterator<TResult>) must not force TResult's constraints.
++    if ((ti->flags & DN2CPP_TF_GENERICPARAM) != 0)
++        return;
+     auto found = g_formal_types.find(ti);
+     if (found != g_formal_types.end())
+         dn2cpp_complete_formal_type(found->second);
+@@ -4217,6 +4545,23 @@ void dn2cpp_type_ensure_metadata_assignability(const Dn2CppTypeInfo* ti)
+     dn2cpp_complete_metadata_assignability(ti, visited);
+ }
+ 
++void dn2cpp_type_ensure_formal_parameter_assignability(const Dn2CppTypeInfo* ti)
++{
++    if (ti == nullptr || (ti->flags & DN2CPP_TF_GENERICPARAM) == 0)
++        return;
++    std::lock_guard<std::recursive_mutex> lock(g_formal_types_mtx);
++    auto found = g_formal_types.find(ti);
++    if (found == g_formal_types.end())
++        return;
++    dn2cpp_complete_formal_type(found->second);
++    std::vector<const Dn2CppTypeInfo*> visited;
++    visited.push_back(ti);
++    dn2cpp_complete_metadata_assignability(ti->base, visited);
++    Dn2CppEffectiveItfs(ti).ForEach([&](const Dn2CppTypeInfo* itf) {
++        dn2cpp_complete_metadata_assignability(itf, visited);
++    });
++}
++
+ Dn2CppArrayRef* dn2cpp_type_get_generic_parameter_constraints(Dn2CppType* t)
+ {
+     const auto* ti = dn2cpp_type_require(t);
+@@ -4454,6 +4799,8 @@ static bool dn2cpp_argument_constraint(const Dn2CppTypeInfo* argument, const Dn2
+     visited.push_back(argument);
+     dn2cpp_type_ensure_metadata_assignability(argument);
+     dn2cpp_type_ensure_metadata_assignability(constraint);
++    if ((argument->flags & DN2CPP_TF_GENERICPARAM) != 0 && constraint != &dn2cpp_object_type)
++        dn2cpp_type_ensure_formal_parameter_assignability(argument);
+     if (dn2cpp_typeinfo_assignable(argument, constraint) != 0)
+         return true;
+     if ((argument->flags & DN2CPP_TF_GENERICPARAM) != 0)
+@@ -5464,6 +5811,12 @@ Dn2CppMethodRef* dn2cpp_type_get_method_full(Dn2CppType* t, Dn2CppString* name,
          for (auto rows = reflection.methods.scan(reflection.methodCount); rows; ++rows)
          {
              const auto mi = *rows;
@@ -2945,7 +3090,7 @@ index 163165a..e73df23 100644
              const auto row = mi.operator->();
              if (!dn2cpp_member_matches(row->attrs, bindingFlags, inherited))
                  continue;
-@@ -6224,9 +6540,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
+@@ -6224,9 +6577,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
          if (cell == nullptr)
              continue;
          const auto* header = reinterpret_cast<const Dn2CppInvokeCell*>(cell);
@@ -2958,7 +3103,7 @@ index 163165a..e73df23 100644
      }
  }
  
-@@ -7262,7 +7579,10 @@ static Dn2CppMetadataHandle<Dn2CppMethodInfo> dn2cpp_delegate_invoke_row(const D
+@@ -7262,7 +7616,10 @@ static Dn2CppMetadataHandle<Dn2CppMethodInfo> dn2cpp_delegate_invoke_row(const D
      for (int32_t i = 0; i < reflection.methodCount; i++)
      {
          const auto mi = reflection.methods[i];
@@ -2970,7 +3115,7 @@ index 163165a..e73df23 100644
              return mi;
      }
      return nullptr;
-@@ -7539,12 +7859,30 @@ Dn2CppObject* dn2cpp_delegate_create(Dn2CppType* dt, Dn2CppObject* target,
+@@ -7539,12 +7896,30 @@ Dn2CppObject* dn2cpp_delegate_create(Dn2CppType* dt, Dn2CppObject* target,
          dn2cpp_throw_platform_not_supported(
              "CreateDelegate: the delegate type carries no reflected Invoke row in this image");
      void* tramp = nullptr;
@@ -3005,7 +3150,7 @@ index 163165a..e73df23 100644
      if (tramp == nullptr)
          dn2cpp_throw_platform_not_supported(
              "CreateDelegate: the delegate type is not in this image's reflection-bind registry "
-@@ -10464,6 +10802,23 @@ static bool dn2cpp_member_name_matches(const char* candidate, Dn2CppString* name
+@@ -10464,6 +10839,23 @@ static bool dn2cpp_member_name_matches(const char* candidate, Dn2CppString* name
  {
      if (name == nullptr)
          return true;
@@ -3029,7 +3174,7 @@ index 163165a..e73df23 100644
      char16_t local[128];
      std::vector<char16_t> spill;
      int32_t bytes = static_cast<int32_t>(std::strlen(candidate));
-@@ -10744,10 +11099,7 @@ static bool dn2cpp_recorded_type_definition(const Dn2CppTypeInfo* type)
+@@ -10744,10 +11136,7 @@ static bool dn2cpp_recorded_type_definition(const Dn2CppTypeInfo* type)
          return false;
      if (type->reflection().metadataToken != 0)
          return true;
@@ -3041,7 +3186,7 @@ index 163165a..e73df23 100644
  }
  
  [[noreturn]] static void dn2cpp_metadata_definition_unavailable()
-@@ -11823,11 +12175,13 @@ Dn2CppString* dn2cpp_type_assembly_qualified_name(Dn2CppType* t)
+@@ -11823,11 +12212,13 @@ Dn2CppString* dn2cpp_type_assembly_qualified_name(Dn2CppType* t)
      return dn2cpp_string_concat3(full, comma, asmName);
  }
  
@@ -3060,7 +3205,7 @@ index 163165a..e73df23 100644
  Dn2CppType* dn2cpp_assembly_get_type(const char* asmName, Dn2CppString* name,
      int32_t throwOnError, int32_t ignoreCase)
  {
-@@ -11837,29 +12191,15 @@ Dn2CppType* dn2cpp_assembly_get_type(const char* asmName, Dn2CppString* name,
+@@ -11837,29 +12228,15 @@ Dn2CppType* dn2cpp_assembly_get_type(const char* asmName, Dn2CppString* name,
      const auto key = buffer.encode(name);
      if (key.data() != nullptr)
      {
@@ -3096,7 +3241,7 @@ index 163165a..e73df23 100644
      }
      if (throwOnError)
          dn2cpp_throw_type_load();
-@@ -12079,15 +12419,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
+@@ -12079,15 +12456,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
      if (row.constructorArguments == nullptr)
          dn2cpp_throw_platform_not_supported("CustomAttributeData.ConstructorArguments: argument type metadata is unavailable");
      auto* arguments = row.constructorArguments();
@@ -3116,7 +3261,46 @@ index 163165a..e73df23 100644
      return static_cast<const Dn2CppCachedAttributeArguments*>(source.native())->arguments;
  }
  
-@@ -13504,8 +13843,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
+@@ -12469,28 +12845,24 @@ Dn2CppArrayRef* dn2cpp_type_find_interfaces(Dn2CppType* t, Dn2CppObject* filter,
+ }
+ 
+ // Type.ImplementInterface (internal BCL helper behind TypeInfo.IsAssignableFrom):
+-// interface-set membership over the base chain's own tables and relation rows.
++// interface-set membership over the base chain's effective interface rows.
+ int32_t dn2cpp_type_implement_interface(Dn2CppType* t, Dn2CppType* itf)
+ {
+     dn2cpp_type_require(t);
+     if (itf == nullptr)
+         return 0;
+-    dn2cpp_type_ensure_metadata_relations(t->typeInfo);
++    const Dn2CppTypeInfo* ti = t->typeInfo;
++    dn2cpp_type_ensure_metadata_relations(ti);
+     const Dn2CppTypeInfo* target = dn2cpp_type_require(itf);
+-    for (const Dn2CppTypeInfo* ti = t->typeInfo; ti != nullptr; ti = ti->base)
++    bool found = false;
++    for (const Dn2CppTypeInfo* cur = ti; cur != nullptr && !found; cur = dn2cpp_type_reflection_base(cur))
+     {
+-        int32_t count;
+-        const auto* entries = dn2cpp_type_interfaces(ti, &count);
+-        for (int32_t i = 0; i < count; i++)
+-            if (entries[i].itf == target)
+-                return 1;
+-        int32_t n;
+-        const Dn2CppInterfaceEntry* rel = dn2cpp_relation_interfaces(ti, &n);
+-        for (int32_t i = 0; i < n; i++)
+-            if (rel[i].itf == target)
+-                return 1;
++        Dn2CppEffectiveItfs(cur).ForEach([&](const Dn2CppTypeInfo* row) {
++            if (row == target)
++                found = true;
++        });
+     }
+-    return 0;
++    return found ? 1 : 0;
+ }
+ 
+ // MemberInfo.MemberType (System.Reflection.MemberTypes).
+@@ -13504,8 +13876,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
          if (kind != 0)
              value = reinterpret_cast<Dn2CppObject*>(const_cast<Dn2CppNumberFormatInfo*>(dn2cpp_nfi_unwrap(value)));
      }
@@ -3126,7 +3310,7 @@ index 163165a..e73df23 100644
  }
  
  void dn2cpp_span_memmove_refs(void* destination, const void* source, size_t bytes)
-@@ -13836,7 +14175,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13836,7 +14208,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
  {
      // ConstrainedCopy checks this ahead of CopySlow, so its refusal replaces every other
      // one, the incompatible pair's included.
@@ -3136,7 +3320,7 @@ index 163165a..e73df23 100644
          if (reliable)
              dn2cpp_throw_constrained_copy_mismatch();
          dn2cpp_throw_array_copy_mismatch();
-@@ -13965,6 +14305,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13965,6 +14338,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              }
              if (v == nullptr || v->type != de)
                  dn2cpp_throw_array_copy_elem_cast();
@@ -3144,7 +3328,7 @@ index 163165a..e73df23 100644
              if (c >= 0)
              {
                  int32_t sc;
-@@ -13977,7 +14318,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13977,7 +14351,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              {
                  dn2cpp_memmove_release(slot, v + 1, d.stride);
              }
