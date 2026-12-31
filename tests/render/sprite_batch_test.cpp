@@ -125,6 +125,8 @@ struct CountingDevice final : gfx::Device {
     gfx::VertexStream last_stream1{};
     int last_stream_count = 0;
     int last_attrib_count = 0;
+    uint8_t last_present_semantics = 0;
+    std::vector<gfx::VertexAttrib> last_attribs;
     uint32_t last_stream0_stride = 0;
     gfx::Buffer* last_stream0_buf = nullptr;
     uint32_t last_stream0_offset = 0;
@@ -258,6 +260,8 @@ struct CountingDevice final : gfx::Device {
         last_stream1 = c.stream_count > 1 ? c.streams[1] : gfx::VertexStream{};
         last_stream_count = c.stream_count;
         last_attrib_count = c.attrib_count;
+        last_present_semantics = c.present_semantics;
+        last_attribs.assign(c.attribs, c.attribs + std::max(0, c.attrib_count));
         last_stream0_stride = c.stream_count > 0 ? c.streams[0].stride : 0;
         last_stream0_buf = c.stream_count > 0 ? c.streams[0].buffer : nullptr;
         last_stream0_offset = c.stream_count > 0 ? c.streams[0].offset : 0;
@@ -3468,10 +3472,14 @@ RADICAL_TEST_MAIN() {
             render_frame(102);
             expect_eq(dev.draw_calls, 3, "14a: frame 3 of high-vertex static run stays 3 individual draws");
 
-            // Frame 103 (4th distinct frame): promotes to 1 static geometry_pool draw with 20B white layout.
+            // Frame 103 (4th distinct frame): promotes to 1 static geometry_pool draw with 20B white layout
+            // using unified 2-stream PosUv + stride-0 persistent white color buffer.
             render_frame(103);
             expect_eq(dev.draw_calls, 1, "14a: frame 4 promotes high-vertex static run to 1 draw");
-            expect_eq(dev.last_stream_count, 1, "14a: white static batch uses 1 stream");
+            expect_eq(dev.last_stream_count, 2, "14a: white static batch uses unified 2 streams (PosUv + const white)");
+            expect_eq(dev.last_stream1.stride, uint32_t(0), "14a: white static batch stream 1 stride is 0");
+            expect(dev.last_stream1.buffer != nullptr && dev.last_stream1.offset == 0u,
+                   "14a: white static batch binds persistent white color buffer at offset 0");
             expect_eq(dev.last_stream0_stride, uint32_t(20), "14a: white static batch uses 20-byte SpritePosUv stride");
             expect_eq(dev.last_index_count, uint32_t(18), "14a: merged batch draws all 18 indices");
 
@@ -3545,14 +3553,17 @@ RADICAL_TEST_MAIN() {
             set_renderer_enabled(sr_r1, false);
             set_renderer_enabled(sr_r2, false);
 
-            // 14c. Compact dynamic batching: white (20B, 1 stream), uniform tint (20B, 2 streams), mixed (36B, 1 stream).
+            // 14c. Compact dynamic batching: white (20B, unified 2 streams), uniform tint (20B, 2 streams), mixed (36B, 1 stream).
             auto [g_d1, sr_d1] = make_sr14(sp_lo, 0.0f, {1, 1, 1, 1}, 20);
             auto [g_d2, sr_d2] = make_sr14(sp_lo, 3.0f, {1, 1, 1, 1}, 21);
             set_sprite_static_batch_for_test(0);
 
             render_frame(130);
             expect_eq(dev.draw_calls, 1, "14c: white dynamic quad run batches into 1 draw");
-            expect_eq(dev.last_stream_count, 1, "14c: white dynamic batch uses 1 stream");
+            expect_eq(dev.last_stream_count, 2, "14c: white dynamic batch uses unified 2 streams (PosUv + const white)");
+            expect_eq(dev.last_stream1.stride, uint32_t(0), "14c: white dynamic batch stream 1 stride is 0");
+            expect(dev.last_stream1.buffer != nullptr && dev.last_stream1.offset == 0u,
+                   "14c: white dynamic batch binds persistent white buffer at offset 0");
             expect_eq(dev.last_stream0_stride, uint32_t(20), "14c: white dynamic batch uses 20-byte SpritePosUv stride");
 
             sr_d1->color = sr_d2->color = tint;
@@ -6046,6 +6057,468 @@ RADICAL_TEST_MAIN() {
         }
         for (Object* o : std::vector<Object*>{tiled_sr, tiled_t, tiled_go, cam2, cam2_t, cam2_go, cam, cam_t, cam_go,
                                               sp_tiled, tex, mat, sh})
+            retire_object(o);
+        flush_graveyard();
+    }
+
+    // 23. Scene sprites hot-path optimizations:
+    //   (a) Persistent white color buffer reuse, device-switch recreation, fallback on create_buffer failure,
+    //       and unified 2-stream kTintedAttribs + kSemanticMaskValid across white & tinted sprites (single + batched).
+    //   (b) upload_transient_constant_color 64-entry open-addressed hash cache: deduplication, FIFO eviction on
+    //       65th distinct color, and frame/ring-rollover invalidation.
+    //   (c) StaticSpriteBatchCache 256-entry capacity (>128 runs stay promoted without eviction) and promoted-run
+    //       validation correctness on override_geometry, simplify_tight_mesh, color, transform, and sr_after changes.
+    {
+        CountingDevice dev_a;
+        CountingDevice dev_b;
+
+        // (a) Persistent white color buffer lifecycle & device-switch recreation.
+        {
+            CountingDevice dev_err;
+            dev_err.fail_create_buffer_at = 1;
+            set_device_for_test(&dev_err);
+            gfx::Buffer* wb_fail = reinterpret_cast<gfx::Buffer*>(0x1);
+            expect(!constant_white_color_buffer(wb_fail) && wb_fail == nullptr,
+                   "23a: constant_white_color_buffer returns false when create_buffer fails");
+        }
+
+        set_device_for_test(&dev_a);
+        const int cb_a0 = dev_a.create_buffer_calls;
+        gfx::Buffer* wb_a1 = nullptr;
+        gfx::Buffer* wb_a2 = nullptr;
+        expect(constant_white_color_buffer(wb_a1) && wb_a1 != nullptr,
+               "23a: constant_white_color_buffer creates buffer on dev_a");
+        expect_eq(dev_a.create_buffer_calls, cb_a0 + 1, "23a: creates exactly 1 buffer on first call");
+        expect(constant_white_color_buffer(wb_a2) && wb_a2 == wb_a1,
+               "23a: subsequent calls on same device reuse exact persistent white buffer");
+        expect_eq(dev_a.create_buffer_calls, cb_a0 + 1, "23a: reuse allocates 0 additional buffers");
+        if (auto* cb = dynamic_cast<CountingBuffer*>(wb_a1)) {
+            Color stored{};
+            if (cb->data.size() >= sizeof(Color)) std::memcpy(&stored, cb->data.data(), sizeof(Color));
+            expect(stored.r == 1.0f && stored.g == 1.0f && stored.b == 1.0f && stored.a == 1.0f,
+                   "23a: persistent white buffer contains exact {1,1,1,1}");
+        }
+
+        // Switching to dev_b creates a fresh buffer on dev_b; switching back recreates on dev_a.
+        set_device_for_test(&dev_b);
+        gfx::Buffer* wb_b = nullptr;
+        expect(constant_white_color_buffer(wb_b) && wb_b != nullptr && wb_b != wb_a1,
+               "23a: switching device creates a new persistent white buffer on dev_b");
+        expect_eq(dev_b.create_buffer_calls, 1, "23a: dev_b created 1 white buffer");
+
+        set_device_for_test(&dev_a);
+        gfx::Buffer* wb_a3 = nullptr;
+        expect(constant_white_color_buffer(wb_a3) && wb_a3 != nullptr,
+               "23a: switching back to dev_a recreates persistent white buffer");
+        expect_eq(dev_a.create_buffer_calls, cb_a0 + 2, "23a: dev_a created a fresh white buffer after switch");
+
+        // Fallback to 1-stream kWhiteAttribs when constant_white_color_buffer fails create_buffer.
+        auto make_simple_sprite_mat = [&](CountingDevice& d) -> std::pair<Shader*, Material*> {
+            auto* sh = new Shader();
+            sh->data = std::make_shared<ShaderData>();
+            sh->data->ok = true;
+            SubShader sub;
+            ShaderPass pass;
+            pass.type = 0;
+            ProgramVariant vs, ps;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(d.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            vs.canonical_object_transform = true;
+            CBLayout cb0;
+            cb0.slot = 0;
+            cb0.size = 64;
+            CBParam o2w;
+            o2w.prop = property_id("unity_ObjectToWorld");
+            o2w.name = "unity_ObjectToWorld";
+            o2w.offset = 0;
+            o2w.type = 0;
+            o2w.rows = 4;
+            o2w.columns = 4;
+            o2w.matrix = true;
+            cb0.params.push_back(o2w);
+            vs.cbs.push_back(cb0);
+            ps.materialized = true;
+            ps.program = std::shared_ptr<gfx::Program>(d.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            TexBinding tb;
+            tb.prop = property_id("_MainTex");
+            tb.slot = 0;
+            tb.dim = 2;
+            ps.textures.push_back(tb);
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps));
+            sub.passes.push_back(std::move(pass));
+            sh->data->subshaders.push_back(std::move(sub));
+            auto* mat = new Material();
+            mat->shader = sh;
+            return {sh, mat};
+        };
+
+        auto [sh23, mat23] = make_simple_sprite_mat(dev_a);
+        auto* tex23 = new Texture2D();
+        tex23->width = 16;
+        tex23->height = 16;
+        tex23->texture_format = 4;
+        tex23->pixels.assign(16u * 16u * 4u, 255u);
+        tex23->dirty = true;
+        tex23->gpu();
+
+        auto* sp_w = make_quad_sprite(tex23);
+        sp_w->rect = {0, 0, 16, 16};
+        sp_w->pixels_per_unit = 16.0f;
+        sp_w->recompute_bounds();
+
+        auto* cam_go23 = new GameObject();
+        auto* cam_t23 = new Transform();
+        cam_t23->local_position = {0, 0, -10};
+        cam_go23->add_component(cam_t23);
+        auto* cam23 = new Camera();
+        cam23->orthographic = true;
+        cam23->orthographic_size = 50.0f;
+        cam23->culling_mask = 1u << 11;
+        cam_go23->add_component(cam23);
+
+        auto* go_single = new GameObject();
+        go_single->layer = 11;
+        auto* t_single = new Transform();
+        go_single->add_component(t_single);
+        auto* sr_single = make_sprite_renderer(go_single, sp_w, mat23);
+
+        auto is_unified_tinted_layout = [&](const CountingDevice& d) -> bool {
+            return d.last_stream_count == 2 && d.last_attrib_count == 3 && d.last_attribs.size() == 3 &&
+                   d.last_attribs[0].semantic == gfx::Semantic::Position && d.last_attribs[0].stream == 0 &&
+                   d.last_attribs[1].semantic == gfx::Semantic::TexCoord && d.last_attribs[1].stream == 0 &&
+                   d.last_attribs[2].semantic == gfx::Semantic::Color && d.last_attribs[2].stream == 1 &&
+                   d.last_attribs[2].offset == 0 && d.last_stream1.stride == 0;
+        };
+
+        // White singleton draw uses unified 2-stream kTintedAttribs + persistent white buffer + kSemanticMaskValid.
+        sr_single->color = {1.0f, 1.0f, 1.0f, 1.0f};
+        player::state.frame_count = 500;
+        dev_a.draw_calls = 0;
+        render_camera_scene_components(cam23, 500);
+        expect_eq(dev_a.draw_calls, 1, "23a: white singleton emits 1 draw");
+        expect(is_unified_tinted_layout(dev_a), "23a: white singleton uses unified 2-stream kTintedAttribs");
+        expect(dev_a.last_stream1.buffer == wb_a3 && dev_a.last_stream1.offset == 0u,
+               "23a: white singleton binds cached persistent white buffer at offset 0");
+        expect((dev_a.last_present_semantics & gfx::DrawCall::kSemanticMaskValid) != 0,
+               "23a: white singleton sets kSemanticMaskValid");
+
+        // Tinted singleton draw uses exact same 2-stream kTintedAttribs layout.
+        sr_single->color = {0.25f, 0.5f, 0.75f, 1.0f};
+        player::state.frame_count = 501;
+        dev_a.draw_calls = 0;
+        render_camera_scene_components(cam23, 501);
+        expect_eq(dev_a.draw_calls, 1, "23a: tinted singleton emits 1 draw");
+        expect(is_unified_tinted_layout(dev_a), "23a: tinted singleton uses identical 2-stream kTintedAttribs");
+        expect(dev_a.last_stream1.buffer != wb_a3, "23a: tinted singleton binds transient ring color buffer");
+
+        // Batched white sprites (submit_sprite_batch_buffers) also set kSemanticMaskValid and unified 2-stream layout.
+        auto* go_pair = new GameObject();
+        go_pair->layer = 11;
+        auto* t_pair = new Transform();
+        t_pair->local_position = {3.0f, 0.0f, 0.0f};
+        go_pair->add_component(t_pair);
+        auto* sr_pair = make_sprite_renderer(go_pair, sp_w, mat23);
+        sr_single->color = sr_pair->color = {1.0f, 1.0f, 1.0f, 1.0f};
+        player::state.frame_count = 502;
+        dev_a.draw_calls = 0;
+        render_camera_scene_components(cam23, 502);
+        expect_eq(dev_a.draw_calls, 1, "23a: white pair batches into 1 draw");
+        expect(is_unified_tinted_layout(dev_a), "23a: white batch uses unified 2-stream kTintedAttribs");
+        expect((dev_a.last_present_semantics & gfx::DrawCall::kSemanticMaskValid) != 0,
+               "23a: submit_sprite_batch_buffers sets kSemanticMaskValid");
+
+        // Fallback to 1-stream kWhiteAttribs when persistent white buffer allocation fails on a fresh device.
+        sr_pair->enabled = false;
+        set_device_for_test(&dev_b);
+        // Switch back to a fresh CountingDevice whose white buffer creation fails after geometry upload.
+        CountingDevice dev_fail;
+        set_device_for_test(&dev_fail);
+        auto [sh_f, mat_f] = make_simple_sprite_mat(dev_fail);
+        sr_single->set_shared_material(0, mat_f);
+        // Pre-upload sprite GPU geometry before arming create_buffer failure for the white buffer.
+        gfx::Buffer *gvb = nullptr, *gib = nullptr;
+        uint32_t gvoff = 0, gioff = 0;
+        expect(sp_w->ensure_gpu_geometry(gvb, gvoff, gib, gioff), "23a: pre-upload sprite geometry on dev_fail");
+        dev_fail.fail_create_buffer_at = 1;
+        dev_fail.draw_calls = 0;
+        player::state.frame_count = 503;
+        render_camera_scene_components(cam23, 503);
+        expect_eq(dev_fail.draw_calls, 1, "23a: fallback white draw still emits 1 draw");
+        expect_eq(dev_fail.last_stream_count, 1, "23a: falls back to 1-stream kWhiteAttribs if white buffer fails");
+        expect_eq(dev_fail.last_attrib_count, 2, "23a: fallback white draw uses 2 attribs (Pos, UV)");
+        sr_single->set_shared_material(0, mat23);
+        set_device_for_test(&dev_a);
+
+        // (b) upload_transient_constant_color 64-entry cache: dedup, 65th-color FIFO eviction, epoch/frame rollover.
+        {
+            end_transient_ring_frame_for_test();
+            gfx::Buffer* bufs64[64]{};
+            uint32_t offs64[64]{};
+            const int w_start = dev_a.write_buffer_calls;
+            for (int k = 0; k < 64; ++k) {
+                const Color c{float(k) / 64.0f, 0.25f, 0.5f, 1.0f};
+                expect(upload_transient_constant_color(c, bufs64[k], offs64[k]) && bufs64[k] != nullptr,
+                       "23b: 64-color fill upload succeeds");
+            }
+            expect_eq(dev_a.write_buffer_calls, w_start + 64, "23b: 64 distinct colors perform 64 ring writes");
+
+            // Re-query all 64 distinct colors in reverse order -> 0 extra writes, exact offset match.
+            const int w_after_fill = dev_a.write_buffer_calls;
+            for (int k = 63; k >= 0; --k) {
+                const Color c{float(k) / 64.0f, 0.25f, 0.5f, 1.0f};
+                gfx::Buffer* b = nullptr;
+                uint32_t off = 0;
+                expect(upload_transient_constant_color(c, b, off), "23b: cached color lookup succeeds");
+                expect(b == bufs64[k] && off == offs64[k], "23b: all 64 colors hit exact cached ring slot");
+            }
+            expect_eq(dev_a.write_buffer_calls, w_after_fill, "23b: re-querying all 64 colors performs 0 ring writes");
+
+            // 65th distinct color evicts oldest (color #0); colors #1..#63 remain cached!
+            const Color c65{1.0f, 0.75f, 0.25f, 0.5f};
+            gfx::Buffer* b65 = nullptr;
+            uint32_t off65 = 0;
+            expect(upload_transient_constant_color(c65, b65, off65) && b65 != nullptr,
+                   "23b: 65th distinct color uploads cleanly");
+            expect_eq(dev_a.write_buffer_calls, w_after_fill + 1, "23b: 65th color writes once");
+
+            for (int k = 1; k < 64; ++k) {
+                const Color c{float(k) / 64.0f, 0.25f, 0.5f, 1.0f};
+                gfx::Buffer* b = nullptr;
+                uint32_t off = 0;
+                expect(upload_transient_constant_color(c, b, off) && b == bufs64[k] && off == offs64[k],
+                       "23b: colors 1..63 stay cached after 65th color evicts color 0");
+            }
+            expect_eq(dev_a.write_buffer_calls, w_after_fill + 1,
+                      "23b: querying colors 1..63 after eviction performs 0 extra writes");
+
+            // Color #0 was evicted -> re-uploading it writes a fresh slot.
+            const Color c0{0.0f, 0.25f, 0.5f, 1.0f};
+            gfx::Buffer* b0_new = nullptr;
+            uint32_t off0_new = 0;
+            expect(upload_transient_constant_color(c0, b0_new, off0_new) && b0_new != nullptr,
+                   "23b: evicted color 0 re-uploads cleanly");
+            expect_eq(dev_a.write_buffer_calls, w_after_fill + 2, "23b: evicted color 0 writes once");
+            expect(off0_new != offs64[0], "23b: re-uploaded color 0 lands at a fresh offset");
+
+            // Frame/ring end invalidates cache completely.
+            end_transient_ring_frame_for_test();
+            const int w_post_frame = dev_a.write_buffer_calls;
+            gfx::Buffer* b65_next = nullptr;
+            uint32_t off65_next = 0;
+            expect(upload_transient_constant_color(c65, b65_next, off65_next) && b65_next != nullptr,
+                   "23b: upload after frame rollover succeeds");
+            expect_eq(dev_a.write_buffer_calls, w_post_frame + 1,
+                      "23b: frame rollover invalidates 64-entry constant color cache");
+        }
+
+        // (c) StaticSpriteBatchCache capacity (>128 runs, testing 160 runs) + promoted-run validation correctness.
+        {
+            sr_single->enabled = false;
+            sr_pair->enabled = false;
+            clear_static_sprite_batches();
+            set_sprite_static_batch_for_test(1);
+
+            // Build 160 distinct promoted static runs separated by alternating textures (A/B) so each pair
+            // forms its own distinct StaticSpriteBatchCache entry (160 > old 128 cap, <= new 256 cap).
+            auto* tex_cap_b = new Texture2D();
+            tex_cap_b->width = 16;
+            tex_cap_b->height = 16;
+            tex_cap_b->texture_format = 4;
+            tex_cap_b->pixels.assign(16u * 16u * 4u, 180u);
+            tex_cap_b->dirty = true;
+            tex_cap_b->gpu();
+            auto* sp_cap_a = make_quad_sprite(tex23);
+            sp_cap_a->rect = {0, 0, 16, 16};
+            sp_cap_a->pixels_per_unit = 16.0f;
+            sp_cap_a->recompute_bounds();
+            auto* sp_cap_b = make_quad_sprite(tex_cap_b);
+            sp_cap_b->rect = {0, 0, 16, 16};
+            sp_cap_b->pixels_per_unit = 16.0f;
+            sp_cap_b->recompute_bounds();
+
+            constexpr int kRuns = 160;
+            std::vector<GameObject*> cap_gos;
+            std::vector<Transform*> cap_ts;
+            std::vector<SpriteRenderer*> cap_srs;
+            cap_gos.reserve(kRuns * 2);
+            cap_ts.reserve(kRuns * 2);
+            cap_srs.reserve(kRuns * 2);
+            for (int r = 0; r < kRuns; ++r) {
+                Sprite* sp = (r & 1) ? sp_cap_b : sp_cap_a;
+                for (int m = 0; m < 2; ++m) {
+                    auto* g = new GameObject();
+                    g->layer = 11;
+                    auto* t = new Transform();
+                    t->local_position = {float(m) * 2.0f, float(r) * 0.1f, 0.0f};
+                    g->add_component(t);
+                    auto* s = make_sprite_renderer(g, sp, mat23);
+                    s->sorting_order = r * 2 + m;
+                    cap_gos.push_back(g);
+                    cap_ts.push_back(t);
+                    cap_srs.push_back(s);
+                }
+            }
+
+            // Frame 1: track all 160 runs; Frame 2: promote all 160 runs; Frame 3: all 160 hit promoted cache (0 writes!).
+            for (int f = 600; f <= 601; ++f) {
+                player::state.frame_count = f;
+                dev_a.draw_calls = 0;
+                dev_a.write_buffer_calls = 0;
+                render_camera_scene_components(cam23, f);
+                expect_eq(dev_a.draw_calls, kRuns, "23c: 160 pairs emit 160 batched draws");
+            }
+            player::state.frame_count = 602;
+            dev_a.draw_calls = 0;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 602);
+            expect_eq(dev_a.draw_calls, kRuns, "23c: frame 3 renders all 160 promoted runs in 160 draws");
+            expect_eq(dev_a.write_buffer_calls, 0,
+                      "23c: >128 promoted runs (160) stay resident with 0 transient buffer writes");
+
+            for (auto* s : cap_srs) s->enabled = false;
+
+            // Promoted-run validation on override_geometry, simplify_tight_mesh, color, transform, and sr_after.
+            auto* sp_mut = new Sprite();
+            sp_mut->texture = tex23;
+            sp_mut->rect = {0, 0, 16, 16};
+            sp_mut->texture_rect = {0, 0, 16, 16};
+            sp_mut->pixels_per_unit = 16.0f;
+            sp_mut->uv_transform = {16.0f, 8.0f, 16.0f, 8.0f};
+            // Build a 6-vertex planar tight mesh (valid for simplify_tight_mesh(4)).
+            sp_mut->positions = {
+                {-0.5f, -0.5f, 0.0f}, {-0.5f, 0.5f, 0.0f}, {0.0f, 0.5f, 0.0f},
+                { 0.5f,  0.5f, 0.0f}, { 0.5f,-0.5f, 0.0f}, {0.0f,-0.5f, 0.0f},
+            };
+            sp_mut->uvs = {
+                {0.0f, 0.0f}, {0.0f, 1.0f}, {0.5f, 1.0f},
+                {1.0f, 1.0f}, {1.0f, 0.0f}, {0.5f, 0.0f},
+            };
+            sp_mut->indices = {0, 1, 2, 0, 2, 5, 5, 2, 3, 5, 3, 4};  // 12 indices per sprite
+            sp_mut->recompute_bounds();
+
+            GameObject* v_gos[3]{};
+            Transform* v_ts[3]{};
+            SpriteRenderer* v_srs[3]{};
+            for (int k = 0; k < 3; ++k) {
+                v_gos[k] = new GameObject();
+                v_gos[k]->layer = 11;
+                v_ts[k] = new Transform();
+                v_ts[k]->local_position = {float(k) * 2.0f, 0.0f, 0.0f};
+                v_gos[k]->add_component(v_ts[k]);
+                v_srs[k] = make_sprite_renderer(v_gos[k], sp_mut, mat23);
+                v_srs[k]->sorting_order = 1000 + k;
+                v_srs[k]->enabled = (k < 2);
+            }
+
+            // Promote 2-sprite run on frames 610..611, hit on 612 (24 indices, 0 writes).
+            for (int f = 610; f <= 611; ++f) {
+                player::state.frame_count = f;
+                render_camera_scene_components(cam23, f);
+            }
+            player::state.frame_count = 612;
+            dev_a.draw_calls = 0;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 612);
+            expect_eq(dev_a.draw_calls, 1, "23c: promoted 2-sprite run emits 1 draw");
+            expect_eq(dev_a.write_buffer_calls, 0, "23c: promoted 2-sprite run hits with 0 writes");
+            expect_eq(dev_a.last_index_count, 24u, "23c: 2x 12-index tight sprites = 24 indices");
+
+            // 1) simplify_tight_mesh bumps geo_ver -> immediately invalidates promoted batch -> 12 indices!
+            expect(sp_mut->simplify_tight_mesh(4), "23c: simplify_tight_mesh collapses 6-vert mesh to 4-vert quad");
+            player::state.frame_count = 613;
+            dev_a.draw_calls = 0;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 613);
+            expect_eq(dev_a.draw_calls, 1, "23c: simplify_tight_mesh invalidates promoted batch (1 dynamic draw)");
+            expect(dev_a.write_buffer_calls >= 2, "23c: simplify_tight_mesh triggers fresh geometry upload");
+            expect_eq(dev_a.last_index_count, 12u, "23c: simplified 2-quad batch draws 12 indices");
+
+            // Re-promote simplified run on frame 614, hit on 615 (0 writes).
+            player::state.frame_count = 614;
+            render_camera_scene_components(cam23, 614);
+            player::state.frame_count = 615;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 615);
+            expect_eq(dev_a.write_buffer_calls, 0, "23c: simplified run re-promotes and hits with 0 writes");
+
+            // 2) override_geometry bumps geo_ver -> immediately invalidates promoted batch -> 6 indices (2 triangles)!
+            const Vector2 tri_v[3] = {{0.0f, 0.0f}, {0.0f, 16.0f}, {16.0f, 16.0f}};
+            const uint16_t tri_i[3] = {0, 1, 2};
+            expect(sp_mut->override_geometry(tri_v, 3, tri_i, 3), "23c: override_geometry succeeds");
+            player::state.frame_count = 616;
+            dev_a.draw_calls = 0;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 616);
+            expect_eq(dev_a.draw_calls, 1, "23c: override_geometry invalidates promoted batch");
+            expect(dev_a.write_buffer_calls >= 2, "23c: override_geometry uploads new geometry");
+            expect_eq(dev_a.last_index_count, 6u, "23c: 2x 3-index overridden sprites = 6 indices");
+
+            // Re-promote on frame 617, hit on 618 (0 writes).
+            player::state.frame_count = 617;
+            render_camera_scene_components(cam23, 617);
+            player::state.frame_count = 618;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 618);
+            expect_eq(dev_a.write_buffer_calls, 0, "23c: overridden run re-promotes and hits with 0 writes");
+
+            // 3) Color change invalidates promoted run immediately.
+            v_srs[1]->color = {0.5f, 0.5f, 1.0f, 1.0f};
+            player::state.frame_count = 619;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 619);
+            expect(dev_a.write_buffer_calls >= 2, "23c: color change invalidates promoted batch");
+
+            // Re-promote on frame 620, hit on 621 (0 writes).
+            player::state.frame_count = 620;
+            render_camera_scene_components(cam23, 620);
+            player::state.frame_count = 621;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 621);
+            expect_eq(dev_a.write_buffer_calls, 0, "23c: recolored run re-promotes and hits with 0 writes");
+
+            // 4) Transform change invalidates promoted run immediately.
+            v_ts[0]->local_position = {0.5f, 1.0f, 0.0f};
+            v_ts[0]->mark_transform_changed();
+            player::state.frame_count = 622;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 622);
+            expect(dev_a.write_buffer_calls >= 2, "23c: transform change invalidates promoted batch");
+
+            // Re-promote on frame 623, hit on 624 (0 writes).
+            player::state.frame_count = 623;
+            render_camera_scene_components(cam23, 623);
+            player::state.frame_count = 624;
+            dev_a.write_buffer_calls = 0;
+            render_camera_scene_components(cam23, 624);
+            expect_eq(dev_a.write_buffer_calls, 0, "23c: moved run re-promotes and hits with 0 writes");
+
+            // 5) sr_after becoming compatible extends the 2-sprite run to 3 sprites (9 indices) immediately.
+            v_srs[2]->enabled = true;
+            player::state.frame_count = 625;
+            dev_a.draw_calls = 0;
+            render_camera_scene_components(cam23, 625);
+            expect_eq(dev_a.draw_calls, 1, "23c: sr_after becoming compatible merges into 1 draw");
+            expect_eq(dev_a.last_index_count, 9u, "23c: merged 3-sprite run draws 9 indices");
+
+            clear_static_sprite_batches();
+            for (int k = 0; k < 3; ++k) {
+                retire_object(v_srs[k]);
+                retire_object(v_ts[k]);
+                retire_object(v_gos[k]);
+            }
+            for (size_t k = 0; k < cap_srs.size(); ++k) {
+                retire_object(cap_srs[k]);
+                retire_object(cap_ts[k]);
+                retire_object(cap_gos[k]);
+            }
+            for (Object* o : std::vector<Object*>{sp_mut, sp_cap_a, sp_cap_b, tex_cap_b}) retire_object(o);
+        }
+
+        clear_static_sprite_batches();
+        set_device_for_test(nullptr);
+        for (Object* o : std::vector<Object*>{sr_pair, t_pair, go_pair, sr_single, t_single, go_single, cam23,
+                                              cam_t23, cam_go23, sp_w, tex23, mat23, sh23, mat_f, sh_f})
             retire_object(o);
         flush_graveyard();
     }

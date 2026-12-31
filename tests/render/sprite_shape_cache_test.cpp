@@ -326,13 +326,18 @@ RADICAL_TEST_MAIN() {
     expect(ss->gpu_geo_.ready && ss->gpu_geo_.vb.valid() && ss->gpu_geo_.ib.valid(),
            "gpu_geo_ is populated after first draw");
     if (dev.draws.size() == 2) {
-        expect_eq(dev.draws[0].stream_count, 1, "white fill segment uses 1 stream (no constant color stream)");
+        expect_eq(dev.draws[0].stream_count, 2, "white fill segment uses unified 2-stream layout (PosUv + white Color)");
         expect_eq(dev.draws[0].vb0_stride, uint32_t(20), "white fill segment stride is 20 bytes (pos+uv)");
+        expect_eq(dev.draws[0].vb1_stride, uint32_t(0), "white fill segment constant color stream has stride 0");
+        expect(dev.draws[0].vb1 != nullptr && dev.draws[0].vb1_offset == 0u,
+               "white fill segment binds persistent white color buffer at offset 0");
         expect_eq(dev.draws[0].vb0_offset % 16u, 0u, "fill segment VB offset is 16-byte aligned");
         expect_eq(dev.draws[0].index_count, 3u, "fill segment draws 3 indices");
         expect(dev.draws[0].ps_tex0 == tex_fill->gpu(), "fill segment binds fill_texture");
 
-        expect_eq(dev.draws[1].stream_count, 1, "white edge segment uses 1 stream");
+        expect_eq(dev.draws[1].stream_count, 2, "white edge segment uses unified 2-stream layout");
+        expect(dev.draws[1].vb1 == dev.draws[0].vb1 && dev.draws[1].vb1_stride == 0u,
+               "white edge segment shares persistent white color buffer");
         expect_eq(dev.draws[1].vb0_stride, uint32_t(20), "edge segment stride is 20 bytes (pos+uv)");
         expect_eq(dev.draws[1].vb0_offset % 16u, 0u, "edge segment VB offset is 16-byte aligned after odd-vertex fill");
         expect_eq(dev.draws[1].vb0_offset - dev.draws[0].vb0_offset, 64u, "3x20=60 bytes padded to 64 for segment 1");

@@ -517,6 +517,9 @@ bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes
 uint64_t transient_ring_epoch(gfx::BufferKind kind);
 // Test-only: runs the transient rings' end-of-frame transition on the current device.
 void end_transient_ring_frame_for_test();
+// Returns a lazily-created persistent 16-byte immutable {1, 1, 1, 1} vertex buffer for the
+// current device, suitable for binding as a stride-0 constant white color stream.
+bool constant_white_color_buffer(gfx::Buffer*& out_buf);
 // Uploads (or reuses within the current frame's active vertex ring) a single 16-byte Color
 // suitable for binding as a stride-0 constant vertex color stream.
 bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset);
