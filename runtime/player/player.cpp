@@ -2694,10 +2694,12 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
                 rt->parent = p;
                 old->parent = nullptr;
                 bump_transform_reparent_generation();
+                if (rt->physics_subtree_count > 0) bump_physics2d_reparent_generation();
             }
             rt->children = std::move(old->children);
             if (!rt->children.empty()) {
                 bump_transform_reparent_generation();
+                if (rt->physics_subtree_count > 0) bump_physics2d_reparent_generation();
             }
             bool need_bone_watch = old_bone_watched;
             for (Transform* ch : rt->children) {
@@ -4049,7 +4051,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             dst_ch->attach_parent_direct(dst_t);
             dst_t->children.push_back(dst_ch);
         }
-        if (!dst_t->children.empty()) bump_transform_reparent_generation();
+        if (!dst_t->children.empty()) {
+            bump_transform_reparent_generation();
+            if (dst_t->physics_subtree_count > 0) bump_physics2d_reparent_generation();
+        }
     }
 
     auto* new_root_go = static_cast<GameObject*>(clone_map.find_or_null(root_go));
@@ -4063,7 +4068,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             if (pos && rot) {
                 new_root_t->attach_parent_direct(parent);
                 parent->children.push_back(new_root_t);
-                if (new_root_t->physics_subtree_count > 0) bump_physics_transform_change_generation();
+                if (new_root_t->physics_subtree_count > 0) {
+                    bump_physics_transform_change_generation();
+                    bump_physics2d_reparent_generation();
+                }
                 parent->bump_subtree_structure();
                 bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D

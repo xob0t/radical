@@ -310,6 +310,7 @@ Object* load_transform(ser::ObjectHandle h) {
     t->attach_parent_direct(fast_object_cast<Transform>(load(h.file, d.father)));
     if (t->parent) {
         bump_transform_reparent_generation();
+        bump_physics2d_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
         bump_physics3d_reparent_generation();
 #endif
@@ -346,6 +347,7 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     t->attach_parent_direct(fast_object_cast<Transform>(load(h.file, d.father)));
     if (t->parent) {
         bump_transform_reparent_generation();
+        bump_physics2d_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
         bump_physics3d_reparent_generation();
 #endif
@@ -962,6 +964,7 @@ bool load_scene_file(ser::SerializedFile* f, const std::string& scene_path, Load
             pt.tf->attach_parent_direct(fast_object_cast<Transform>(load(f, pt.father)));
             if (pt.tf->parent) {
                 bump_transform_reparent_generation();
+                bump_physics2d_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
                 bump_physics3d_reparent_generation();
 #endif

@@ -168,6 +168,26 @@ public:
     uint64_t subtree_check_live_gen = 0;
     uint64_t subtree_check_reparent_gen = 0;
     uint64_t subtree_check_move_gen = 0;
+    // Cached ancestor-chain properties above this body's Transform (for write_pose / write_visual_pose),
+    // keyed on parent->transform_version (depth 1) or physics_transform_change_generation (depth >= 2)
+    // and physics2d_reparent_generation().
+    struct ParentChainCache {
+        const Transform* parent = nullptr;
+        uint64_t reparent_gen = 0;
+        uint64_t phys_gen = 0;
+        uint64_t parent_ver = 0;
+        uint64_t max_version = 0;
+        Vector3 single_pos{0, 0, 0};
+        bool valid = false;
+        bool depth_one = false;
+        bool rigid_2d = false;
+        bool uniform_pos_3d = false;
+        bool any_3d_rot = false;
+        bool pure_trans = false;
+        bool has_zero_below = false;
+        bool has_zero_above = false;
+        uint8_t nonzero_pos_count = 0;
+    } parent_chain;
     int32_t synced_go_id = 0;     // game_object->instance_id at last body sync (detects add_component moves)
     size_t registry_index = SIZE_MAX;
 };
@@ -234,6 +254,8 @@ public:
     bool doomed = false;
     // Participated in an IgnoreCollision(..., true) pair: on_retire() purges g_ignored entries for this collider.
     bool has_ignored = false;
+    // Queued in world.cpp's g_shape_dirty_colliders for incremental pose_sync().
+    bool shape_dirty = false;
     int32_t built_layer = -1;
     // The material in force (collider's, else the body's, else the project default), resolved at build.
     float friction = 0.4f, bounciness = 0.0f;
@@ -249,7 +271,7 @@ public:
     struct BelowBody {
         const Transform* body_t = nullptr;
         uint64_t version = 0;      // the greatest transform_version among them
-        uint64_t reparent_gen = 0;  // transform_reparent_generation() when kept
+        uint64_t reparent_gen = 0;  // physics2d_reparent_generation() when kept
         Vector3 p{}, ex{}, ey{};
         bool valid = false;
     } below_body;

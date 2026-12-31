@@ -9111,6 +9111,427 @@ RADICAL_TEST_MAIN() {
         }
     }
 
+    // 47. Incremental shape-dirty / layer-dirty / pooled structural pose_sync(), non-physics reparent isolation,
+    //     and parented write_pose() / write_visual_pose() ParentChainCache bit-exact parity.
+    {
+        auto quat_z_deg = [](float deg) -> Quaternion {
+            const float half = deg * 0.5f * (3.14159265359f / 180.0f);
+            return {0.0f, 0.0f, std::sin(half), std::cos(half)};
+        };
+        auto bits_eq = [](float a, float b) {
+            uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &a, sizeof(ba));
+            std::memcpy(&bb, &b, sizeof(bb));
+            return ba == bb;
+        };
+
+        // 47a. Shape edits (deferred collider_changed, immediate collider_changed, direct c->changed) on 1 collider
+        //      among 100 bodies+colliders run 0 full scans, visit only that 1 collider, and match uncached bit-for-bit.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(true);
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = true;
+            const ContactFilter all_filter{};
+
+            std::vector<GameObject*> scene_gos;
+            Collider2D* target_col = nullptr;
+            GameObject* target_go = nullptr;
+            for (int i = 0; i < 100; i++) {
+                GameObject* go = make_go("bg_100", {float(i) * 5.0f, 0.0f, 0.0f});
+                add_body(go, 2);  // Static Rigidbody2D
+                Collider2D* col = add_box(go, {1.0f, 1.0f});
+                scene_gos.push_back(go);
+                if (i == 42) {
+                    target_go = go;
+                    target_col = col;
+                }
+            }
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+
+            const uint64_t full0 = pose_sync_full_walks_for_test();
+            const uint64_t visits0 = pose_sync_dirty_visits_for_test();
+
+            // (i) Deferred shape change (Animator path: collider_changed(c, false) -> apply_pending_shapes + pose_sync).
+            target_col->size = {4.0f, 1.0f};
+            collider_changed(target_col, false, true);
+            sync_transforms();
+            const uint64_t full1 = pose_sync_full_walks_for_test();
+            const uint64_t visits1 = pose_sync_dirty_visits_for_test();
+            auto ov_wide = overlap_point({42.0f * 5.0f + 1.5f, 0.0f}, all_filter);
+            expect(full1 == full0 && (visits1 - visits0) == 1 && ov_wide.size() == 1 && ov_wide[0] == target_col,
+                   ("47a: deferred collider_changed on 1/100 colliders runs 0 full scans and 1 visit (full=" +
+                    std::to_string(full1 - full0) + ", visits=" + std::to_string(visits1 - visits0) + ")")
+                       .c_str());
+
+            // (ii) Immediate shape change (script path: collider_changed(c, true)).
+            target_col->size = {1.0f, 1.0f};
+            collider_changed(target_col, true);
+            sync_transforms();
+            const uint64_t full2 = pose_sync_full_walks_for_test();
+            const uint64_t visits2 = pose_sync_dirty_visits_for_test();
+            auto ov_narrow = overlap_point({42.0f * 5.0f + 1.5f, 0.0f}, all_filter);
+            expect(full2 == full0 && (visits2 - visits1) == 1 && ov_narrow.empty(),
+                   ("47a: immediate collider_changed on 1/100 colliders runs 0 full scans and 1 visit (full=" +
+                    std::to_string(full2 - full0) + ", visits=" + std::to_string(visits2 - visits1) + ")")
+                       .c_str());
+
+            // (iii) Direct Collider2D::changed() without rebuild_shape (material/body_changed path).
+            target_col->size = {6.0f, 1.0f};
+            target_col->changed();
+            sync_transforms();
+            const uint64_t full3 = pose_sync_full_walks_for_test();
+            const uint64_t visits3 = pose_sync_dirty_visits_for_test();
+            auto ov_direct = overlap_point({42.0f * 5.0f + 2.5f, 0.0f}, all_filter);
+            expect(full3 == full0 && (visits3 - visits2) == 1 && ov_direct.size() == 1 && ov_direct[0] == target_col,
+                   ("47a: direct c->changed() on 1/100 colliders runs 0 full scans, 1 visit, and rebuilds shape (full=" +
+                    std::to_string(full3 - full0) + ", visits=" + std::to_string(visits3 - visits2) + ")")
+                       .c_str());
+
+            // (iv) Deduplication when the same collider is both transform-dirty and shape-dirty in one sync.
+            target_go->transform()->set_position({42.0f * 5.0f, 2.0f, 0.0f});
+            target_col->size = {2.0f, 2.0f};
+            target_col->changed();
+            sync_transforms();
+            const uint64_t full4 = pose_sync_full_walks_for_test();
+            const uint64_t visits4 = pose_sync_dirty_visits_for_test();
+            // 1 body + 1 collider = 2 visits (collider deduplicated, not visited twice).
+            auto ov_both = overlap_point({42.0f * 5.0f + 0.75f, 2.5f}, all_filter);
+            expect(full4 == full0 && (visits4 - visits3) == 2 && ov_both.size() == 1 && ov_both[0] == target_col,
+                   ("47a: combined transform-dirty + shape-dirty deduplicates collider visit (full=" +
+                    std::to_string(full4 - full0) + ", visits=" + std::to_string(visits4 - visits3) + ")")
+                       .c_str());
+
+            for (size_t i = scene_gos.size(); i-- > 0;) destroy(scene_gos[i]);
+            flush_graveyard();
+
+            // Parity check: cache ON vs cache OFF across shape edits + contacts matches bit-for-bit.
+            struct ShapeParitySnap {
+                Vector3 pos;
+                int enters = 0;
+                int exits = 0;
+                size_t overlap_count = 0;
+            };
+            auto run_shape_parity = [&](bool cache_enabled) -> std::vector<ShapeParitySnap> {
+                begin();
+                set_substep_cache_enabled_for_test(cache_enabled);
+                settings().gravity = {0.0f, -9.81f};
+                settings().auto_sync_transforms = true;
+                GameObject* floor = make_go("sp_floor", {0.0f, 0.0f, 0.0f});
+                Collider2D* fcol = add_box(floor, {2.0f, 1.0f});
+                GameObject* ball = make_go("sp_ball", {0.0f, 2.0f, 0.0f});
+                add_body(ball, 0);
+                add_circle(ball, 0.5f);
+                GameObject* trig = make_go("sp_trig", {0.0f, 1.0f, 0.0f});
+                Collider2D* tcol = add_box(trig, {0.5f, 0.5f}, true);
+                std::vector<ShapeParitySnap> out;
+                for (int s = 0; s < 15; s++) {
+                    if (s == 3) {
+                        tcol->size = {4.0f, 4.0f};
+                        collider_changed(tcol, false, true);
+                    } else if (s == 7) {
+                        fcol->size = {6.0f, 1.5f};
+                        fcol->changed();
+                    } else if (s == 11) {
+                        tcol->size = {0.2f, 0.2f};
+                        collider_changed(tcol, true);
+                    }
+                    g_seen.clear();
+                    simulate(1.0f / 60.0f);
+                    int enters = 0, exits = 0;
+                    for (const Event& e : g_seen) {
+                        if (e.kind == EventKind::TriggerEnter || e.kind == EventKind::CollisionEnter) enters++;
+                        if (e.kind == EventKind::TriggerExit || e.kind == EventKind::CollisionExit) exits++;
+                    }
+                    auto ov = overlap_point({0.0f, 1.0f}, all_filter);
+                    out.push_back({ball->transform()->position(), enters, exits, ov.size()});
+                }
+                destroy(trig);
+                destroy(ball);
+                destroy(floor);
+                flush_graveyard();
+                return out;
+            };
+            const auto sp_ref = run_shape_parity(false);
+            const auto sp_opt = run_shape_parity(true);
+            bool sp_exact = sp_ref.size() == sp_opt.size();
+            for (size_t i = 0; sp_exact && i < sp_ref.size(); i++) {
+                sp_exact = bits_eq(sp_ref[i].pos.x, sp_opt[i].pos.x) && bits_eq(sp_ref[i].pos.y, sp_opt[i].pos.y) &&
+                           sp_ref[i].enters == sp_opt[i].enters && sp_ref[i].exits == sp_opt[i].exits &&
+                           sp_ref[i].overlap_count == sp_opt[i].overlap_count;
+            }
+            expect(sp_exact, "47a: incremental shape-dirty pose_sync matches uncached full scan bit-for-bit across contacts and queries");
+        }
+
+        // 47b. Retiring/destroying or disabling a collider while shape_dirty == true never dangles or crashes.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(true);
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = true;
+
+            GameObject* keep = make_go("keep_47b", {0.0f, 0.0f, 0.0f});
+            add_box(keep, {1.0f, 1.0f});
+            GameObject* doomed_go = make_go("doomed_47b", {5.0f, 0.0f, 0.0f});
+            Collider2D* doomed_col = add_box(doomed_go, {1.0f, 1.0f});
+            GameObject* dis_go = make_go("disabled_47b", {10.0f, 0.0f, 0.0f});
+            Collider2D* dis_col = add_box(dis_go, {1.0f, 1.0f});
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            const uint64_t full0 = pose_sync_full_walks_for_test();
+
+            // Mark both shape-dirty, then retire+free doomed_go AND disable dis_col before pose_sync runs.
+            doomed_col->size = {3.0f, 3.0f};
+            doomed_col->changed();
+            dis_col->size = {3.0f, 3.0f};
+            dis_col->changed();
+            expect(doomed_col->shape_dirty && dis_col->shape_dirty,
+                   "47b: live colliders set shape_dirty on changed()");
+
+            destroy(doomed_go);
+            flush_graveyard();
+            dis_col->enabled = false;
+            behaviour_enabled_changed(dis_col);
+            expect(!dis_col->shape_dirty, "47b: disabling collider clears shape_dirty cleanly");
+
+            sync_transforms();
+            simulate(1.0f / 60.0f);
+            expect(pose_sync_full_walks_for_test() == full0,
+                   "47b: retiring/destroying and disabling shape-dirty colliders runs safely with 0 full scans");
+
+            destroy(dis_go);
+            destroy(keep);
+            flush_graveyard();
+        }
+
+        // 47c. Pooled collider/body enable/disable, targeted bump_layer_generation_for(go), and non-physics
+        //      reparent/destroy trigger 0 pose_sync full scans while keeping queries & contacts accurate.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(true);
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = true;
+            const ContactFilter all_filter{};
+
+            std::vector<GameObject*> pool_bg;
+            for (int i = 0; i < 64; i++) {
+                GameObject* go = make_go("pool_bg", {float(i) * 4.0f, -20.0f, 0.0f});
+                add_body(go, 2);
+                add_box(go, {1.0f, 1.0f});
+                pool_bg.push_back(go);
+            }
+            GameObject* pooled_col_go = make_go("pooled_col", {0.0f, 5.0f, 0.0f});
+            Collider2D* pooled_col = add_box(pooled_col_go, {1.0f, 1.0f});
+            GameObject* pooled_enemy = make_go("pooled_enemy", {10.0f, 5.0f, 0.0f});
+            Rigidbody2D* pooled_rb = add_body(pooled_enemy, 1);
+            Collider2D* pooled_ecol = add_box(pooled_enemy, {1.0f, 1.0f});
+            GameObject* layer_go = make_go("layer_col", {20.0f, 5.0f, 0.0f}, 0);
+            Collider2D* layer_col = add_box(layer_go, {1.0f, 1.0f});
+            GameObject* visual_parent = make_go("vis_parent", {0.0f, 0.0f, 0.0f});
+            GameObject* visual_child = make_go("vis_child", {1.0f, 0.0f, 0.0f});
+            visual_child->transform()->set_parent(visual_parent->transform(), false);
+
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            const uint64_t full0 = pose_sync_full_walks_for_test();
+
+            // 1. Disable and re-enable a pooled Collider2D -> 0 full scans.
+            pooled_col->enabled = false;
+            behaviour_enabled_changed(pooled_col);
+            sync_transforms();
+            auto ov_off = overlap_point({0.0f, 5.0f}, all_filter);
+            pooled_col->enabled = true;
+            behaviour_enabled_changed(pooled_col);
+            sync_transforms();
+            auto ov_on = overlap_point({0.0f, 5.0f}, all_filter);
+            expect(pose_sync_full_walks_for_test() == full0 && ov_off.empty() && ov_on.size() == 1 &&
+                       ov_on[0] == pooled_col,
+                   "47c: disabling and re-enabling a pooled Collider2D runs 0 full scans and updates queries");
+
+            // 2. Deactivate and reactivate a pooled Rigidbody2D+Collider2D enemy -> 0 full scans.
+            pooled_enemy->set_active_self(false);
+            colliders_leaving(pooled_enemy, false);
+            mark_dirty(pooled_enemy);
+            sync_transforms();
+            auto ov_eoff = overlap_point({10.0f, 5.0f}, all_filter);
+            pooled_enemy->set_active_self(true);
+            mark_dirty(pooled_enemy);
+            sync_transforms();
+            auto ov_eon = overlap_point({10.0f, 5.0f}, all_filter);
+            expect(pose_sync_full_walks_for_test() == full0 && ov_eoff.empty() && ov_eon.size() == 1 &&
+                       ov_eon[0] == pooled_ecol && pooled_rb->body != nullptr,
+                   "47c: deactivating and reactivating a pooled Rigidbody2D+Collider2D runs 0 full scans");
+
+            // 3. Targeted layer change on a non-physics GameObject -> 0 pose_sync walks, 0 full scans, 0 step_cols rebuilds.
+            simulate(1.0f / 60.0f);
+            const uint64_t walks_vis0 = pose_sync_walks_for_test();
+            const uint64_t sc_rebuilds0 = step_cols_full_rebuilds_for_test();
+            visual_child->layer = 7;
+            bump_layer_generation_for(visual_child);
+            simulate(1.0f / 60.0f);
+            expect(pose_sync_walks_for_test() == walks_vis0 && pose_sync_full_walks_for_test() == full0 &&
+                       step_cols_full_rebuilds_for_test() == sc_rebuilds0,
+                   "47c: changing layer on a non-physics GameObject triggers 0 pose_sync walks, 0 full scans, and 0 step_cols rebuilds");
+
+            // 4. Targeted layer change on 1 live Collider2D GameObject -> 0 full scans, 1 visit, updates query mask.
+            const uint64_t visits_lay0 = pose_sync_dirty_visits_for_test();
+            layer_go->layer = 5;
+            bump_layer_generation_for(layer_go);
+            ContactFilter layer5_filter{};
+            layer5_filter.use_layer_mask = true;
+            layer5_filter.layer_mask = 1 << 5;
+            auto ov_l5 = overlap_point({20.0f, 5.0f}, layer5_filter);
+            sync_transforms();
+            const uint64_t visits_lay1 = pose_sync_dirty_visits_for_test();
+            expect(pose_sync_full_walks_for_test() == full0 && (visits_lay1 - visits_lay0) == 1 &&
+                       ov_l5.size() == 1 && ov_l5[0] == layer_col && layer_col->built_layer == 5,
+                   ("47c: targeted bump_layer_generation_for(go) on 1 collider runs 0 full scans, 1 visit, and updates query/built layer (visits=" +
+                    std::to_string(visits_lay1 - visits_lay0) + ")")
+                       .c_str());
+
+            // 5. Reparenting and destroying non-physics visual Transforms triggers 0 pose_sync walks / full scans.
+            const uint64_t walks_rep0 = pose_sync_walks_for_test();
+            GameObject* visual_parent2 = make_go("vis_parent2", {5.0f, 0.0f, 0.0f});
+            visual_child->transform()->set_parent(visual_parent2->transform(), true);
+            destroy(visual_child);
+            flush_graveyard();
+            sync_transforms();
+            expect(pose_sync_walks_for_test() == walks_rep0 && pose_sync_full_walks_for_test() == full0,
+                   "47c: reparenting and destroying non-physics visual Transforms triggers 0 pose_sync walks and 0 full scans");
+
+            destroy(visual_parent2);
+            destroy(visual_parent);
+            destroy(layer_go);
+            destroy(pooled_enemy);
+            destroy(pooled_col_go);
+            for (size_t i = pool_bg.size(); i-- > 0;) destroy(pool_bg[i]);
+            flush_graveyard();
+        }
+
+        // 47d. Parented write_pose() / write_visual_pose() ParentChainCache + g_write_order nested-body fast path
+        //      matches uncached Transforms bit-for-bit across identity, translated, deep, rotated, scaled, moving
+        //      parents, and interpolated bodies.
+        {
+            struct WriteSnap {
+                Vector3 lp;
+                Quaternion lr;
+                Vector3 wp;
+                Quaternion wr;
+                Affine wa;
+            };
+            auto run_parented_writes = [&](bool cache_enabled) -> std::vector<WriteSnap> {
+                begin();
+                set_substep_cache_enabled_for_test(cache_enabled);
+                settings().gravity = {0.0f, -9.81f};
+                settings().auto_sync_transforms = true;
+                std::vector<GameObject*> all_gos;
+                std::vector<GameObject*> tracked;
+                auto add_moving = [&](GameObject* go, Vector2 vel, float ang_vel, int interp = 0) {
+                    Rigidbody2D* rb = add_body(go, 0);
+                    rb->interpolation = interp;
+                    add_box(go, {1.0f, 1.0f});
+                    set_body_velocity(rb, vel);
+                    set_body_angular_velocity(rb, ang_vel);
+                    // Attach a visual child (non-RB2D) to exercise g_write_order non-nested child filtering.
+                    GameObject* vis = make_go("vis_leaf", {0.2f, 0.3f, 0.0f});
+                    vis->transform()->set_parent(go->transform(), false);
+                    all_gos.push_back(vis);
+                    all_gos.push_back(go);
+                    tracked.push_back(go);
+                    return rb;
+                };
+
+                // 1. Depth-1 origin identity parent.
+                GameObject* p_origin = make_go("p_origin_47d", {0.0f, 0.0f, 0.0f});
+                all_gos.push_back(p_origin);
+                GameObject* b_origin = make_go("b_origin_47d", {1.0f, 2.0f, 0.5f});
+                b_origin->transform()->set_parent(p_origin->transform(), false);
+                add_moving(b_origin, {3.0f, 1.0f}, 90.0f);
+
+                // 2. Depth-1 translated parent (moves mid-run to verify ParentChainCache invalidation).
+                GameObject* p_trans = make_go("p_trans_47d", {25.0f, -12.5f, 1.0f});
+                all_gos.push_back(p_trans);
+                GameObject* b_trans = make_go("b_trans_47d", {-1.0f, 3.0f, -0.25f});
+                b_trans->transform()->set_parent(p_trans->transform(), false);
+                add_moving(b_trans, {-2.5f, 2.0f}, -60.0f, 1);
+
+                // 3. Depth-3 pure-translation chain: origin -> translated -> origin (single non-zero translation).
+                GameObject* d3_a = make_go("d3_a_47d", {0.0f, 0.0f, 0.0f});
+                GameObject* d3_b = make_go("d3_b_47d", {-40.0f, 15.0f, 2.0f});
+                GameObject* d3_c = make_go("d3_c_47d", {0.0f, 0.0f, 0.0f});
+                d3_b->transform()->set_parent(d3_a->transform(), false);
+                d3_c->transform()->set_parent(d3_b->transform(), false);
+                all_gos.push_back(d3_a);
+                all_gos.push_back(d3_b);
+                all_gos.push_back(d3_c);
+                GameObject* b_d3 = make_go("b_d3_47d", {0.5f, -0.5f, 0.0f});
+                b_d3->transform()->set_parent(d3_c->transform(), false);
+                add_moving(b_d3, {4.0f, -1.5f}, 110.0f, 1);
+
+                // 4. Depth-2 chain with TWO non-zero translations (general path) + rotated/scaled parent.
+                GameObject* d2_a = make_go("d2_a_47d", {10.0f, 5.0f, 0.0f});
+                GameObject* d2_b = make_go("d2_b_47d", {3.0f, -2.0f, 0.0f});
+                d2_b->transform()->set_parent(d2_a->transform(), false);
+                all_gos.push_back(d2_a);
+                all_gos.push_back(d2_b);
+                GameObject* b_d2 = make_go("b_d2_47d", {0.25f, 0.75f, 0.0f});
+                b_d2->transform()->set_parent(d2_b->transform(), false);
+                add_moving(b_d2, {1.5f, 2.5f}, -45.0f);
+
+                GameObject* p_rot = make_go("p_rot_47d", {-15.0f, 8.0f, 0.0f});
+                p_rot->transform()->set_local_rotation(quat_z_deg(32.0f));
+                set_scale(p_rot, {1.5f, 1.5f, 1.5f});
+                all_gos.push_back(p_rot);
+                GameObject* b_rot = make_go("b_rot_47d", {1.0f, 0.5f, 0.0f});
+                b_rot->transform()->set_parent(p_rot->transform(), false);
+                add_moving(b_rot, {-1.0f, 3.0f}, 75.0f);
+
+                std::vector<WriteSnap> snaps;
+                double t_sim = 0.0;
+                for (int s = 0; s < 10; s++) {
+                    if (s == 4) {
+                        // Move depth-1 parent AND rotate depth-3 middle parent mid-simulation!
+                        p_trans->transform()->set_local_position({32.0f, -8.0f, 1.0f});
+                        d3_b->transform()->set_local_rotation(quat_z_deg(20.0f));
+                    } else if (s == 7) {
+                        // Scale depth-1 origin parent non-uniformly mid-simulation!
+                        set_scale(p_origin, {2.0f, 1.0f, 1.0f});
+                    }
+                    reset_interpolation();
+                    fixed_update(1.0f / 60.0f, t_sim);
+                    t_sim += 1.0 / 60.0;
+                    frame_update(0.5f / 60.0f, t_sim - 0.5 / 60.0);
+                    for (GameObject* g : tracked) {
+                        Transform* tr = g->transform();
+                        snaps.push_back({tr->local_position, tr->local_rotation, tr->position(), tr->rotation(),
+                                         world_affine(tr)});
+                    }
+                }
+                for (size_t i = all_gos.size(); i-- > 0;) destroy(all_gos[i]);
+                flush_graveyard();
+                return snaps;
+            };
+            const auto wp_ref = run_parented_writes(false);
+            const auto wp_opt = run_parented_writes(true);
+            bool wp_exact = wp_ref.size() == wp_opt.size();
+            for (size_t i = 0; wp_exact && i < wp_ref.size(); i++) {
+                wp_exact = bits_eq(wp_ref[i].lp.x, wp_opt[i].lp.x) && bits_eq(wp_ref[i].lp.y, wp_opt[i].lp.y) &&
+                           bits_eq(wp_ref[i].lp.z, wp_opt[i].lp.z) && bits_eq(wp_ref[i].lr.x, wp_opt[i].lr.x) &&
+                           bits_eq(wp_ref[i].lr.y, wp_opt[i].lr.y) && bits_eq(wp_ref[i].lr.z, wp_opt[i].lr.z) &&
+                           bits_eq(wp_ref[i].lr.w, wp_opt[i].lr.w) && bits_eq(wp_ref[i].wp.x, wp_opt[i].wp.x) &&
+                           bits_eq(wp_ref[i].wp.y, wp_opt[i].wp.y) && bits_eq(wp_ref[i].wp.z, wp_opt[i].wp.z) &&
+                           bits_eq(wp_ref[i].wr.x, wp_opt[i].wr.x) && bits_eq(wp_ref[i].wr.y, wp_opt[i].wr.y) &&
+                           bits_eq(wp_ref[i].wr.z, wp_opt[i].wr.z) && bits_eq(wp_ref[i].wr.w, wp_opt[i].wr.w) &&
+                           bits_eq(wp_ref[i].wa.a, wp_opt[i].wa.a) && bits_eq(wp_ref[i].wa.b, wp_opt[i].wa.b) &&
+                           bits_eq(wp_ref[i].wa.c, wp_opt[i].wa.c) && bits_eq(wp_ref[i].wa.d, wp_opt[i].wa.d) &&
+                           bits_eq(wp_ref[i].wa.tx, wp_opt[i].wa.tx) && bits_eq(wp_ref[i].wa.ty, wp_opt[i].wa.ty);
+            }
+            expect(wp_exact,
+                   "47d: parented write_pose & write_visual_pose ParentChainCache matches uncached bit-for-bit across translated, rotated, scaled, and moving parents");
+        }
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
