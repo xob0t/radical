@@ -1058,7 +1058,10 @@ void test_loader_to_streamer_handoff() {
 void test_worker_thread_log_cleanup() {
     // 6b. worker_thread_logs removes thread ids when worker threads exit (including mem_worker_).
     const size_t before = worker_thread_count();
-    auto c = ramp_clip("worker-cleanup", 1000, 44100, 1);
+    // Resident PCM opens on the main thread. Compressed Vorbis starts the memory worker.
+    auto bank = make_vorbis_quiet_then_loud(44100, 6000);
+    std::string err;
+    auto c = ClipAudio::load("worker-cleanup", std::make_shared<MemoryBytes>(bank), LoadType::CompressedInMemory, &err);
     {
         MixerConfig cfg;
         cfg.rate = 44100;
@@ -1067,7 +1070,8 @@ void test_worker_thread_log_cleanup() {
         Source s;
         s.clip = c;
         m.play(s);  // starts mem_worker_ alongside streamer_ and loader_
-        wait_for([&] { return worker_thread_count() >= before + 3; });
+        check(wait_for([&] { return worker_thread_count() >= before + 3; }),
+              "6b: streamer, loader and memory worker all registered");
     }
     const size_t after = worker_thread_count();
     check(before == 0 && after == 0,
@@ -2561,6 +2565,18 @@ void test_urgent_open_priority_over_healthy_rest() {
 void test_late_open_cursor_catchup() {
     std::printf("Late-open cursor catch-up (PlayScheduled, long streams, and short one-shot preservation):\n");
 
+    // One-shots don't expose Source::stream. Each rig here has just one deferred voice.
+    // waiting() only changes on render, so wait for the worker's open before advancing DSP time.
+    auto wait_for_open = [](RtRig& rig) {
+        check(wait_for([&] {
+                  int reads, opens;
+                  double seconds;
+                  rig.mixer.take_worker(reads, opens, seconds);
+                  return opens == 1;
+              }),
+              "deferred voice opened on a worker");
+    };
+
     // 1. Non-looping PlayScheduled + SetScheduledEndTime: catches up phase-locked and ends on exact schedule.
     {
         BankSpec spec;
@@ -2576,7 +2592,7 @@ void test_late_open_cursor_catchup() {
         s.clip = clip;
         rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100.0);
         rig.mixer.set_scheduled_end(s, (4096.0 + 16384.0) / 44100.0);  // ends at output frame 20480
-        rig.run(10240, 1);  // 6144 frames past due
+        rig.run(10240);  // 6144 frames past due
         gated->open_all = true;
         wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
         for (int b = 0; b < 16; b++) {
@@ -2611,11 +2627,13 @@ void test_late_open_cursor_catchup() {
         s.clip = clip;
         s.loop = true;
         rig.mixer.play(s, Mixer::When::AtDsp, 2048.0 / 44100.0);
-        rig.run(12288, 1);  // missed = 10240 -> 10240 % 4000 = 2240
+        rig.run(12288);  // missed = 10240 -> 10240 % 4000 = 2240
         gated->open_all = true;
-        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        wait_for_open(rig);
         for (int b = 0; b < 8; b++) {
-            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            // A fully cached PCM loop refills on render, even when the ring is empty.
+            if (s.stream && s.stream->streamer_filled())
+                check(wait_for([&] { return s.stream->available() >= 1024; }), "scheduled loop refilled");
             rig.run(1024);
         }
         const int64_t s0 = rig.first_sound();
@@ -2640,7 +2658,7 @@ void test_late_open_cursor_catchup() {
         Source s;
         s.clip = clip;
         rig.mixer.play(s, Mixer::When::AtDsp, 1024.0 / 44100.0);
-        rig.run(8192, 1);  // missed = 7168 >= 5000
+        rig.run(8192);  // missed = 7168 >= 5000
         gated->open_all = true;
         wait_for([&] { return clip->ready() && s.stream && s.stream->settled(); });
         rig.run(4096);
@@ -2666,7 +2684,7 @@ void test_late_open_cursor_catchup() {
         s.clip = clip;
         s.loop = true;
         rig.mixer.play(s);  // due = 0
-        rig.run(10240, 1);  // missed = 10240
+        rig.run(10240);  // missed = 10240
         gated->open_all = true;
         wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
         for (int b = 0; b < 6; b++) {
@@ -2695,7 +2713,7 @@ void test_late_open_cursor_catchup() {
         Source s;
         s.clip = clip;
         rig.mixer.play(s);  // due = 0
-        rig.run(10240, 1);  // missed = 10240
+        rig.run(10240);  // missed = 10240
         gated->open_all = true;
         wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
         for (int b = 0; b < 6; b++) {
@@ -2726,9 +2744,9 @@ void test_late_open_cursor_catchup() {
         RtRig rig(44100);
         Source s;
         rig.mixer.play_one_shot(s, clip, 1.0f);
-        rig.run(8192, 1);
+        rig.run(8192);
         gated->open_all = true;
-        wait_for([&] { return clip->ready() && rig.mixer.waiting() == 0; });
+        wait_for_open(rig);
         // Render until the one-shot finishes cleanly.
         for (int b = 0; b < 32; b++) rig.run(1024, 1);
         const int64_t s0 = rig.first_sound();
@@ -2759,12 +2777,9 @@ void test_late_open_cursor_catchup() {
                     s.clip = clip;
                     rig.mixer.play(s);
                 }
-                rig.run(8192, 1);  // 8 DSP blocks (~186 ms) open delay
+                rig.run(8192);  // 8 DSP blocks (~186 ms) open delay
                 gated->open_all = true;
-                wait_for([&] {
-                    if (as_oneshot) return clip->ready() && rig.mixer.waiting() == 0;
-                    return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
-                });
+                wait_for_open(rig);
                 for (int b = 0; b < 6; b++) {
                     if (!as_oneshot && s.stream && s.stream->streamer_filled()) {
                         wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
@@ -2802,12 +2817,12 @@ void test_late_open_cursor_catchup() {
         Source s;
         s.clip = clip;
         rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100.0);
-        rig.run(2048, 1);
+        rig.run(2048);
         rig.mixer.pause(s);
-        rig.run(4096, 1);  // now = 6144 (past original due 4096, still paused)
+        rig.run(4096);  // now = 6144 (past original due 4096, still paused)
         gated->open_all = true;
         wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
-        rig.run(8192, 1);  // now = 14336 (total paused = 12288; even past original clip end if not pause-aware!)
+        rig.run(8192);  // now = 14336 (total paused = 12288; even past original clip end if not pause-aware!)
         rig.mixer.unpause(s);
         for (int b = 0; b < 8; b++) {
             wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
@@ -2830,12 +2845,12 @@ void test_late_open_cursor_catchup() {
         Source s2;
         s2.clip = clip2;
         rig2.mixer.play(s2, Mixer::When::AtDsp, 4096.0 / 44100.0);
-        rig2.run(6144, 1);  // 2048 frames past due while waiting on disk
+        rig2.run(6144);  // 2048 frames past due while waiting on disk
         rig2.mixer.pause(s2);
-        rig2.run(4096, 1);  // now = 10240
+        rig2.run(4096);  // now = 10240
         gated2->open_all = true;
         wait_for([&] { return clip2->ready() && s2.stream && s2.stream->opened() && s2.stream->available() >= 4096; });
-        rig2.run(4096, 1);  // now = 14336 (total paused = 8192)
+        rig2.run(4096);  // now = 14336 (total paused = 8192)
         rig2.mixer.unpause(s2);
         for (int b = 0; b < 6; b++) {
             wait_for([&] { return s2.stream->available() >= 1024 || s2.stream->producer_done(); });
@@ -2871,7 +2886,7 @@ void test_late_open_cursor_catchup() {
         s.clip = clip;
         rig.mixer.set_source_bus(s, 1, 1.0f);
         rig.mixer.play(s, Mixer::When::AtDsp, 2048.0 / 44100.0);
-        rig.run(14336, 1);  // missed_out = 12288 -> missed_clip = 6144
+        rig.run(14336);  // missed_out = 12288 -> missed_clip = 6144
         gated->open_all = true;
         wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 3856; });
         for (int b = 0; b < 4; b++) rig.run(1024);
@@ -2898,7 +2913,7 @@ void test_late_open_cursor_catchup() {
         s2.clip = clip2;
         rig2.mixer.set_source_bus(s2, 1, 1.0f);
         rig2.mixer.play(s2, Mixer::When::AtDsp, 2048.0 / 44100.0);
-        rig2.run(10240, 1);  // missed_out = 8192; bus is still 1.0x so worker seeks to frame 8192
+        rig2.run(10240);  // missed_out = 8192; bus is still 1.0x so worker seeks to frame 8192
         gated2->open_all = true;
         wait_for([&] { return clip2->ready() && s2.stream && s2.stream->opened(); });
         check(s2.stream->first_frame() == 8192,
@@ -2937,7 +2952,7 @@ void test_late_open_cursor_catchup() {
         s3.clip = clip_eof;
         rig3.mixer.set_source_bus(s3, 1, 1.0f);
         rig3.mixer.play(s3, Mixer::When::AtDsp, 2048.0 / 44100.0);
-        rig3.run(10240, 1);  // missed_out = 8192 -> only 1808 frames remain to EOF (10000)
+        rig3.run(10240);  // missed_out = 8192 -> only 1808 frames remain to EOF (10000)
         hold_eof->hold = false;
         wait_for([&] { return clip_eof->ready() && s3.stream && s3.stream->opened() && s3.stream->producer_done(); });
         check(s3.stream->first_frame() == 8192 && s3.stream->producer_done(),
@@ -2990,10 +3005,10 @@ void test_late_open_cursor_catchup() {
         s.clip = clip;
         s.pitch = 0.0f;
         rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100.0);
-        rig.run(6144, 1);  // past original due 4096 while held at pitch 0
+        rig.run(6144);  // past original due 4096 while held at pitch 0
         gated->open_all = true;
         wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
-        rig.run(4096, 1);  // now = 10240 (still pitch 0)
+        rig.run(4096);  // now = 10240 (still pitch 0)
         s.pitch = 1.0f;
         rig.mixer.update_params(s);
         for (int b = 0; b < 6; b++) {
@@ -3017,13 +3032,13 @@ void test_late_open_cursor_catchup() {
         Source s2;
         s2.clip = clip2;
         rig2.mixer.play(s2, Mixer::When::AtDsp, 4096.0 / 44100.0);
-        rig2.run(6144, 1);  // 2048 frames late at pitch 1.0
+        rig2.run(6144);  // 2048 frames late at pitch 1.0
         s2.pitch = 0.0f;
         rig2.mixer.update_params(s2);
-        rig2.run(4096, 1);  // now = 10240
+        rig2.run(4096);  // now = 10240
         gated2->open_all = true;
         wait_for([&] { return clip2->ready() && s2.stream && s2.stream->opened() && s2.stream->available() >= 4096; });
-        rig2.run(4096, 1);  // now = 14336 (8192 frames held at pitch 0)
+        rig2.run(4096);  // now = 14336 (8192 frames held at pitch 0)
         s2.pitch = 1.0f;
         rig2.mixer.update_params(s2);
         for (int b = 0; b < 6; b++) {
@@ -3058,7 +3073,7 @@ void test_late_open_cursor_catchup() {
         // Drop pitch to 0 BEFORE the first mix_block!
         s.pitch = 0.0f;
         rig.mixer.update_params(s);
-        rig.run(10240, 1);  // advance 10240 frames while held at pitch 0 and disk gated
+        rig.run(10240);  // advance 10240 frames while held at pitch 0 and disk gated
         gated->open_all = true;
         // Wait for worker to open the one-shot stream while pitch is still 0 (waiting() drops to 0).
         wait_for([&] {
@@ -3108,7 +3123,7 @@ void test_late_open_cursor_catchup() {
         Source sb;
         sb.clip = clip_b;
         rig_b.mixer.play(sb, Mixer::When::AtDsp, sched_time);
-        rig_b.run(10240, 1);
+        rig_b.run(10240);
         bytes_b->open_all = true;
         wait_for([&] { return clip_b->ready() && sb.stream && sb.stream->opened() && sb.stream->available() >= 4096; });
         for (int b = 0; b < 6; b++) {
@@ -4137,7 +4152,7 @@ void test_deferred_compressed_in_memory_catchup() {
         Source s;
         s.clip = clip;
         rig.mixer.play(s);
-        rig.run(kBlock, 1);  // exactly 1 DSP block elapsed: waited_for_open == true, now - due == block (not > block)
+        rig.run(kBlock);  // exactly 1 DSP block elapsed: waited_for_open == true, now - due == block (not > block)
         gated->open_all = true;
         check(wait_for([&] {
                   return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
@@ -4171,7 +4186,7 @@ void test_deferred_compressed_in_memory_catchup() {
         Source ss;
         ss.clip = short_clip;
         rig_short.mixer.play(ss);
-        rig_short.run(8 * kBlock, 1);
+        rig_short.run(8 * kBlock);
         short_gated->open_all = true;
         check(wait_for([&] {
                   return short_clip->ready() && ss.stream && ss.stream->opened() && ss.stream->available() >= 4096;
@@ -4206,13 +4221,13 @@ void test_deferred_compressed_in_memory_catchup() {
             s.clip = clip;
             rig.mixer.play(s);
             rig.mixer.pause(s);
-            rig.run(4 * kBlock, 1);
+            rig.run(4 * kBlock);
             gated->open_all = true;
             check(wait_for([&] {
                       return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
                   }),
                   "CompressedInMemory pause hold (start): opened while paused");
-            rig.run(4 * kBlock, 1);  // total paused = 8192 frames
+            rig.run(4 * kBlock);  // total paused = 8192 frames
             rig.mixer.unpause(s);
             for (int b = 0; b < 4; b++) rig.run(kBlock);
             const int64_t s0 = rig.first_sound();
@@ -4235,15 +4250,15 @@ void test_deferred_compressed_in_memory_catchup() {
             s.clip = clip;
             s.loop = true;
             rig.mixer.play(s);
-            rig.run(3 * kBlock, 1);  // 3072 unpaused late frames
+            rig.run(3 * kBlock);  // 3072 unpaused late frames
             rig.mixer.pause(s);
-            rig.run(4 * kBlock, 1);
+            rig.run(4 * kBlock);
             gated->open_all = true;
             check(wait_for([&] {
                       return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
                   }),
                   "CompressedInMemory pause hold (mid-late): opened while paused");
-            rig.run(4 * kBlock, 1);  // total paused = 8192 frames, now = 11264
+            rig.run(4 * kBlock);  // total paused = 8192 frames, now = 11264
             rig.mixer.unpause(s);
             for (int b = 0; b < 4; b++) rig.run(kBlock);
             const int64_t s0 = rig.first_sound();
@@ -4267,13 +4282,13 @@ void test_deferred_compressed_in_memory_catchup() {
             s.clip = clip;
             s.pitch = 0.0f;
             rig.mixer.play(s);
-            rig.run(4 * kBlock, 1);
+            rig.run(4 * kBlock);
             gated->open_all = true;
             check(wait_for([&] {
                       return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
                   }),
                   "CompressedInMemory zero-pitch hold (start): opened while held at pitch 0");
-            rig.run(4 * kBlock, 1);
+            rig.run(4 * kBlock);
             s.pitch = 1.0f;
             rig.mixer.update_params(s);
             for (int b = 0; b < 4; b++) rig.run(kBlock);
@@ -4294,16 +4309,16 @@ void test_deferred_compressed_in_memory_catchup() {
             s2.clip = clip2;
             s2.loop = true;
             rig2.mixer.play(s2);
-            rig2.run(3 * kBlock, 1);  // 3072 positive-pitch late frames
+            rig2.run(3 * kBlock);  // 3072 positive-pitch late frames
             s2.pitch = 0.0f;
             rig2.mixer.update_params(s2);
-            rig2.run(4 * kBlock, 1);
+            rig2.run(4 * kBlock);
             gated2->open_all = true;
             check(wait_for([&] {
                       return clip2->ready() && s2.stream && s2.stream->opened() && s2.stream->available() >= 4096;
                   }),
                   "CompressedInMemory zero-pitch hold (mid-late): opened while held at pitch 0");
-            rig2.run(4 * kBlock, 1);  // 8192 zero-pitch frames, now = 11264
+            rig2.run(4 * kBlock);  // 8192 zero-pitch frames, now = 11264
             s2.pitch = 1.0f;
             rig2.mixer.update_params(s2);
             for (int b = 0; b < 4; b++) rig2.run(kBlock);
