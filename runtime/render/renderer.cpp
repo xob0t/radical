@@ -307,16 +307,24 @@ void save_render_shot(const char* file, RenderTexture* rt, int w, int h) {
 bool save_png_of(const std::string& path, RenderTexture* rt, int w, int h) {
     std::vector<uint8_t> rgba;
     if (!read_back(rt, 0, 0, w, h, rgba)) return false;
-    // Rows come bottom first; PNG wants top first.
-    std::vector<uint8_t> flipped(rgba.size());
-    size_t row = size_t(w) * 4;
-    for (int y = 0; y < h; y++) std::memcpy(&flipped[size_t(y) * row], &rgba[size_t(h - 1 - y) * row], row);
+    if (w <= 0 || h <= 0) return false;
+    // Rows come bottom first; PNG wants top first. Flip in-place to avoid a second full-frame allocation.
+    const size_t row = size_t(w) * 4;
+    if (rgba.size() < row * size_t(h)) return false;
+    std::vector<uint8_t> tmp(row);
+    for (int y = 0; y < h / 2; y++) {
+        uint8_t* top = &rgba[size_t(y) * row];
+        uint8_t* bot = &rgba[size_t(h - 1 - y) * row];
+        std::memcpy(tmp.data(), top, row);
+        std::memcpy(top, bot, row);
+        std::memcpy(bot, tmp.data(), row);
+    }
     // The presented back buffer has no transparency on screen: force opaque alpha so cameras that
     // clear to (0, 0, 0, 0) do not appear white in PNG viewers when no post-process overwrites alpha.
     if (!rt) {
-        for (size_t i = 3; i < flipped.size(); i += 4) flipped[i] = 255;
+        for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
     }
-    return image::write_png(path, flipped.data(), w, h);
+    return image::write_png(path, rgba.data(), w, h);
 }
 
 // ScreenCapture.CaptureScreenshot's requests: written after this frame's cameras, as Unity writes them at the end of
