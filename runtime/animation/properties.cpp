@@ -263,6 +263,17 @@ void register_light_properties() {
     LIGHT_FLOAT("m_InnerSpotAngle", inner_spot_angle);
     LIGHT_FLOAT("m_CookieSize", cookie_size);
     LIGHT_FLOAT("m_CookieSize2D.x", cookie_size);
+    register_float_property(
+        kLight, "m_CookieSize2D.y", [](Component* c) -> float { return LT(c)->effective_cookie_size_y(); },
+        [](Component* c, float v) {
+            if (!std::isfinite(v)) return;
+            auto* l = LT(c);
+            const float nv = v > 0.0f ? v : 0.0f;
+            if (l->cookie_size_y == nv) return;
+            l->cookie_size_y = nv;
+            render::note_light_changed(l);
+        },
+        true);
     LIGHT_FLOAT("m_BounceIntensity", bounce_intensity);
     LIGHT_FLOAT("m_ColorTemperature", color_temperature);
     register_float_property(

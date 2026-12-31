@@ -359,6 +359,7 @@ LightMode light_mode_of(const ShaderPass& pass) {
 const char* add_kind_keyword(AddKind k) {
     switch (k) {
         case AddKind::Directional: return "DIRECTIONAL";
+        case AddKind::DirectionalCookie: return "DIRECTIONAL_COOKIE";
         case AddKind::PointCookieShadow:
         case AddKind::PointCookie: return "POINT_COOKIE";
         case AddKind::PointShadow:
@@ -484,15 +485,31 @@ Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, fl
     return p * light_world_to_local;
 }
 
+Matrix4 directional_world_to_light(const Matrix4& light_world_to_local, float cookie_size_x, float cookie_size_y) {
+    auto safe_inv = [](float s) -> float {
+        const float inv = (std::isfinite(s) && s > 0.0f) ? (1.0f / s) : 0.1f;
+        return std::isfinite(inv) ? inv : 0.1f;
+    };
+    const float inv_x = safe_inv(cookie_size_x);
+    const float inv_y = (std::isfinite(cookie_size_y) && cookie_size_y > 0.0f) ? safe_inv(cookie_size_y) : inv_x;
+    Matrix4 p = Matrix4::scale(inv_x, inv_y, 1.0f);
+    p.m[12] = 0.5f;  // (0, 3): UV origin at light position
+    p.m[13] = 0.5f;  // (1, 3): UV origin at light position
+    return p * light_world_to_local;
+}
+
 void assign_lights(const LightCandidate* c, size_t n, int32_t pixel_count, LightAssignment& out, uint32_t max_add) {
     out.main = -1;
     out.pixel.clear();
     out.vertex.clear();
     out.sh.clear();
     // The base pass's light: the brightest directional light that may be per-pixel.
+    // Unity's ForwardBase pass only supports DIRECTIONAL (never DIRECTIONAL_COOKIE), so directional
+    // lights with cookies are excluded here and routed to ForwardAdd instead.
     float best = -1.0f;
     for (size_t i = 0; i < n; i++)
-        if (c[i].type == Light::Directional && c[i].render_mode != Light::ForceVertex && c[i].importance > best) {
+        if (c[i].type == Light::Directional && c[i].render_mode != Light::ForceVertex && !c[i].has_cookie &&
+            c[i].importance > best) {
             best = c[i].importance;
             out.main = int32_t(i);
         }
@@ -1604,10 +1621,13 @@ struct FrameLight {
     float luminance = 0.0f;
     Matrix4 world_to_local = Matrix4::identity();
     float spot_angle = 30.0f;
+    float cookie_size_x = 10.0f;
+    float cookie_size_y = 10.0f;
     float prepass_cotangent = 0;  // default spot cone, shared by every receiver this frame
     SpotCone cone;
     Texture* cookie = nullptr;
     uint64_t cookie_creation = 0;
+    int32_t cookie_dim = 0;
     bool add_ready = false;
     LightBlock add;
     // Cached screen-space scissor for ForwardAdd (recomputed only when camera/viewport changes).
@@ -1659,6 +1679,7 @@ struct FrameLights {
     uint32_t local_layer_mask = 0;      // union of culling masks of all non-directional lights
     uint32_t dir_layer_mask = 0;        // union of culling masks of all directional lights
     uint32_t multi_dir_layer_mask = 0;  // layers hit by 2+ directional lights
+    uint32_t dir_cookie_layer_mask = 0;  // layers hit by a directional light with a 2D cookie
     std::vector<FrameLight> lights;
     float ambient_sh[7][4] = {};
     SHPoly ambient;
@@ -1758,6 +1779,16 @@ gfx::Sampler clamp_bilinear() {
     return s;
 }
 
+gfx::Sampler spot_cookie_sampler(const Texture* cookie) {
+    gfx::Sampler s = clamp_bilinear();
+    if (cookie) {
+        const gfx::Sampler cs = cookie->sampler();
+        s.filter = cs.filter;
+        s.aniso = cs.aniso;
+    }
+    return s;
+}
+
 float luminance(const float c[3]) { return 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2]; }
 
 inline bool float_eq_bits(float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; }
@@ -1781,6 +1812,8 @@ void populate_frame_light(FrameLight& fl, const Light* l, const Vector3& pos, co
     fl.range_sq = fl.range * fl.range;
     fl.vertex_atten = fl.type == Light::Directional ? 0.0f : 25.0f / fl.range_sq;
     fl.spot_angle = l->spot_angle;
+    fl.cookie_size_x = l->cookie_size;
+    fl.cookie_size_y = l->effective_cookie_size_y();
     fl.raw_color = l->color;
     fl.raw_intensity = l->intensity;
     const float rgb[3] = {l->color.r, l->color.g, l->color.b};
@@ -1799,6 +1832,7 @@ void populate_frame_light(FrameLight& fl, const Light* l, const Vector3& pos, co
     fl.world_to_local = Matrix4::trs(fl.pos, rot, Vector3{1, 1, 1}).inverse();
     fl.cookie = ck;
     fl.cookie_creation = ck ? ck->creation : 0;
+    fl.cookie_dim = ck ? ck->texture_dimension() : 0;
     if (fl.type != Light::Directional) {
         if (fl.type == Light::Spot && std::isfinite(fl.spot_angle) && fl.spot_angle > 0.0f && fl.spot_angle < 179.0f) {
             Vector3 hull[9];
@@ -1824,28 +1858,61 @@ void populate_frame_light(FrameLight& fl, const Light* l, const Vector3& pos, co
         fl.prepass_cotangent = 1.0f / spot_slope(fl.spot_angle);
 }
 
-bool spot_cookie_add_valid(const FrameLight& fl, const Texture* eff_cookie, gfx::Device* cur_dev) {
-    if (fl.type != Light::Spot || !fl.add_ready) return true;
-    if (!eff_cookie) {
-        gfx::Texture* def = g_tex.spot.get();
-        const uint64_t def_id = def ? def->alloc_id : 0;
-        return fl.add.pending_cookie == 0 && fl.add.cookie_id == 0 && fl.add.tex0 == def &&
-               fl.add.tex0_alloc_id == def_id;
+inline bool has_directional_cookie(const FrameLight& fl) {
+    return fl.type == Light::Directional && fl.cookie && fl.cookie->texture_dimension() == 2;
+}
+
+bool cookie_add_valid(const FrameLight& fl, const Texture* eff_cookie, gfx::Device* cur_dev) {
+    if (!fl.add_ready) return true;
+    if (fl.type == Light::Spot) {
+        if (!eff_cookie) {
+            gfx::Texture* def = g_tex.spot.get();
+            const uint64_t def_id = def ? def->alloc_id : 0;
+            return fl.add.pending_cookie == 0 && fl.add.cookie_id == 0 && fl.add.tex0 == def &&
+                   fl.add.tex0_alloc_id == def_id && fl.add.sampler0 == clamp_bilinear();
+        }
+        if (fl.add.cookie_id != eff_cookie->instance_id) return false;
+        if (fl.add.pending_cookie != 0) {
+            gfx::Texture* def = g_tex.spot.get();
+            const uint64_t def_id = def ? def->alloc_id : 0;
+            return fl.add.pending_cookie == eff_cookie->instance_id && fl.add.tex0 == def &&
+                   fl.add.tex0_alloc_id == def_id;
+        }
+        if (!(fl.add.sampler0 == spot_cookie_sampler(eff_cookie))) return false;
+        gfx::Texture* g = eff_cookie->resident_gpu();
+        if (!g) {
+            // No resident clean GPU backing (evicted, reinitialized, released, dirty, or not yet uploaded).
+            // Only reuse when there is no active device and we previously fell back to null.
+            return cur_dev == nullptr && fl.add.tex0 == nullptr && fl.add.tex0_alloc_id == 0;
+        }
+        return fl.add.tex0 == g && fl.add.tex0_alloc_id == g->alloc_id;
     }
-    if (fl.add.cookie_id != eff_cookie->instance_id) return false;
-    if (fl.add.pending_cookie != 0) {
-        gfx::Texture* def = g_tex.spot.get();
-        const uint64_t def_id = def ? def->alloc_id : 0;
-        return fl.add.pending_cookie == eff_cookie->instance_id && fl.add.tex0 == def &&
-               fl.add.tex0_alloc_id == def_id;
+    if (fl.type == Light::Directional) {
+        if (!eff_cookie) {
+            return !fl.add.directional_cookie && fl.add.cookie_id == 0 && fl.add.tex0 == nullptr &&
+                   fl.add.tex0_alloc_id == 0;
+        }
+        if (!fl.add.directional_cookie || fl.add.cookie_id != eff_cookie->instance_id) return false;
+        if (!(fl.add.sampler0 == eff_cookie->sampler())) return false;
+        gfx::Texture* g = eff_cookie->resident_gpu();
+        if (!g) {
+            return cur_dev == nullptr && fl.add.tex0 == nullptr && fl.add.tex0_alloc_id == 0;
+        }
+        return fl.add.tex0 == g && fl.add.tex0_alloc_id == g->alloc_id;
     }
-    gfx::Texture* g = eff_cookie->resident_gpu();
-    if (!g) {
-        // No resident clean GPU backing (evicted, reinitialized, released, dirty, or not yet uploaded).
-        // Only reuse when there is no active device and we previously fell back to null.
-        return cur_dev == nullptr && fl.add.tex0 == nullptr && fl.add.tex0_alloc_id == 0;
+#ifndef __vita__
+    if (fl.type == Light::Point) {
+        if (!eff_cookie) return !fl.add.point_cookie && fl.add.cookie_id == 0;
+        if (!fl.add.point_cookie || fl.add.cookie_id != eff_cookie->instance_id) return false;
+        if (!(fl.add.sampler0 == eff_cookie->sampler())) return false;
+        if (fl.add.tex0 != nullptr) {
+            gfx::Texture* g = eff_cookie->resident_gpu();
+            return g != nullptr && fl.add.tex0 == g && fl.add.tex0_alloc_id == g->alloc_id;
+        }
+        return true;
     }
-    return fl.add.tex0 == g && fl.add.tex0_alloc_id == g->alloc_id;
+#endif
+    return true;
 }
 
 void gather(const Camera* cam) {
@@ -1901,22 +1968,30 @@ void gather(const Camera* cam) {
         const Vector3 pos = t ? t->position() : Vector3{0, 0, 0};
         const Quaternion rot = t ? t->rotation() : Quaternion{0, 0, 0, 1};
         Texture* ck = l->cookie();
+        const int32_t ck_dim = ck ? ck->texture_dimension() : 0;
         const int32_t mask_channel = l->baking.mask_channel;
 
         if (in_place) {
             if (idx < f.lights.size()) {
                 FrameLight& fl = f.lights[idx];
                 if (fl.light == l && fl.light_creation == l->creation) {
-                    const Texture* eff_cookie = (l->type == Light::Spot) ? (ck ? ck : cur_spot_cookie) : nullptr;
-                    const bool same_cookie_gpu =
-                        (fl.type != Light::Spot) || spot_cookie_add_valid(fl, eff_cookie, cur_dev);
+                    const Texture* eff_cookie =
+                        (l->type == Light::Spot)                                  ? (ck ? ck : cur_spot_cookie)
+                        : (l->type == Light::Directional && ck && ck_dim == 2)   ? ck
+#ifndef __vita__
+                        : (l->type == Light::Point && ck && ck_dim == 4)         ? ck
+#endif
+                                                                                  : nullptr;
+                    const bool same_cookie_gpu = cookie_add_valid(fl, eff_cookie, cur_dev);
                     const bool same_props =
                         fl.type == l->type && fl.render_mode == l->render_mode && fl.mask == l->culling_mask &&
                         fl.mask_channel == mask_channel && float_eq_bits(fl.range, l->range) &&
                         float_eq_bits(fl.spot_angle, l->spot_angle) &&
+                        float_eq_bits(fl.cookie_size_x, l->cookie_size) &&
+                        float_eq_bits(fl.cookie_size_y, l->effective_cookie_size_y()) &&
                         float_eq_bits(fl.raw_intensity, l->intensity) &&
                         std::memcmp(&fl.raw_color, &l->color, sizeof(Color)) == 0 && fl.cookie == ck &&
-                        (!ck || fl.cookie_creation == ck->creation) && same_cookie_gpu;
+                        (!ck || fl.cookie_creation == ck->creation) && fl.cookie_dim == ck_dim && same_cookie_gpu;
                     const bool same_pose =
                         std::memcmp(&fl.pos, &pos, sizeof(Vector3)) == 0 &&
                         std::memcmp(&fl.rot, &rot, sizeof(Quaternion)) == 0;
@@ -1999,10 +2074,12 @@ void gather(const Camera* cam) {
     f.local_layer_mask = 0;
     f.dir_layer_mask = 0;
     f.multi_dir_layer_mask = 0;
+    f.dir_cookie_layer_mask = 0;
     for (const FrameLight& fl : f.lights) {
         if (fl.type == Light::Directional) {
             f.multi_dir_layer_mask |= (f.dir_layer_mask & fl.mask);
             f.dir_layer_mask |= fl.mask;
+            if (has_directional_cookie(fl)) f.dir_cookie_layer_mask |= fl.mask;
         } else {
             f.local_layer_mask |= fl.mask;
         }
@@ -2091,9 +2168,14 @@ inline void set_occlusion_mask_selector(LightBlock& b, const Light* light) {
 
 const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
     if (fl.add_ready) {
-        if (fl.type != Light::Spot ||
-            spot_cookie_add_valid(fl, fl.cookie ? fl.cookie : f.spot_cookie, f.tex_dev))
-            return fl.add;
+        const Texture* eff_cookie = (fl.type == Light::Spot)     ? (fl.cookie ? fl.cookie : f.spot_cookie)
+                                    : has_directional_cookie(fl) ? fl.cookie
+#ifndef __vita__
+                                    : (fl.type == Light::Point && fl.cookie && fl.cookie->texture_dimension() == 4)
+                                                                 ? fl.cookie
+#endif
+                                                                 : nullptr;
+        if (cookie_add_valid(fl, eff_cookie, f.tex_dev)) return fl.add;
         fl.add_ready = false;
     }
     LightBlock& b = fl.add;
@@ -2104,7 +2186,20 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
         b.light_pos[1] = fl.to_light.y;
         b.light_pos[2] = fl.to_light.z;
         b.light_pos[3] = 0.0f;
-        std::memcpy(b.world_to_light, fl.world_to_local.m, sizeof b.world_to_light);
+        if (has_directional_cookie(fl)) {
+            const Matrix4 m = directional_world_to_light(fl.world_to_local, fl.cookie_size_x, fl.cookie_size_y);
+            std::memcpy(b.world_to_light, m.m, sizeof b.world_to_light);
+            b.directional_cookie = true;
+            b.cookie_id = fl.cookie->instance_id;
+            b.pending_cookie = 0;
+            if (gfx::Texture* g = fl.cookie->gpu()) {
+                b.tex0 = g;
+                b.tex0_alloc_id = g->alloc_id;
+            }
+            b.sampler0 = fl.cookie->sampler();
+        } else {
+            std::memcpy(b.world_to_light, fl.world_to_local.m, sizeof b.world_to_light);
+        }
     } else {
         b.light_pos[0] = fl.pos.x;
         b.light_pos[1] = fl.pos.y;
@@ -2126,6 +2221,7 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
             b.tex0_alloc_id = b.tex0 ? b.tex0->alloc_id : 0;
             b.cookie_id = cookie ? cookie->instance_id : 0;
             b.pending_cookie = 0;
+            b.sampler0 = clamp_bilinear();
             if (defer && cookie && !fl.cookie && !f.spot_cookie_custom) {
                 // Analytic spots and light grids can draw without ever sampling the scene's default cookie.
                 b.pending_cookie = cookie->instance_id;
@@ -2134,8 +2230,8 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
                     b.tex0 = g;
                     b.tex0_alloc_id = g->alloc_id;
                 }
+                b.sampler0 = spot_cookie_sampler(cookie);
             }
-            b.sampler0 = clamp_bilinear();
             b.tex_b0 = g_tex.attenuation.get();
             b.sampler_b0 = clamp_bilinear();
         } else {
@@ -2283,29 +2379,41 @@ void LightBlock::resolve_cookie() const {
     pending_cookie = 0;
     if (cid == 0) return;
     auto* cookie = fast_object_cast<Texture>(find_object(cid));
+    if (directional_cookie
 #ifndef __vita__
-    if (point_cookie) {
-        tex0 = cookie && !cookie->is_destroyed() ? cookie->gpu() : nullptr;
+        || point_cookie
+#endif
+    ) {
+        if (!cookie || cookie->is_destroyed()) {
+            cookie_id = 0;
+            tex0 = nullptr;
+            tex0_alloc_id = 0;
+            return;
+        }
+        tex0 = cookie->gpu();
         tex0_alloc_id = tex0 ? tex0->alloc_id : 0;
+        sampler0 = cookie->sampler();
         return;
     }
-#endif
     if (!cookie || cookie->is_destroyed()) {
         cookie_id = 0;
         if (!had_pending) {
             tex0 = g_tex.spot.get();
             tex0_alloc_id = tex0 ? tex0->alloc_id : 0;
+            sampler0 = clamp_bilinear();
         }
         return;
     }
     if (gfx::Texture* g = cookie->gpu()) {
         tex0 = g;
         tex0_alloc_id = g->alloc_id;
+        sampler0 = spot_cookie_sampler(cookie);
         return;
     }
     if (!had_pending) {
         tex0 = g_tex.spot.get();
         tex0_alloc_id = tex0 ? tex0->alloc_id : 0;
+        sampler0 = clamp_bilinear();
     }
 }
 
@@ -2379,6 +2487,12 @@ bool layer_has_local_lights(int layer) {
     const FrameLights& f = frame_lights();
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     return (f.local_layer_mask & layer_bit) != 0u;
+}
+
+bool layer_has_directional_add_lights(int layer) {
+    const FrameLights& f = frame_lights();
+    const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
+    return ((f.dir_cookie_layer_mask | f.multi_dir_layer_mask) & layer_bit) != 0u;
 }
 
 bool bounds_hit_local_light(int layer, uint32_t /*rendering_layer_mask*/, const Vector3& center,
@@ -2961,6 +3075,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
         c.render_mode = fl.render_mode;
         c.importance = importance;
         c.index = i;
+        c.has_cookie = has_directional_cookie(fl);
         cands.push_back(c);
     }
     assign_lights(cands.data(), cands.size(), plc, assign);
@@ -3004,7 +3119,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                 } else {
                     unfolded.push_back(li);
                 }
-            } else if (p.type == Light::Directional && !p.cookie) {
+            } else if (p.type == Light::Directional && !has_directional_cookie(p)) {
                 if (is_small) extra_sh.push_back({li, 1.0f});
                 else unfolded.push_back(li);
             } else {
@@ -3145,14 +3260,16 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     add_kinds.clear();
     for (uint32_t li : remain_pixel) {
         FrameLight& p = f.lights[li];
-        add_blocks.push_back(&add_block(f, p));
+        const LightBlock& lb = add_block(f, p);
+        add_blocks.push_back(&lb);
 #ifndef __vita__
-        if (add_blocks.back()->point_cookie) {
+        if (lb.point_cookie) {
             add_kinds.push_back(AddKind::PointCookie);
             continue;
         }
 #endif
-        add_kinds.push_back(p.type == Light::Directional                                 ? AddKind::Directional
+        add_kinds.push_back(lb.directional_cookie                                        ? AddKind::DirectionalCookie
+                            : p.type == Light::Directional                               ? AddKind::Directional
                             : p.type == Light::Spot && (p.cookie || f.spot_cookie_custom) ? AddKind::SpotCookie
                             : p.type == Light::Spot                                      ? AddKind::Spot
                                                                                          : AddKind::Point);
@@ -3425,7 +3542,7 @@ struct LightData {
     u::Color color{1, 1, 1, 1};
     float intensity = 1.0f, range = 10.0f, spot_angle = 30.0f, inner_spot_angle = 21.80208f;
     float cookie_size = 10.0f;
-    u::Vector2 cookie_size_2d{10.0f, 10.0f};
+    u::Vector2 cookie_size_2d{0.0f, 0.0f};
     int32_t shadow_type = 0, shadow_resolution = -1, shadow_custom_resolution = -1;
     float shadow_strength = 1.0f, shadow_bias = 0.05f, shadow_normal_bias = 0.4f, shadow_near_plane = 0.2f;
     u::PPtr cookie;
@@ -3481,7 +3598,13 @@ Object* load_light(ser::ObjectHandle h) {
     l->range = d.range;
     l->spot_angle = d.spot_angle;
     l->inner_spot_angle = d.inner_spot_angle;
-    l->cookie_size = d.cookie_size_2d.x > 0.0f ? d.cookie_size_2d.x : d.cookie_size;
+    if (d.cookie_size_2d.x > 0.0f || d.cookie_size_2d.y > 0.0f) {
+        l->cookie_size = d.cookie_size_2d.x > 0.0f ? d.cookie_size_2d.x : d.cookie_size;
+        l->cookie_size_y = d.cookie_size_2d.y > 0.0f ? d.cookie_size_2d.y : 0.0f;
+    } else {
+        l->cookie_size = d.cookie_size;
+        l->cookie_size_y = 0.0f;
+    }
     l->shadows = d.shadow_type;
     l->shadow_resolution = d.shadow_resolution;
     l->shadow_custom_resolution = d.shadow_custom_resolution;
@@ -3605,6 +3728,7 @@ Component* clone_light(const Component* src_c) {
     l->spot_angle = src->spot_angle;
     l->inner_spot_angle = src->inner_spot_angle;
     l->cookie_size = src->cookie_size;
+    l->cookie_size_y = src->cookie_size_y;
     l->bounce_intensity = src->bounce_intensity;
     l->color_temperature = src->color_temperature;
     l->use_color_temperature = src->use_color_temperature;

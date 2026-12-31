@@ -187,6 +187,83 @@ int main() {
 #endif
     }
 
+    // Directional cookie unity_WorldToLight: orthographic UV projection centered at (0.5, 0.5).
+    {
+        auto mul4 = [](const Matrix4& m, Vector3 p, float out[4]) {
+            for (int r = 0; r < 4; ++r)
+                out[r] = m.at(r, 0) * p.x + m.at(r, 1) * p.y + m.at(r, 2) * p.z + m.at(r, 3);
+        };
+        const Matrix4 m = directional_world_to_light(Matrix4::identity(), 20.0f);
+        float c[4];
+        mul4(m, {0, 0, 0}, c);
+        expect(near(c[0], 0.5f) && near(c[1], 0.5f) && near(c[3], 1.0f),
+               "directional cookie: light position maps to UV (0.5, 0.5) with w=1");
+        mul4(m, {10.0f, 0, 0}, c);
+        expect(near(c[0], 1.0f) && near(c[1], 0.5f),
+               "directional cookie: +cookie_size/2 along right maps to U=1.0");
+        mul4(m, {-10.0f, 0, 0}, c);
+        expect(near(c[0], 0.0f) && near(c[1], 0.5f),
+               "directional cookie: -cookie_size/2 along right maps to U=0.0");
+        mul4(m, {0, 10.0f, 0}, c);
+        expect(near(c[0], 0.5f) && near(c[1], 1.0f),
+               "directional cookie: +cookie_size/2 along up maps to V=1.0");
+        mul4(m, {0, -10.0f, 0}, c);
+        expect(near(c[0], 0.5f) && near(c[1], 0.0f),
+               "directional cookie: -cookie_size/2 along up maps to V=0.0");
+        mul4(m, {3.0f, -4.0f, 0.0f}, c);
+        const float u0 = c[0], v0 = c[1];
+        mul4(m, {3.0f, -4.0f, 125.0f}, c);
+        expect(near(c[0], u0) && near(c[1], v0),
+               "directional cookie: offset along light forward leaves UV invariant");
+
+        // Rotated & translated light transform (90 deg yaw: right=(0,0,-1), up=(0,1,0), fwd=(1,0,0)).
+        const float s45 = std::sqrt(0.5f);
+        const Quaternion rot_y90{0.0f, s45, 0.0f, s45};
+        const Vector3 pos{5.0f, -3.0f, 8.0f};
+        const Vector3 right = rotate(rot_y90, {1, 0, 0});
+        const Vector3 up = rotate(rot_y90, {0, 1, 0});
+        const Vector3 fwd = rotate(rot_y90, {0, 0, 1});
+        const float size = 8.0f;
+        const Matrix4 rot_m = directional_world_to_light(Matrix4::trs(pos, rot_y90, {1, 1, 1}).inverse(), size);
+        mul4(rot_m, pos, c);
+        expect(near(c[0], 0.5f) && near(c[1], 0.5f),
+               "directional cookie (rotated): light origin maps to (0.5, 0.5)");
+        mul4(rot_m, {pos.x + right.x * 4.0f, pos.y + right.y * 4.0f, pos.z + right.z * 4.0f}, c);
+        expect(near(c[0], 1.0f) && near(c[1], 0.5f),
+               "directional cookie (rotated): +size/2 along rotated right maps to (1.0, 0.5)");
+        mul4(rot_m, {pos.x - up.x * 4.0f, pos.y - up.y * 4.0f, pos.z - up.z * 4.0f}, c);
+        expect(near(c[0], 0.5f) && near(c[1], 0.0f),
+               "directional cookie (rotated): -size/2 along rotated up maps to (0.5, 0.0)");
+        mul4(rot_m, {pos.x + fwd.x * 40.0f, pos.y + fwd.y * 40.0f, pos.z + fwd.z * 40.0f}, c);
+        expect(near(c[0], 0.5f) && near(c[1], 0.5f),
+               "directional cookie (rotated): offset along rotated forward leaves UV invariant");
+
+        // Non-square cookie_size_2d (Unity 6 m_CookieSize2D): independent X and Y scale.
+        const Matrix4 rect_m = directional_world_to_light(Matrix4::identity(), 20.0f, 8.0f);
+        mul4(rect_m, {10.0f, 0.0f, 0.0f}, c);
+        expect(near(c[0], 1.0f) && near(c[1], 0.5f),
+               "directional cookie (non-square): +size_x/2 maps to U=1.0, V=0.5");
+        mul4(rect_m, {0.0f, 4.0f, 0.0f}, c);
+        expect(near(c[0], 0.5f) && near(c[1], 1.0f),
+               "directional cookie (non-square): +size_y/2 maps to U=0.5, V=1.0");
+        mul4(rect_m, {-10.0f, -4.0f, 50.0f}, c);
+        expect(near(c[0], 0.0f) && near(c[1], 0.0f),
+               "directional cookie (non-square): (-size_x/2, -size_y/2) maps to (0.0, 0.0) invariant along Z");
+
+        // Non-positive and non-finite cookie_size guards fall back to Unity's default 10.0.
+        for (float bad : {0.0f, -5.0f, std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity()}) {
+            const Matrix4 gm = directional_world_to_light(Matrix4::identity(), bad);
+            bool all_finite = true;
+            for (int i = 0; i < 16; ++i) all_finite = all_finite && std::isfinite(gm.m[i]);
+            mul4(gm, {5.0f, -5.0f, 10.0f}, c);
+            expect(all_finite && near(c[0], 1.0f) && near(c[1], 0.0f),
+                   "directional cookie: non-positive/non-finite cookie_size falls back safely to default 10.0");
+        }
+        expect(std::strcmp(add_kind_keyword(AddKind::DirectionalCookie), "DIRECTIONAL_COOKIE") == 0,
+               "add_kind_keyword(AddKind::DirectionalCookie) returns DIRECTIONAL_COOKIE");
+    }
+
     // Assignment: the brightest directional light is the base pass's; Important lights are always per pixel; Auto
     // ones until pixelLightCount (the main light counts); then up to 4 point lights per vertex; the rest in SH.
     {
@@ -230,6 +307,40 @@ int main() {
         LightCandidate none[] = {{Light::Point, Light::Auto, 1.0f, 3}};
         assign_lights(none, 1, 4, a);
         expect(a.main == -1 && a.pixel.size() == 1 && a.pixel[0] == 3, "no directional light: no main light");
+
+        // Directional light with cookie is excluded from ForwardBase main and routed to ForwardAdd.
+        LightCandidate only_cookie[] = {
+            {Light::Directional, Light::Auto, 2.0f, 20, true},
+        };
+        assign_lights(only_cookie, 1, 4, a);
+        expect(a.main == -1 && a.pixel.size() == 1 && a.pixel[0] == 20 && a.sh.empty(),
+               "assign_lights: directional with cookie excluded from ForwardBase and routed to ForwardAdd");
+
+        // Mixed: brighter directional with cookie + dimmer directional without cookie -> non-cookie is main.
+        LightCandidate mixed_dir[] = {
+            {Light::Directional, Light::Auto, 0.4f, 30, false},
+            {Light::Directional, Light::Auto, 2.0f, 31, true},
+        };
+        assign_lights(mixed_dir, 2, 4, a);
+        expect(a.main == 30 && a.pixel.size() == 1 && a.pixel[0] == 31,
+               "assign_lights: non-cookie directional becomes main even when cookie directional is brighter");
+
+        // pixelLightCount == 0: ForcePixel cookie directional stays in ForwardAdd; Auto falls back to SH.
+        LightCandidate cookie_plc0[] = {
+            {Light::Directional, Light::ForcePixel, 1.0f, 40, true},
+            {Light::Directional, Light::Auto, 1.0f, 41, true},
+        };
+        assign_lights(cookie_plc0, 2, 0, a);
+        expect(a.main == -1 && a.pixel.size() == 1 && a.pixel[0] == 40 && a.sh.size() == 1 && a.sh[0] == 41,
+               "assign_lights: pixelLightCount 0 keeps ForcePixel cookie directional in ForwardAdd, Auto in SH");
+
+        // ForceVertex cookie directional is excluded from both ForwardBase and ForwardAdd (falls back to SH).
+        LightCandidate cookie_fv[] = {
+            {Light::Directional, Light::ForceVertex, 2.0f, 50, true},
+        };
+        assign_lights(cookie_fv, 1, 4, a);
+        expect(a.main == -1 && a.pixel.empty() && a.vertex.empty() && a.sh.size() == 1 && a.sh[0] == 50,
+               "assign_lights: ForceVertex cookie directional falls back to SH (not ForwardBase or ForwardAdd)");
     }
 
     // Spot-cone vs AABB culling (conservative, zero false negatives).
@@ -3121,11 +3232,19 @@ int main() {
             return blob;
         };
 
-        // Type 0: Light with m_Shadows.m_Resolution and m_Shadows.m_CustomResolution.
-        // Type 1: Light without resolution fields (verifies default -1 retention).
+        auto push_f32 = [&](std::vector<uint8_t>& b, float v) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            push_le32(b, bits);
+        };
+
+        // Type 0: Light with m_Shadows.m_Resolution, m_Shadows.m_CustomResolution, and m_CookieSize (Unity 2020 style).
+        // Type 1: Light without resolution or cookie size fields (verifies default -1 / 10.0 retention).
+        // Type 2: Light with m_CookieSize2D (Unity 6 style).
         const std::vector<uint8_t> tt_full = serialize_tt({
             {0, "Light", "Base", -1},
             {1, "int", "m_Type", 4},
+            {1, "float", "m_CookieSize", 4},
             {1, "ShadowSettings", "m_Shadows", -1},
             {2, "int", "m_Type", 4},
             {2, "int", "m_Resolution", 4},
@@ -3137,21 +3256,32 @@ int main() {
             {1, "ShadowSettings", "m_Shadows", -1},
             {2, "int", "m_Type", 4},
         });
+        const std::vector<uint8_t> tt_cookie2d = serialize_tt({
+            {0, "Light", "Base", -1},
+            {1, "int", "m_Type", 4},
+            {1, "Vector2f", "m_CookieSize2D", 8},
+            {2, "float", "x", 4},
+            {2, "float", "y", 4},
+        });
 
-        std::vector<uint8_t> payload_full, payload_min;
+        std::vector<uint8_t> payload_full, payload_min, payload_cookie2d;
         push_le32(payload_full, uint32_t(Light::Directional));
+        push_f32(payload_full, 25.0f);  // m_CookieSize = 25.0 (no m_CookieSize2D)
         push_le32(payload_full, 2);    // m_Shadows.m_Type = Soft
         push_le32(payload_full, 3);    // m_Shadows.m_Resolution = VeryHigh
         push_le32(payload_full, 512);  // m_Shadows.m_CustomResolution = 512
         push_le32(payload_min, uint32_t(Light::Spot));
         push_le32(payload_min, 1);  // m_Shadows.m_Type = Hard
+        push_le32(payload_cookie2d, uint32_t(Light::Directional));
+        push_f32(payload_cookie2d, 18.0f);  // m_CookieSize2D.x = 18.0
+        push_f32(payload_cookie2d, 9.0f);   // m_CookieSize2D.y = 9.0 (non-square)
 
         std::vector<uint8_t> meta;
         const char* ver = "6000.0.60f1";
         meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
         push_le32(meta, 19);
         meta.push_back(1);  // enable_type_tree
-        push_le32(meta, 2);
+        push_le32(meta, 3);
         auto append_type = [&](const std::vector<uint8_t>& tt) {
             push_le32(meta, uint32_t(ClassID::Light));
             meta.push_back(0);
@@ -3162,8 +3292,9 @@ int main() {
         };
         append_type(tt_full);
         append_type(tt_min);
+        append_type(tt_cookie2d);
 
-        push_le32(meta, 2);  // object_count
+        push_le32(meta, 3);  // object_count
         align4(meta);
         push_le64(meta, 101);
         push_le64(meta, 0);
@@ -3173,13 +3304,17 @@ int main() {
         push_le64(meta, uint64_t(payload_full.size()));
         push_le32(meta, uint32_t(payload_min.size()));
         push_le32(meta, 1);
+        push_le64(meta, 103);
+        push_le64(meta, uint64_t(payload_full.size() + payload_min.size()));
+        push_le32(meta, uint32_t(payload_cookie2d.size()));
+        push_le32(meta, 2);
         push_le32(meta, 0);  // scripts
         push_le32(meta, 0);  // externals
         push_le32(meta, 0);  // ref_types
         meta.push_back(0);   // user_info
 
         const uint64_t data_offset = ((48 + meta.size()) + 15ull) & ~15ull;
-        const uint64_t file_size = data_offset + payload_full.size() + payload_min.size();
+        const uint64_t file_size = data_offset + payload_full.size() + payload_min.size() + payload_cookie2d.size();
         std::vector<uint8_t> ggm;
         push_be32(ggm, 0);
         push_be32(ggm, 0);
@@ -3194,6 +3329,7 @@ int main() {
         while (ggm.size() < data_offset) ggm.push_back(0);
         ggm.insert(ggm.end(), payload_full.begin(), payload_full.end());
         ggm.insert(ggm.end(), payload_min.begin(), payload_min.end());
+        ggm.insert(ggm.end(), payload_cookie2d.begin(), payload_cookie2d.end());
 
         const std::filesystem::path tmp_dir =
             std::filesystem::temp_directory_path() / "radical_light_shadow_res_test";
@@ -3206,8 +3342,9 @@ int main() {
         }
 
         Light def_light;
-        expect(def_light.shadow_resolution == -1 && def_light.shadow_custom_resolution == -1,
-               "Light defaults shadow_resolution and shadow_custom_resolution to -1");
+        expect(def_light.shadow_resolution == -1 && def_light.shadow_custom_resolution == -1 &&
+                   near(def_light.cookie_size, 10.0f),
+               "Light defaults shadow_resolution/-1, shadow_custom_resolution/-1, cookie_size/10.0");
 
         const bool opened = assets::open(tmp_dir.string(), "");
         expect(opened, "synthetic Light globalgamemanagers opens");
@@ -3215,23 +3352,85 @@ int main() {
             auto* sf = assets::db().file("globalgamemanagers");
             auto* full = dynamic_cast<Light*>(assets::load(assets::db().find(sf, 101)));
             auto* minimal = dynamic_cast<Light*>(assets::load(assets::db().find(sf, 102)));
+            auto* cookie2d = dynamic_cast<Light*>(assets::load(assets::db().find(sf, 103)));
             expect(full && full->shadows == 2 && full->shadow_resolution == 3 &&
-                       full->shadow_custom_resolution == 512,
-                   "load_light deserializes m_Shadows.m_Resolution and m_Shadows.m_CustomResolution");
+                       full->shadow_custom_resolution == 512 && near(full->cookie_size, 25.0f),
+                   "load_light deserializes m_Shadows resolution fields and m_CookieSize without m_CookieSize2D clobber");
             expect(minimal && minimal->shadows == 1 && minimal->shadow_resolution == -1 &&
-                       minimal->shadow_custom_resolution == -1,
-                   "load_light keeps -1 defaults when shadow resolution fields are absent");
+                       minimal->shadow_custom_resolution == -1 && near(minimal->cookie_size, 10.0f),
+                   "load_light keeps -1 shadow and 10.0 cookie_size defaults when fields are absent");
+            expect(cookie2d && near(cookie2d->cookie_size, 18.0f) && near(cookie2d->cookie_size_y, 9.0f) &&
+                       near(cookie2d->effective_cookie_size_y(), 9.0f),
+                   "load_light deserializes non-square m_CookieSize2D (18, 9) when present");
+            if (cookie2d) {
+                auto* cloned2d = static_cast<Light*>(clone_light(cookie2d));
+                expect(cloned2d && near(cloned2d->cookie_size, 18.0f) && near(cloned2d->cookie_size_y, 9.0f),
+                       "clone_light preserves non-square cookie_size_y");
+                retire_object(cloned2d);
+                flush_graveyard();
+            }
             if (full) {
                 auto* cloned = static_cast<Light*>(clone_light(full));
-                expect(cloned && cloned->shadow_resolution == 3 && cloned->shadow_custom_resolution == 512,
-                       "clone_light preserves shadow_resolution and shadow_custom_resolution");
+                expect(cloned && cloned->shadow_resolution == 3 && cloned->shadow_custom_resolution == 512 &&
+                           near(cloned->cookie_size, 25.0f),
+                       "clone_light preserves shadow_resolution, shadow_custom_resolution, and cookie_size");
                 retire_object(cloned);
                 flush_graveyard();
             }
         }
         std::filesystem::remove_all(tmp_dir, ec);
 
-        // Bindings: Unity 6 _Injected and Unity 2020 direct icalls.
+        // Bindings: Unity 6 _Injected and Unity 2020 direct icalls (including cookieSize).
+        auto get_cs_inj = reinterpret_cast<float (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.Light::get_cookieSize_Injected(System.IntPtr)"));
+        auto set_cs_inj = reinterpret_cast<void (*)(intptr_t, float)>(
+            icalls::registered_for_test("UnityEngine.Light::set_cookieSize_Injected(System.IntPtr,System.Single)"));
+        auto get_cs_dir = reinterpret_cast<float (*)(Il2CppObject*)>(
+            icalls::registered_for_test("UnityEngine.Light::get_cookieSize()"));
+        auto set_cs_dir = reinterpret_cast<void (*)(Il2CppObject*, float)>(
+            icalls::registered_for_test("UnityEngine.Light::set_cookieSize(System.Single)"));
+        auto get_cs2d_inj = reinterpret_cast<void (*)(intptr_t, Vector2*)>(
+            icalls::registered_for_test("UnityEngine.Light::get_cookieSize2D_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+        auto set_cs2d_inj = reinterpret_cast<void (*)(intptr_t, const Vector2*)>(
+            icalls::registered_for_test("UnityEngine.Light::set_cookieSize2D_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+        auto set_ck_dir = reinterpret_cast<void (*)(Il2CppObject*, Il2CppObject*)>(
+            icalls::registered_for_test("UnityEngine.Light::set_cookie(UnityEngine.Texture)"));
+        expect(get_cs_inj && set_cs_inj && get_cs_dir && set_cs_dir && get_cs2d_inj && set_cs2d_inj && set_ck_dir,
+               "Unity Light cookieSize/cookieSize2D/set_cookie icalls registered");
+        if (get_cs_inj && set_cs_inj && get_cs_dir && set_cs_dir && get_cs2d_inj && set_cs2d_inj && set_ck_dir) {
+            Light cl;
+            const auto ptr = reinterpret_cast<intptr_t>(&cl);
+            expect(near(get_cs_inj(0), 10.0f) && near(get_cs_inj(ptr), 10.0f),
+                   "Light cookieSize getter returns 10.0 for null and default Light");
+            set_cs_inj(ptr, 32.0f);
+            expect(near(get_cs_inj(ptr), 32.0f) && near(cl.cookie_size, 32.0f),
+                   "Light set_cookieSize_Injected updates native cookie_size");
+            const Vector2 rect_sz{24.0f, 6.0f};
+            set_cs2d_inj(ptr, &rect_sz);
+            Vector2 got_sz{0.0f, 0.0f};
+            get_cs2d_inj(ptr, &got_sz);
+            expect(near(got_sz.x, 24.0f) && near(got_sz.y, 6.0f) && near(cl.cookie_size, 24.0f) &&
+                       near(cl.cookie_size_y, 6.0f),
+                   "Light set/get_cookieSize2D_Injected round-trips non-square (24, 6)");
+            intptr_t cl_ptr = 0;
+            auto* cl_obj = reinterpret_cast<Il2CppObject*>(&cl_ptr);
+            managed::set_cached_ptr(cl_obj, &cl);
+            set_cs_dir(cl_obj, 14.5f);
+            get_cs2d_inj(ptr, &got_sz);
+            expect(near(get_cs_dir(cl_obj), 14.5f) && near(cl.cookie_size, 14.5f) && near(got_sz.y, 14.5f),
+                   "Light direct set_cookieSize / get_cookieSize round-trip and reset square Y");
+
+            Texture2D ck_tex;
+            intptr_t ck_ptr = 0;
+            auto* ck_obj = reinterpret_cast<Il2CppObject*>(&ck_ptr);
+            managed::set_cached_ptr(ck_obj, &ck_tex);
+            set_ck_dir(cl_obj, ck_obj);
+            expect(cl.cookie_id == ck_tex.instance_id && cl.cookie() == &ck_tex,
+                   "Light direct set_cookie(UnityEngine.Texture) assigns cookie texture");
+            set_ck_dir(cl_obj, nullptr);
+            expect(cl.cookie_id == 0 && cl.cookie() == nullptr,
+                   "Light direct set_cookie(null) clears cookie texture");
+        }
         auto get_res_inj = reinterpret_cast<int32_t (*)(intptr_t)>(
             icalls::registered_for_test("UnityEngine.Light::get_shadowResolution_Injected(System.IntPtr)"));
         auto set_res_inj = reinterpret_cast<void (*)(intptr_t, int32_t)>(icalls::registered_for_test(
@@ -3912,6 +4111,24 @@ int main() {
                     gfx::Texture* resident_bound = lb->texture0(nullptr, 0);
                     expect(resident_bound == live_gpu && explicit_cookie->last_used_frame != 0,
                            "resident spot cookie: LightBlock::texture0() refreshes last_used_frame");
+
+                    // Mutating filterMode on a spot cookie without reallocating GPU storage must update
+                    // sampler0 immediately (same-frame resolve_cookie) and across frames (gather validation),
+                    // while keeping Wrap::Clamp for spotlights.
+                    const uint64_t spot_ver_before_smp = lb->version;
+                    const uint64_t spot_alloc_before_smp = lb->tex0_alloc_id;
+                    explicit_cookie->filter = 0;  // Point
+                    explicit_cookie->wrap_u = 0;  // Repeat (ignored for spot: stays Clamp)
+                    lb->texture0(nullptr, 0);
+                    expect(lb->sampler0.filter == gfx::Filter::Point && lb->sampler0.wrap_u == gfx::Wrap::Clamp &&
+                               lb->tex0_alloc_id == spot_alloc_before_smp,
+                           "spot cookie sampler mutation: resolve_cookie updates filter without GPU realloc");
+                    explicit_cookie->filter = 1;  // Bilinear (change again before next camera gather)
+                    begin_camera_lighting();
+                    const CapturedLights sp_smp = eval_mesh(spot_mesh);
+                    expect(sp_smp.add_count == 1 && sp_smp.add0_ver != spot_ver_before_smp &&
+                               sp_smp.add0_tex0_alloc_id == spot_alloc_before_smp,
+                           "spot cookie sampler mutation: gather invalidates cached add block when sampler changes");
                 }
 
                 // (b) RenderSettings default spot cookie (Light::cookie == nullptr): reinitialize & evict.
@@ -3958,6 +4175,308 @@ int main() {
                 rs.spot_cookie_id = saved_sc;
                 rs.default_spot_cookie_id = saved_def_sc;
                 rs.changed();
+
+                // (c) Directional light with cookie: ForwardBase exclusion, ForwardAdd DIRECTIONAL_COOKIE,
+                //     _LightTexture0 binding/sampler, unity_WorldToLight (ignoring transform scale), cookieSize
+                //     updates, texture reinitialize/eviction, shadows interaction, and mixed non-cookie + cookie.
+                {
+                    constexpr int kDirLayer = 7;
+                    constexpr uint32_t kDirLayerMask = 1u << kDirLayer;
+                    auto [dm_go, dm_tr, dir_mesh] =
+                        make_mesh_box({-300.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, kDirLayer, false);
+                    (void)dm_go; (void)dm_tr;
+
+                    auto [dc_go, dc_tr] = make_node({10.0f, 4.0f, -6.0f});
+                    dc_tr->set_local_rotation({0.0f, s45, 0.0f, s45});
+                    dc_tr->local_scale = {3.0f, 5.0f, 7.0f};  // non-unit scale must be ignored
+                    dc_tr->mark_transform_changed();
+                    auto* dir_cookie_light = static_cast<Light*>(track(new Light()));
+                    dir_cookie_light->type = Light::Directional;
+                    dir_cookie_light->color = {0.8f, 0.6f, 0.4f, 1.0f};
+                    dir_cookie_light->intensity = 2.0f;
+                    dir_cookie_light->cookie_size = 16.0f;
+                    dir_cookie_light->culling_mask = kDirLayerMask;
+                    dir_cookie_light->shadows = 2;  // Soft shadows + cookie must not crash or corrupt AddKind
+                    dc_go->add_component(dir_cookie_light);
+
+                    auto* dir_cookie_tex = static_cast<Texture2D*>(track(new Texture2D()));
+                    dir_cookie_tex->wrap_u = 0;  // Repeat
+                    dir_cookie_tex->wrap_v = 0;  // Repeat
+                    dir_cookie_tex->reinitialize(8, 8, false, 0xffffffffu);
+                    dir_cookie_light->cookie_id = dir_cookie_tex->instance_id;
+                    note_light_changed(dir_cookie_light);
+
+                    begin_camera_lighting();
+#ifndef __vita__
+                    std::vector<ForwardShadowLight> fsl;
+                    forward_shadow_lights(kDirLayerMask, fsl);
+                    expect(fsl.empty(),
+                           "directional cookie + shadows: forward_shadow_lights ignores directional light cleanly");
+#endif
+                    Matrix4 prepass_w2l;
+                    expect(prepass_shadow_light(kDirLayerMask, Light::Directional, prepass_w2l) == dir_cookie_light,
+                           "directional cookie + shadows: prepass_shadow_light remains functional");
+
+                    LightTarget dir_lt;
+                    dir_lt.renderer = dir_mesh;
+                    ScopedLightTarget dir_slt(&dir_lt);
+                    const ObjectLights ol_dc = object_lights();
+                    gfx::Texture* dc_gpu1 = dir_cookie_tex->resident_gpu();
+                    expect(ol_dc.base != nullptr && ol_dc.base->light_color[0] == 0.0f &&
+                               ol_dc.base->light_color[1] == 0.0f && ol_dc.base->light_color[2] == 0.0f,
+                           "directional cookie only: ForwardBase has no main directional light");
+                    expect(ol_dc.add_count == 1 && ol_dc.add_kind[0] == AddKind::DirectionalCookie &&
+                               ol_dc.add[0] != nullptr && ol_dc.add[0]->directional_cookie &&
+                               ol_dc.add[0]->tex0 == dc_gpu1 && ol_dc.add[0]->tex_b0 == nullptr &&
+                               dev.is_live(ol_dc.add[0]->tex0, ol_dc.add[0]->tex0_alloc_id) &&
+                               ol_dc.add[0]->sampler0.wrap_u == gfx::Wrap::Repeat &&
+                               ol_dc.add[0]->sampler0.wrap_v == gfx::Wrap::Repeat,
+                           "directional cookie only: ForwardAdd emits DIRECTIONAL_COOKIE with _LightTexture0 and cookie sampler");
+                    if (ol_dc.add_count == 1 && ol_dc.add[0]) {
+                        const Matrix4 expected_m = directional_world_to_light(
+                            Matrix4::trs({10.0f, 4.0f, -6.0f}, {0.0f, s45, 0.0f, s45}, {1, 1, 1}).inverse(), 16.0f);
+                        bool mat_ok = true;
+                        for (int i = 0; i < 16; ++i)
+                            mat_ok = mat_ok && near(ol_dc.add[0]->world_to_light[i], expected_m.m[i]);
+                        expect(mat_ok && ol_dc.add[0]->light_pos[3] == 0.0f,
+                               "directional cookie: unity_WorldToLight matches orthographic matrix ignoring transform scale");
+                    }
+
+                    // Updating cookie_size recomputes unity_WorldToLight and bumps add.version.
+                    const uint64_t dc_ver1 = ol_dc.add_count == 1 ? ol_dc.add[0]->version : 0;
+                    dir_cookie_light->cookie_size = 32.0f;
+                    note_light_changed(dir_cookie_light);
+                    begin_camera_lighting();
+                    const ObjectLights ol_dc_sz = object_lights();
+                    if (ol_dc_sz.add_count == 1 && ol_dc_sz.add[0]) {
+                        const Matrix4 expected_m2 = directional_world_to_light(
+                            Matrix4::trs({10.0f, 4.0f, -6.0f}, {0.0f, s45, 0.0f, s45}, {1, 1, 1}).inverse(), 32.0f);
+                        bool mat_ok = true;
+                        for (int i = 0; i < 16; ++i)
+                            mat_ok = mat_ok && near(ol_dc_sz.add[0]->world_to_light[i], expected_m2.m[i]);
+                        expect(mat_ok && ol_dc_sz.add[0]->version != dc_ver1,
+                               "directional cookie: cookieSize change updates unity_WorldToLight and bumps add.version");
+                    } else {
+                        expect(false, "directional cookie: cookieSize change retains ForwardAdd pass");
+                    }
+
+                    // Reinitialize + post-gather eviction restore live GPU texture cleanly.
+                    const uint64_t alloc_before_reinit = ol_dc_sz.add_count == 1 ? ol_dc_sz.add[0]->tex0_alloc_id : 0;
+                    dir_cookie_tex->reinitialize(16, 16, false, 0xff80ffffu);
+                    begin_camera_lighting();
+                    const ObjectLights ol_dc_reinit = object_lights();
+                    gfx::Texture* dc_gpu2 = dir_cookie_tex->resident_gpu();
+                    expect(ol_dc_reinit.add_count == 1 && dc_gpu2 != nullptr &&
+                               ol_dc_reinit.add[0]->tex0 == dc_gpu2 &&
+                               ol_dc_reinit.add[0]->tex0_alloc_id != alloc_before_reinit &&
+                               dev.is_live(ol_dc_reinit.add[0]->tex0, ol_dc_reinit.add[0]->tex0_alloc_id),
+                           "directional cookie GPU regression: reinitialize refreshes _LightTexture0");
+                    if (ol_dc_reinit.add_count == 1 && ol_dc_reinit.add[0]) {
+                        const LightBlock* dlb = ol_dc_reinit.add[0];
+                        const uint64_t alloc_pre_evict = dlb->tex0_alloc_id;
+                        dir_cookie_tex->tex.reset();
+                        dir_cookie_tex->dirty = true;
+                        dir_cookie_tex->cold_evicted = true;
+                        bump_texture_state_generation();
+                        gfx::Texture* rebound = dlb->texture0(nullptr, 0);
+                        gfx::Texture* live_dc = dir_cookie_tex->resident_gpu();
+                        expect(rebound != nullptr && rebound == live_dc &&
+                                   dev.is_live(rebound, rebound->alloc_id) && rebound->alloc_id != alloc_pre_evict,
+                               "directional cookie post-gather eviction: texture0() restores live GPU cookie");
+                    }
+
+                    // Mutating wrapMode / filterMode on a directional cookie without reallocating GPU storage
+                    // must update sampler0 both immediately at bind time (resolve_cookie) and on subsequent
+                    // camera renders (cookie_add_valid invalidation).
+                    if (ol_dc_reinit.add_count == 1 && ol_dc_reinit.add[0]) {
+                        const LightBlock* dlb = ol_dc_reinit.add[0];
+                        const uint64_t alloc_before_smp = dlb->tex0_alloc_id;
+                        const uint64_t ver_before_smp = dlb->version;
+                        dir_cookie_tex->wrap_u = 1;  // Clamp
+                        dir_cookie_tex->wrap_v = 1;  // Clamp
+                        dir_cookie_tex->filter = 0;  // Point
+                        dlb->texture0(nullptr, 0);
+                        expect(dlb->tex0_alloc_id == alloc_before_smp &&
+                                   dlb->sampler0.wrap_u == gfx::Wrap::Clamp &&
+                                   dlb->sampler0.wrap_v == gfx::Wrap::Clamp &&
+                                   dlb->sampler0.filter == gfx::Filter::Point,
+                               "directional cookie sampler mutation: resolve_cookie updates wrap/filter immediately without GPU realloc");
+                        // Now mutate again without calling texture0() and verify next gather() refreshes add block.
+                        dir_cookie_tex->wrap_u = 0;  // Repeat
+                        dir_cookie_tex->wrap_v = 1;  // Clamp
+                        dir_cookie_tex->filter = 1;  // Bilinear
+                        begin_camera_lighting();
+                        const ObjectLights ol_dc_smp = object_lights();
+                        expect(ol_dc_smp.add_count == 1 && ol_dc_smp.add[0] != nullptr &&
+                                   ol_dc_smp.add[0]->tex0_alloc_id == alloc_before_smp &&
+                                   ol_dc_smp.add[0]->version != ver_before_smp &&
+                                   ol_dc_smp.add[0]->sampler0.wrap_u == gfx::Wrap::Repeat &&
+                                   ol_dc_smp.add[0]->sampler0.wrap_v == gfx::Wrap::Clamp &&
+                                   ol_dc_smp.add[0]->sampler0.filter == gfx::Filter::Bilinear,
+                               "directional cookie sampler mutation: gather detects sampler change and refreshes LightBlock");
+                    }
+
+                    // OnePass SH-folding exclusion: small mesh with directional cookie keeps ForwardAdd pass.
+                    {
+                        const ObjectLights ol_op = object_lights(OnePassLightMode::Enabled);
+                        expect(ol_op.add_count == 1 && ol_op.add_kind[0] == AddKind::DirectionalCookie &&
+                                   ol_op.base != nullptr && ol_op.base->light_color[0] == 0.0f,
+                               "directional cookie OnePass: never folded into SH, stays in ForwardAdd");
+                    }
+
+                    // ForceVertex fallback: excluded from ForwardBase and ForwardAdd, folded into ambient SH.
+                    {
+                        const int32_t saved_rm = dir_cookie_light->render_mode;
+                        dir_cookie_light->render_mode = Light::ForceVertex;
+                        note_light_changed(dir_cookie_light);
+                        begin_camera_lighting();
+                        const ObjectLights ol_fv = object_lights();
+                        const bool sh_nonzero = ol_fv.base &&
+                                                (ol_fv.base->sh[0][3] != 0.0f || ol_fv.base->sh[1][3] != 0.0f ||
+                                                 ol_fv.base->sh[2][3] != 0.0f);
+                        expect(ol_fv.base != nullptr && ol_fv.base->light_color[0] == 0.0f &&
+                                   ol_fv.add_count == 0 && sh_nonzero,
+                               "directional cookie ForceVertex: excluded from ForwardBase/ForwardAdd and folded into SH");
+                        dir_cookie_light->render_mode = saved_rm;
+                        note_light_changed(dir_cookie_light);
+                        begin_camera_lighting();
+                    }
+
+                    // Destroyed directional cookie texture: resolve_cookie() clears tex0 cleanly to nullptr
+                    // instead of falling back to the spotlight disc texture.
+                    {
+                        auto* temp_dc = new Texture2D();
+                        temp_dc->reinitialize(4, 4, false, 0xffffffffu);
+                        dir_cookie_light->cookie_id = temp_dc->instance_id;
+                        note_light_changed(dir_cookie_light);
+                        begin_camera_lighting();
+                        const ObjectLights ol_tmp = object_lights();
+                        expect(ol_tmp.add_count == 1 && ol_tmp.add[0] != nullptr && ol_tmp.add[0]->tex0 != nullptr,
+                               "directional cookie destroy test: temporary cookie binds live GPU texture");
+                        if (ol_tmp.add_count == 1 && ol_tmp.add[0]) {
+                            const LightBlock* tmp_lb = ol_tmp.add[0];
+                            temp_dc->tex.reset();
+                            retire_object(temp_dc);
+                            flush_graveyard();
+                            gfx::Texture* resolved = tmp_lb->texture0(nullptr, 0);
+                            expect(resolved == nullptr && tmp_lb->tex0 == nullptr &&
+                                       tmp_lb->tex0_alloc_id == 0 && tmp_lb->cookie_id == 0,
+                                   "destroyed directional cookie: resolve_cookie clears tex0 to nullptr (no spot fallback)");
+                        } else {
+                            temp_dc->tex.reset();
+                            retire_object(temp_dc);
+                            flush_graveyard();
+                        }
+                        dir_cookie_light->cookie_id = dir_cookie_tex->instance_id;
+                        note_light_changed(dir_cookie_light);
+                        begin_camera_lighting();
+                    }
+
+                    // Mixed scene: dimmer non-cookie directional light + brighter cookie directional light.
+                    auto [dn_go, dn_tr] = make_node({0, 0, 0});
+                    (void)dn_tr;
+                    auto* dir_plain = static_cast<Light*>(track(new Light()));
+                    dir_plain->type = Light::Directional;
+                    dir_plain->color = {0.2f, 0.3f, 0.5f, 1.0f};
+                    dir_plain->intensity = 1.0f;
+                    dir_plain->culling_mask = kDirLayerMask;
+                    dn_go->add_component(dir_plain);
+                    note_light_changed(dir_plain);
+                    begin_camera_lighting();
+                    const ObjectLights ol_mixed = object_lights();
+                    expect(ol_mixed.base != nullptr && near(ol_mixed.base->light_color[0], 0.2f) &&
+                               near(ol_mixed.base->light_color[1], 0.3f) && near(ol_mixed.base->light_color[2], 0.5f),
+                           "mixed directional lights: non-cookie directional becomes ForwardBase main light");
+                    expect(ol_mixed.add_count == 1 && ol_mixed.add_kind[0] == AddKind::DirectionalCookie &&
+                               ol_mixed.add[0]->directional_cookie &&
+                               near(ol_mixed.add[0]->light_color[0], 1.6f),
+                           "mixed directional lights: cookie directional stays in ForwardAdd as DIRECTIONAL_COOKIE");
+
+                    // Clearing the cookie moves the brighter directional light back into ForwardBase.
+                    dir_cookie_light->cookie_id = 0;
+                    note_light_changed(dir_cookie_light);
+                    begin_camera_lighting();
+                    const ObjectLights ol_cleared = object_lights();
+                    expect(ol_cleared.base != nullptr && near(ol_cleared.base->light_color[0], 1.6f) &&
+                               ol_cleared.add_count == 1 && ol_cleared.add_kind[0] == AddKind::Directional,
+                           "directional cookie cleared: brighter directional returns to ForwardBase");
+
+                    // Cubemap texture (dimension 4) on a directional light is not a 2D directional cookie.
+                    auto* fake_cube = static_cast<Cubemap*>(track(new Cubemap()));
+                    dir_cookie_light->cookie_id = fake_cube->instance_id;
+                    note_light_changed(dir_cookie_light);
+                    begin_camera_lighting();
+                    const ObjectLights ol_cube = object_lights();
+                    expect(ol_cube.base != nullptr && near(ol_cube.base->light_color[0], 1.6f) &&
+                               ol_cube.add_count == 1 && ol_cube.add_kind[0] == AddKind::Directional,
+                           "directional light with cubemap cookie ignores non-2D texture");
+
+                    // Mutating a RenderTexture's dimension in-place (Cube <-> 2D) on the same texture object
+                    // must invalidate gather(), dir_cookie_layer_mask, and ForwardBase/ForwardAdd assignment
+                    // in both directions, even when the directional light was previously in ForwardBase (add_ready=false).
+                    {
+                        constexpr int kRtDirLayer = 8;
+                        constexpr uint32_t kRtDirMask = 1u << kRtDirLayer;
+                        auto [rm_go, rm_tr, rt_mesh] =
+                            make_mesh_box({-320.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, kRtDirLayer, false);
+                        (void)rm_go; (void)rm_tr;
+                        auto [rd_go, rd_tr] = make_node({0, 0, 0});
+                        (void)rd_tr;
+                        auto* rt_dir = static_cast<Light*>(track(new Light()));
+                        rt_dir->type = Light::Directional;
+                        rt_dir->color = {0.5f, 0.7f, 0.9f, 1.0f};
+                        rt_dir->intensity = 1.0f;
+                        rt_dir->culling_mask = kRtDirMask;
+                        rd_go->add_component(rt_dir);
+
+                        auto* rt_cookie = static_cast<RenderTexture*>(track(new RenderTexture()));
+                        rt_cookie->width = 8;
+                        rt_cookie->height = 8;
+                        rt_cookie->dimension = 4;  // Start as non-2D Cube
+                        rt_dir->cookie_id = rt_cookie->instance_id;
+                        note_light_changed(rt_dir);
+
+                        LightTarget rt_lt;
+                        rt_lt.renderer = rt_mesh;
+                        ScopedLightTarget rt_slt(&rt_lt);
+
+                        // Step 1: non-2D RenderTexture -> ForwardBase main light, add_ready=false, no directional add.
+                        begin_camera_lighting();
+                        const uint64_t ep_cube1 = lighting_global_epoch_for_test();
+                        const ObjectLights ol_rt_cube1 = object_lights();
+                        expect(!layer_has_directional_add_lights(kRtDirLayer) && ol_rt_cube1.base != nullptr &&
+                                   near(ol_rt_cube1.base->light_color[0], 0.5f) && ol_rt_cube1.add_count == 0,
+                               "RenderTexture cookie dimension=4: treated as non-cookie ForwardBase light");
+
+                        // Step 2: mutate same RenderTexture to dimension=2 (without changing cookie_id or note_light_changed).
+                        rt_cookie->dimension = 2;
+                        begin_camera_lighting();
+                        const ObjectLights ol_rt_2d = object_lights();
+                        const uint64_t ep_2d = lighting_global_epoch_for_test();
+                        expect(ep_2d > ep_cube1 && layer_has_directional_add_lights(kRtDirLayer) &&
+                                   ol_rt_2d.base != nullptr && ol_rt_2d.base->light_color[0] == 0.0f &&
+                                   ol_rt_2d.add_count == 1 && ol_rt_2d.add_kind[0] == AddKind::DirectionalCookie,
+                               "RenderTexture cookie dimension 4->2: immediately activates DIRECTIONAL_COOKIE and dir_cookie_layer_mask");
+
+                        // Step 3: mutate same RenderTexture back to dimension=3 (3D, non-2D).
+                        rt_cookie->dimension = 3;
+                        begin_camera_lighting();
+                        const ObjectLights ol_rt_3d = object_lights();
+                        const uint64_t ep_3d = lighting_global_epoch_for_test();
+                        expect(ep_3d > ep_2d && !layer_has_directional_add_lights(kRtDirLayer) &&
+                                   ol_rt_3d.base != nullptr && near(ol_rt_3d.base->light_color[0], 0.5f) &&
+                                   ol_rt_3d.add_count == 0,
+                               "RenderTexture cookie dimension 2->3: immediately reverts to ForwardBase and clears dir_cookie_layer_mask");
+
+                        rt_dir->cookie_id = 0;
+                        rt_cookie->color.reset();
+                        rt_cookie->depth.reset();
+                    }
+
+                    dir_cookie_light->cookie_id = 0;
+                    dir_cookie_tex->tex.reset();
+                }
+
                 // Release GPU textures while `dev` is still alive before tearing down `CookieTestDev`.
                 explicit_cookie->tex.reset();
                 rs_cookie->tex.reset();

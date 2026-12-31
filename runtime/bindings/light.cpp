@@ -312,15 +312,34 @@ RADICAL_ICALL("UnityEngine.Light::set_cookie_Injected(System.IntPtr,System.IntPt
     set_light(self, &Light::cookie_id, c ? c->instance_id : 0);
 }
 
+RADICAL_ICALL("UnityEngine.Light::get_cookieSize_Injected(System.IntPtr)", float, light_get_cookie_size,
+              (intptr_t self)) {
+    Light* l = light(self);
+    return l ? l->cookie_size : 10.0f;
+}
+RADICAL_ICALL("UnityEngine.Light::set_cookieSize_Injected(System.IntPtr,System.Single)", void, light_set_cookie_size,
+              (intptr_t self, float v)) {
+    if (Light* l = light(self)) {
+        l->cookie_size = v;
+        l->cookie_size_y = 0.0f;
+        render::note_light_changed(l);
+    }
+}
+
 RADICAL_ICALL("UnityEngine.Light::get_cookieSize2D_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               light_get_cookie_size_2d, (intptr_t self, Vector2* ret)) {
     Light* l = light(self);
-    const float s = l ? l->cookie_size : 10.0f;
-    if (ret) *ret = {s, s};
+    if (ret) *ret = l ? Vector2{l->cookie_size, l->effective_cookie_size_y()} : Vector2{10.0f, 10.0f};
 }
 RADICAL_ICALL("UnityEngine.Light::set_cookieSize2D_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               light_set_cookie_size_2d, (intptr_t self, const Vector2* v)) {
-    if (v) set_light(self, &Light::cookie_size, v->x);
+    if (v) {
+        if (Light* l = light(self)) {
+            l->cookie_size = v->x;
+            l->cookie_size_y = v->y > 0.0f ? v->y : 0.0f;
+            render::note_light_changed(l);
+        }
+    }
 }
 
 // Unity 2020 passes a managed receiver, even for the injected Color accessors.
@@ -349,13 +368,11 @@ RADICAL_DIRECT_VOID1("UnityEngine.Light::set_color_Injected(UnityEngine.Color&)"
 RADICAL_DIRECT_GET("UnityEngine.Light::get_bounceIntensity()", float, light_get_bounce_intensity_direct,
                    light_get_bounce_intensity)
 RADICAL_DIRECT_GET_OBJ("UnityEngine.Light::get_cookie()", light_get_cookie_direct, light_cookie)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Light::set_cookie(UnityEngine.Texture)", light_set_cookie_direct, light_set_cookie)
 RADICAL_DIRECT_PROP("UnityEngine.Light", cullingMask, int32_t, "System.Int32", light_get_culling_mask,
                     light_set_culling_mask)
-
-RADICAL_ICALL("UnityEngine.Light::get_cookieSize()", float, light_get_cookie_size_direct, (Il2CppObject* self)) {
-    Light* l = light(managed::cached_ptr(self));
-    return l ? l->cookie_size : 10.0f;
-}
+RADICAL_DIRECT_PROP("UnityEngine.Light", cookieSize, float, "System.Single", light_get_cookie_size,
+                    light_set_cookie_size)
 
 RADICAL_ICALL("UnityEngine.Light::AddCommandBuffer(UnityEngine.Rendering.LightEvent,UnityEngine.Rendering.CommandBuffer,UnityEngine.Rendering.ShadowMapPass)",
               void, light_add_command_buffer,

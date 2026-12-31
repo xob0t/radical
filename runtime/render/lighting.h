@@ -54,6 +54,7 @@ public:
     float spot_angle = 30.0f;
     float inner_spot_angle = 21.80208f;
     float cookie_size = 10.0f;
+    float cookie_size_y = 0.0f;  // <= 0 mirrors cookie_size (square); > 0 overrides Y for Unity 6 m_CookieSize2D
     float bounce_intensity = 1.0f;
     float color_temperature = 6570.0f;
     bool use_color_temperature = false;
@@ -71,6 +72,7 @@ public:
     int32_t cookie_id = 0;  // the cookie texture's instance id (0: none)
     int32_t active_slot = -1;  // slot in ActiveLightTable (-1 when inactive/disabled)
     Texture* cookie() const;
+    float effective_cookie_size_y() const { return cookie_size_y > 0.0f ? cookie_size_y : cookie_size; }
 };
 
 // A scene's RenderSettings (class 104). The active scene's is the one drawn with.
@@ -131,16 +133,17 @@ struct LightBlock {
     float ambient_sky[4] = {}, ambient_equator[4] = {}, ambient_ground[4] = {};  // unity_Ambient*
     float lightmodel_ambient[4] = {};                                            // glstate_lightmodel_ambient
     float occlusion_mask_selector[4] = {1, 0, 0, 0};                             // unity_OcclusionMaskSelector
-    mutable gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot)
+    mutable gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot/directional/point)
     mutable uint64_t tex0_alloc_id = 0;    // gfx::Texture::alloc_id matching tex0 (0 when null)
     mutable int32_t pending_cookie = 0;
     mutable int32_t cookie_id = 0;         // Texture instance_id when tex0 came from a cookie
+    bool directional_cookie = false;
     gfx::Texture* texture0(const gfx::Program* program, int slot) const {
         if ((pending_cookie || cookie_id) && (!program || program->reads_texture_slot(slot))) resolve_cookie();
         return tex0;
     }
     void resolve_cookie() const;
-    gfx::Sampler sampler0;
+    mutable gfx::Sampler sampler0;
     gfx::Texture* tex_b0 = nullptr;  // _LightTextureB0: attenuation for lights with cookies
     gfx::Sampler sampler_b0;
 #ifndef __vita__
@@ -162,7 +165,18 @@ LightMode light_mode_of(const ShaderPass& pass);
 
 // The keyword a ForwardAdd pass is drawn with for one light. SpotCookie selects Unity's SPOT variant while
 // instructing built-in Cg ForwardAdd shaders to sample _LightTexture0 instead of the analytic default spot cone.
-enum class AddKind : uint8_t { Directional, Point, Spot, SpotCookie, SpotShadow, PointShadow, PointCookie, PointCookieShadow, Count };
+enum class AddKind : uint8_t {
+    Directional,
+    DirectionalCookie,
+    Point,
+    Spot,
+    SpotCookie,
+    SpotShadow,
+    PointShadow,
+    PointCookie,
+    PointCookieShadow,
+    Count,
+};
 #ifndef __vita__
 struct ForwardShadowLight {
     const Light* light;
@@ -281,6 +295,9 @@ void begin_camera_lighting();
 bool lighting_matters(uint8_t reads);
 // True when any active non-directional (Point or Spot) light for this camera includes `layer` in its culling mask.
 bool layer_has_local_lights(int layer);
+// True when any active directional light on `layer` can emit a ForwardAdd pass (e.g. directional cookie or
+// multiple directional lights on the same layer).
+bool layer_has_directional_add_lights(int layer);
 // True when any active Point/Spot light matching `layer` and `rendering_layer_mask` overlaps `[center-extents, center+extents]`.
 bool bounds_hit_local_light(int layer, uint32_t rendering_layer_mask, const Vector3& center, const Vector3& extents);
 
@@ -428,12 +445,20 @@ struct SHPoly {
 Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, float spot_angle_deg,
                             Matrix4* projected = nullptr);
 
+// Orthographic unity_WorldToLight for a directional light cookie: maps light-local XY to
+// cookie UVs centered at (0.5, 0.5) with width `cookie_size_x` and height `cookie_size_y`
+// (<= 0 mirrors `cookie_size_x`; non-positive or non-finite falls back to Unity's default 10.0),
+// leaving UVs invariant along light-local +Z.
+Matrix4 directional_world_to_light(const Matrix4& light_world_to_local, float cookie_size_x,
+                                   float cookie_size_y = 0.0f);
+
 // Unity's forward light assignment for one renderer, on candidates already known to reach it.
 struct LightCandidate {
     int32_t type = Light::Point;
     int32_t render_mode = Light::Auto;
     float importance = 0.0f;  // brightness at the renderer
     uint32_t index = 0;       // the caller's
+    bool has_cookie = false;  // directional lights with cookies cannot use ForwardBase
 };
 struct LightAssignment {
     int32_t main = -1;                  // candidate index of the base pass's directional light, or -1

@@ -152,7 +152,9 @@ AddKind forward_kind(const ObjectLights& lights, uint32_t i, const Material* mat
             const uint32_t mask = target->renderer ? target->renderer->rendering_layer_mask : 1u;
             if (mask & block->spot_shadow_mask) {
                 if (lights.add_kind[i] == AddKind::PointCookie) return AddKind::PointCookieShadow;
-                return lights.add_kind[i] == AddKind::Point ? AddKind::PointShadow : AddKind::SpotShadow;
+                if (lights.add_kind[i] == AddKind::Point) return AddKind::PointShadow;
+                if (lights.add_kind[i] == AddKind::Spot || lights.add_kind[i] == AddKind::SpotCookie)
+                    return AddKind::SpotShadow;
             }
         }
     }
@@ -171,7 +173,9 @@ void append_add_keywords(std::vector<std::string>& keywords, AddKind kind) {
 bool compute_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam, bool& out_clipped,
                                  gfx::Viewport& out_rect) {
     out_clipped = false;
-    if (!light_scissor_enabled() || !ol.add_light_index || ol.add_kind[i] == AddKind::Directional) return true;
+    if (!light_scissor_enabled() || !ol.add_light_index || ol.add_kind[i] == AddKind::Directional ||
+        ol.add_kind[i] == AddKind::DirectionalCookie)
+        return true;
     gfx::Device* dev = device();
     if (!dev || cam.target_w <= 0 || cam.target_h <= 0) return true;
     const gfx::Viewport vp = active_device_viewport(cam);
@@ -4882,14 +4886,15 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     constexpr uint8_t kHaveBothNT = gfx::DrawCall::kSemanticMaskValid | gfx::DrawCall::kSemanticNormal |
                                     gfx::DrawCall::kSemanticTangent;
     uint8_t need_nt_mask = 3u;
+    static_assert(int(AddKind::Count) <= 16, "AddKind bitmask width");
     Material::PassCache* cached_add_pc[int(AddKind::Count)] = {};
-    uint8_t cached_add_mask = 0u;
+    uint16_t cached_add_mask = 0u;
     if ((call.present_semantics & kHaveBothNT) != kHaveBothNT) {
         need_nt_mask = b ? uint8_t((b->vs_channel_mask >> 1) & 3u) : 0u;
         if (ol.add_count && lp.add_index >= 0 && need_nt_mask != 3u) {
             for (uint32_t i = 0; i < ol.add_count; ++i) {
                 const int ak = int(forward_kind(ol, i, material));
-                const uint8_t bit = uint8_t(1u << uint8_t(ak));
+                const uint16_t bit = uint16_t(1u << ak);
                 if (cached_add_mask & bit) continue;
                 cached_add_mask |= bit;
                 Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + ak);
@@ -4927,7 +4932,7 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
             if (!begin_forward_add_scissor(ol, i, cam, &volume)) continue;
             const AddKind kind = forward_kind(ol, i, material);
             const int ak = int(kind);
-            const uint8_t bit = uint8_t(1u << uint8_t(ak));
+            const uint16_t bit = uint16_t(1u << ak);
             Material::PassCache* a = nullptr;
             if (cached_add_mask & bit) {
                 a = cached_add_pc[ak];
@@ -9477,10 +9482,12 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material, OnePassLight
             if (!check_pass_kw(p, material->keywords, drew, rl, instance_flags)) return 0;
             if (drew) has_fwd_add = true;
             // Directional adds can run without local lights.
-            lit_kw = material->keywords;
-            append_add_keywords(lit_kw, AddKind::Directional);
-            if (!check_pass_kw(p, lit_kw, drew, rl, instance_flags)) return 0;
-            if (drew) has_fwd_add = true;
+            for (AddKind kind : {AddKind::Directional, AddKind::DirectionalCookie}) {
+                lit_kw = material->keywords;
+                append_add_keywords(lit_kw, kind);
+                if (!check_pass_kw(p, lit_kw, drew, rl, instance_flags)) return 0;
+                if (drew) has_fwd_add = true;
+            }
             // Check local ForwardAdd variants separately so a failing local add variant only blocks
             // local-light batching/instancing (and mesh particle color instancing), not 0-local-light draws.
             static constexpr AddKind kLocalAddKinds[] = {

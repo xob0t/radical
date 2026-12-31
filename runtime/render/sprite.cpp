@@ -6713,7 +6713,7 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
             }
             hits_local = bounds_hit_local_light(layer, rigid->rendering_layer_mask, wc, we);
         }
-        if (!hits_local) {
+        if (!hits_local && !layer_has_directional_add_lights(layer)) {
             lsig.mode = 1;
             lsig.hash = 1;
         } else {
@@ -6731,7 +6731,8 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
             }
             bool has_local_add = false;
             for (uint32_t ai = 0; ai < ol.add_count; ++ai) {
-                if (ol.add_kind && ol.add_kind[ai] != AddKind::Directional) {
+                if (ol.add_kind && ol.add_kind[ai] != AddKind::Directional &&
+                    ol.add_kind[ai] != AddKind::DirectionalCookie) {
                     has_local_add = true;
 #ifndef __vita__
                     if (ol.add_kind[ai] == AddKind::PointCookie) return false;
