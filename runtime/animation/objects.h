@@ -261,6 +261,10 @@ public:
     void ensure_initialized();
     // Slot inside animation/animator.cpp's active-animator index (-1 when absent).
     int32_t active_slot = -1;
+    // Runtime controllers register in AddComponent order. Scene controllers enter the update list
+    // when their GameObject activates, after the whole subtree has received its activation numbers.
+    uint32_t update_seq = next_activation_seq();
+    uint64_t update_order() const { return (uint64_t(update_seq) << 32) | creation; }
     // Whether this Animator is currently counted toward the active-animator index's AnimatePhysics count.
     bool active_is_fixed = false;
     // Animation pass counter stamped if Timeline's apply_timelines() activates this Animator mid-pass, so

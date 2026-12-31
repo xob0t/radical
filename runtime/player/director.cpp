@@ -939,6 +939,7 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
 
 namespace {
 int64_t g_director_pass = 0;  // update_directors passes so far (the current one, while it runs)
+uint32_t g_graph_version = 0;
 
 struct PendingPostPlayback {
     int32_t director_id = 0;
@@ -987,11 +988,22 @@ struct DirectorIdCache {
     ClassCache<PlayableDirector> cache{ClassID::PlayableDirector};
     std::shared_ptr<const std::vector<int32_t>> ids;
     uint64_t id_epoch = ~uint64_t(0);
+    uint32_t graph_version = 0;
 
     std::shared_ptr<const std::vector<int32_t>> snapshot() {
+        // Unity updates graphs in registration order, which can differ from the serialized
+        // director order when a subtree starts playing (timeline-end-eval-negative).
+        if (graph_version != g_graph_version) {
+            cache = ClassCache<PlayableDirector>(ClassID::PlayableDirector);
+            graph_version = g_graph_version;
+        }
         bool rebuilt = false;
         const auto& dirs = cache.view(
-            [](const PlayableDirector* a, const PlayableDirector* b) { return a->creation < b->creation; }, &rebuilt);
+            [](const PlayableDirector* a, const PlayableDirector* b) {
+                if (a->graph_version != b->graph_version)
+                    return a->graph_version && (!b->graph_version || a->graph_version < b->graph_version);
+                return a->creation < b->creation;
+            }, &rebuilt);
         if (dirs.empty()) {
             if (rebuilt) ids.reset();
             return nullptr;
@@ -1114,7 +1126,8 @@ namespace {
 // A new graph for the director (Play() with none, RebuildGraph): a new version, so handles to the old one go invalid,
 // and a root playable that plays at speed 1.
 void new_graph(PlayableDirector* pd) {
-    pd->graph_version++;
+    if (++g_graph_version == 0) ++g_graph_version;  // zero means no graph yet
+    pd->graph_version = g_graph_version;
     pd->root_speed = 1.0;
     pd->root_previous_time = pd->time;
     pd->root_paused = false;

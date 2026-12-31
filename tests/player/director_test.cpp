@@ -463,6 +463,26 @@ int main() {
         player::director_stop(pd_no_act);
     }
 
+    // Graph registration, not scene component storage, determines simultaneous activation order.
+    {
+        auto* a = new_director(1.0, new_game_object());
+        auto* b = new_director(1.0, new_game_object());
+        auto* ta = new_game_object(false);
+        auto* tb = new_game_object(false);
+        a->activation_tracks = {track(ta, 3, 0.0, 1.0)};
+        b->activation_tracks = {track(tb, 3, 0.0, 1.0)};
+        a->initial_state = b->initial_state = 0;
+        player::update_directors("test");  // Cache both before either graph exists.
+        player::director_play(b);
+        player::director_play(a);
+        player::update_directors("test");
+        expect(ta->active_self() && tb->active_self() && tb->activation_seq < ta->activation_seq,
+               "first update follows graph registration even with a cached director list");
+        player::director_stop(a);
+        player::director_stop(b);
+        player::flush_director_post_playback();
+    }
+
     // 11. Re-entrancy regressions with a minimal fake IL2CPP table:
     //     - Pass 2 auto-stop must not stop a sibling director restarted or sought by an earlier stopped callback;
     //     - Deferred post-playback must not overwrite fresh playback started by an OnDisable callback (cross-director

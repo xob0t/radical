@@ -657,7 +657,7 @@ bool director_alive(int32_t id) {
 }  // namespace
 
 // The Animators directors hold, before the controllers run: a destroyed director's Animators are let go
-// (release_timeline); the others get the pose set for this frame, in creation order.
+// (release_timeline); the others get the pose set for this frame, in Animator registration order.
 void apply_timelines() {
     std::vector<int32_t>& reg = timeline_animators();
     if (reg.empty()) return;
@@ -680,7 +680,9 @@ void apply_timelines() {
         auto* a = fast_object_cast<Animator>(find_object(orphan_ids[i]));
         if (a && a->timeline) release_timeline(a, a->timeline->director_id);
     }
-    std::sort(anims.begin(), anims.end(), [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
+    std::sort(anims.begin(), anims.end(), [](const Animator* x, const Animator* y) {
+        return x->update_order() < y->update_order();
+    });
     std::vector<int32_t> ids;
     for (Animator* a : anims) ids.push_back(a->instance_id);
     for (int32_t id : ids) {

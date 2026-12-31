@@ -1500,7 +1500,7 @@ namespace {
 // An ancestor Timeline AnimationTrack or AnimatorController writing a descendant Transform's TRS component
 // beats that descendant's own AnimatorController writing <root> (path == "", tr == anim_root) on the same
 // TRS component, regardless of Animator creation order. Non-root child Transform writes (e.g. Child/Sub)
-// follow normal evaluation order (Timeline before Controller; Controllers in creation order).
+// follow normal evaluation order (Timeline before Controller; Controllers in registration order).
 // Generation-stamped open-addressed table: begin_pass() is O(1) with zero per-frame heap allocations.
 struct TransformClaimTable {
     static constexpr uint16_t kNone = 0xffffu;
@@ -1860,7 +1860,7 @@ struct HumanOutput {
 };
 
 struct FrameJob {
-    uint32_t creation;
+    uint64_t order;
     std::shared_ptr<AnimatorRuntime> runtime;
     const RuntimeAnimatorController* controller;
     const HumanRig* rig;
@@ -1920,7 +1920,7 @@ struct FrameJob {
 struct FrameArena {
     bool busy = false;  // Nested updates from a callback use the serial evaluator.
     // First callback in the last normal and fixed passes, retained across clear().
-    uint32_t first_callback[2]{UINT32_MAX, UINT32_MAX};
+    uint64_t first_callback[2]{UINT64_MAX, UINT64_MAX};
     std::vector<FrameJob> jobs;
     std::vector<size_t> eligible;
     std::vector<PreparedClip> all_contribs;
@@ -5283,10 +5283,12 @@ void note_inactive(Animator* a) {
     else raw->revalidate = true;  // the binding is kept with the state (evaluate checks it on the next step)
 }
 
+int g_in_update_mode = -1;
+
 // Active-Animator index maintained by GameObject/Component activity and Behaviour.enabled hooks
 // (modeled on render/sprite.cpp's ActiveSpriteTable). Keeps update_mode() O(active) instead of
-// scanning thousands of inactive pooled Animators every tick while preserving exact ascending
-// creation-order evaluation, mid-pass activation semantics, and note_inactive() timing.
+// scanning thousands of inactive pooled Animators every tick while preserving registration
+// order, mid-pass activation semantics, and note_inactive() timing.
 struct ActiveAnimatorTable {
     platform::Mutex mutex;
     std::vector<Animator*> entries;
@@ -5300,7 +5302,7 @@ struct ActiveAnimatorTable {
         if (!a || a->is_destroyed() || a->destroying || a->persistent_asset) return false;
         if (a->game_object && a->game_object->persistent_asset) return false;
         // Keep a previously-running Animator indexed until update_mode() runs note_inactive(a) in
-        // creation order on its matching update_mode pass (preserving write_defaults_on_disable timing).
+        // registration order on its matching update_mode pass (preserving write_defaults_on_disable timing).
         if (a->runtime && a->runtime->was_active) return true;
         return a->enabled && a->game_object && !a->game_object->is_destroyed() &&
                !a->game_object->destroying && a->game_object->active_in_hierarchy();
@@ -5339,6 +5341,9 @@ struct ActiveAnimatorTable {
             return;
         }
         a->active_slot = int32_t(entries.size());
+        // A callback can remove and reinsert an Animator already visited by the pass.
+        // Keep its key stable while the cursor is live so it cannot evaluate twice.
+        if (a->from_scene_file && g_in_update_mode < 0) a->update_seq = 0;
         a->active_is_fixed = is_fixed;
         if (is_fixed) fixed_entries.fetch_add(1, std::memory_order_relaxed);
         entries.push_back(a);
@@ -5362,8 +5367,12 @@ struct ActiveAnimatorTable {
         const uint64_t v = version.load(std::memory_order_relaxed);
         if (sorted_version != v) {
             auto next = std::make_shared<std::vector<Animator*>>(entries);
+            // Activity hooks run before the subtree gets its final hierarchy order. Capture it
+            // here on insertion, then keep it stable while indexed (timeline-activation-sub-ctrl).
+            for (Animator* a : *next)
+                if (!a->update_seq && a->game_object) a->update_seq = a->game_object->activation_seq;
             std::sort(next->begin(), next->end(),
-                      [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
+                      [](const Animator* x, const Animator* y) { return x->update_order() < y->update_order(); });
             sorted_cache = std::move(next);
             sorted_version = v;
         }
@@ -5381,7 +5390,6 @@ struct ActiveAnimatorTable {
 ActiveAnimatorTable g_active_animators;
 uint64_t g_anim_update_pass = 0;
 bool g_in_apply_timelines = false;
-int g_in_update_mode = -1;
 std::vector<int32_t> g_mid_pass_inactive;
 
 void record_mid_pass_inactive_locked(Animator* a) {
@@ -5579,8 +5587,8 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
     // A callback invalidates every later speculative result. If the same Animator
     // is still present, speculate only through it this pass. The commit loop still
     // visits the entire snapshot in order, even if the callback no longer fires.
-    const uint32_t previous_callback = frame.first_callback[which];
-    frame.first_callback[which] = UINT32_MAX;
+    const uint64_t previous_callback = frame.first_callback[which];
+    frame.first_callback[which] = UINT64_MAX;
     if (++frame.write_stamp == 0) {
         for (auto& sw : frame.all_slot_writes) sw.stamp = 0;
         frame.write_stamp = 1;
@@ -5594,13 +5602,13 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
     const float write_eps = skip_on ? anim_write_eps() : -1.0f;
     const uint64_t cur_retire_ep = skip_on ? anim_retire_epoch() : 0;
     for (auto* a : anims) {
-        if (!a || a->creation >= start_creation) break;
+        if (!a || a->creation >= start_creation) continue;
         if (a->destroyed || a->destroying || (a->update_mode == 1) != (which == 1) ||
             a->timeline || !animator_runs(a) || !a->game_object->transform() ||
             (!which && a->deferred_controller_pass == g_anim_update_pass)) continue;
         const size_t i = frame.used++;
         auto& job = frame.jobs[i];
-        job.creation = a->creation;
+        job.order = a->update_order();
         job.sync_fallback = true;
         job.cull_visual_hint = false;
         job.sample_cost = 0;
@@ -5628,7 +5636,7 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
             job.sample_cost = cost ? cost : uint32_t(job.slot_count);
             frame.eligible.push_back(i);
         }
-        if (job.creation == previous_callback) break;
+        if (job.order == previous_callback) break;
     }
     if (frame.eligible.size() < kMinParallelJobs || !FrameWorkers::available()) {
         // A stationary cache hit still owns its speculative step and needs no sampling.
@@ -5769,7 +5777,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     uint64_t flush_epoch = graveyard_flush_epoch();
     uint64_t asset_epoch = anim_asset_retire_epoch();
     size_t idx = 0;
-    uint32_t last_creation = 0;
+    uint64_t last_order = 0;
     bool have_last = false;
     struct UpdateModeGuard {
         int prev;
@@ -5798,12 +5806,12 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     }
     size_t next_job = 0;
     bool any_callback_ran = false;
-    uint32_t first_cb_creation = UINT32_MAX;
+    uint64_t first_cb_order = UINT64_MAX;
     while (idx < anims->size()) {
         const auto previous_flush = flush_epoch;
         Animator* a = (*anims)[idx++];
-        if (!a || a->creation >= start_creation) break;
-        last_creation = a->creation;
+        if (!a || a->creation >= start_creation) continue;
+        last_order = a->update_order();
         have_last = true;
         if (a->destroyed || a->destroying) continue;
         const bool fixed = a->update_mode == 1;
@@ -5825,15 +5833,15 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                     const float delta = unscaled ? unscaled_dt : dt;
                     FrameJob* job = nullptr;
                     if (frame) {
-                        while (next_job < frame->used && frame->jobs[next_job].creation < last_creation) ++next_job;
-                        if (next_job < frame->used && frame->jobs[next_job].creation == last_creation)
+                        while (next_job < frame->used && frame->jobs[next_job].order < last_order) ++next_job;
+                        if (next_job < frame->used && frame->jobs[next_job].order == last_order)
                             job = &frame->jobs[next_job++];
                     }
                     const bool ready = job && valid_job(*job, a, rt, any_callback_ran, delta, time_scale, s_culling, flush_epoch, asset_epoch);
-                    if (frame && any_callback_ran && first_cb_creation != UINT32_MAX &&
+                    if (frame && any_callback_ran && first_cb_order != UINT64_MAX &&
                         job && !job->sync_fallback && !ready &&
-                        frame->first_callback[which] == UINT32_MAX) {
-                        frame->first_callback[which] = first_cb_creation;
+                        frame->first_callback[which] == UINT64_MAX) {
+                        frame->first_callback[which] = first_cb_order;
                     }
                     const FrameJob* cull_hint = nullptr;
                     if (!ready && job && job->cull_visual_hint && !any_callback_ran &&
@@ -5850,7 +5858,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                     if (ready ? commit_job(*frame, *job, a, delta, time_scale, unscaled)
                               : evaluate(a, delta, time_scale, unscaled, &s_culling, true, flush_epoch, asset_epoch,
                                          nullptr, nullptr, cull_hint)) {
-                        if (!any_callback_ran) first_cb_creation = last_creation;
+                        if (!any_callback_ran) first_cb_order = last_order;
                         any_callback_ran = true;
                         s_culling.needs_verify = true;
                         flush_epoch = graveyard_flush_epoch();
@@ -5860,15 +5868,15 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
             }
         }
         // Re-snapshot after a graveyard flush (old pointers can be dead) or an insertion
-        // and advance past last_creation so existing later-creation Animators activated mid-pass
-        // still evaluate on this frame in strict creation order. Removals (including bulk
+        // and advance past the last registration so existing later Animators activated mid-pass
+        // still evaluate on this frame. Removals (including bulk
         // note_inactive evictions after SetActive(false) on a subtree) only shrink entries for the
         // next frame, avoiding O(N^2 log N) re-copy/re-sort passes.
         if (previous_flush != flush_epoch || g_active_animators.insert_version_relaxed() != snap_insert_ver) {
             anims = snapshot_active_animators(snap_insert_ver);
             if (have_last) {
-                auto it = std::upper_bound(anims->begin(), anims->end(), last_creation,
-                                           [](uint32_t c, const Animator* x) { return c < x->creation; });
+                auto it = std::upper_bound(anims->begin(), anims->end(), last_order,
+                                           [](uint64_t c, const Animator* x) { return c < x->update_order(); });
                 idx = size_t(it - anims->begin());
             } else {
                 idx = 0;
