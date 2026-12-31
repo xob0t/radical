@@ -814,7 +814,7 @@ bool unload_scene_runtime(int32_t handle) {
     }
     for (GameObject* root : roots) root_ids.push_back(root->instance_id);
     for (int32_t id : root_ids) {
-        if (GameObject* root = live_game_object(id)) destroy_immediate(root);
+        if (GameObject* root = live_game_object(id)) destroy_immediate(root, false, true);
     }
     // Also clean up any stray non-root objects whose scene_handle matches.
     std::vector<GameObject*> remaining = objects_of_class<GameObject>(ClassID::GameObject);
@@ -823,7 +823,7 @@ bool unload_scene_runtime(int32_t handle) {
         if (!go->persistent_asset && !go->destroying && go->scene_handle == handle) rem_ids.push_back(go->instance_id);
     }
     for (int32_t id : rem_ids) {
-        if (GameObject* go = live_game_object(id); go && go->scene_handle == handle) destroy_immediate(go);
+        if (GameObject* go = live_game_object(id); go && go->scene_handle == handle) destroy_immediate(go, false, true);
     }
     note_scene_objects_unloaded(scene_go_count, standalone_count, had_heavy_asset);
     render::remove_scene_lightmaps(handle);
