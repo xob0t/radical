@@ -589,6 +589,7 @@ public:
     float time = 0;             // seconds into the current cycle
     float total_time = 0;   // seconds since Play
     float delay_left = 0;   // start delay still to wait
+    float culled_elapsed_time = 0;  // PauseAndCatchup / Automatic time accumulated while off-screen
     double rate_accum = 0, distance_accum = 0;
     std::vector<int32_t> burst_cycles_done;  // per burst, cycles emitted in this loop
     Rand rng;
@@ -615,6 +616,7 @@ public:
     Vector3 last_world_pos{0, 0, 0};
     bool has_last_pos = false;
     Vector3 emitter_velocity{0, 0, 0};
+    mutable float cached_cull_radius = -1.0f;  // <0: dirty; +inf: uncullable; >=0: conservative local radius
 
     std::vector<Particle> particles;  // live particles; capacity grows to max particles
     std::unique_ptr<ParticlePhysicsState> physics_state;
@@ -730,6 +732,9 @@ uint32_t current_color(const ParticleSystem* ps, const Particle& p);
 void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step);
 // ParticleSystem.time setter.
 void set_time(ParticleSystem* ps, float t);
+// Flushes any accumulated PauseAndCatchup / Automatic culled simulation time on `ps` so subsequent reads or
+// mutations observe up-to-date particle state. No-op when `ps` has no pending culled time.
+void flush_culled_catchup(ParticleSystem* ps);
 
 // --- Per frame ----------------------------------------------------------------------------------------------------
 
@@ -738,6 +743,22 @@ void set_time(ParticleSystem* ps, float t);
 void update(float delta_time, float unscaled_delta_time, float max_step);
 // Advances one system by dt seconds (one step, no stop actions): tests, prewarm and Simulate.
 void step(ParticleSystem* ps, float dt);
+
+// Per-frame cullingMode and parallel FrameWorkers update statistics and test overrides (simulate.cpp).
+struct ParticleUpdateStats {
+    uint64_t culled_pause = 0;
+    uint64_t culled_catchup = 0;
+    uint64_t catchup_flushes = 0;
+    uint64_t parallel_dispatches = 0;
+    uint64_t parallel_jobs = 0;
+    uint64_t serial_jobs = 0;
+};
+ParticleUpdateStats particle_update_stats();
+void reset_particle_update_stats();
+// Override RADICAL_PARTICLES_CULL in unit tests (-1: use env, 0: force off, 1: force on).
+void set_particles_cull_for_test(int mode);
+// Override RADICAL_PARTICLES_PARALLEL in unit tests (-1: use env, 0: force off, 1: force on).
+void set_particles_parallel_for_test(int mode);
 
 // Sets the run seed and clears the automatic seed counters for all hierarchy hashes.
 void reset_auto_seed(uint32_t seed = 0x5eed1234u);

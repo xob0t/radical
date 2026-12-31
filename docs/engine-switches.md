@@ -42,6 +42,8 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 | `RADICAL_PARTICLE_MULTICAM_CACHE` | once (test hook) | Disables same-frame cross-camera particle transient buffer reuse (`ParticleGeomCache`). | `runtime/particles/render.cpp` |
 | `RADICAL_PARTICLE_VB_CACHE` | once (test hook) | Disables persistent particle vertex buffer caching across frames. | `runtime/particles/render.cpp` |
 | `RADICAL_PARTICLE_FRUSTUM_CULL` | once (test hook) | Disables per-particle frustum culling in `append_quads_impl` (also off if `RADICAL_FRUSTUM_CULL=0`). | `runtime/particles/render.cpp` |
+| `RADICAL_PARTICLES_CULL` | once (test hook) | Disables `ParticleSystem.cullingMode` frustum culling in `particles::update()`. | `runtime/particles/simulate.cpp` |
+| `RADICAL_PARTICLES_PARALLEL` | once (test hook) | Disables `FrameWorkers` parallel stepping for pure particle systems in `particles::update()`. | `runtime/particles/simulate.cpp` |
 | `RADICAL_SCENE_PREWARM` | each call | Disables load-time texture prewarming (`prewarm_objects_textures`, `prewarm_scene_textures`). | `runtime/render/scene_prewarm.cpp` |
 | `RADICAL_PREWARM_ACTIVE_ONLY` | each call | Default **off**. `1` restricts load-time texture prewarming to active GameObjects (explicit speculative first-use roots still enqueue). | `runtime/render/scene_prewarm.cpp` |
 | `RADICAL_CDRAM_LRU_EVICT` | each call | Disables cold-LRU CDRAM eviction fallback (`reclaim_cold_textures`) under memory pressure. | `runtime/render/scene_prewarm.cpp` |

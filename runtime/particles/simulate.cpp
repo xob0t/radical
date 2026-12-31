@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string_view>
 #include <type_traits>
@@ -10,6 +11,8 @@
 
 #include "assets/settings.h"
 #include "core/det_math.h"
+#include "core/env_switch.h"
+#include "core/frame_workers.h"
 #include "core/gradient.h"
 #include "core/log.h"
 #include "particles/math.h"
@@ -17,6 +20,7 @@
 #include "physics2d/physics2d.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/matrix.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -1155,6 +1159,7 @@ constexpr size_t kMaxSubInstances = 64;
 // Per-system spawn invariants, lazily prepared on the first particle spawned in a step or prewarm.
 struct PreparedSpawn {
     bool ready = false;
+    bool defer_globals = false;  // true on FrameWorkers: main thread syncs nonempty_systems() after dispatch
     PreparedShape shape;
     bool start_color_const = false;
     uint32_t start_color_packed = 0;
@@ -1473,7 +1478,7 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
     grow_pool(ps, m.max_particles);
     ps->particles.push_back(p);
     ++ps->geometry_version;
-    if (ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
+    if (!sp.defer_globals && ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
     ps->emitted_total++;
 }
 
@@ -1550,6 +1555,7 @@ struct PreparedUpdate {
     const CollisionModule* col2d = nullptr;
     const TriggerModule* trig = nullptr;
     bool record_callbacks = true;
+    bool defer_globals = false;  // true on FrameWorkers: main thread syncs nonempty_systems() after dispatch
     int substep_index = 0;
 
     SubTarget* birth = nullptr;
@@ -1967,7 +1973,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 i++;
             }
             if (clear_av) ps->has_nonzero_av = false;
-            if (v.empty()) set_listed_nonempty(ps, false);
+            if (!pu.defer_globals && v.empty()) set_listed_nonempty(ps, false);
             return;
         }
         for (size_t i = 0; i < v.size();) {
@@ -2029,7 +2035,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         }
         if (has_av) ps->has_nonzero_av = !v.empty();
         else if (clear_av) ps->has_nonzero_av = false;
-        if (v.empty()) set_listed_nonempty(ps, false);
+        if (!pu.defer_globals && v.empty()) set_listed_nonempty(ps, false);
         return;
     }
 
@@ -2575,7 +2581,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
     }
     if (has_av) ps->has_nonzero_av = !v.empty();
     else if (clear_av) ps->has_nonzero_av = false;
-    if (v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
+    if (!pu.defer_globals && v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
 }
 
 struct StopAction {
@@ -2645,11 +2651,15 @@ void queue_stop_action(ParticleSystem* ps) {
 }
 
 // The system finished: no particles and nothing more to emit.
-void check_finished(ParticleSystem* ps) {
+void check_finished(ParticleSystem* ps, bool* out_queue_stop_action = nullptr) {
     if (!ps->playing || ps->emitting || ps->paused || !ps->particles.empty()) return;
     ps->playing = false;
     ps->cycle_started = false;
-    queue_stop_action(ps);
+    if (out_queue_stop_action) {
+        if (!ps->sub_emitter && ps->cfg().main.stop_action != 0) *out_queue_stop_action = true;
+    } else {
+        queue_stop_action(ps);
+    }
 }
 
 void run_stop_actions() {
@@ -2915,6 +2925,8 @@ void ParticleSystem::on_retire() {
     particles.shrink_to_fit();
     physics_state.reset();
     has_nonzero_av = false;
+    culled_elapsed_time = 0.0f;
+    cached_cull_radius = -1.0f;
     sub_instances.clear();
     ++geometry_version;
     Component::on_retire();
@@ -3067,6 +3079,7 @@ SystemConfig& ParticleSystem::edit() {
     if (!config) config = std::make_shared<SystemConfig>();
     if (config.use_count() > 1) config = std::make_shared<SystemConfig>(*config);
     ++geometry_version;
+    cached_cull_radius = -1.0f;
     return *config;
 }
 
@@ -3158,6 +3171,7 @@ void reconcile(ParticleSystem* ps) {
         ps->playing = ps->emitting = ps->paused = false;
         ps->cycle_started = false;
         ps->needs_prewarm = false;
+        ps->culled_elapsed_time = 0.0f;
         ps->particles.clear();
         if (ps->physics_state) ps->physics_state->clear_frame();
         ps->has_nonzero_av = false;
@@ -3173,6 +3187,7 @@ bool has_unreconciled() { return g_pending_unreconciled.load(std::memory_order_a
 
 void play(ParticleSystem* ps) {
     if (!simulated(ps)) return;
+    if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     if (ps->paused) {
         // A pause after the component stopped has no cycle to resume. Play leaves it paused while
         // inactive and starts a fresh cycle once active, including Play On Awake on a pooled object.
@@ -3212,6 +3227,11 @@ void play(ParticleSystem* ps) {
 
 void stop(ParticleSystem* ps, int32_t behavior) {
     if (!simulated(ps)) return;
+    if (behavior != 0) {
+        if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
+    } else {
+        ps->culled_elapsed_time = 0.0f;
+    }
     ps->emitting = false;
     ps->paused = false;
     ps->needs_prewarm = false;
@@ -3233,11 +3253,13 @@ void stop(ParticleSystem* ps, int32_t behavior) {
 
 void pause(ParticleSystem* ps) {
     if (!simulated(ps)) return;
+    if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     ps->paused = true;
 }
 
 void clear(ParticleSystem* ps) {
     if (!simulated(ps)) return;
+    ps->culled_elapsed_time = 0.0f;
     ps->particles.clear();
     if (ps->physics_state) ps->physics_state->clear_frame();
     ps->has_nonzero_av = false;
@@ -3253,6 +3275,7 @@ void clear(ParticleSystem* ps) {
 
 bool is_alive(const ParticleSystem* ps) {
     if (!ps || ps->is_destroyed()) return false;
+    if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(const_cast<ParticleSystem*>(ps));
     return ps->playing || ps->paused || !ps->particles.empty() || play_on_awake_pending(ps);
 }
 
@@ -3280,6 +3303,7 @@ void mark_emitted_state(ParticleSystem* ps) {
 
 void emit(ParticleSystem* ps, int32_t count) {
     if (!simulated(ps) || count <= 0) return;
+    if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     Frame f;
     if (!make_frame(ps, f)) return;
     ensure_rng_seeded(ps);
@@ -3295,6 +3319,7 @@ void emit(ParticleSystem* ps, int32_t count) {
 
 void emit(ParticleSystem* ps, const EmitParams& params, int32_t count) {
     if (!simulated(ps) || count <= 0) return;
+    if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     Frame f;
     if (!make_frame(ps, f)) return;
     ensure_rng_seeded(ps);
@@ -3310,6 +3335,7 @@ void emit(ParticleSystem* ps, const EmitParams& params, int32_t count) {
 
 void emit_particle(ParticleSystem* ps, const Particle& p) {
     if (!simulated(ps) || !(p.lifetime > 0.0f)) return;
+    if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     const int32_t max_p = ps->cfg().main.max_particles;
     if (ps->particle_count() >= max_p) return;
     Particle copy = p;
@@ -3389,6 +3415,7 @@ uint32_t current_color(const ParticleSystem* ps, const Particle& p) {
 void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
     if (!simulated(ps)) return;
     if (restart) {
+        ps->culled_elapsed_time = 0.0f;
         ps->particles.clear();
         if (ps->physics_state) ps->physics_state->clear_frame();
         ps->has_nonzero_av = false;
@@ -3398,6 +3425,8 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
         ps->playing = ps->emitting = ps->paused = false;
         ps->cycle_started = false;
         ps->needs_prewarm = false;
+    } else if (ps->culled_elapsed_time > 0.0f) {
+        flush_culled_catchup(ps);
     }
     if (!ps->playing) {
         restart_cycle(ps);
@@ -3438,6 +3467,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
 
 void set_time(ParticleSystem* ps, float t) {
     if (!ps || !std::isfinite(t)) return;
+    if (ps->culled_elapsed_time > 0.0f) flush_culled_catchup(ps);
     ps->needs_prewarm = false;
     const float dur = std::max(ps->cfg().main.duration, 1e-4f);
     if (t < 0.0f) {
@@ -3479,7 +3509,7 @@ bool is_simple_no_mods(const SystemConfig& c) {
            (!c.trigger || !c.trigger.raw()->enabled);
 }
 
-void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_rot) {
+void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_rot, bool defer_globals = false) {
     std::vector<Particle>& v = ps->particles;
     if (v.empty()) return;
     ++ps->geometry_version;
@@ -3503,7 +3533,7 @@ void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_ro
         i++;
     }
     if (clear_av) ps->has_nonzero_av = false;
-    if (v.empty()) set_listed_nonempty(ps, false);
+    if (!defer_globals && v.empty()) set_listed_nonempty(ps, false);
 }
 
 // One step. frame_velocity: the emitter's velocity over the whole frame (update() splits a frame into sub-steps);
@@ -3650,7 +3680,9 @@ void step_substeps_general(ParticleSystem* ps, int n, float sub_dt, const Vector
         }
         if (!ps->sub_instances.empty()) step_sub_instances(ps, f, sp, sub_dt);
         if (ps->playing && ps->emitting) emit_step(ps, f, sp, sub_dt, distance);
+        else if (ps->playing) advance_clock_only(ps, sub_dt);
         check_finished(ps);
+        if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) break;
     }
 }
 
@@ -3704,6 +3736,7 @@ void step_substeps(ParticleSystem* ps, int n, float sub_dt, const Vector3& start
                         ps->total_time += sub_dt;
                         ps->time = t1;
                         check_finished(ps);
+                        if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) break;
                         continue;
                     }
                 }
@@ -3718,8 +3751,11 @@ void step_substeps(ParticleSystem* ps, int n, float sub_dt, const Vector3& start
                 f.prev_emitter_pos = prev_pos;
                 f.emitter_moved = emitter_moved;
                 emit_step(ps, f, sp, sub_dt, distance);
+            } else if (ps->playing) {
+                advance_clock_only(ps, sub_dt);
             }
             check_finished(ps);
+            if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) break;
         }
         return;
     }
@@ -3736,9 +3772,544 @@ void step_substeps(ParticleSystem* ps, int n, float sub_dt, const Vector3& start
     }
 }
 
+// --- ParticleSystem.cullingMode frustum culling & parallel FrameWorkers stepping ---------------------------------
+
+int g_particles_cull_override = -1;
+int g_particles_parallel_override = -1;
+ParticleUpdateStats g_update_stats{};
+
+bool particles_cull_enabled() {
+    if (g_particles_cull_override >= 0) return g_particles_cull_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_PARTICLES_CULL", true) ? 1 : 0;
+        if (!on) RLOG("particles", "particle system cullingMode off (RADICAL_PARTICLES_CULL=0)");
+    }
+    return on != 0;
+}
+
+bool particles_parallel_enabled() {
+    if (g_particles_parallel_override >= 0) return g_particles_parallel_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_PARTICLES_PARALLEL", true) ? 1 : 0;
+        if (!on) RLOG("particles", "parallel particle stepping off (RADICAL_PARTICLES_PARALLEL=0)");
+    }
+    return on != 0;
+}
+
+enum class EffectiveCullMode : uint8_t {
+    AlwaysSimulate = 0,
+    PauseAndCatchup = 1,
+    Pause = 2,
+};
+
+// Effective culling policy for `ps`, applying Unity's Automatic eligibility rules and universal safety opt-outs
+// for systems with physics/sub-emitter/stop-action side effects.
+EffectiveCullMode effective_cull_mode(const ParticleSystem* ps) {
+    if (!ps || ps->sub_emitter || ps->sub_depth != 0 || !ps->sub_instances.empty())
+        return EffectiveCullMode::AlwaysSimulate;
+    const SystemConfig& c = ps->cfg();
+    const MainModule& m = c.main;
+    if (m.culling_mode == 3) return EffectiveCullMode::AlwaysSimulate;  // AlwaysSimulate
+    if ((c.collision && c.collision.raw()->enabled) || (c.trigger && c.trigger.raw()->enabled) ||
+        (c.sub_emitters && c.sub_emitters.raw()->enabled))
+        return EffectiveCullMode::AlwaysSimulate;
+    if (!m.looping && m.stop_action != 0) return EffectiveCullMode::AlwaysSimulate;
+    switch (m.culling_mode) {
+        case 0:  // Automatic: PauseAndCatchup only for deterministic looping local systems with no stop action.
+            if (m.looping && m.stop_action == 0 && m.simulation_space == 0)
+                return EffectiveCullMode::PauseAndCatchup;
+            return EffectiveCullMode::AlwaysSimulate;
+        case 1:  // PauseAndCatchup
+            return EffectiveCullMode::PauseAndCatchup;
+        case 2:  // Pause
+            return EffectiveCullMode::Pause;
+        default:
+            return EffectiveCullMode::AlwaysSimulate;
+    }
+}
+
+struct CullPlane {
+    float a = 0, b = 0, c = 0, d = 0;
+    float ax = 0, ay = 0, az = 0;
+};
+
+struct CullCamera {
+    uint32_t culling_mask = 0xffffffffu;
+    bool valid = false;
+    bool ortho_axis_aligned = false;
+    float min_x = 0, max_x = 0;
+    float min_y = 0, max_y = 0;
+    float min_z = 0, max_z = 0;
+    CullPlane planes[6] = {};
+
+    bool intersects_aabb(const Vector3& c, const Vector3& e) const {
+        if (!valid) return true;
+        if (ortho_axis_aligned) {
+            return !(c.x + e.x < min_x || c.x - e.x > max_x || c.y + e.y < min_y || c.y - e.y > max_y ||
+                     c.z + e.z < min_z || c.z - e.z > max_z);
+        }
+        for (int i = 0; i < 6; ++i) {
+            const CullPlane& p = planes[i];
+            const float dist = p.a * c.x + p.b * c.y + p.c * c.z + p.d;
+            const float rad = p.ax * e.x + p.ay * e.y + p.az * e.z;
+            if (dist + rad < 0.0f) return false;
+        }
+        return true;
+    }
+};
+
+std::vector<CullCamera> g_cull_cameras;
+
+void build_cull_cameras(std::vector<CullCamera>& out) {
+    out.clear();
+    const auto& raw = objects_of_class_raw(ClassID::Camera);
+    for (Object* o : raw) {
+        auto* cam = static_cast<Camera*>(o);
+        if (!camera_is_active_and_enabled(cam)) continue;
+        CullCamera cc;
+        cc.culling_mask = cam->culling_mask;
+        const Transform* ct = cam->game_object->transform();
+        if (!ct) {
+            out.push_back(cc);
+            continue;
+        }
+        if (cam->orthographic && !cam->has_custom_projection && !cam->has_custom_world_to_camera &&
+            is_identity_quat(fast_transform_rot(ct))) {
+            const Vector3 pos = fast_transform_pos(ct);
+            const float s = cam->orthographic_size;
+            const float aspect = render::camera_aspect(cam);
+            const float n = cam->near_clip;
+            const float fc = cam->far_clip;
+            if (std::isfinite(s) && s != 0.0f && std::isfinite(aspect) && aspect != 0.0f && std::isfinite(n) &&
+                std::isfinite(fc) && n != fc && std::isfinite(fc - n) && std::isfinite(pos.x) &&
+                std::isfinite(pos.y) && std::isfinite(pos.z)) {
+                const float hw = std::fabs(s * aspect);
+                const float hh = std::fabs(s);
+                const float x0 = pos.x - hw, x1 = pos.x + hw;
+                const float y0 = pos.y - hh, y1 = pos.y + hh;
+                const float z0 = pos.z + n, z1 = pos.z + fc;
+                if (hw > 0.0f && hh > 0.0f && std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) &&
+                    std::isfinite(y1) && std::isfinite(z0) && std::isfinite(z1)) {
+                    cc.valid = true;
+                    cc.ortho_axis_aligned = true;
+                    cc.min_x = x0;
+                    cc.max_x = x1;
+                    cc.min_y = y0;
+                    cc.max_y = y1;
+                    cc.min_z = std::min(z0, z1);
+                    cc.max_z = std::max(z0, z1);
+                    out.push_back(cc);
+                    continue;
+                }
+            }
+        }
+        const render::Matrix4 vp = render::camera_projection(cam) * render::camera_world_to_camera(cam);
+        const float r0[4] = {vp.at(0, 0), vp.at(0, 1), vp.at(0, 2), vp.at(0, 3)};
+        const float r1[4] = {vp.at(1, 0), vp.at(1, 1), vp.at(1, 2), vp.at(1, 3)};
+        const float r2[4] = {vp.at(2, 0), vp.at(2, 1), vp.at(2, 2), vp.at(2, 3)};
+        const float r3[4] = {vp.at(3, 0), vp.at(3, 1), vp.at(3, 2), vp.at(3, 3)};
+        if (r3[0] == 0.0f && r3[1] == 0.0f && r3[2] == 0.0f && r3[3] == 1.0f && r0[1] == 0.0f && r0[2] == 0.0f &&
+            r1[0] == 0.0f && r1[2] == 0.0f && r2[0] == 0.0f && r2[1] == 0.0f && std::isfinite(r0[0]) &&
+            std::isfinite(r1[1]) && std::isfinite(r2[2]) && r0[0] != 0.0f && r1[1] != 0.0f && r2[2] != 0.0f) {
+            const float x0 = (-1.0f - r0[3]) / r0[0], x1 = (1.0f - r0[3]) / r0[0];
+            const float y0 = (-1.0f - r1[3]) / r1[1], y1 = (1.0f - r1[3]) / r1[1];
+            const float z0 = (-1.0f - r2[3]) / r2[2], z1 = (1.0f - r2[3]) / r2[2];
+            if (std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) && std::isfinite(y1) &&
+                std::isfinite(z0) && std::isfinite(z1)) {
+                cc.valid = true;
+                cc.ortho_axis_aligned = true;
+                cc.min_x = std::min(x0, x1);
+                cc.max_x = std::max(x0, x1);
+                cc.min_y = std::min(y0, y1);
+                cc.max_y = std::max(y0, y1);
+                cc.min_z = std::min(z0, z1);
+                cc.max_z = std::max(z0, z1);
+                out.push_back(cc);
+                continue;
+            }
+        }
+        auto make_plane = [](float a, float b, float c, float d) {
+            return CullPlane{a, b, c, d, std::fabs(a), std::fabs(b), std::fabs(c)};
+        };
+        cc.planes[0] = make_plane(r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]);  // Near
+        cc.planes[1] = make_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]);  // Left
+        cc.planes[2] = make_plane(r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]);  // Right
+        cc.planes[3] = make_plane(r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]);  // Bottom
+        cc.planes[4] = make_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]);  // Top
+        cc.planes[5] = make_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]);  // Far
+        bool ok = true;
+        for (const CullPlane& p : cc.planes) {
+            if (!std::isfinite(p.a) || !std::isfinite(p.b) || !std::isfinite(p.c) || !std::isfinite(p.d) ||
+                (p.ax == 0.0f && p.ay == 0.0f && p.az == 0.0f && p.d == 0.0f)) {
+                ok = false;
+                break;
+            }
+        }
+        cc.valid = ok;
+        out.push_back(cc);
+    }
+}
+
+float max_abs_curve(const MinMaxCurve& cv) {
+    auto curve_max_abs = [](const Curve& cur) -> float {
+        float m = 0.0f;
+        for (const NativeKeyframe& k : cur.keys) m = std::max(m, std::fabs(k.value));
+        return m * 1.25f;  // margin for Hermite tangent overshoot between keyframes
+    };
+    switch (cv.mode) {
+        case kConstant: return std::fabs(cv.scalar);
+        case kTwoConstants: return std::max(std::fabs(cv.scalar), std::fabs(cv.min_scalar));
+        case kCurve: return curve_max_abs(cv.max_curve()) * std::fabs(cv.scalar);
+        case kTwoCurves:
+            return std::max(curve_max_abs(cv.min_curve()), curve_max_abs(cv.max_curve())) * std::fabs(cv.scalar);
+        default: return std::max(std::fabs(cv.scalar), std::fabs(cv.min_scalar));
+    }
+}
+
+float conservative_local_radius(const ParticleSystem* ps) {
+    if (ps->cached_cull_radius >= 0.0f) return ps->cached_cull_radius;
+    const SystemConfig& c = ps->cfg();
+    const MainModule& m = c.main;
+    const ShapeModule& s = c.shape;
+    if (s.enabled && (s.type == kMesh || s.type == kMeshRenderer || s.type == kSkinnedMeshRenderer ||
+                      s.type == kSprite || s.type == kSpriteRenderer)) {
+        ps->cached_cull_radius = std::numeric_limits<float>::infinity();
+        return ps->cached_cull_radius;
+    }
+    const float max_life = max_abs_curve(m.start_lifetime);
+    const float max_speed = max_abs_curve(m.start_speed);
+    float max_size = max_abs_curve(m.start_size);
+    if (m.size3d) {
+        max_size = std::max({max_size, max_abs_curve(m.start_size_y), max_abs_curve(m.start_size_z)});
+    }
+    if (c.size && c.size.raw()->enabled) {
+        const SizeModule& sm = *c.size.raw();
+        float ms = max_abs_curve(sm.x);
+        if (sm.separate_axes) ms = std::max({ms, max_abs_curve(sm.y), max_abs_curve(sm.z)});
+        max_size *= std::max(1.0f, ms);
+    }
+    if (c.size_by_speed && c.size_by_speed.raw()->enabled) {
+        const SizeBySpeedModule& sbs = *c.size_by_speed.raw();
+        float ms = max_abs_curve(sbs.x);
+        if (sbs.separate_axes) ms = std::max({ms, max_abs_curve(sbs.y), max_abs_curve(sbs.z)});
+        max_size *= std::max(1.0f, ms);
+    }
+
+    float shape_r = 0.0f;
+    if (s.enabled) {
+        float base = 0.0f;
+        switch (s.type) {
+            case kSphere:
+            case kSphereShell:
+            case kHemisphere:
+            case kHemisphereShell:
+            case kCircle:
+            case kCircleEdge:
+            case kSingleSidedEdge:
+                base = std::fabs(s.radius.value);
+                break;
+            case kDonut:
+                base = std::fabs(s.radius.value) + std::fabs(s.donut_radius);
+                break;
+            case kCone:
+            case kConeShell:
+            case kConeVolume:
+            case kConeVolumeShell:
+                base = std::fabs(s.radius.value) + std::fabs(s.length);
+                break;
+            case kBox:
+            case kBoxShell:
+            case kBoxEdge:
+            case kRectangle:
+                base = 0.867f;  // sqrt(3) / 2
+                break;
+            default:
+                base = std::fabs(s.radius.value);
+                break;
+        }
+        const float max_ss = std::max({std::fabs(s.scale.x), std::fabs(s.scale.y), std::fabs(s.scale.z)});
+        shape_r = base * max_ss + length(s.position) + std::max(0.0f, s.random_position);
+    }
+
+    float speed_mod_max = 1.0f;
+    float vel_extra = 0.0f;
+    float orb_extra = 0.0f;
+    if (c.velocity && c.velocity.raw()->enabled) {
+        const VelocityModule& v = *c.velocity.raw();
+        speed_mod_max = std::max(1.0f, max_abs_curve(v.speed_modifier));
+        const float vx = max_abs_curve(v.x), vy = max_abs_curve(v.y), vz = max_abs_curve(v.z);
+        vel_extra += std::sqrt(vx * vx + vy * vy + vz * vz);
+        vel_extra += max_abs_curve(v.radial);
+        const float ox = max_abs_curve(v.offset_x), oy = max_abs_curve(v.offset_y), oz = max_abs_curve(v.offset_z);
+        orb_extra = 2.0f * std::sqrt(ox * ox + oy * oy + oz * oz);
+    }
+    float accel = 9.81f * max_abs_curve(m.gravity_modifier);
+    if (c.force && c.force.raw()->enabled) {
+        const ForceModule& fm = *c.force.raw();
+        const float fx = max_abs_curve(fm.x), fy = max_abs_curve(fm.y), fz = max_abs_curve(fm.z);
+        accel += std::sqrt(fx * fx + fy * fy + fz * fz);
+    }
+    float noise_speed = 0.0f;
+    if (c.noise && c.noise.raw()->enabled) {
+        const NoiseModule& nm = *c.noise.raw();
+        const float ns = nm.separate_axes ? std::max(max_abs_curve(nm.strength), max_abs_curve(nm.strength_y))
+                                          : max_abs_curve(nm.strength);
+        noise_speed = 1.415f * ns * max_abs_curve(nm.position_amount);
+    }
+    const float motion_r =
+        ((max_speed + vel_extra + noise_speed) * max_life + 0.5f * accel * max_life * max_life) * speed_mod_max +
+        orb_extra;
+    const float visual_r = 0.87f * max_size;
+    const float r = (shape_r + motion_r + visual_r) * 1.15f + 0.5f;
+    ps->cached_cull_radius = (std::isfinite(r) && r <= 1e6f) ? r : std::numeric_limits<float>::infinity();
+    return ps->cached_cull_radius;
+}
+
+bool system_visible_for_culling(const ParticleSystem* ps, const Transform* t, const Vector3& emitter_pos,
+                                const std::vector<CullCamera>& cams) {
+    if (cams.empty() || !ps || !ps->game_object || !t) return true;
+    const ParticleSystemRenderer* psr = renderer_of(ps);
+    // Renderer-less synthetic/script-driven systems are never culled; an attached disabled/None renderer is invisible.
+    if (!psr) return true;
+    if (!psr->enabled || psr->force_rendering_off || psr->render_mode == 5) return false;
+    if (psr->render_mode != 4 && psr->min_particle_size > 0.0f) return true;
+
+    const uint32_t layer_bit = 1u << (ps->game_object->layer & 31);
+    const float local_r = conservative_local_radius(ps);
+    if (!std::isfinite(local_r)) return true;
+
+    const SystemConfig& c = ps->cfg();
+    const MainModule& m = c.main;
+    const Vector3 sc = (m.scaling_mode == 0 || m.scaling_mode == 2) ? fast_transform_lossy_scale(t) : t->local_scale;
+    const float max_s = std::max({1.0f, std::fabs(sc.x), std::fabs(sc.y), std::fabs(sc.z)});
+    float world_r = local_r * max_s;
+    if (psr->render_mode == 1) {  // Stretched billboard can extend along velocity / lengthScale.
+        world_r = world_r * std::max(1.0f, std::fabs(psr->length_scale)) + std::fabs(psr->velocity_scale) * 2.0f;
+    }
+    if (!std::isfinite(world_r)) return true;
+    const Vector3 emit_ext{world_r, world_r, world_r};
+
+    for (const CullCamera& cc : cams) {
+        if (!(cc.culling_mask & layer_bit)) continue;
+        if (cc.intersects_aabb(emitter_pos, emit_ext)) return true;
+    }
+    if (!ps->particles.empty()) {
+        Vector3 live_c{0, 0, 0}, live_e{0, 0, 0};
+        if (renderer_world_bounds(psr, live_c, live_e, int64_t(player::state.frame_count))) {
+            for (const CullCamera& cc : cams) {
+                if (!(cc.culling_mask & layer_bit)) continue;
+                if (cc.intersects_aabb(live_c, live_e)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void flush_culled_catchup_impl(ParticleSystem* ps, float max_step) {
+    if (!ps || !(ps->culled_elapsed_time > 0.0f)) return;
+    const float elapsed = ps->culled_elapsed_time;
+    ps->culled_elapsed_time = 0.0f;
+    if (!simulated(ps) || ps->paused) return;
+    if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) return;
+    ++g_update_stats.catchup_flushes;
+    const MainModule& m = ps->cfg().main;
+    if (ps->needs_prewarm) {
+        ps->needs_prewarm = false;
+        if (ps->playing && ps->emitting && m.prewarm && m.looping && !ps->sub_emitter) prewarm(ps);
+    }
+    const Transform* t = ps->game_object->transform();
+    if (!t) return;
+    const Vector3 pos = fast_transform_pos(t);
+    ps->has_last_pos = false;
+    ps->has_frame_last_pos = false;
+    const float step_cap =
+        std::max(max_step > 0.0f ? max_step : assets::settings().maximum_particle_delta_time, 1e-3f);
+    const int n = std::clamp(int(std::ceil(elapsed / step_cap - 1e-5f)), 1, 1000);
+    const float sub_dt = elapsed / float(n);
+    if (n == 1) {
+        const Vector3 zero_vel{0, 0, 0};
+        step_impl(ps, sub_dt, &zero_vel, &pos, false);
+    } else {
+        step_substeps(ps, n, sub_dt, pos, pos, Vector3{0, 0, 0});
+    }
+    ps->frame_last_pos = pos;
+    ps->has_frame_last_pos = true;
+}
+
+// Pure systems that never touch shared mutable globals, Transform caches, object lookups, physics2d, or other
+// ParticleSystems during stepping — safe to execute concurrently on FrameWorkers with bit-exact serial parity.
+bool is_parallel_eligible(const ParticleSystem* ps) {
+    if (!ps || ps->sub_depth != 0 || ps->sub_emitter || !ps->sub_instances.empty() || ps->needs_prewarm) return false;
+    const SystemConfig& c = ps->cfg();
+    if (c.main.simulation_space == 2) return false;  // Custom space calls find_object() + custom Transform
+    if ((c.collision && c.collision.raw()->enabled) || (c.trigger && c.trigger.raw()->enabled) ||
+        (c.sub_emitters && c.sub_emitters.raw()->enabled))
+        return false;
+    const ShapeModule& s = c.shape;
+    if (s.enabled && (s.type == kSprite || s.type == kSpriteRenderer || s.type == kMesh || s.type == kMeshRenderer ||
+                      s.type == kSkinnedMeshRenderer))
+        return false;
+    return true;
+}
+
+struct PureStepJob {
+    ParticleSystem* ps = nullptr;
+    Frame frame;
+    Vector3 start_pos{0, 0, 0};
+    Vector3 end_pos{0, 0, 0};
+    Vector3 velocity{0, 0, 0};
+    float sub_dt = 0.0f;
+    int n = 0;
+    uint32_t order = 0;
+    uint32_t cost = 0;
+    bool space_follows_emitter = false;
+    bool queue_stop_action = false;
+};
+
+struct SerialStepJob {
+    ParticleSystem* ps = nullptr;
+    float d = 0.0f;
+    uint32_t order = 0;
+};
+
+void run_pure_step_job(PureStepJob& job) {
+    ParticleSystem* ps = job.ps;
+    const SystemConfig& c = ps->cfg();
+    const MainModule& m = c.main;
+    const int n = job.n;
+    const float sub_dt = job.sub_dt;
+    const Vector3& start_pos = job.start_pos;
+    const Vector3& end_pos = job.end_pos;
+    ps->emitter_velocity = (m.emitter_velocity_mode == 2) ? m.custom_emitter_velocity : job.velocity;
+    Frame f = job.frame;
+
+    if (is_simple_no_mods(c)) {
+        PreparedSpawn sp;
+        sp.defer_globals = true;
+        const float flip_rot = m.flip_rotation;
+        const EmissionModule& e = c.emission;
+        const float dur = std::max(m.duration, 1e-4f);
+        const bool fast_emit_eligible =
+            !ps->sub_emitter && e.enabled && e.bursts.empty() && e.rate_over_time.mode == kConstant;
+
+        for (int i = 0; i < n; ++i) {
+            const Vector3 sub_pos =
+                (i == 0) ? f.emitter_pos
+                         : ((i + 1 == n) ? end_pos : (start_pos + (end_pos - start_pos) * (float(i + 1) / float(n))));
+            const Vector3 prev_pos = ps->has_last_pos ? ps->last_world_pos : sub_pos;
+            const Vector3 moved = sub_pos - prev_pos;
+            const bool emitter_moved = moved.x != 0.0f || moved.y != 0.0f || moved.z != 0.0f;
+            const float distance = emitter_moved ? length(moved) : 0.0f;
+            ps->last_world_pos = sub_pos;
+            ps->has_last_pos = true;
+
+            update_simple_no_mods_particles(ps, sub_dt, flip_rot, /*defer_globals=*/true);
+            if (ps->playing && ps->emitting) {
+                const bool can_fast_emit =
+                    fast_emit_eligible && ps->delay_left <= 0.0f && !(distance > 0.0f) && (ps->time + sub_dt < dur);
+                if (can_fast_emit) {
+                    const float t0 = ps->time, t1 = t0 + sub_dt;
+                    const float span = t1 - t0;
+                    const double next_accum =
+                        span > 0.0f ? (ps->rate_accum + double(std::max(0.0f, e.rate_over_time.scalar)) * span)
+                                    : ps->rate_accum;
+                    if (!(span > 0.0f) || int32_t(next_accum + kAccumSlack) <= 0) {
+                        if (span > 0.0f) ps->rng.next();
+                        ps->rate_accum = next_accum;
+                        ps->total_time += sub_dt;
+                        ps->time = t1;
+                        check_finished(ps, &job.queue_stop_action);
+                        if (!ps->playing && ps->particles.empty()) break;
+                        continue;
+                    }
+                }
+                if (i > 0) {
+                    f.emitter_pos = sub_pos;
+                    if (job.space_follows_emitter) f.space_pos = sub_pos;
+                }
+                f.prev_emitter_pos = prev_pos;
+                f.emitter_moved = emitter_moved;
+                emit_step(ps, f, sp, sub_dt, distance);
+            } else if (ps->playing) {
+                advance_clock_only(ps, sub_dt);
+            }
+            check_finished(ps, &job.queue_stop_action);
+            if (!ps->playing && ps->particles.empty()) break;
+        }
+        return;
+    }
+
+    PreparedUpdate pu;
+    bool update_prepared = false;
+    PreparedSpawn sp;
+    sp.defer_globals = true;
+    for (int i = 0; i < n; ++i) {
+        if (i > 0) {
+            const float u = float(i + 1) / float(n);
+            const Vector3 sub_pos = (i + 1 == n) ? end_pos : (start_pos + (end_pos - start_pos) * u);
+            f.emitter_pos = sub_pos;
+            if (job.space_follows_emitter) f.space_pos = sub_pos;
+        }
+        f.prev_emitter_pos = ps->has_last_pos ? ps->last_world_pos : f.emitter_pos;
+        const Vector3 moved = f.emitter_pos - f.prev_emitter_pos;
+        f.emitter_moved = moved.x != 0.0f || moved.y != 0.0f || moved.z != 0.0f;
+        const float distance = f.emitter_moved ? length(moved) : 0.0f;
+        ps->last_world_pos = f.emitter_pos;
+        ps->has_last_pos = true;
+
+        if (!ps->particles.empty()) {
+            if (!update_prepared) {
+                prepare_update(ps, f, sub_dt, pu, nullptr, nullptr);
+                pu.defer_globals = true;
+                pu.record_callbacks = false;
+                update_prepared = true;
+            } else if (pu.vel_has_orb || pu.vel_has_rad) {
+                pu.center = world_to_sim_point(f, f.emitter_pos);
+                if (pu.vel_off_const) {
+                    pu.center =
+                        pu.center + Vector3{pu.vel->offset_x.scalar, pu.vel->offset_y.scalar, pu.vel->offset_z.scalar};
+                }
+            }
+            pu.substep_index = i;
+            update_particles_prepared(ps, f, pu);
+        }
+        if (ps->playing && ps->emitting) {
+            emit_step(ps, f, sp, sub_dt, distance);
+        } else if (ps->playing) {
+            advance_clock_only(ps, sub_dt);
+        }
+        check_finished(ps, &job.queue_stop_action);
+        if (!ps->playing && ps->particles.empty()) break;
+    }
+}
+
+struct PureBatch {
+    std::vector<PureStepJob> jobs;
+    std::vector<size_t> dispatch_order;
+};
+PureBatch g_pure_batch;
+std::vector<SerialStepJob> g_serial_jobs;
+std::vector<const ParticleSystem*> g_pending_sub_targets;
+constexpr size_t kMinParallelSystems = 8;
+
+void execute_pure_job(void* work, size_t index, uint32_t /*worker_id*/) {
+    auto* batch = static_cast<PureBatch*>(work);
+    run_pure_step_job(batch->jobs[batch->dispatch_order[index]]);
+}
+
 }  // namespace
 
+void flush_culled_catchup(ParticleSystem* ps) { flush_culled_catchup_impl(ps, -1.0f); }
+
+ParticleUpdateStats particle_update_stats() { return g_update_stats; }
+void reset_particle_update_stats() { g_update_stats = {}; }
+void set_particles_cull_for_test(int mode) { g_particles_cull_override = mode; }
+void set_particles_parallel_for_test(int mode) { g_particles_parallel_override = mode; }
+
 void step(ParticleSystem* ps, float dt) {
+    if (ps && ps->culled_elapsed_time > 0.0f) flush_culled_catchup_impl(ps, -1.0f);
     if (ps && ps->needs_prewarm && dt > 0) {
         ps->needs_prewarm = false;
         if (ps->playing && ps->emitting && ps->cfg().main.prewarm && ps->cfg().main.looping && !ps->sub_emitter)
@@ -3816,35 +4387,161 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
             for (ParticleSystem* ps : g_active)
                 if (ps->sub_depth == d) g_active_scratch.push_back(ps);
     }
+
+    const bool cull_on = particles_cull_enabled();
+    bool cameras_built = false;
+    g_pure_batch.jobs.clear();
+    g_pure_batch.dispatch_order.clear();
+    g_serial_jobs.clear();
+    g_pending_sub_targets.clear();
+    uint32_t order_seq = 0;
+
     for (ParticleSystem* ps : g_active_scratch) {
         if (ps->active_slot < 0 || !simulated(ps)) continue;
         reconcile(ps);
         if (!ps->was_active || ps->paused) continue;
+        const bool is_sub =
+            ps->sub_emitter || ps->sub_depth > 0 ||
+            (!g_pending_sub_targets.empty() &&
+             std::find(g_pending_sub_targets.begin(), g_pending_sub_targets.end(), ps) != g_pending_sub_targets.end());
+        if (!is_sub && !ps->playing && ps->particles.empty() && ps->sub_instances.empty()) {
+            if (ps->physics_state) ps->physics_state->clear_frame();
+            ps->culled_elapsed_time = 0.0f;
+            ps->has_frame_last_pos = false;
+            ps->has_last_pos = false;
+            continue;
+        }
+        const SystemConfig& cfg = ps->cfg();
+        const MainModule& m = cfg.main;
+        const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
+        if (!(d > 0)) continue;
+        if (cfg.sub_emitters && cfg.sub_emitters.raw()->enabled) {
+            for (const SubEmitter& e : cfg.sub_emitters.raw()->emitters) {
+                if (!e.system_id) continue;
+                if (auto* sub = fast_object_cast<ParticleSystem>(find_object(e.system_id));
+                    sub && !sub->is_destroyed() && sub != ps) {
+                    g_pending_sub_targets.push_back(sub);
+                }
+            }
+        }
+
+        const Transform* t = ps->game_object->transform();
+        const Vector3 pos = t ? fast_transform_pos(t) : Vector3{0, 0, 0};
+
+        if (cull_on) {
+            const EffectiveCullMode cm = effective_cull_mode(ps);
+            if (cm != EffectiveCullMode::AlwaysSimulate) {
+                if (!cameras_built) {
+                    build_cull_cameras(g_cull_cameras);
+                    cameras_built = true;
+                }
+                if (!g_cull_cameras.empty() && !system_visible_for_culling(ps, t, pos, g_cull_cameras)) {
+                    if (ps->physics_state) ps->physics_state->clear_frame();
+                    ps->has_frame_last_pos = false;
+                    ps->has_last_pos = false;
+                    if (cm == EffectiveCullMode::PauseAndCatchup) {
+                        const float max_catchup = std::clamp(std::max(m.duration, 10.0f), 10.0f, 30.0f);
+                        ps->culled_elapsed_time = std::min(ps->culled_elapsed_time + d, max_catchup);
+                        ++g_update_stats.culled_catchup;
+                    } else {
+                        ps->culled_elapsed_time = 0.0f;
+                        ++g_update_stats.culled_pause;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if (ps->culled_elapsed_time > 0.0f) {
+            flush_culled_catchup_impl(ps, max_step);
+            if (!is_sub && !ps->playing && ps->particles.empty() && ps->sub_instances.empty()) continue;
+        }
+
+        if (!is_sub && is_parallel_eligible(ps)) {
+            if (ps->physics_state) ps->physics_state->clear_frame();
+            const Vector3 start_pos = ps->has_frame_last_pos ? ps->frame_last_pos : pos;
+            const Vector3 velocity = ps->has_frame_last_pos ? (pos - start_pos) * (1.0f / d) : Vector3{0, 0, 0};
+            ps->frame_last_pos = pos;
+            ps->has_frame_last_pos = true;
+            int n = max_step > 0 ? int(std::ceil(d / max_step - 1e-4f)) : 1;
+            n = std::clamp(n, 1, 8);
+            const float sub_dt = d / float(n);
+
+            PureStepJob job;
+            const Vector3 first_pos = (n == 1) ? pos : (start_pos + (pos - start_pos) * (1.0f / float(n)));
+            if (!make_frame_at(ps, job.frame, &first_pos, &job.space_follows_emitter)) continue;
+            job.frame.step_dt = sub_dt;
+            job.ps = ps;
+            job.start_pos = start_pos;
+            job.end_pos = pos;
+            job.velocity = velocity;
+            job.sub_dt = sub_dt;
+            job.n = n;
+            job.order = order_seq++;
+            job.cost = uint32_t(ps->particles.size() + 1u) * uint32_t(n);
+            g_pure_batch.jobs.push_back(job);
+        } else {
+            g_serial_jobs.push_back({ps, d, order_seq++});
+        }
+    }
+    g_active_scratch.clear();
+
+    const size_t pure_count = g_pure_batch.jobs.size();
+    if (pure_count > 0) {
+        const bool run_parallel =
+            pure_count >= kMinParallelSystems && particles_parallel_enabled() && FrameWorkers::available();
+        if (run_parallel) {
+            g_pure_batch.dispatch_order.resize(pure_count);
+            for (size_t i = 0; i < pure_count; ++i) g_pure_batch.dispatch_order[i] = i;
+            // LPT scheduling: start heaviest particle systems first while keeping commit order deterministic.
+            std::stable_sort(g_pure_batch.dispatch_order.begin(), g_pure_batch.dispatch_order.end(),
+                             [](size_t a, size_t b) { return g_pure_batch.jobs[a].cost > g_pure_batch.jobs[b].cost; });
+            ++g_update_stats.parallel_dispatches;
+            g_update_stats.parallel_jobs += pure_count;
+            FrameWorkers::dispatch(&g_pure_batch, pure_count, execute_pure_job);
+        } else {
+            g_update_stats.serial_jobs += pure_count;
+            for (PureStepJob& job : g_pure_batch.jobs) run_pure_step_job(job);
+        }
+        // Main-thread post-pass: synchronize nonempty_systems() in deterministic original order.
+        for (const PureStepJob& job : g_pure_batch.jobs) {
+            set_listed_nonempty(job.ps, !job.ps->particles.empty());
+        }
+    }
+
+    // Run non-pure serial systems and merge pure stop actions in deterministic original order.
+    size_t pure_stop_cursor = 0;
+    auto flush_pure_stops_before = [&](uint32_t limit_order) {
+        while (pure_stop_cursor < pure_count && g_pure_batch.jobs[pure_stop_cursor].order < limit_order) {
+            const PureStepJob& job = g_pure_batch.jobs[pure_stop_cursor++];
+            if (job.queue_stop_action) queue_stop_action(job.ps);
+        }
+    };
+    for (const SerialStepJob& sj : g_serial_jobs) {
+        flush_pure_stops_before(sj.order);
+        ParticleSystem* ps = sj.ps;
         if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) {
             if (ps->physics_state) ps->physics_state->clear_frame();
             ps->has_frame_last_pos = false;
             ps->has_last_pos = false;
             continue;
         }
+        ++g_update_stats.serial_jobs;
         const MainModule& m = ps->cfg().main;
-        const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
-        if (!(d > 0)) continue;
         if (ps->needs_prewarm) {
             ps->needs_prewarm = false;
             if (ps->playing && ps->emitting && m.prewarm && m.looping && !ps->sub_emitter) prewarm(ps);
         }
         if (ps->physics_state) ps->physics_state->clear_frame();
-        // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
-        // position stepped linearly from last frame's position to this frame's across the sub-steps.
         const Transform* t = ps->game_object->transform();
         const Vector3 pos = t ? fast_transform_pos(t) : Vector3{0, 0, 0};
         const Vector3 start_pos = ps->has_frame_last_pos ? ps->frame_last_pos : pos;
-        const Vector3 velocity = ps->has_frame_last_pos ? (pos - start_pos) * (1.0f / d) : Vector3{0, 0, 0};
+        const Vector3 velocity = ps->has_frame_last_pos ? (pos - start_pos) * (1.0f / sj.d) : Vector3{0, 0, 0};
         ps->frame_last_pos = pos;
         ps->has_frame_last_pos = true;
-        int n = max_step > 0 ? int(std::ceil(d / max_step - 1e-4f)) : 1;
+        int n = max_step > 0 ? int(std::ceil(sj.d / max_step - 1e-4f)) : 1;
         n = std::clamp(n, 1, 8);
-        const float sub_dt = d / float(n);
+        const float sub_dt = sj.d / float(n);
         if (n == 1) {
             step_impl(ps, sub_dt, &velocity, &pos, true);
         } else {
@@ -3855,7 +4552,11 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
             g_physics_notify_systems.push_back(ps->instance_id);
         }
     }
-    g_active_scratch.clear();
+    flush_pure_stops_before(UINT32_MAX);
+    g_pure_batch.jobs.clear();
+    g_pure_batch.dispatch_order.clear();
+    g_serial_jobs.clear();
+
     run_particle_physics_callbacks();
     run_stop_actions();
 }

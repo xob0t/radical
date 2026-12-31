@@ -27,6 +27,7 @@
 
 #include "assets/assets.h"
 #include "bindings/marshal.h"
+#include "core/frame_workers.h"
 #include "core/gradient.h"
 #include "core/object.h"
 #include "gfx/device.h"
@@ -8186,9 +8187,15 @@ RADICAL_TEST_MAIN() {
             assets::db().set_overlay_dir(prev_overlay);
         }
 
-        // Detach stack wrappers before restoring IL2CPP hooks and destroying the map.
+        // Detach stack wrappers and retire systems/behaviours referencing stack-allocated FakeMsgClass
+        // before restoring IL2CPP hooks and leaving this block.
         for (const auto& kv : wrappers) {
-            managed::release_wrapper(const_cast<Object*>(kv.first));
+            Object* obj = const_cast<Object*>(kv.first);
+            managed::release_wrapper(obj);
+            if (!obj->is_destroyed() &&
+                (obj->class_id == ClassID::ParticleSystem || obj->class_id == ClassID::MonoBehaviour)) {
+                retire_object(obj);
+            }
         }
         // Restore IL2CPP hooks and clear physics message cache.
         il2cpp::il2cpp_class_get_methods = saved_get_methods;
@@ -8213,6 +8220,454 @@ RADICAL_TEST_MAIN() {
         player::reset_physics_message_cache_for_test();
         g_msg_log = nullptr;
         physics2d::reset_for_test();
+    }
+
+    // --- ParticleSystem.cullingMode frustum culling & deterministic parallel FrameWorkers stepping ------------------
+    {
+        // Temporarily disable any cameras left active by earlier test blocks so culling tests have a clean scene.
+        std::vector<Camera*> saved_cams;
+        for (Object* o : objects_of_class_raw(ClassID::Camera)) {
+            auto* c = static_cast<Camera*>(o);
+            if (c && !c->is_destroyed() && c->enabled) {
+                c->enabled = false;
+                saved_cams.push_back(c);
+            }
+        }
+
+        auto retire_go_tree = [](GameObject* go) {
+            if (!go || go->is_destroyed()) return;
+            for (Component* c : go->components) {
+                if (c && !c->is_destroyed()) retire_object(c);
+            }
+            retire_object(go);
+        };
+
+        auto make_cull_ps = [](const char* name, Vector3 pos, int32_t culling_mode, bool add_renderer = true) {
+            GameObject* go = make_go(name, pos);
+            auto* ps = new ParticleSystem();
+            go->add_component(ps);
+            ParticleSystemRenderer* pr = nullptr;
+            if (add_renderer) {
+                pr = new ParticleSystemRenderer();
+                go->add_component(pr);
+            }
+            SystemConfig& c = ps->edit();
+            c.main.play_on_awake = false;
+            c.main.looping = true;
+            c.main.duration = 5.0f;
+            c.main.start_lifetime = MinMaxCurve(2.0f);
+            c.main.start_speed = MinMaxCurve(1.0f);
+            c.main.start_size = MinMaxCurve(0.5f);
+            c.main.culling_mode = culling_mode;
+            c.main.auto_random_seed = false;
+            c.main.random_seed = 42u;
+            c.emission.enabled = true;
+            c.emission.rate_over_time = MinMaxCurve(20.0f);
+            c.shape.enabled = false;
+            reconcile(ps);
+            return std::tuple<GameObject*, ParticleSystem*, ParticleSystemRenderer*>{go, ps, pr};
+        };
+
+        // 1. No-camera scenes never cull (even far off-screen in Pause / PauseAndCatchup / Automatic).
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+            auto [g_pause, ps_pause, pr_pause] = make_cull_ps("nocam_pause", {500, 0, 0}, 2);
+            auto [g_catch, ps_catch, pr_catch] = make_cull_ps("nocam_catch", {500, 0, 0}, 1);
+            auto [g_auto, ps_auto, pr_auto] = make_cull_ps("nocam_auto", {500, 0, 0}, 0);
+            play(ps_pause);
+            play(ps_catch);
+            play(ps_auto);
+            for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);
+            const ParticleUpdateStats st = particle_update_stats();
+            expect(st.culled_pause == 0 && st.culled_catchup == 0 &&
+                       ps_pause->particle_count() > 0 && ps_catch->particle_count() > 0 &&
+                       ps_auto->particle_count() > 0,
+                   "no-camera scene never culls Pause / PauseAndCatchup / Automatic systems");
+            retire_go_tree(g_pause);
+            retire_go_tree(g_catch);
+            retire_go_tree(g_auto);
+        }
+
+        // Create an isolated orthographic camera covering x,y in [-5, 5], z in [-9.7, 990].
+        GameObject* cull_cam_go = make_go("cull_test_cam", {0, 0, -10});
+        auto* cull_cam = new Camera();
+        cull_cam->orthographic = true;
+        cull_cam->orthographic_size = 5.0f;
+        cull_cam->aspect = 1.0f;
+        cull_cam->near_clip = 0.3f;
+        cull_cam->far_clip = 1000.0f;
+        cull_cam->culling_mask = 1u << 0;  // layer 0 only
+        cull_cam_go->add_component(cull_cam);
+
+        // 2. Pause (2): off-screen skips stepping, resumes without catchup on re-entering frustum.
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+            auto [go, ps, pr] = make_cull_ps("cull_pause", {0, 0, 0}, 2);
+            play(ps);
+            for (int i = 0; i < 5; ++i) update(0.02f, 0.02f, 0.03f);  // 0.1s on-screen
+            const int32_t count_before = ps->particle_count();
+            const float time_before = ps->time;
+            expect(count_before > 0 && near(time_before, 0.10f), "Pause system steps normally while on-screen");
+
+            go->transform()->set_local_position({100, 0, 0});  // far off-screen
+            for (int i = 0; i < 20; ++i) update(0.02f, 0.02f, 0.03f);  // 0.4s off-screen
+            expect(ps->particle_count() == count_before && near(ps->time, time_before) &&
+                       ps->culled_elapsed_time == 0.0f && particle_update_stats().culled_pause >= 20,
+                   "Pause system skips stepping off-screen without accumulating catchup time");
+
+            go->transform()->set_local_position({0, 0, 0});  // back on-screen
+            update(0.02f, 0.02f, 0.03f);
+            expect(near(ps->time, time_before + 0.02f) && particle_update_stats().catchup_flushes == 0,
+                   "Pause system resumes on-screen without catchup");
+            retire_go_tree(go);
+        }
+
+        // 3. PauseAndCatchup (1): skips off-screen, catches up on re-entry, and flushes on script inspection.
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+            auto [go, ps, pr] = make_cull_ps("cull_catchup", {100, 0, 0}, 1);
+            auto [go_ref, ps_ref, pr_ref] = make_cull_ps("cull_catchup_ref", {100, 0, 0}, 3);  // AlwaysSimulate
+            play(ps);
+            play(ps_ref);
+            for (int i = 0; i < 25; ++i) update(0.02f, 0.02f, 0.03f);  // 0.5s off-screen
+            expect(ps->particle_count() == 0 && near(ps->time, 0.0f) && near(ps->culled_elapsed_time, 0.5f) &&
+                       particle_update_stats().culled_catchup >= 25 && ps_ref->particle_count() == 10,
+                   "PauseAndCatchup skips stepping off-screen and accumulates culled_elapsed_time while AlwaysSimulate runs");
+
+            // Move back on-screen: should catch up 0.5s + current 0.02s = 0.52s!
+            go->transform()->set_local_position({0, 0, 0});
+            update(0.02f, 0.02f, 0.03f);
+            expect(ps->culled_elapsed_time == 0.0f && near(ps->time, 0.52f) && ps->particle_count() == 10 &&
+                       particle_update_stats().catchup_flushes >= 1,
+                   "PauseAndCatchup catches up accurately upon re-entering camera frustum");
+
+            // Script inspection while STILL off-screen flushes catchup (particleCount, GetParticles, time, IsAlive).
+            auto get_count_ic =
+                test::test_icall<int32_t (*)(intptr_t)>("UnityEngine.ParticleSystem::get_particleCount_Injected(System.IntPtr)");
+            auto get_time_ic =
+                test::test_icall<float (*)(intptr_t)>("UnityEngine.ParticleSystem::get_time_Injected(System.IntPtr)");
+            auto get_parts_ic = test::test_icall<int32_t (*)(intptr_t, managed::BlittableArrayWrapper*, int32_t, int32_t)>(
+                "UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)");
+            auto is_alive_ic = test::test_icall<bool (*)(intptr_t, bool)>(
+                "UnityEngine.ParticleSystem::IsAlive_Injected(System.IntPtr,System.Boolean)");
+            expect(get_count_ic && get_time_ic && get_parts_ic && is_alive_ic,
+                   "ParticleSystem inspection icalls registered");
+
+            if (get_count_ic && get_time_ic && get_parts_ic && is_alive_ic) {
+                const intptr_t ptr = reinterpret_cast<intptr_t>(ps);
+                go->transform()->set_local_position({100, 0, 0});
+                for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);  // +0.2s off-screen -> 0.72s
+                expect(near(ps->culled_elapsed_time, 0.2f), "culled_elapsed_time accumulated before particleCount inspect");
+                const int32_t c_insp = get_count_ic(ptr);
+                expect(ps->culled_elapsed_time == 0.0f && near(ps->time, 0.72f) && c_insp == 14,
+                       "get_particleCount_Injected flushes culled catchup");
+
+                for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);  // +0.2s off-screen -> 0.92s
+                const float t_insp = get_time_ic(ptr);
+                expect(ps->culled_elapsed_time == 0.0f && near(t_insp, 0.92f),
+                       "get_time_Injected flushes culled catchup");
+
+                for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);  // +0.2s off-screen -> 1.12s
+                std::vector<uint8_t> raw_buf(64 * 132, 0);
+                managed::BlittableArrayWrapper wrap{raw_buf.data(), 64, 0};
+                const int32_t got = get_parts_ic(ptr, &wrap, 64, 0);
+                expect(ps->culled_elapsed_time == 0.0f && near(ps->time, 1.12f) && got == ps->particle_count() && got > 14,
+                       "GetParticles_Injected flushes culled catchup");
+
+                // Non-looping PauseAndCatchup dies while off-screen -> IsAlive flushes and returns false.
+                auto [go_nl, ps_nl, pr_nl] = make_cull_ps("cull_catchup_nl", {100, 0, 0}, 1);
+                ps_nl->edit().main.looping = false;
+                ps_nl->edit().main.duration = 0.2f;
+                ps_nl->edit().main.start_lifetime = MinMaxCurve(0.1f);
+                play(ps_nl);
+                for (int i = 0; i < 25; ++i) update(0.02f, 0.02f, 0.03f);  // 0.5s > 0.2+0.1
+                expect(ps_nl->culled_elapsed_time > 0.0f, "non-looping PauseAndCatchup accumulated culled time");
+                const bool alive_after = is_alive_ic(reinterpret_cast<intptr_t>(ps_nl), false);
+                expect(!alive_after && ps_nl->culled_elapsed_time == 0.0f && ps_nl->particle_count() == 0,
+                       "IsAlive_Injected flushes catchup and observes off-screen completion");
+                retire_go_tree(go_nl);
+            }
+
+            // Stop(StopEmittingAndClear) & Clear() reset culled_elapsed_time to 0.
+            for (int i = 0; i < 5; ++i) update(0.02f, 0.02f, 0.03f);
+            expect(ps->culled_elapsed_time > 0.0f, "culled_elapsed_time pending before Clear");
+            clear(ps);
+            expect(ps->culled_elapsed_time == 0.0f, "Clear resets culled_elapsed_time to 0");
+            for (int i = 0; i < 5; ++i) update(0.02f, 0.02f, 0.03f);
+            stop(ps, 0);
+            expect(ps->culled_elapsed_time == 0.0f, "Stop(StopEmittingAndClear) resets culled_elapsed_time to 0");
+
+            retire_go_tree(go);
+            retire_go_tree(go_ref);
+        }
+
+        // 4. Automatic (0): culls eligible looping local systems, does NOT cull collision/trigger/sub-emitters/stop_action/non-looping/world-space.
+        {
+            set_particles_cull_for_test(1);
+            reset_particle_update_stats();
+            auto [g_ok, ps_ok, pr_ok] = make_cull_ps("auto_ok", {100, 0, 0}, 0);
+            auto [g_col, ps_col, pr_col] = make_cull_ps("auto_col", {100, 0, 0}, 0);
+            ps_col->edit().collision.ensure().enabled = true;
+            auto [g_trig, ps_trig, pr_trig] = make_cull_ps("auto_trig", {100, 0, 0}, 0);
+            ps_trig->edit().trigger.ensure().enabled = true;
+            auto [g_sub, ps_sub, pr_sub] = make_cull_ps("auto_sub", {100, 0, 0}, 0);
+            ps_sub->edit().sub_emitters.ensure().enabled = true;
+            auto [g_sa, ps_sa, pr_sa] = make_cull_ps("auto_sa", {100, 0, 0}, 0);
+            ps_sa->edit().main.stop_action = 3;
+            auto [g_nl, ps_nl, pr_nl] = make_cull_ps("auto_nl", {100, 0, 0}, 0);
+            ps_nl->edit().main.looping = false;
+            auto [g_ws, ps_ws, pr_ws] = make_cull_ps("auto_ws", {100, 0, 0}, 0);
+            ps_ws->edit().main.simulation_space = 1;
+            // Disabled renderer on-screen should also cull in Automatic mode; wrong layer should also cull.
+            auto [g_dis, ps_dis, pr_dis] = make_cull_ps("auto_dis_rend", {0, 0, 0}, 0);
+            pr_dis->enabled = false;
+            auto [g_lay, ps_lay, pr_lay] = make_cull_ps("auto_layer", {0, 0, 0}, 0);
+            g_lay->layer = 5;  // cull_cam only sees layer 0
+
+            for (ParticleSystem* s : {ps_ok, ps_col, ps_trig, ps_sub, ps_sa, ps_nl, ps_ws, ps_dis, ps_lay}) play(s);
+            for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);
+
+            expect(ps_ok->particle_count() == 0 && ps_ok->culled_elapsed_time > 0.0f,
+                   "Automatic culls eligible off-screen looping local system via PauseAndCatchup");
+            expect(ps_dis->particle_count() == 0 && ps_dis->culled_elapsed_time > 0.0f,
+                   "Automatic culls system whose ParticleSystemRenderer is disabled");
+            expect(ps_lay->particle_count() == 0 && ps_lay->culled_elapsed_time > 0.0f,
+                   "Automatic culls system outside Camera.cullingMask");
+            expect(ps_col->particle_count() > 0 && ps_trig->particle_count() > 0 && ps_sub->particle_count() > 0 &&
+                       ps_sa->particle_count() > 0 && ps_nl->particle_count() > 0 && ps_ws->particle_count() > 0,
+                   "Automatic does NOT cull systems with collision, trigger, sub-emitters, stop_action, non-looping, or World space");
+
+            // Check Unity 6 & Unity 2020 MainModule.cullingMode icalls.
+            auto get_cm_6 = test::test_icall<int32_t (*)(Il2CppObject**)>(
+                "UnityEngine.ParticleSystem/MainModule::get_cullingMode()");
+            auto set_cm_6 = test::test_icall<void (*)(Il2CppObject**, int32_t)>(
+                "UnityEngine.ParticleSystem/MainModule::set_cullingMode(UnityEngine.ParticleSystemCullingMode)");
+            auto get_cm_20 = test::test_icall<int32_t (*)(Il2CppObject**)>(
+                "UnityEngine.ParticleSystem/MainModule::get_cullingMode_Injected(UnityEngine.ParticleSystem/MainModule&)");
+            auto set_cm_20 = test::test_icall<void (*)(Il2CppObject**, int32_t)>(
+                "UnityEngine.ParticleSystem/MainModule::set_cullingMode_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystemCullingMode)");
+            expect(get_cm_6 && set_cm_6 && get_cm_20 && set_cm_20,
+                   "MainModule cullingMode direct and _Injected icalls registered");
+
+            for (GameObject* g : {g_ok, g_col, g_trig, g_sub, g_sa, g_nl, g_ws, g_dis, g_lay}) retire_go_tree(g);
+        }
+
+        // 5. Kill switch RADICAL_PARTICLES_CULL=0 disables culling.
+        {
+            set_particles_cull_for_test(0);
+            reset_particle_update_stats();
+            auto [g_p, ps_p, pr_p] = make_cull_ps("ks_pause", {100, 0, 0}, 2);
+            auto [g_c, ps_c, pr_c] = make_cull_ps("ks_catch", {100, 0, 0}, 1);
+            auto [g_a, ps_a, pr_a] = make_cull_ps("ks_auto", {100, 0, 0}, 0);
+            play(ps_p);
+            play(ps_c);
+            play(ps_a);
+            for (int i = 0; i < 10; ++i) update(0.02f, 0.02f, 0.03f);
+            expect(particle_update_stats().culled_pause == 0 && particle_update_stats().culled_catchup == 0 &&
+                       ps_p->particle_count() > 0 && ps_c->particle_count() > 0 && ps_a->particle_count() > 0,
+                   "RADICAL_PARTICLES_CULL=0 disables culling for Pause / PauseAndCatchup / Automatic");
+            retire_go_tree(g_p);
+            retire_go_tree(g_c);
+            retire_go_tree(g_a);
+            set_particles_cull_for_test(-1);
+        }
+
+        retire_go_tree(cull_cam_go);
+
+        // 6. Parallel FrameWorkers stepping vs serial: bit-exact determinism across 18 mixed systems.
+        {
+            struct SystemSnap {
+                bool playing = false;
+                bool emitting = false;
+                float time = 0.0f;
+                float total_time = 0.0f;
+                double rate_accum = 0.0;
+                uint32_t emitted_total = 0;
+                uint32_t step_counter = 0;
+                uint32_t rx = 0, ry = 0, rz = 0, rw = 0;
+                std::vector<Particle> particles;
+            };
+
+            auto run_batch = [&](bool parallel_mode, uint64_t& out_dispatches) -> std::vector<SystemSnap> {
+                reset_auto_seed(0x12345678u);
+                FrameWorkers::set_max_workers_for_test(parallel_mode ? 2 : 0);
+                set_particles_parallel_for_test(parallel_mode ? 1 : 0);
+                set_particles_cull_for_test(0);
+                reset_particle_update_stats();
+
+                constexpr int kNumSystems = 18;
+                std::vector<GameObject*> gos;
+                std::vector<ParticleSystem*> systems;
+                gos.reserve(kNumSystems + 1);
+                systems.reserve(kNumSystems);
+
+                GameObject* custom_space_go = make_go("par_custom_space", {3.0f, -2.0f, 1.0f});
+                gos.push_back(custom_space_go);
+
+                for (int i = 0; i < kNumSystems; ++i) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof buf, "par_sys_%d", i);
+                    GameObject* go = make_go(buf, {float(i) * 1.5f, float(i % 4), 0.0f});
+                    auto* ps = new ParticleSystem();
+                    go->add_component(ps);
+                    SystemConfig& c = ps->edit();
+                    c.main.play_on_awake = false;
+                    c.main.looping = (i % 5 != 0);
+                    c.main.duration = 0.45f + float(i % 3) * 0.25f;
+                    c.main.start_lifetime = MinMaxCurve(0.6f);
+                    c.main.start_lifetime.mode = kTwoConstants;
+                    c.main.start_lifetime.min_scalar = 0.25f;
+                    c.main.start_speed = MinMaxCurve(4.0f + float(i % 4));
+                    c.main.start_size = MinMaxCurve(0.4f);
+                    c.main.start_rotation = MinMaxCurve(0.3f);
+                    c.main.flip_rotation = (i % 3 == 0) ? 0.5f : 0.0f;
+                    c.main.auto_random_seed = false;
+                    c.main.random_seed = 1000u + uint32_t(i) * 73u;
+                    c.main.simulation_space = (i == 17) ? 2 : (i % 2);  // #17 uses Custom space (serial)
+                    if (i == 17) c.main.custom_space_id = custom_space_go->transform()->instance_id;
+                    c.main.max_particles = 256;
+                    c.emission.enabled = true;
+                    c.emission.rate_over_time = MinMaxCurve(35.0f + float(i * 3));
+                    if (i % 3 == 1) {
+                        Burst b{};
+                        b.time = 0.05f;
+                        b.count = MinMaxCurve(6.0f);
+                        b.cycles = 2;
+                        b.interval = 0.15f;
+                        c.emission.bursts.push_back(b);
+                    }
+                    c.shape.enabled = (i % 4 != 0);
+                    c.shape.type = (i % 4 == 1) ? kSphere : ((i % 4 == 2) ? kCone : kBox);
+                    c.shape.radius.value = 1.5f;
+                    c.shape.scale = {1.0f, 1.2f, 0.8f};
+
+                    if (i % 4 == 1) {
+                        c.main.gravity_modifier = MinMaxCurve(0.5f);
+                        auto& fm = c.force.ensure();
+                        fm.enabled = true;
+                        fm.x = MinMaxCurve(1.2f);
+                        fm.x.mode = kTwoConstants;
+                        fm.x.min_scalar = -0.8f;
+                    } else if (i % 4 == 2) {
+                        auto& vm = c.velocity.ensure();
+                        vm.enabled = true;
+                        vm.x = MinMaxCurve(0.5f);
+                        vm.orbital_z = MinMaxCurve(1.5f);
+                        vm.radial = MinMaxCurve(0.4f);
+                        auto& nm = c.noise.ensure();
+                        nm.enabled = true;
+                        nm.strength = MinMaxCurve(0.75f);
+                        nm.frequency = 0.8f;
+                        nm.octaves = 2;
+                    } else if (i % 4 == 3) {
+                        auto& lm = c.limit_velocity.ensure();
+                        lm.enabled = true;
+                        lm.magnitude = MinMaxCurve(2.0f);
+                        lm.dampen = 0.3f;
+                        lm.drag = MinMaxCurve(0.15f);
+                        auto& rm = c.rotation.ensure();
+                        rm.enabled = true;
+                        rm.z = MinMaxCurve(2.0f);
+                        auto& rbs = c.rotation_by_speed.ensure();
+                        rbs.enabled = true;
+                        rbs.z = MinMaxCurve(1.0f);
+                    }
+                    reconcile(ps);
+                    play(ps);
+                    gos.push_back(go);
+                    systems.push_back(ps);
+                }
+
+                // Step 30 frames including moving emitters and multi-substep frames (dt=0.025, max_step=0.01 -> 3 substeps).
+                for (int frame = 0; frame < 30; ++frame) {
+                    for (int i = 0; i < kNumSystems; ++i) {
+                        if (i % 3 == 0) {
+                            Vector3 p = gos[size_t(i + 1)]->transform()->local_position;
+                            p.x += 0.125f;
+                            p.y -= 0.05f;
+                            gos[size_t(i + 1)]->transform()->set_local_position(p);
+                        }
+                    }
+                    update(0.025f, 0.025f, 0.01f);
+                }
+                out_dispatches = particle_update_stats().parallel_dispatches;
+
+                std::vector<SystemSnap> snaps;
+                snaps.reserve(kNumSystems);
+                for (ParticleSystem* ps : systems) {
+                    SystemSnap s;
+                    s.playing = ps->playing;
+                    s.emitting = ps->emitting;
+                    s.time = ps->time;
+                    s.total_time = ps->total_time;
+                    s.rate_accum = ps->rate_accum;
+                    s.emitted_total = ps->emitted_total;
+                    s.step_counter = ps->step_counter;
+                    s.rx = ps->rng.x;
+                    s.ry = ps->rng.y;
+                    s.rz = ps->rng.z;
+                    s.rw = ps->rng.w;
+                    s.particles = ps->particles;
+                    snaps.push_back(std::move(s));
+                }
+                for (GameObject* go : gos) retire_go_tree(go);
+                return snaps;
+            };
+
+            uint64_t serial_dispatches = 0, parallel_dispatches = 0;
+            const std::vector<SystemSnap> serial_snaps = run_batch(false, serial_dispatches);
+            const std::vector<SystemSnap> parallel_snaps = run_batch(true, parallel_dispatches);
+
+            FrameWorkers::set_max_workers_for_test(-1);
+            set_particles_parallel_for_test(-1);
+            set_particles_cull_for_test(-1);
+
+            expect(serial_dispatches == 0, "RADICAL_PARTICLES_PARALLEL=0 performs zero parallel dispatches");
+            expect(parallel_dispatches >= 30, "parallel FrameWorkers dispatched for >= 8 pure particle systems");
+
+            bool bit_exact = serial_snaps.size() == parallel_snaps.size();
+            size_t total_particles_checked = 0;
+            for (size_t i = 0; bit_exact && i < serial_snaps.size(); ++i) {
+                const SystemSnap& a = serial_snaps[i];
+                const SystemSnap& b = parallel_snaps[i];
+                auto f_eq = [](float x, float y) { return std::memcmp(&x, &y, sizeof(float)) == 0; };
+                auto d_eq = [](double x, double y) { return std::memcmp(&x, &y, sizeof(double)) == 0; };
+                auto v_eq = [&](const Vector3& u, const Vector3& v) {
+                    return f_eq(u.x, v.x) && f_eq(u.y, v.y) && f_eq(u.z, v.z);
+                };
+                if (a.playing != b.playing || a.emitting != b.emitting || !f_eq(a.time, b.time) ||
+                    !f_eq(a.total_time, b.total_time) || !d_eq(a.rate_accum, b.rate_accum) ||
+                    a.emitted_total != b.emitted_total || a.step_counter != b.step_counter || a.rx != b.rx ||
+                    a.ry != b.ry || a.rz != b.rz || a.rw != b.rw || a.particles.size() != b.particles.size()) {
+                    bit_exact = false;
+                    break;
+                }
+                for (size_t pi = 0; pi < a.particles.size(); ++pi) {
+                    const Particle& pa = a.particles[pi];
+                    const Particle& pb = b.particles[pi];
+                    if (!v_eq(pa.position, pb.position) || !v_eq(pa.velocity, pb.velocity) ||
+                        !v_eq(pa.animated_velocity, pb.animated_velocity) || !v_eq(pa.start_size, pb.start_size) ||
+                        !v_eq(pa.rotation, pb.rotation) || !v_eq(pa.angular_velocity, pb.angular_velocity) ||
+                        !f_eq(pa.lifetime, pb.lifetime) || !f_eq(pa.start_lifetime, pb.start_lifetime) ||
+                        pa.start_color != pb.start_color || pa.seed != pb.seed || pa.fresh != pb.fresh ||
+                        pa.trigger_inside != pb.trigger_inside) {
+                        bit_exact = false;
+                        break;
+                    }
+                    ++total_particles_checked;
+                }
+            }
+            expect(bit_exact && total_particles_checked > 200,
+                   "parallel FrameWorkers particle stepping is bit-exact identical to serial across 18 mixed systems");
+        }
+
+        // Restore previously active cameras.
+        for (Camera* c : saved_cams) {
+            if (c && !c->is_destroyed()) c->enabled = true;
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
