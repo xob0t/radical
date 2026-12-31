@@ -934,6 +934,7 @@ RADICAL_ICALL("UnityEngine.Renderer::set_staticBatchRootTransform(UnityEngine.Tr
         auto* tf = object_cast<Transform>(managed::cached_ptr(root));
         mr->batch_root_id = (tf && !tf->is_destroyed()) ? tf->instance_id : 0;
         mr->cull_cache.valid = false;
+        mr->note_bounds_changed();
     }
 }
 
@@ -988,7 +989,7 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::set_sprite_Injected(System.IntPtr,Sys
     if (auto* sr = object_cast<SpriteRenderer>(self)) {
         Sprite* next = object_cast<Sprite>(sp);
         if (sr->sprite != next) {
-            sr->sprite = next;
+            sr->set_sprite(next);
             note_anim_target_write(sr, AnimWriteDomain::Sprite);
             if (next) player::note_post_start_prewarm_dirty(sr);
         }
@@ -1029,7 +1030,7 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipX_Injected(System.IntPtr)", b
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_flipX_Injected(System.IntPtr,System.Boolean)", void,
               sprite_renderer_set_flip_x, (intptr_t self, bool v)) {
     if (auto* sr = object_cast<SpriteRenderer>(self); sr && sr->flip_x != v) {
-        sr->flip_x = v;
+        sr->set_flip_x(v);
         note_anim_target_write(sr, AnimWriteDomain::RenderProp);
     }
 }
@@ -1043,7 +1044,7 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipY_Injected(System.IntPtr)", b
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_flipY_Injected(System.IntPtr,System.Boolean)", void,
               sprite_renderer_set_flip_y, (intptr_t self, bool v)) {
     if (auto* sr = object_cast<SpriteRenderer>(self); sr && sr->flip_y != v) {
-        sr->flip_y = v;
+        sr->set_flip_y(v);
         note_anim_target_write(sr, AnimWriteDomain::RenderProp);
     }
 }
@@ -1062,7 +1063,7 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_drawMode_Injected(System.IntPtr)"
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_drawMode_Injected(System.IntPtr,UnityEngine.SpriteDrawMode)", void,
               sprite_renderer_set_draw_mode, (intptr_t self, int32_t v)) {
     if (auto* sr = object_cast<SpriteRenderer>(self); sr && sr->draw_mode != v) {
-        sr->draw_mode = v;
+        sr->set_draw_mode(v);
         note_anim_target_write(sr, AnimWriteDomain::RenderProp);
     }
 }
@@ -1077,7 +1078,7 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::set_size_Injected(System.IntPtr,Unity
               sprite_renderer_set_size, (intptr_t self, const Vector2* v)) {
     if (auto* sr = object_cast<SpriteRenderer>(self); sr && v) {
         if (sr->size.x != v->x || sr->size.y != v->y) {
-            sr->size = *v;
+            sr->set_size(*v);
             note_anim_target_write(sr, AnimWriteDomain::FloatField);
         }
     }

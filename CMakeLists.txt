@@ -1010,6 +1010,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   add_test(NAME gpu_instancing_off COMMAND radical_dynamic_batch_3d_test off)
   radical_add_test(render_cache_state SOURCES tests/render/render_cache_state_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(render_hotpath SOURCES tests/render/render_hotpath_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(scene_cull SOURCES tests/render/scene_cull_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(opaque_forward_add_batch SOURCES tests/render/opaque_forward_add_batch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(negative_scale_winding SOURCES tests/render/negative_scale_winding_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(frame_blit_batch SOURCES tests/render/frame_blit_batch_test.cpp RUNTIME BUILD_DIR)
@@ -1036,6 +1037,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     DEFINES _GLIBCXX_ASSERTIONS
     COMPILE_OPTIONS -fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all)
   radical_add_test(bc_decode SOURCES tests/render/bc_decode_test.cpp runtime/render/bc_decode.cpp)
+  radical_add_test(image_png SOURCES tests/render/image_png_test.cpp runtime/render/image.cpp BUILD_DIR)
   radical_add_test(texture_mips SOURCES tests/render/texture_mips_test.cpp RUNTIME)
   # SystemInfo.GetGraphicsFormat(DefaultFormat) for the project's colour space, gamma and linear.
   radical_add_test(default_format
@@ -1070,6 +1072,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(text_layout SOURCES tests/text/text_layout_test.cpp runtime/text/layout.cpp)
   radical_add_test(font_atlas SOURCES tests/text/font_atlas_test.cpp RUNTIME INCLUDES tests/text)
   radical_add_test(font_rects_and_refs SOURCES tests/text/font_rects_and_refs_test.cpp RUNTIME)
+  radical_add_test(font_face_eviction SOURCES tests/text/font_face_eviction_test.cpp RUNTIME INCLUDES tests/text)
   radical_add_test(ugui_messages
     SOURCES tests/render/ugui_messages_test.cpp tests/common/test_seams.cpp RUNTIME BUILD_DIR LABELS contract)
   radical_add_test(log_once

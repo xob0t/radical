@@ -4792,6 +4792,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     struct Guard {
         ~Guard() { g_unloading_unused = false; }
     } guard;
+    text::Font::evict_all_reloadable_faces();
     note_unload_unused_assets_ran();
 
     const double t0 = platform::now();
@@ -5924,6 +5925,7 @@ int run(const Options& options) {
             profile::Scope timed(graveyard);
             flush_graveyard_and_prune_ticks();
         }
+        text::Font::evict_idle_faces(state.frame_count > 0 ? uint64_t(state.frame_count) : 0);
         gc::frame_slice(timing::frame_work_seconds(), steps);  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());

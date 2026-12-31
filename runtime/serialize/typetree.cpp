@@ -1,6 +1,9 @@
 #include "serialize/typetree.h"
 
 #include <cstring>
+#include <mutex>
+
+#include "core/mutex.h"
 
 namespace radical::serialize {
 
@@ -241,6 +244,266 @@ bool TypeTree::parse_blob(ByteReader& r, uint32_t format, const std::unordered_m
     }
     r.skip(static_cast<size_t>(string_size));
     return r.ok() && out.finish();
+}
+
+bool TypeTree::matches_blob(const uint8_t* blob, size_t blob_len, uint32_t format, bool big_endian,
+                            const std::unordered_map<uint32_t, std::string>* common, int32_t expected_class_id) const {
+    if (class_id != expected_class_id || !blob || blob_len < 8) return false;
+    ByteReader br(blob, blob_len, big_endian);
+    const int32_t node_count = br.i32();
+    const int32_t string_size = br.i32();
+    const size_t node_size = format >= 19 ? 32 : 24;
+    if (!br.ok() || node_count <= 0 || string_size < 0) return false;
+    const uint64_t nodes_bytes = static_cast<uint64_t>(node_count) * node_size;
+    const uint64_t payload_bytes = nodes_bytes + static_cast<uint64_t>(string_size);
+    if (payload_bytes < nodes_bytes || payload_bytes > br.remaining()) return false;
+    if (nodes.size() != static_cast<size_t>(node_count)) return false;
+
+    const uint8_t* strbuf = blob + 8 + static_cast<size_t>(nodes_bytes);
+    auto str_eq = [&](uint32_t v, const char* expected) -> bool {
+        if (v & 0x80000000u) {
+            const uint32_t off = v & 0x7FFFFFFFu;
+            if (common) {
+                auto it = common->find(off);
+                if (it != common->end()) return std::strcmp(expected, it->second.c_str()) == 0;
+            }
+            char buf[16];
+            char* end = buf + sizeof(buf);
+            *--end = '\0';
+            uint32_t tmp = off;
+            do {
+                *--end = static_cast<char>('0' + (tmp % 10));
+                tmp /= 10;
+            } while (tmp != 0);
+            *--end = '?';
+            return std::strcmp(expected, end) == 0;
+        }
+        if (v >= static_cast<uint32_t>(string_size)) return expected[0] == '?' && expected[1] == '\0';
+        const char* p = reinterpret_cast<const char*>(strbuf + v);
+        const size_t max_len = static_cast<size_t>(string_size) - v;
+        const size_t len = strnlen(p, max_len);
+        return std::strncmp(expected, p, len) == 0 && expected[len] == '\0';
+    };
+
+    for (int32_t i = 0; i < node_count; ++i) {
+        const int16_t version = br.i16();
+        const uint8_t level = br.u8();
+        const uint8_t type_flags = br.u8();
+        const uint32_t type_off = br.u32();
+        const uint32_t name_off = br.u32();
+        const int32_t byte_size = br.i32();
+        br.i32();  // index
+        const uint32_t meta = br.u32();
+        if (format >= 19) br.u64();  // ref type hash
+
+        const TypeNode& n = nodes[static_cast<size_t>(i)];
+        if (n.version != version || n.level != level || n.type_flags != type_flags || n.byte_size != byte_size ||
+            n.meta_flag != meta) {
+            return false;
+        }
+        if (!str_eq(type_off, type(static_cast<uint32_t>(i))) || !str_eq(name_off, name(static_cast<uint32_t>(i)))) {
+            return false;
+        }
+    }
+    return br.ok();
+}
+
+namespace {
+
+uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+uint64_t hash_typetree_blob(int32_t class_id, bool fmt19, bool big_endian, const uint8_t* blob, size_t blob_len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    constexpr uint64_t kPrime = 0x100000001b3ULL;
+    auto mix_u64 = [&](uint64_t v) {
+        h ^= v;
+        h *= kPrime;
+    };
+    const uint64_t tag = (static_cast<uint64_t>(static_cast<uint32_t>(class_id)) << 2) | (fmt19 ? 2ULL : 0ULL) |
+                         (big_endian ? 1ULL : 0ULL);
+    mix_u64(tag);
+    mix_u64(static_cast<uint64_t>(blob_len));
+
+    size_t i = 0;
+    for (; i + 8 <= blob_len; i += 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, blob + i, 8);
+        mix_u64(word);
+    }
+    if (i < blob_len) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, blob + i, blob_len - i);
+        mix_u64(tail);
+    }
+    return splitmix64(h);
+}
+
+// Immortal heap-allocated registry (matching BundleRegistry in bundle.cpp) so static destruction
+// order across translation units never destroys the mutex or map while SerializedFiles tear down.
+struct TypeTreeInternCache {
+    platform::Mutex mu;
+    std::unordered_map<uint64_t, std::vector<std::weak_ptr<const TypeTree>>> buckets;
+    uint32_t inserts_since_sweep = 0;
+};
+
+TypeTreeInternCache& typetree_intern_cache() {
+    static TypeTreeInternCache* cache = new TypeTreeInternCache();
+    return *cache;
+}
+
+void sweep_expired_locked(TypeTreeInternCache& cache) {
+    for (auto it = cache.buckets.begin(); it != cache.buckets.end();) {
+        auto& vec = it->second;
+        size_t dst = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (!vec[i].expired()) {
+                if (dst != i) vec[dst] = std::move(vec[i]);
+                ++dst;
+            }
+        }
+        vec.resize(dst);
+        if (vec.empty()) it = cache.buckets.erase(it);
+        else ++it;
+    }
+}
+
+}  // namespace
+
+std::shared_ptr<const TypeTree> TypeTree::parse_blob_interned(ByteReader& r, uint32_t format,
+                                                              const std::unordered_map<uint32_t, std::string>* common,
+                                                              int32_t class_id) {
+    if (!r.ok()) return nullptr;
+    if (r.is_stream() || !r.data()) {
+        auto parsed = std::make_shared<TypeTree>();
+        if (!parse_blob(r, format, common, *parsed)) return nullptr;
+        parsed->class_id = class_id;
+        return parsed;
+    }
+
+    const size_t avail = r.remaining();
+    if (avail < 8) {
+        r.fail();
+        return nullptr;
+    }
+    const uint8_t* blob = r.data() + r.pos();
+    const bool big_endian = r.big_endian();
+    ByteReader hdr(blob, avail, big_endian);
+    const int32_t node_count = hdr.i32();
+    const int32_t string_size = hdr.i32();
+    const size_t node_size = format >= 19 ? 32 : 24;
+    if (!hdr.ok() || node_count <= 0 || string_size < 0) {
+        r.fail();
+        return nullptr;
+    }
+    const uint64_t nodes_bytes = static_cast<uint64_t>(node_count) * node_size;
+    const uint64_t payload_bytes = nodes_bytes + static_cast<uint64_t>(string_size);
+    if (payload_bytes < nodes_bytes || payload_bytes > avail - 8) {
+        r.fail();
+        return nullptr;
+    }
+    const size_t blob_len = static_cast<size_t>(8 + payload_bytes);
+    const uint64_t key = hash_typetree_blob(class_id, format >= 19, big_endian, blob, blob_len);
+
+    TypeTreeInternCache& cache = typetree_intern_cache();
+    // Snapshot live candidates under a short lock (zero heap allocation in the common <= 4 case),
+    // then run exact blob comparison outside the mutex.
+    std::shared_ptr<const TypeTree> fast[4];
+    size_t fast_n = 0;
+    std::vector<std::shared_ptr<const TypeTree>> extra;
+    {
+        std::lock_guard<platform::Mutex> lock(cache.mu);
+        auto it = cache.buckets.find(key);
+        if (it != cache.buckets.end()) {
+            auto& vec = it->second;
+            size_t dst = 0;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (auto sp = vec[i].lock()) {
+                    if (dst != i) vec[dst] = std::move(vec[i]);
+                    ++dst;
+                    if (fast_n < 4) fast[fast_n++] = std::move(sp);
+                    else extra.push_back(std::move(sp));
+                }
+            }
+            vec.resize(dst);
+            if (vec.empty()) cache.buckets.erase(it);
+        }
+    }
+
+    for (size_t i = 0; i < fast_n; ++i) {
+        if (fast[i]->matches_blob(blob, blob_len, format, big_endian, common, class_id)) {
+            if (!r.skip(blob_len)) return nullptr;
+            return std::move(fast[i]);
+        }
+    }
+    for (auto& cand : extra) {
+        if (cand->matches_blob(blob, blob_len, format, big_endian, common, class_id)) {
+            if (!r.skip(blob_len)) return nullptr;
+            return std::move(cand);
+        }
+    }
+
+    auto parsed = std::make_shared<TypeTree>();
+    if (!parse_blob(r, format, common, *parsed)) return nullptr;
+    parsed->class_id = class_id;
+    std::shared_ptr<const TypeTree> result = std::move(parsed);
+
+    {
+        std::lock_guard<platform::Mutex> lock(cache.mu);
+        auto& vec = cache.buckets[key];
+        size_t dst = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (auto sp = vec[i].lock()) {
+                if (sp->matches_blob(blob, blob_len, format, big_endian, common, class_id)) {
+                    // Another thread parsed and inserted the identical tree concurrently; return canonical instance.
+                    if (dst != i) vec[dst] = std::move(vec[i]);
+                    ++dst;
+                    for (size_t j = i + 1; j < vec.size(); ++j) {
+                        if (!vec[j].expired()) {
+                            if (dst != j) vec[dst] = std::move(vec[j]);
+                            ++dst;
+                        }
+                    }
+                    vec.resize(dst);
+                    return sp;
+                }
+                if (dst != i) vec[dst] = std::move(vec[i]);
+                ++dst;
+            }
+        }
+        vec.resize(dst);
+        vec.push_back(result);
+
+        if (++cache.inserts_since_sweep >= 256) {
+            cache.inserts_since_sweep = 0;
+            sweep_expired_locked(cache);
+        }
+    }
+    return result;
+}
+
+TypeTree::InternCacheStats TypeTree::intern_cache_stats() {
+    TypeTreeInternCache& cache = typetree_intern_cache();
+    std::lock_guard<platform::Mutex> lock(cache.mu);
+    InternCacheStats s;
+    s.bucket_count = cache.buckets.size();
+    for (const auto& kv : cache.buckets) {
+        for (const auto& wp : kv.second) {
+            if (!wp.expired()) ++s.live_entries;
+        }
+    }
+    return s;
+}
+
+void TypeTree::prune_intern_cache() {
+    TypeTreeInternCache& cache = typetree_intern_cache();
+    std::lock_guard<platform::Mutex> lock(cache.mu);
+    cache.inserts_since_sweep = 0;
+    sweep_expired_locked(cache);
 }
 
 // ---- MD4 ----

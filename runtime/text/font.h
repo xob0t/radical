@@ -18,17 +18,20 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "core/object.h"
 #include "serialize/classes.h"
 #include "serialize/program.h"
 #include "text/layout.h"
 #include "text/raster.h"
+#include "text/sfnt.h"
 
 namespace radical::serialize {
 class SerializedFile;
@@ -117,7 +120,25 @@ public:
     // Bumped whenever texture coordinates change (the texture grew or was rebuilt).
     uint64_t atlas_generation() const { return generation_; }
 
-    // TEST-ONLY: glyphs held, and the texture's size.
+    // Heap bytes this Font owns directly (including parsed FontFace if resident, excluding the separate Texture2D).
+    HeapBytes native_bytes() const;
+
+    // True when `face_` is loaded and backed by an open SerializedFile blob (not runtime `data_bytes`),
+    // so dropping it frees the raw font buffer and subsequent uncached glyph requests reload it on demand.
+    bool is_face_reloadable() const;
+    // Drops `face_` if reloadable, returning raw font bytes freed (0 if not loaded or not reloadable).
+    size_t release_face();
+    // Evicts reloadable faces >= `min_bytes` that have been idle for at least `idle_frames` frames.
+    static size_t evict_idle_faces(uint64_t current_frame, uint64_t idle_frames = 60, size_t min_bytes = 256u << 10);
+    // Evicts all reloadable faces unconditionally (e.g. during UnloadUnusedAssets / before LoadScene).
+    static size_t evict_all_reloadable_faces();
+    // Non-blocking, zero-allocation eviction of reloadable FontFace buffers for operator new's OOM handler.
+    // Uses try_lock on the intrusive reloadable-font registry and destroys evicted faces outside the lock.
+    static size_t try_evict_reloadable_for_oom() noexcept;
+
+    // TEST-ONLY: glyphs held, loaded face state, and the texture's size.
+    bool has_loaded_face_for_test() const;
+    static size_t reloadable_face_count_for_test();
     size_t glyph_count_for_test() const { return glyphs_.size(); }
     size_t placed_count_for_test() const {
         size_t n = 0;
@@ -142,7 +163,42 @@ private:
     static uint64_t key(uint32_t cp, int size, int style) {
         return uint64_t(cp) | uint64_t(uint32_t(size) & 0xffff) << 32 | uint64_t(style & 3) << 48;
     }
-    FontFace* face();
+    class ScopedFace {
+    public:
+        ScopedFace() = default;
+        ScopedFace(Font* owner, FontFace* f) noexcept : owner_(owner), face_(f) {}
+        ~ScopedFace() {
+            if (owner_) owner_->face_pin_.fetch_sub(1, std::memory_order_release);
+        }
+        ScopedFace(const ScopedFace&) = delete;
+        ScopedFace& operator=(const ScopedFace&) = delete;
+        ScopedFace(ScopedFace&& o) noexcept : owner_(o.owner_), face_(o.face_) {
+            o.owner_ = nullptr;
+            o.face_ = nullptr;
+        }
+        ScopedFace& operator=(ScopedFace&& o) noexcept {
+            if (this != &o) {
+                if (owner_) owner_->face_pin_.fetch_sub(1, std::memory_order_release);
+                owner_ = o.owner_;
+                face_ = o.face_;
+                o.owner_ = nullptr;
+                o.face_ = nullptr;
+            }
+            return *this;
+        }
+        explicit operator bool() const noexcept { return face_ != nullptr; }
+        FontFace* get() const noexcept { return face_; }
+        FontFace* operator->() const noexcept { return face_; }
+
+    private:
+        Font* owner_ = nullptr;
+        FontFace* face_ = nullptr;
+    };
+    ScopedFace lock_face();
+    bool is_face_reloadable_locked() const;
+    size_t release_face_if_idle(uint64_t current_frame, uint64_t idle_frames, size_t min_bytes);
+    void link_reloadable_locked() noexcept;
+    void unlink_reloadable_locked() noexcept;
     Glyph* entry(uint32_t cp, int size, int style);
     Glyph* find_or_render(uint32_t cp, int size, int style);
     static RasterParams raster_params(const Font& source, int size, int style);
@@ -167,7 +223,15 @@ private:
     std::vector<CharacterRect> character_rects_;   // original insertion/deserialization order
     std::vector<RectIndex> character_rect_index_;  // sorted by codepoint (stable_sort) for rect_of()
     std::unique_ptr<FontFace> face_;
+    std::atomic<uint32_t> face_pin_{0};
+    Font* reloadable_prev_ = nullptr;
+    Font* reloadable_next_ = nullptr;
     bool face_tried_ = false;
+    FaceMetrics cached_metrics_;
+    bool has_cached_metrics_ = false;
+    bool face_has_kerning_ = false;
+    bool face_counted_ = false;
+    uint64_t face_last_use_frame_ = 0;
     std::unordered_map<uint64_t, Glyph> glyphs_;
     struct Shelf {
         int y, height, x;

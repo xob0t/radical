@@ -175,16 +175,39 @@ void AssetDatabase::evict_file_caches(SerializedFile* f) {
             }
         }
     }
-    // Embedded TypeTrees live inside `f`; evict any compiled Programs keyed by them before `f` is freed.
+    // Embedded TypeTrees may be shared across open files via the TypeTree intern cache.
+    // Evict compiled Programs keyed by a TypeTree* only when no surviving SerializedFile in this
+    // AssetDatabase still references that TypeTree*.
     std::unordered_set<const void*> dead_trees;
     for (const SerializedType& t : f->types())
         if (t.tree) dead_trees.insert(t.tree.get());
     for (const SerializedType& t : f->ref_types())
         if (t.tree) dead_trees.insert(t.tree.get());
-    if (!dead_trees.empty()) {
-        for (auto it = programs_.begin(); it != programs_.end();) {
-            if (dead_trees.count(it->first.first)) it = programs_.erase(it);
-            else ++it;
+    if (!dead_trees.empty() && !programs_.empty()) {
+        auto keep_from = [&](const SerializedFile* other) {
+            if (!other || other == f) return;
+            for (const SerializedType& t : other->types())
+                if (t.tree) dead_trees.erase(t.tree.get());
+            for (const SerializedType& t : other->ref_types())
+                if (t.tree) dead_trees.erase(t.tree.get());
+        };
+        for (const auto& kv : files_) {
+            if (dead_trees.empty()) break;
+            keep_from(kv.second.get());
+        }
+        for (const auto& rb : retired_bundles_) {
+            if (dead_trees.empty()) break;
+            if (!rb) continue;
+            for (const auto& sf : rb->files) {
+                if (dead_trees.empty()) break;
+                keep_from(sf.get());
+            }
+        }
+        if (!dead_trees.empty()) {
+            for (auto it = programs_.begin(); it != programs_.end();) {
+                if (dead_trees.count(it->first.first)) it = programs_.erase(it);
+                else ++it;
+            }
         }
     }
 }
@@ -257,10 +280,22 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
     const bool destroy_now = close_files && !any_pinned;
 
     if (!owned_files.empty()) {
+        std::vector<std::unique_ptr<SerializedFile>> closing_files;
         if (destroy_now) {
-            for (SerializedFile* sf : owned_files) {
-                evict_file_caches(sf);
-                external_cache_.erase(sf);
+            // Detach all closing files from files_ first (while keeping them alive in closing_files)
+            // so evict_file_caches() only preserves Programs referenced by surviving files.
+            for (auto it = files_.begin(); it != files_.end();) {
+                if (owned_files.count(it->second.get())) {
+                    closing_files.push_back(std::move(it->second));
+                    it = files_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (const auto& sf : closing_files) {
+                sf->mark_closing();
+                evict_file_caches(sf.get());
+                external_cache_.erase(sf.get());
             }
             for (auto& kv : external_cache_) {
                 for (ExternalSlot& slot : kv.second) {
@@ -289,12 +324,6 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
         order_.erase(std::remove_if(order_.begin(), order_.end(),
                                     [&](SerializedFile* sf) { return owned_files.count(sf) != 0; }),
                      order_.end());
-        if (destroy_now) {
-            for (auto it = files_.begin(); it != files_.end();) {
-                if (owned_files.count(it->second.get())) it = files_.erase(it);
-                else ++it;
-            }
-        }
     }
     if (destroy_now) {
         for (auto it = stream_bundle_.begin(); it != stream_bundle_.end();) {
@@ -316,6 +345,7 @@ void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool c
         for (auto it = files_.begin(); it != files_.end();) {
             if (owned_files.count(it->second.get())) {
                 SerializedFile* raw = it->second.get();
+                if (close_files) raw->mark_closing();
                 const std::string key = it->first;
                 const std::string base = to_lower(base_name(key));
                 rb->files.push_back(std::move(it->second));
@@ -347,7 +377,7 @@ size_t AssetDatabase::reclaim_retired_bundles(const std::unordered_set<const Ser
                                               std::vector<SerializedFile*>* reclaimed_files) {
     if (retired_bundles_.empty()) return 0;
     size_t reclaimed = 0;
-    std::unordered_set<const SerializedFile*> dead_files;
+    std::vector<std::unique_ptr<RetiredBundle>> closing_bundles;
     for (auto it = retired_bundles_.begin(); it != retired_bundles_.end();) {
         RetiredBundle& rb = **it;
         bool pinned = false;
@@ -365,7 +395,13 @@ size_t AssetDatabase::reclaim_retired_bundles(const std::unordered_set<const Ser
             ++it;
             continue;
         }
-        for (const auto& sf : rb.files) {
+        closing_bundles.push_back(std::move(*it));
+        it = retired_bundles_.erase(it);
+        ++reclaimed;
+    }
+    std::unordered_set<const SerializedFile*> dead_files;
+    for (const auto& rb : closing_bundles) {
+        for (const auto& sf : rb->files) {
             SerializedFile* raw = sf.get();
             dead_files.insert(raw);
             if (reclaimed_files) reclaimed_files->push_back(raw);
@@ -373,8 +409,6 @@ size_t AssetDatabase::reclaim_retired_bundles(const std::unordered_set<const Ser
             external_cache_.erase(raw);
             retired_file_owner_.erase(raw);
         }
-        it = retired_bundles_.erase(it);
-        ++reclaimed;
     }
     if (!dead_files.empty()) {
         for (auto& kv : external_cache_) {
@@ -1009,8 +1043,9 @@ std::vector<ObjectHandle> AssetDatabase::find_resources_prefix(const std::string
 AssetDatabase::MemoryStats AssetDatabase::memory_stats() const {
     MemoryStats m;
     m.total_files = order_.size();
+    std::unordered_set<const TypeTree*> seen_trees;
     for (const SerializedFile* f : order_) {
-        auto fm = f->memory_stats();
+        auto fm = f->memory_stats(&seen_trees);
         m.file_index.add(fm.index);
         m.file_types.add(fm.types);
         m.total_indexed_objects += fm.object_count;

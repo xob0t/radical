@@ -73,9 +73,27 @@ struct State {
     double stage_ms = 0;                                       // the reading thread's decode and layout time
 };
 std::unique_ptr<State> g;
+std::atomic<State*> g_oom_state{nullptr};
 std::atomic<size_t> g_ahead_bytes{0};   // State::ahead's stored bytes
 std::atomic<size_t> g_staged_bytes{0};  // State::ahead's staged bytes, and what is being staged
 std::atomic<gfx::Device::DeviceImageFn> g_image_fn{nullptr};
+std::atomic<int64_t (*)()> g_c_heap_probe{&platform::c_heap_free_bytes};
+
+int64_t query_c_heap_free_bytes() {
+    auto fn = g_c_heap_probe.load(std::memory_order_relaxed);
+    return fn ? fn() : platform::c_heap_free_bytes();
+}
+
+// Low-C-heap decode scratch fallback thresholds: when decoding a large LZ4 texture (>= 512 KiB) while C-heap
+// headroom is tighter than texel_bytes + 8 MiB (or RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS=1), prefer the device's
+// temporary decode scratch memory (CDRAM on Vita) instead of allocating a large contiguous C-heap buffer.
+constexpr uint64_t kDecodeScratchMinBytes = 512 * 1024;
+constexpr int64_t kDecodeLowHeapMargin = int64_t(8) << 20;
+
+bool decode_scratch_always() {
+    const char* v = std::getenv("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS");
+    return v && *v && std::strcmp(v, "0") != 0;
+}
 
 // Staging (texture_subst.h, stage_held): textures of at least kStageMinBytes of texels, up to the budget in all, while
 // the C heap keeps kStageHeapReserve free besides the texture's decode.
@@ -219,13 +237,14 @@ bool open(const std::string& manifest_path) {
              stored / 1048576.0, texels / 1048576.0, (platform::now() - t0) * 1000);
     }
     g = std::move(s);
+    g_oom_state.store(g.get(), std::memory_order_release);
     return true;
 }
 
 }  // namespace
 
 bool open_for_data(const std::string& data_dir, const std::string& explicit_path) {
-    g.reset();
+    close();
     const std::string dir = data_dir.empty() ? std::string() : data_dir + (data_dir.back() == '/' ? "" : "/");
     // The pack the data requires, if a stager left bytes out (kRequiredName): 64 hex digits.
     std::string required;
@@ -261,7 +280,7 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
         if (g->digest != required) {
             RERROR("texture-subst", "%s is manifest %s; the data requires %s", path.c_str(), g->digest.c_str(),
                    required.c_str());
-            g.reset();
+            close();
             return false;
         }
         g->bound = true;
@@ -282,7 +301,11 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
     return true;
 }
 
-void close() { g.reset(); }
+void close() {
+    drop_prefetched();
+    g_oom_state.store(nullptr, std::memory_order_release);
+    g.reset();
+}
 
 const std::string& digest() {
     static const std::string kEmpty;
@@ -524,6 +547,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         g->texel_bytes += t.texel_bytes;
         std::vector<uint8_t>().swap(tex.pixels);
         tex.staged_image = std::move(image);
+        tex.staged_image_linear = false;
         tex.pixel_format = device_format(t.format);
         tex.pixels_have_mips = true;
         tex.pixels_level = 0;
@@ -558,31 +582,104 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         g->failed++;
         return Load::Failed;
     }
+    gfx::Device* dev = device();
+    const int max_side = dev ? std::max(1, dev->max_texture_side()) : 0;
+    gfx::Format f = device_format(t.format);
+    const bool direct_gxm = (t.layout == kLayoutGxmSwizzled) && dev &&
+                            dev->accepts_device_image_input(gfx::Device::DeviceImageInput::GxmSwizzled) &&
+                            t.stored_width <= max_side && t.stored_height <= max_side;
+    bool needs_cpu_expand = false;
+    if (t.layout == kLayoutLinear && (f == gfx::Format::RGBA4 || gfx::is_paletted(f))) {
+        gfx::TextureDesc d;
+        d.width = t.stored_width;
+        d.height = t.stored_height;
+        d.mips = t.mips;
+        d.format = f;
+        if (f == gfx::Format::RGBA4) needs_cpu_expand = (dev && !dev->texture_supported(d));
+        else needs_cpu_expand = (!dev || !dev->texture_supported(d));
+    }
+    const bool can_use_decode_scratch =
+        dev && ((t.layout == kLayoutGxmSwizzled && direct_gxm) || (t.layout == kLayoutLinear && !needs_cpu_expand));
+
     std::vector<uint8_t> texels;
+    std::unique_ptr<gfx::DeviceImage> scratch_image;
     if (kind == State::Kind::Texels) {
         texels = std::move(stored);  // decoded ahead (stage_stored)
     } else if (t.codec == kCodecLz4) {
-        texels.resize(size_t(t.texel_bytes));
-        const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()), reinterpret_cast<char*>(texels.data()),
-                                          int(stored.size()), int(texels.size()));
-        if (n < 0 || uint64_t(n) != t.texel_bytes) {
-            RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
-                   (unsigned long long)t.texel_bytes);
-            g->failed++;
-            return Load::Failed;
+        int64_t free_heap = query_c_heap_free_bytes();
+        bool low_heap = (t.texel_bytes >= kDecodeScratchMinBytes && free_heap >= 0 &&
+                         free_heap < int64_t(t.texel_bytes) + kDecodeLowHeapMargin);
+        if (low_heap && (prefetched_bytes() + staged_bytes()) > 0) {
+            const size_t dropped = drop_prefetched(nullptr);
+            if (dropped > 0) {
+                RLOG("texture-subst", "%s: C heap low (%.1f MiB free) before %.2f MiB decode; dropped %.2f MiB read-ahead",
+                     t.asset_name.c_str(), free_heap / 1048576.0, t.texel_bytes / 1048576.0, dropped / 1048576.0);
+                free_heap = query_c_heap_free_bytes();
+                low_heap = (free_heap >= 0 && free_heap < int64_t(t.texel_bytes) + kDecodeLowHeapMargin);
+            }
         }
-        std::vector<uint8_t>().swap(stored);
+        const bool force_scratch = decode_scratch_always();
+        const bool want_scratch = low_heap || (force_scratch && t.texel_bytes > 0);
+        if (want_scratch && can_use_decode_scratch) {
+            scratch_image = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
+            if (scratch_image && (!scratch_image->mutable_data() || scratch_image->size() < size_t(t.texel_bytes))) {
+                scratch_image.reset();
+            }
+        }
+        if (scratch_image) {
+            const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()),
+                                              reinterpret_cast<char*>(scratch_image->mutable_data()),
+                                              int(stored.size()), int(t.texel_bytes));
+            if (n < 0 || uint64_t(n) != t.texel_bytes) {
+                RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
+                       (unsigned long long)t.texel_bytes);
+                g->failed++;
+                return Load::Failed;
+            }
+            scratch_image->truncate(size_t(t.texel_bytes));
+            std::vector<uint8_t>().swap(stored);
+            RLOG("texture-subst", "%s: decoded %.2f MiB via device scratch (C heap free %.1f MiB)",
+                 t.asset_name.c_str(), t.texel_bytes / 1048576.0,
+                 free_heap >= 0 ? free_heap / 1048576.0 : -1.0);
+        } else {
+            texels.resize(size_t(t.texel_bytes));
+            const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()),
+                                              reinterpret_cast<char*>(texels.data()), int(stored.size()),
+                                              int(texels.size()));
+            if (n < 0 || uint64_t(n) != t.texel_bytes) {
+                RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
+                       (unsigned long long)t.texel_bytes);
+                g->failed++;
+                return Load::Failed;
+            }
+            std::vector<uint8_t>().swap(stored);
+        }
     } else {
         texels = std::move(stored);
     }
-    gfx::Format f = device_format(t.format);
     std::unique_ptr<gfx::DeviceImage> direct_image;
-    if (t.layout == kLayoutGxmSwizzled) {
-        gfx::Device* dev = device();
-        const int max_side = dev ? std::max(1, dev->max_texture_side()) : 0;
+    bool direct_image_linear = false;
+    if (scratch_image) {
+        if (t.layout == kLayoutGxmSwizzled) {
+            const size_t eb = gfx::format_bytes(f);
+            const size_t gxm_bytes =
+                gfx::gxm::swizzled_image_bytes(t.stored_width, t.stored_height, std::max(1, int(t.mips)), true, eb);
+            if (!gxm_bytes || scratch_image->size() < gxm_bytes) {
+                RERROR("texture-subst", "%s: invalid pre-swizzled DXT payload (%zu bytes for %ux%u mips %u)",
+                       t.asset_name.c_str(), scratch_image->size(), unsigned(t.stored_width), unsigned(t.stored_height),
+                       unsigned(t.mips));
+                g->failed++;
+                return Load::Failed;
+            }
+            scratch_image->truncate(gxm_bytes);
+            direct_image = std::move(scratch_image);
+            direct_image_linear = false;
+        } else {
+            direct_image = std::move(scratch_image);
+            direct_image_linear = true;
+        }
+    } else if (t.layout == kLayoutGxmSwizzled) {
         const size_t eb = gfx::format_bytes(f);
-        const bool direct_gxm = dev && dev->accepts_device_image_input(gfx::Device::DeviceImageInput::GxmSwizzled) &&
-                                t.stored_width <= max_side && t.stored_height <= max_side;
         if (direct_gxm) {
             const size_t gxm_bytes =
                 gfx::gxm::swizzled_image_bytes(t.stored_width, t.stored_height, std::max(1, int(t.mips)), true, eb);
@@ -610,13 +707,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         }
     } else if (f == gfx::Format::RGBA4) {
         // A device without RGBA 4444 (D3D11) gets each nibble n as n * 17, the value the GPU would read.
-        gfx::Device* dev = device();
-        gfx::TextureDesc d;
-        d.width = t.stored_width;
-        d.height = t.stored_height;
-        d.mips = t.mips;
-        d.format = f;
-        if (dev && !dev->texture_supported(d)) {
+        if (needs_cpu_expand) {
             const size_t n = texels.size() / 2;
             std::vector<uint8_t> out(n * 4);
             for (size_t k = 0; k < n; k++) {
@@ -628,13 +719,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         }
     } else if (gfx::is_paletted(f)) {
         // A device without hardware paletted textures (D3D11 / headless) expands [palette | indices] to RGBA8 on CPU.
-        gfx::Device* dev = device();
-        gfx::TextureDesc d;
-        d.width = t.stored_width;
-        d.height = t.stored_height;
-        d.mips = t.mips;
-        d.format = f;
-        if (!dev || !dev->texture_supported(d)) {
+        if (needs_cpu_expand) {
             std::vector<uint8_t> out;
             if (!expand_paletted_to_rgba8(f, t.stored_width, t.stored_height, texels.data(), texels.size(), out)) {
                 RERROR("texture-subst", "%s: invalid paletted texel payload (%zu bytes for %ux%u format %u)",
@@ -658,9 +743,11 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
     if (direct_image) {
         std::vector<uint8_t>().swap(tex.pixels);
         tex.staged_image = std::move(direct_image);
+        tex.staged_image_linear = direct_image_linear;
     } else {
         tex.pixels = std::move(texels);
         tex.staged_image.reset();
+        tex.staged_image_linear = false;
     }
     tex.pixel_format = f;
     tex.pixels_have_mips = true;
@@ -728,7 +815,7 @@ Room stage_room(uint64_t bytes) {
     const size_t budget = stage_budget();
     if (!budget || bytes < kStageMinBytes || bytes > budget) return Room::Never;
     if (g_staged_bytes.load() + bytes > budget) return Room::NotNow;
-    const int64_t free_heap = platform::c_heap_free_bytes();
+    const int64_t free_heap = query_c_heap_free_bytes();
     if (free_heap >= 0 && free_heap < kStageHeapReserve + int64_t(bytes)) return Room::NotNow;
     return Room::Yes;
 }
@@ -846,6 +933,51 @@ size_t drop_where(const std::unordered_set<long>* keep, bool staged_only) {
 size_t drop_prefetched(const std::unordered_set<long>* keep) { return drop_where(keep, false); }
 size_t drop_staged() { return drop_where(nullptr, true); }
 
+size_t try_drop_prefetched_for_oom() noexcept {
+    if (g_ahead_bytes.load(std::memory_order_relaxed) == 0 && g_staged_bytes.load(std::memory_order_relaxed) == 0)
+        return 0;
+    State* s = g_oom_state.load(std::memory_order_acquire);
+    if (!s) return 0;
+    constexpr size_t kBatch = 32;
+    State::Ahead batch[kBatch];
+    size_t total_freed = 0;
+    for (;;) {
+        size_t count = 0;
+        bool done = true;
+        {
+            std::unique_lock<platform::Mutex> lk(s->ahead_mu, std::try_to_lock);
+            if (!lk.owns_lock()) break;
+            for (auto it = s->ahead.begin(); it != s->ahead.end();) {
+                const State::Kind k = it->second.kind;
+                if (k == State::Kind::Busy) {
+                    ++it;
+                    continue;
+                }
+                if (count >= kBatch) {
+                    done = false;
+                    break;
+                }
+                const size_t b = it->second.size();
+                total_freed += b;
+                if (k == State::Kind::Stored) {
+                    g_ahead_bytes -= b;
+                } else {
+                    g_staged_bytes -= b;
+                    s->staged_dropped++;
+                }
+                batch[count++] = std::move(it->second);
+                it = s->ahead.erase(it);
+            }
+        }
+        for (size_t i = 0; i < count; i++) {
+            std::vector<uint8_t>().swap(batch[i].bytes);
+            batch[i].image.reset();
+        }
+        if (done || count == 0) break;
+    }
+    return total_freed;
+}
+
 bool expand_paletted_to_rgba8(gfx::Format format, int width, int height, const uint8_t* src, size_t src_size,
                               std::vector<uint8_t>& out) {
     if (!gfx::is_paletted(format) || width <= 0 || height <= 0 || width > 16384 || height > 16384 || !src) return false;
@@ -903,5 +1035,29 @@ void log_run_end() {
 bool verify_stored_enabled() { return g && g->verify_stored; }
 uint64_t stored_hashes_for_test() { return g ? g->stored_hashes.load() : 0; }
 uint64_t container_reads_for_test() { return g ? g->container_reads.load() : 0; }
+void set_c_heap_probe_for_test(int64_t (*probe)()) {
+    g_c_heap_probe.store(probe ? probe : &platform::c_heap_free_bytes, std::memory_order_relaxed);
+}
+bool mark_ahead_busy_for_test(long index, size_t busy_bytes) {
+    if (!g) return false;
+    std::lock_guard<platform::Mutex> lk(g->ahead_mu);
+    auto it = g->ahead.find(index);
+    if (it == g->ahead.end() || it->second.kind != State::Kind::Stored) return false;
+    const size_t prev = it->second.size();
+    std::vector<uint8_t>().swap(it->second.bytes);
+    it->second.image.reset();
+    it->second.kind = State::Kind::Busy;
+    g_ahead_bytes -= prev;
+    g_staged_bytes += busy_bytes;
+    return true;
+}
+void clear_ahead_busy_for_test(long index, size_t busy_bytes) {
+    if (!g) return;
+    std::lock_guard<platform::Mutex> lk(g->ahead_mu);
+    auto it = g->ahead.find(index);
+    if (it == g->ahead.end() || it->second.kind != State::Kind::Busy) return;
+    g->ahead.erase(it);
+    g_staged_bytes -= busy_bytes;
+}
 
 }  // namespace radical::render::texture_subst

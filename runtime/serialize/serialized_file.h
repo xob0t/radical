@@ -7,11 +7,13 @@
 // follows at data_offset and is read on demand, so opening a 50 MB file only reads its metadata.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "serialize/block_cache.h"
@@ -37,7 +39,7 @@ struct SerializedType {
     bool has_script_id = false;
     uint8_t script_id[16] = {};
     uint8_t old_type_hash[16] = {};
-    std::unique_ptr<TypeTree> tree;  // embedded type tree, when the file has them
+    std::shared_ptr<const TypeTree> tree;  // embedded type tree, deduplicated across files when present
     std::vector<int32_t> dependencies;  // 21+: indices into ref types
     // ref types only (format 20+): the managed class this entry describes
     std::string class_name, name_space, assembly_name;
@@ -114,6 +116,8 @@ public:
     int32_t target_platform() const { return platform_; }
     bool has_type_trees() const { return enable_type_tree_; }
     const std::string& user_information() const { return user_info_; }
+    bool is_closing() const noexcept { return closing_.load(std::memory_order_acquire); }
+    void mark_closing() noexcept { closing_.store(true, std::memory_order_release); }
 
     const std::vector<SerializedType>& types() const { return types_; }
     const std::vector<SerializedType>& ref_types() const { return ref_types_; }
@@ -164,7 +168,7 @@ public:
         size_t object_count = 0;
         bool has_read_cache = false;
     };
-    MemoryStats memory_stats() const;
+    MemoryStats memory_stats(std::unordered_set<const TypeTree*>* seen_trees = nullptr) const;
     // True when the underlying IFile has its own block cache (e.g. a UnityFS Bundle entry) and bypasses BlockCache.
     bool is_self_cached() const { return file_ && file_->self_cached(); }
     // Total memory of the process-wide bounded read-ahead cache shared by all SerializedFiles.
@@ -208,6 +212,7 @@ private:
     std::vector<External> externals_;
     bool objects_sorted_ = true;
     bool objects_released_ = false;
+    std::atomic<bool> closing_{false};
     size_t object_table_offset_ = 0;
     size_t object_table_bytes_ = 0;
     std::vector<uint32_t> sorted_indices_;  // populated only when objects_ is not strictly sorted by path_id

@@ -32,6 +32,16 @@ inline void transform_aabb(const Matrix4& m, const Vector3& lc, const Vector3& l
 
 // RADICAL_CULL_CACHE=0 turns off the cull/sort caches (the indices below, the per-renderer cull cache).
 bool cull_cache_enabled();
+// RADICAL_CULL_QUIET_SLAB=0 turns off the per-layer chunked spatially-ordered quiet-AABB culling slab (for A/B runs).
+bool quiet_slab_enabled();
+// Test-only override for quiet_slab_enabled(): -1 restores env/default, 0 off, 1 on.
+void set_quiet_slab_for_test(int mode);
+// Drops and frees all cached quiet-AABB culling slabs (safe across scene/test resets).
+void clear_quiet_bounds_slabs();
+// Test-only slab rebuild counters and reset helper.
+uint64_t sprite_quiet_slab_rebuild_count_for_test();
+uint64_t mesh_quiet_slab_rebuild_count_for_test();
+void reset_quiet_slab_stats_for_test();
 // RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
 bool scan_prefetch_enabled();
 // RADICAL_TBDR_OPAQUE_SORT: on PowerVR SGX543 (TBDR with hardware HSR; default on Vita, off on PC so
@@ -313,8 +323,16 @@ struct CachedLayerList {
 struct ActiveRendererTable {
     platform::Mutex mutex;
     std::vector<Renderer*> by_layer[32];
+    uint64_t layer_struct_gen[32]{};
     std::atomic<uint32_t> non_empty_mask{0};
     std::atomic<uint64_t> synced_layer_gen{0};
+
+    void clear_quiet_slab_flag(Renderer* r) {
+        if (r->class_id == ClassID::SpriteRenderer)
+            static_cast<SpriteRenderer*>(r)->cull_cache.set_in_quiet_slab(false);
+        else if (r->class_id == ClassID::MeshRenderer)
+            static_cast<MeshRenderer*>(r)->cull_cache.in_quiet_slab = false;
+    }
 
     void remove_locked(Renderer* r) {
         if (!r || r->active_slot < 0) return;
@@ -325,7 +343,9 @@ struct ActiveRendererTable {
         bucket[idx] = last;
         last->active_slot = int32_t(idx);
         bucket.pop_back();
+        ++layer_struct_gen[layer];
         if (bucket.empty()) non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) & ~(1u << layer), std::memory_order_release);
+        clear_quiet_slab_flag(r);
         r->active_slot = -1;
         r->active_layer = -1;
     }
@@ -348,6 +368,7 @@ struct ActiveRendererTable {
         r->active_slot = int32_t(bucket.size());
         r->active_layer = int8_t(layer);
         bucket.push_back(r);
+        ++layer_struct_gen[layer];
         non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) | (1u << layer), std::memory_order_release);
     }
 
@@ -374,6 +395,7 @@ struct ActiveRendererTable {
                     r->active_slot = int32_t(dst.size());
                     r->active_layer = int8_t(target);
                     dst.push_back(r);
+                    ++layer_struct_gen[target];
                     non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) | (1u << target),
                                          std::memory_order_release);
                     continue;

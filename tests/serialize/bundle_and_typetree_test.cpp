@@ -25,6 +25,7 @@
 #include "serialize/bundle.h"
 #include "serialize/io.h"
 #include "serialize/program.h"
+#include "serialize/schema.h"
 #include "serialize/serialized_file.h"
 #include "serialize/typetree.h"
 #include "serialize/value.h"
@@ -2615,6 +2616,607 @@ void test_monobehaviour_embedded_typetree_remainder() {
     }
 }
 
+void test_embedded_typetree_dedup() {
+    // Minimal in-memory IFileSystem for synthetic schema / AssetDatabase tests.
+    class DedupMemFS final : public IFileSystem {
+    public:
+        void put(const std::string& path, std::vector<uint8_t> data) { files_[to_lower(path)] = std::move(data); }
+        std::unique_ptr<IFile> open(const std::string& path) override {
+            std::string key = to_lower(path);
+            for (char& c : key)
+                if (c == '\\') c = '/';
+            auto it = files_.find(key);
+            if (it == files_.end()) return nullptr;
+            return std::make_unique<MemoryFile>(it->second);
+        }
+
+    private:
+        std::unordered_map<std::string, std::vector<uint8_t>> files_;
+    };
+
+    // Writes a format-22 (32-byte node) or format-15 (24-byte node) TypeTree blob in either endianness.
+    auto write_tree_blob = [](ByteWriter& w, const TypeTree& tree, uint32_t fmt) {
+        w.i32(static_cast<int32_t>(tree.nodes.size()));
+        w.i32(static_cast<int32_t>(tree.strings.size()));
+        for (size_t i = 0; i < tree.nodes.size(); ++i) {
+            const TypeNode& n = tree.nodes[i];
+            w.i16(n.version);
+            w.u8(n.level);
+            w.u8(n.type_flags);
+            w.u32(n.type);
+            w.u32(n.name);
+            w.i32(n.byte_size);
+            w.i32(static_cast<int32_t>(i));
+            w.u32(n.meta_flag);
+            if (fmt >= 19) w.u64(0);
+        }
+        w.raw(tree.strings.data(), tree.strings.size());
+    };
+
+    // Builds a format-22 SerializedFile supporting configurable endianness, custom raw type blobs,
+    // and embedded ref_types.
+    struct RawTypeEntry {
+        int32_t class_id = 0;
+        std::vector<uint8_t> blob;
+        std::string class_name;
+        std::string name_space;
+        std::string assembly_name;
+    };
+    auto build_v22_custom = [](bool big_endian, const std::string& unity_ver, const std::vector<RawTypeEntry>& types,
+                               const std::vector<RawTypeEntry>& ref_types, const std::vector<SyntheticObj>& objs) {
+        ByteWriter meta(big_endian);
+        meta.buf.resize(48, 0);
+        meta.cstr(unity_ver);
+        meta.i32(19);
+        meta.boolean(true);  // enable_type_tree
+
+        meta.i32(static_cast<int32_t>(types.size()));
+        for (const auto& te : types) {
+            meta.i32(te.class_id);
+            meta.boolean(false);  // stripped
+            meta.i16(-1);         // script_type_index
+            if (te.class_id == 114) {
+                uint8_t sid[16] = {};
+                meta.raw(sid, 16);
+            }
+            uint8_t hash[16] = {};
+            meta.raw(hash, 16);
+            meta.raw(te.blob.data(), te.blob.size());
+            meta.i32(0);  // dependencies count
+        }
+
+        std::vector<uint64_t> rel_offsets;
+        uint64_t cur_rel = 0;
+        for (const auto& o : objs) {
+            cur_rel = (cur_rel + 7) & ~uint64_t(7);
+            rel_offsets.push_back(cur_rel);
+            cur_rel += o.payload.size();
+        }
+        meta.i32(static_cast<int32_t>(objs.size()));
+        for (size_t i = 0; i < objs.size(); ++i) {
+            meta.align(4);
+            meta.i64(objs[i].path_id);
+            meta.u64(rel_offsets[i]);
+            meta.u32(static_cast<uint32_t>(objs[i].payload.size()));
+            meta.i32(objs[i].type_index);
+        }
+
+        meta.i32(0);  // scripts
+        meta.i32(0);  // externals
+
+        meta.i32(static_cast<int32_t>(ref_types.size()));
+        for (const auto& rt : ref_types) {
+            meta.i32(rt.class_id);
+            meta.boolean(false);
+            meta.i16(-1);
+            uint8_t hash[16] = {};
+            meta.raw(hash, 16);
+            meta.raw(rt.blob.data(), rt.blob.size());
+            meta.cstr(rt.class_name);
+            meta.cstr(rt.name_space);
+            meta.cstr(rt.assembly_name);
+        }
+
+        meta.cstr("dedup-test");
+
+        const uint32_t metadata_size = static_cast<uint32_t>(meta.buf.size() - 48);
+        meta.align(16);
+        const uint64_t data_offset = meta.buf.size();
+        for (size_t i = 0; i < objs.size(); ++i) {
+            const size_t target = static_cast<size_t>(data_offset + rel_offsets[i]);
+            if (meta.buf.size() < target) meta.buf.resize(target, 0);
+            meta.raw(objs[i].payload.data(), objs[i].payload.size());
+        }
+        const uint64_t total_size = meta.buf.size();
+
+        ByteWriter hdr(true);
+        hdr.u32(0);
+        hdr.u32(0);
+        hdr.u32(22);
+        hdr.u32(0);
+        hdr.u8(big_endian ? 1 : 0);
+        hdr.u8(0);
+        hdr.u8(0);
+        hdr.u8(0);
+        hdr.u32(metadata_size);
+        hdr.u64(total_size);
+        hdr.u64(data_offset);
+        hdr.u64(0);
+        std::memcpy(meta.buf.data(), hdr.buf.data(), 48);
+        return meta.buf;
+    };
+
+    auto build_rtts_common_schema = [](const std::string& version,
+                                       const std::vector<std::pair<uint32_t, std::string>>& common) {
+        ByteWriter w(false);
+        auto write_str = [&](const std::string& s) {
+            w.u32(static_cast<uint32_t>(s.size()));
+            w.raw(s.data(), s.size());
+        };
+        w.raw("RTTS", 4);
+        w.u32(1);
+        write_str(version);
+        write_str("dedup-test");
+        w.u32(static_cast<uint32_t>(common.size()));
+        for (const auto& kv : common) write_str(kv.second);
+        w.u32(static_cast<uint32_t>(common.size()));
+        for (uint32_t i = 0; i < common.size(); ++i) {
+            w.u32(common[i].first);
+            w.u32(i);
+        }
+        w.u32(0);  // 0 classes
+        return w.buf;
+    };
+
+    auto make_ref_tree = []() {
+        TypeTree t;
+        t.class_id = -2;
+        t.add_node(0, "RefPayload", "Base", -1, 0, 1, 0);
+        t.add_node(1, "int", "m_Value", 4, 0, 1, 0);
+        expect(t.finish(), "make_ref_tree finish()", false);
+        return t;
+    };
+
+    // 0. Direct TypeTree::matches_blob checks: endianness, common-string fallbacks, out-of-range offsets, malformed blobs.
+    {
+        // Build a blob that exercises: local string, common string (off 4), missing common string (off 77),
+        // and out-of-range local string offset (999).
+        std::unordered_map<uint32_t, std::string> common_a = {{4, "m_CommonField"}};
+        std::unordered_map<uint32_t, std::string> common_b = {{4, "m_OtherField"}};
+
+        for (bool be : {false, true}) {
+            for (uint32_t fmt : {15u, 22u}) {
+                ByteWriter bw(be);
+                const std::string local_strings = std::string("Root\0Base\0int\0", 14);
+                bw.i32(4);  // node_count
+                bw.i32(static_cast<int32_t>(local_strings.size()));
+                auto emit_node = [&](int16_t ver, uint8_t lvl, uint8_t tf, uint32_t type_off, uint32_t name_off,
+                                     int32_t bsz, int32_t idx, uint32_t meta_flag) {
+                    bw.i16(ver);
+                    bw.u8(lvl);
+                    bw.u8(tf);
+                    bw.u32(type_off);
+                    bw.u32(name_off);
+                    bw.i32(bsz);
+                    bw.i32(idx);
+                    bw.u32(meta_flag);
+                    if (fmt >= 19) bw.u64(0);
+                };
+                emit_node(1, 0, 0, 0, 5, -1, 0, 0);                  // Root Base
+                emit_node(1, 1, 0, 10, 0x80000004u, 4, 1, 0);        // int <common 4>
+                emit_node(2, 1, 1, 10, 0x80000000u | 77u, 4, 2, 0);  // int ?77 (missing common)
+                emit_node(1, 1, 0, 10, 999u, 4, 3, kAlignFlag);      // int ? (out-of-range local)
+                bw.raw(local_strings.data(), local_strings.size());
+
+                TypeTree parsed;
+                ByteReader br(bw.buf.data(), bw.buf.size(), be);
+                expect(TypeTree::parse_blob(br, fmt, &common_a, parsed), "matches_blob setup parse_blob succeeds");
+                parsed.class_id = 3001;
+
+                expect(parsed.matches_blob(bw.buf.data(), bw.buf.size(), fmt, be, &common_a, 3001),
+                       "matches_blob succeeds on exact blob");
+                expect(!parsed.matches_blob(bw.buf.data(), bw.buf.size(), fmt, be, &common_a, 3002),
+                       "matches_blob rejects mismatched class_id");
+                expect(!parsed.matches_blob(bw.buf.data(), bw.buf.size(), fmt, be, &common_b, 3001),
+                       "matches_blob rejects different common_strings resolution");
+                expect(!parsed.matches_blob(bw.buf.data(), bw.buf.size(), fmt, be, nullptr, 3001),
+                       "matches_blob rejects null common when common string was resolved");
+                expect(!parsed.matches_blob(bw.buf.data(), bw.buf.size(), fmt, !be, &common_a, 3001),
+                       "matches_blob rejects wrong endianness");
+                expect(!parsed.matches_blob(bw.buf.data(), bw.buf.size() - 1, fmt, be, &common_a, 3001),
+                       "matches_blob rejects truncated blob");
+                expect(!parsed.matches_blob(nullptr, 0, fmt, be, &common_a, 3001), "matches_blob rejects null blob");
+            }
+        }
+
+        // Malformed header rejection in matches_blob.
+        TypeTree sample = make_sample_tree(false);
+        ByteWriter bad_zero(false);
+        bad_zero.i32(0);
+        bad_zero.i32(0);
+        expect(!sample.matches_blob(bad_zero.buf.data(), bad_zero.buf.size(), 22, false, nullptr, sample.class_id),
+               "matches_blob rejects node_count == 0");
+        ByteWriter bad_neg_str(false);
+        bad_neg_str.i32(1);
+        bad_neg_str.i32(-4);
+        expect(!sample.matches_blob(bad_neg_str.buf.data(), bad_neg_str.buf.size(), 22, false, nullptr,
+                                    sample.class_id),
+               "matches_blob rejects negative string_size");
+    }
+
+    // 1. Two SerializedFiles with identical embedded TypeTrees (both types_ and ref_types_) share exact pointers.
+    TypeTree::prune_intern_cache();
+    {
+        TypeTree t0 = make_sample_tree(false);
+        TypeTree rt0 = make_ref_tree();
+        ByteWriter bw0(false), bw_ref(false);
+        write_tree_blob(bw0, t0, 22);
+        write_tree_blob(bw_ref, rt0, 22);
+
+        const std::vector<uint8_t> blob = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
+        const std::vector<uint8_t> payload = encode_sample_object(
+            "HeroSprite", true, -1234, 888, 12.5f, -7.25f, {{7, "alpha"}, {99, "beta-item"}}, blob, 0x0055AA33);
+        const std::vector<uint8_t> sf_bytes = build_v22_custom(
+            false, "6000.0.60f1", {{1001, bw0.buf, "", "", ""}},
+            {{-2, bw_ref.buf, "RefPayload", "Game.NS", "Game.Asm"}}, {{100, 0, payload}});
+
+        std::string err1, err2;
+        auto sf1 = SerializedFile::open(std::make_unique<MemoryFile>(sf_bytes), "dedup_a.assets", nullptr, &err1);
+        auto sf2 = SerializedFile::open(std::make_unique<MemoryFile>(sf_bytes), "dedup_b.assets", nullptr, &err2);
+        expect(sf1 && sf2, "dedup: both SerializedFiles open (" + err1 + " / " + err2 + ")");
+        if (sf1 && sf2) {
+            const ObjectInfo* o1 = sf1->find(100);
+            const ObjectInfo* o2 = sf2->find(100);
+            expect(o1 && o2, "dedup: objects found in both files");
+            if (o1 && o2) {
+                const TypeLayout& l1 = sf1->layout(*o1);
+                const TypeLayout& l2 = sf2->layout(*o2);
+                expect(l1.tree != nullptr && l1.tree == l2.tree,
+                       "dedup: identical embedded types_ share exact const TypeTree*");
+            }
+            expect(sf1->types()[0].tree.get() == sf2->types()[0].tree.get(),
+                   "dedup: SerializedType::tree pointers match");
+            expect(sf1->types()[0].tree.use_count() == 2, "dedup: shared_ptr refcount == 2 across 2 files");
+            expect(!sf1->ref_types().empty() && !sf2->ref_types().empty() &&
+                       sf1->ref_types()[0].tree.get() == sf2->ref_types()[0].tree.get(),
+                   "dedup: identical embedded ref_types_ share exact const TypeTree*");
+            expect(sf1->ref_types()[0].tree.use_count() == 2, "dedup: ref_type shared_ptr refcount == 2");
+        }
+    }
+
+    // 2. Identical raw blob bytes with different class_id or different common_strings do NOT falsely share pointers.
+    {
+        // 2a: Different class_id with identical raw blob bytes.
+        TypeTree t = make_sample_tree(false);
+        ByteWriter bw(false);
+        write_tree_blob(bw, t, 22);
+        const std::vector<uint8_t> sf_cid1 = build_v22_custom(false, "6000.0.60f1", {{4101, bw.buf, "", "", ""}}, {}, {});
+        const std::vector<uint8_t> sf_cid2 = build_v22_custom(false, "6000.0.60f1", {{4102, bw.buf, "", "", ""}}, {}, {});
+        auto f1 = SerializedFile::open(std::make_unique<MemoryFile>(sf_cid1), "cid1.assets", nullptr);
+        auto f2 = SerializedFile::open(std::make_unique<MemoryFile>(sf_cid2), "cid2.assets", nullptr);
+        expect(f1 && f2, "dedup diff class_id: both open");
+        if (f1 && f2) {
+            expect(f1->types()[0].tree.get() != f2->types()[0].tree.get(),
+                   "dedup: identical blob with different class_id does NOT share TypeTree*");
+            expect_eq(f1->types()[0].tree->class_id, 4101, "dedup: f1 class_id == 4101");
+            expect_eq(f2->types()[0].tree->class_id, 4102, "dedup: f2 class_id == 4102");
+        }
+
+        // 2b: Same raw blob bytes with high-bit common string offset resolving differently across schemas.
+        ByteWriter common_blob(false);
+        const std::string local_s = std::string("MyObj\0Base\0int\0", 15);
+        common_blob.i32(2);
+        common_blob.i32(static_cast<int32_t>(local_s.size()));
+        // Node 0: MyObj Base
+        common_blob.i16(1); common_blob.u8(0); common_blob.u8(0);
+        common_blob.u32(0); common_blob.u32(6); common_blob.i32(-1); common_blob.i32(0); common_blob.u32(0); common_blob.u64(0);
+        // Node 1: int <common offset 4>
+        common_blob.i16(1); common_blob.u8(1); common_blob.u8(0);
+        common_blob.u32(11); common_blob.u32(0x80000004u); common_blob.i32(4); common_blob.i32(1); common_blob.u32(0); common_blob.u64(0);
+        common_blob.raw(local_s.data(), local_s.size());
+
+        const std::vector<uint8_t> sf_common_bytes =
+            build_v22_custom(false, "6000.0.60f1", {{4201, common_blob.buf, "", "", ""}}, {}, {});
+
+        DedupMemFS fs_a, fs_b, fs_a2;
+        fs_a.put("schemas/6000.0.60f1.bin", build_rtts_common_schema("6000.0.60f1", {{4, "m_Alpha"}}));
+        fs_b.put("schemas/6000.0.60f1.bin", build_rtts_common_schema("6000.0.60f1", {{4, "m_Beta"}}));
+        fs_a2.put("schemas/6000.0.60f1.bin", build_rtts_common_schema("6000.0.60f1", {{4, "m_Alpha"}}));
+        SchemaSet schemas_a(fs_a, "schemas");
+        SchemaSet schemas_b(fs_b, "schemas");
+        SchemaSet schemas_a2(fs_a2, "schemas");
+
+        auto fa = SerializedFile::open(std::make_unique<MemoryFile>(sf_common_bytes), "common_a", &schemas_a);
+        auto fb = SerializedFile::open(std::make_unique<MemoryFile>(sf_common_bytes), "common_b", &schemas_b);
+        auto fa2 = SerializedFile::open(std::make_unique<MemoryFile>(sf_common_bytes), "common_a2", &schemas_a2);
+        expect(fa && fb && fa2, "dedup common_strings: all three files open");
+        if (fa && fb && fa2) {
+            expect(fa->types()[0].tree.get() != fb->types()[0].tree.get(),
+                   "dedup: identical blob with different common_strings does NOT share TypeTree*");
+            expect_eq(std::string(fa->types()[0].tree->name(1)), std::string("m_Alpha"),
+                      "dedup: schema A resolves common offset 4 -> m_Alpha");
+            expect_eq(std::string(fb->types()[0].tree->name(1)), std::string("m_Beta"),
+                      "dedup: schema B resolves common offset 4 -> m_Beta");
+            expect(fa->types()[0].tree.get() == fa2->types()[0].tree.get(),
+                   "dedup: separate SchemaSets with identical common_strings DO share TypeTree*");
+        }
+    }
+
+    // 3. Big-endian vs little-endian embedded TypeTree blobs work and deduplicate accurately.
+    {
+        TypeTree t_simple;
+        t_simple.class_id = 4301;
+        t_simple.add_node(0, "EndianBox", "Base", -1, 0, 1, 0);
+        t_simple.add_node(1, "int", "m_A", 4, 0, 1, 0);
+        t_simple.add_node(1, "SInt16", "m_B", 2, kAlignFlag, 1, 0);
+        expect(t_simple.finish(), "endian test tree finish()", false);
+
+        struct EndianBox {
+            int32_t a = 0;
+            int32_t b = 0;
+        };
+        const Field kBoxFields[] = {
+            RADICAL_SER_FIELD(EndianBox, "m_A", I32, a),
+            RADICAL_SER_FIELD(EndianBox, "m_B", I32, b),
+        };
+        const FieldTable kBoxTable = {"EndianBox", kBoxFields, 2};
+
+        ByteWriter be_blob(true), le_blob(false);
+        write_tree_blob(be_blob, t_simple, 22);
+        write_tree_blob(le_blob, t_simple, 22);
+
+        ByteWriter be_obj(true), le_obj(false);
+        be_obj.i32(0x12345678);
+        be_obj.i16(-321);
+        be_obj.align(4);
+        le_obj.i32(0x12345678);
+        le_obj.i16(-321);
+        le_obj.align(4);
+
+        const std::vector<uint8_t> be_file =
+            build_v22_custom(true, "6000.0.60f1", {{4301, be_blob.buf, "", "", ""}}, {}, {{7, 0, be_obj.buf}});
+        const std::vector<uint8_t> le_file =
+            build_v22_custom(false, "6000.0.60f1", {{4301, le_blob.buf, "", "", ""}}, {}, {{7, 0, le_obj.buf}});
+
+        auto sf_be1 = SerializedFile::open(std::make_unique<MemoryFile>(be_file), "be1.assets", nullptr);
+        auto sf_be2 = SerializedFile::open(std::make_unique<MemoryFile>(be_file), "be2.assets", nullptr);
+        auto sf_le1 = SerializedFile::open(std::make_unique<MemoryFile>(le_file), "le1.assets", nullptr);
+        auto sf_le2 = SerializedFile::open(std::make_unique<MemoryFile>(le_file), "le2.assets", nullptr);
+        expect(sf_be1 && sf_be2 && sf_le1 && sf_le2, "dedup endian: all 4 BE/LE files open");
+        if (sf_be1 && sf_be2 && sf_le1 && sf_le2) {
+            expect(sf_be1->big_endian() && !sf_le1->big_endian(), "dedup endian: big_endian flags preserved");
+            expect(sf_be1->types()[0].tree.get() == sf_be2->types()[0].tree.get(),
+                   "dedup endian: two BE files share exact TypeTree*");
+            expect(sf_le1->types()[0].tree.get() == sf_le2->types()[0].tree.get(),
+                   "dedup endian: two LE files share exact TypeTree*");
+
+            auto verify_box = [&](const SerializedFile& sf, const char* tag) {
+                const ObjectInfo* o = sf.find(7);
+                expect(o != nullptr, std::string(tag) + ": object 7 exists");
+                if (!o) return;
+                std::vector<uint8_t> raw;
+                expect(sf.read_object(*o, raw), std::string(tag) + ": read_object succeeds");
+                const TypeLayout& l = sf.layout(*o);
+                auto prog = Program::compile(*l.tree, kBoxTable, nullptr);
+                EndianBox box;
+                ByteReader br(raw.data(), raw.size(), sf.big_endian());
+                expect(prog && prog->run(br, &box, sf.object_offset(*o)) && br.remaining() == 0,
+                       std::string(tag) + ": Program::run succeeds");
+                expect_eq(box.a, 0x12345678, (std::string(tag) + ": m_A").c_str());
+                expect_eq(box.b, -321, (std::string(tag) + ": m_B").c_str());
+            };
+            verify_box(*sf_be1, "BE1");
+            verify_box(*sf_be2, "BE2");
+            verify_box(*sf_le1, "LE1");
+            verify_box(*sf_le2, "LE2");
+        }
+    }
+
+    // 4. Closing all SerializedFiles expires the interned weak_ptr and prunes buckets without leaking.
+    {
+        TypeTree::prune_intern_cache();
+        const auto empty_stats = TypeTree::intern_cache_stats();
+        expect_eq(empty_stats.live_entries, size_t(0), "dedup lifecycle: cache starts empty after prune");
+        expect_eq(empty_stats.bucket_count, size_t(0), "dedup lifecycle: bucket_count == 0 after prune");
+
+        TypeTree t = make_sample_tree(false);
+        ByteWriter bw(false);
+        write_tree_blob(bw, t, 22);
+        const std::vector<uint8_t> sf_bytes = build_v22_custom(false, "6000.0.60f1", {{4401, bw.buf, "", "", ""}}, {}, {});
+
+        std::weak_ptr<const TypeTree> wp;
+        {
+            auto sf1 = SerializedFile::open(std::make_unique<MemoryFile>(sf_bytes), "life1", nullptr);
+            auto sf2 = SerializedFile::open(std::make_unique<MemoryFile>(sf_bytes), "life2", nullptr);
+            expect(sf1 && sf2, "dedup lifecycle: both files open");
+            if (sf1 && sf2) {
+                wp = sf1->types()[0].tree;
+                expect(!wp.expired(), "dedup lifecycle: weak_ptr live while both files open");
+                expect_eq(TypeTree::intern_cache_stats().live_entries, size_t(1),
+                          "dedup lifecycle: 1 live interned entry");
+                sf1.reset();
+                expect(!wp.expired(), "dedup lifecycle: weak_ptr stays live while second file holds it");
+            }
+        }
+        expect(wp.expired(), "dedup lifecycle: weak_ptr expires once all referencing SerializedFiles close");
+        TypeTree::prune_intern_cache();
+        const auto after_prune = TypeTree::intern_cache_stats();
+        expect_eq(after_prune.live_entries, size_t(0), "dedup lifecycle: 0 live entries after prune");
+        expect_eq(after_prune.bucket_count, size_t(0), "dedup lifecycle: 0 buckets after prune");
+
+        // Automatic periodic sweep: creating and immediately dropping 300 distinct expired trees must
+        // sweep old buckets automatically so bucket_count stays bounded (< 256).
+        for (int32_t cid = 20000; cid < 20300; ++cid) {
+            const std::vector<uint8_t> bytes = build_v22_custom(false, "6000.0.60f1", {{cid, bw.buf, "", "", ""}}, {}, {});
+            auto tmp = SerializedFile::open(std::make_unique<MemoryFile>(bytes), "sweep", nullptr);
+            expect(tmp != nullptr, "dedup sweep: temp file opens", false);
+        }
+        const auto sweep_stats = TypeTree::intern_cache_stats();
+        expect_eq(sweep_stats.live_entries, size_t(0), "dedup sweep: 0 live entries after all temp files closed");
+        expect(sweep_stats.bucket_count < 256, "dedup sweep: automatic periodic sweep keeps expired buckets bounded");
+        TypeTree::prune_intern_cache();
+    }
+
+    // 5 & 6. AssetDatabase: shared Program survival across partial close + eviction on full close +
+    //        multi-file single bundle eviction + deduplicated memory_stats().file_types.
+    {
+        TypeTree t0 = make_sample_tree(false);
+        ByteWriter bw0(false);
+        write_tree_blob(bw0, t0, 22);
+        const std::vector<uint8_t> blob = {1, 2, 3, 4, 5};
+        const std::vector<uint8_t> payload_a = encode_sample_object(
+            "HeroSprite", true, -1234, 888, 12.5f, -7.25f, {{7, "alpha"}, {99, "beta-item"}}, blob, 0x0055AA33);
+        const std::vector<uint8_t> payload_b = encode_sample_object(
+            "HeroSprite", true, -1234, 999, 12.5f, -7.25f, {{7, "alpha"}, {99, "beta-item"}}, blob, 0x0055AA33);
+
+        const std::vector<uint8_t> sf_a_bytes =
+            build_v22_custom(false, "6000.0.60f1", {{1001, bw0.buf, "", "", ""}}, {}, {{100, 0, payload_a}});
+        const std::vector<uint8_t> sf_b_bytes =
+            build_v22_custom(false, "6000.0.60f1", {{1001, bw0.buf, "", "", ""}}, {}, {{100, 0, payload_b}});
+
+        auto b1 = Bundle::open(std::make_shared<MemoryFile>(
+            build_unityfs_lz4_bundle({{"CAB-dedup-1", 4, sf_a_bytes}}, 16 * 1024, false, false)));
+        auto b2 = Bundle::open(std::make_shared<MemoryFile>(
+            build_unityfs_lz4_bundle({{"CAB-dedup-2", 4, sf_b_bytes}}, 16 * 1024, false, false)));
+        expect(b1 && b2, "dedup db: bundles open");
+
+        DedupMemFS fs;
+        AssetDatabase db(fs, "data", "schemas");
+        expect(db.mount_bundle(b1), "dedup db: mount b1");
+        SerializedFile* sf1 = db.file("CAB-dedup-1");
+        expect(sf1 != nullptr, "dedup db: sf1 opens");
+        const size_t single_file_types = db.memory_stats().file_types.requested;
+        const size_t tree_bytes = sf1 ? sf1->types()[0].tree->memory_bytes().requested : 0;
+        expect(tree_bytes > 0, "dedup db: single TypeTree reports non-zero memory_bytes");
+
+        expect(db.mount_bundle(b2), "dedup db: mount b2");
+        SerializedFile* sf2 = db.file("CAB-dedup-2");
+        expect(sf2 != nullptr, "dedup db: sf2 opens");
+        if (sf1 && sf2) {
+            expect(sf1->types()[0].tree.get() == sf2->types()[0].tree.get(),
+                   "dedup db: sf1 and sf2 share exact embedded TypeTree*");
+
+            // Requirement 6: AssetDatabase::memory_stats().file_types counts shared TypeTrees once.
+            const size_t two_file_types = db.memory_stats().file_types.requested;
+            expect(two_file_types < 2 * single_file_types,
+                   "dedup db: two-file file_types < 2x single-file file_types");
+            expect(two_file_types - single_file_types < tree_bytes,
+                   "dedup db: adding second file with shared TypeTree does not add TypeTree bytes again");
+
+            // Requirement 5: Program is shared and survives closing sf1 while sf2 stays open.
+            const ObjectInfo* o1 = sf1->find(100);
+            const ObjectInfo* o2 = sf2->find(100);
+            expect(o1 && o2, "dedup db: objects 100 found in both files");
+            if (o1 && o2) {
+                const Program* p1 = db.program(sf1, *o1, kAssetTable);
+                const Program* p2 = db.program(sf2, *o2, kAssetTable);
+                expect(p1 != nullptr && p1 == p2, "dedup db: shared TypeTree compiles to single Program*");
+                expect(db.memory_stats().programs.requested > 0, "dedup db: programs memory non-zero");
+
+                DecodedAsset a1;
+                expect(db.load_into(ObjectHandle{sf1, o1}, kAssetTable, &a1), "dedup db: load from sf1 succeeds");
+                verify_decoded_asset(a1, sf1->object_offset(*o1), payload_a, blob, 888, "dedup db sf1");
+
+                // Unmount b1 (closes sf1); sf2 still holds the shared TypeTree*, so Program must survive.
+                db.unmount_bundle(b1, /*close_files=*/true);
+                expect(db.program(sf2, *o2, kAssetTable) == p1,
+                       "dedup db: closing first file preserves shared compiled Program* for surviving file");
+                DecodedAsset a2;
+                expect(db.load_into(ObjectHandle{sf2, o2}, kAssetTable, &a2),
+                       "dedup db: load from sf2 succeeds after closing sf1");
+                verify_decoded_asset(a2, sf2->object_offset(*o2), payload_b, blob, 999, "dedup db sf2");
+
+                // Unmount b2 (closes last referencing file); Program must now be evicted cleanly.
+                db.unmount_bundle(b2, /*close_files=*/true);
+                expect_eq(db.memory_stats().programs.requested, size_t(0),
+                          "dedup db: closing last referencing file evicts compiled Program");
+            }
+        }
+
+        // Single bundle containing TWO SerializedFiles sharing the same TypeTree*: unmounting that
+        // bundle must evict the compiled Program (no mutual self-keep between closing siblings).
+        auto b_pair = Bundle::open(std::make_shared<MemoryFile>(build_unityfs_lz4_bundle(
+            {{"CAB-pair-a", 4, sf_a_bytes}, {"CAB-pair-b", 4, sf_b_bytes}}, 16 * 1024, false, false)));
+        expect(b_pair != nullptr && db.mount_bundle(b_pair), "dedup db pair: mount two-file bundle");
+        SerializedFile* pfa = db.file("CAB-pair-a");
+        SerializedFile* pfb = db.file("CAB-pair-b");
+        expect(pfa && pfb && pfa->types()[0].tree.get() == pfb->types()[0].tree.get(),
+               "dedup db pair: sibling files in one bundle share TypeTree*");
+        if (pfa && pfb) {
+            const Program* pa = db.program(pfa, *pfa->find(100), kAssetTable);
+            const Program* pb = db.program(pfb, *pfb->find(100), kAssetTable);
+            expect(pa != nullptr && pa == pb, "dedup db pair: sibling files share single Program*");
+        }
+        db.unmount_bundle(b_pair, /*close_files=*/true);
+        expect_eq(db.memory_stats().programs.requested, size_t(0),
+                  "dedup db pair: unmounting multi-file bundle evicts shared Program cleanly");
+    }
+
+    // 7. Multi-threaded stress test: concurrent cold-miss opens deduplicate to one canonical TypeTree*.
+    {
+        TypeTree::prune_intern_cache();
+        TypeTree t0 = make_sample_tree(false);
+        TypeTree rt0 = make_ref_tree();
+        ByteWriter bw0(false), bw_ref(false);
+        write_tree_blob(bw0, t0, 22);
+        write_tree_blob(bw_ref, rt0, 22);
+
+        constexpr int kThreads = 8;
+        constexpr int kRounds = 16;
+        for (int round = 0; round < kRounds; ++round) {
+            const int32_t cid = 30000 + round;
+            const std::vector<uint8_t> sf_bytes = build_v22_custom(
+                false, "6000.0.60f1", {{cid, bw0.buf, "", "", ""}},
+                {{-10 - round, bw_ref.buf, "RefPayload", "Game.NS", "Game.Asm"}}, {});
+
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::vector<std::unique_ptr<SerializedFile>> results(kThreads);
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+            for (int t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&, t]() {
+                    ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                    results[t] = SerializedFile::open(std::make_unique<MemoryFile>(sf_bytes),
+                                                      "mt_" + std::to_string(round) + "_" + std::to_string(t), nullptr);
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < kThreads) std::this_thread::yield();
+            go.store(true, std::memory_order_release);
+            for (auto& th : workers) th.join();
+
+            const TypeTree* canonical_type = nullptr;
+            const TypeTree* canonical_ref = nullptr;
+            bool all_ok = true;
+            for (int t = 0; t < kThreads; ++t) {
+                if (!results[t] || results[t]->types().empty() || results[t]->ref_types().empty() ||
+                    !results[t]->types()[0].tree || !results[t]->ref_types()[0].tree) {
+                    all_ok = false;
+                    break;
+                }
+                const TypeTree* tp = results[t]->types()[0].tree.get();
+                const TypeTree* rp = results[t]->ref_types()[0].tree.get();
+                if (!canonical_type) canonical_type = tp;
+                if (!canonical_ref) canonical_ref = rp;
+                if (tp != canonical_type || rp != canonical_ref) all_ok = false;
+            }
+            expect(all_ok, "dedup MT round " + std::to_string(round) + ": all threads get identical canonical TypeTree*",
+                   false);
+            if (all_ok) {
+                expect(results[0]->types()[0].tree.use_count() == long(kThreads),
+                       "dedup MT round " + std::to_string(round) + ": canonical type use_count == kThreads", false);
+                expect(results[0]->ref_types()[0].tree.use_count() == long(kThreads),
+                       "dedup MT round " + std::to_string(round) + ": canonical ref_type use_count == kThreads",
+                       false);
+            }
+        }
+        TypeTree::prune_intern_cache();
+        expect_eq(TypeTree::intern_cache_stats().live_entries, size_t(0),
+                  "dedup MT: all interned entries released after stress test");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2626,5 +3228,6 @@ int main() {
     test_malformed_bounds();
     test_skip_node_aligned_scalar_vectors();
     test_monobehaviour_embedded_typetree_remainder();
+    test_embedded_typetree_dedup();
     return summary("bundle_and_typetree");
 }

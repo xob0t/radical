@@ -41,6 +41,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/bundle.h"
+#include "text/font.h"
 #include "core/mutex.h"
 
 namespace radical::player {
@@ -1100,6 +1101,8 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[size_t(idx)]));
     else if (!name_or_path.empty())
         first_use::scene_load_begin(scene_name_from_path(name_or_path));
+    // Free reloadable font buffers before loading the next scene (even if UnloadUnusedAssets was skipped).
+    text::Font::evict_all_reloadable_faces();
     // Keep Bundle's decompressed block cache boosted through the entire scene-load frame (load_scene,
     // Awake/OnEnable, Resources.LoadAll, shader warmup, and texture prewarm), then restore steady-state
     // budget at frame end in stats.cpp.

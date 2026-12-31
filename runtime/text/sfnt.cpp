@@ -86,6 +86,14 @@ std::unique_ptr<FontFace> FontFace::parse(std::vector<uint8_t> data) {
     return f;
 }
 
+HeapBytes FontFace::memory_bytes() const {
+    HeapBytes h;
+    h.add(sizeof(FontFace));
+    h.add(data_.capacity());
+    h.add(cff_privates_.capacity() * sizeof(PrivateDict));
+    return h;
+}
+
 bool FontFace::init() {
     if (data_.size() > 0x7fffffffu) return false;
     const Reader r{data_.data(), uint32_t(data_.size())};
