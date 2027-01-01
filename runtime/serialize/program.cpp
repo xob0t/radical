@@ -303,7 +303,7 @@ std::string Program::describe() const {
     std::string s;
     char buf[160];
     for (size_t b = 0; b < blocks_.size(); ++b) {
-        std::snprintf(buf, sizeof buf, "block %zu:\n", b);
+        std::snprintf(buf, sizeof buf, "block %llu:\n", static_cast<unsigned long long>(b));
         s += buf;
         for (const Op& op : blocks_[b]) {
             switch (op.code) {

@@ -85,6 +85,22 @@ typedef const Il2CppNativeChar* (*Il2CppSetFindPlugInCallback)(const Il2CppNativ
 typedef void (*Il2CppLogCallback)(const char*);
 typedef void* Il2CppGCHandle;
 
+// Read-only C-heap memory breakdown reported by the dn2cpp bridge (runtime/dn2cpp/dn2cpp_radical.cpp).
+// Mirrors RadicalDn2CppBridgeMemoryStats in runtime/scripting/il2cpp_api.h.
+struct RadicalDn2CppBridgeMemoryStats {
+    uint64_t static_classes_bytes;
+    uint64_t static_tables_bytes;
+    uint64_t lazy_members_bytes;
+    uint64_t dynamic_meta_bytes;
+    uint64_t icalls_bytes;
+    uint64_t total_bytes;
+    uint64_t total_blocks;
+    uint32_t static_class_count;
+    uint32_t dynamic_class_count;
+    uint32_t loaded_field_classes;
+    uint32_t loaded_method_classes;
+};
+
 // ---------------------------------------------------------------------------
 // Static Descriptors Emitted by RadicalBackend (tools/dn2cpp-radical)
 // ---------------------------------------------------------------------------

@@ -727,6 +727,13 @@ if(WIN32 OR RADICAL_LINUX_X64)
         DEFINES DN2CPP_USE_BOEHM_GC
         LIBS radical_test_dn2cpp_gc Threads::Threads
         COMPILE_OPTIONS -O1)
+      radical_add_test(dn2cpp_compact_metadata
+        SOURCES tests/dn2cpp/compact_metadata_test.cpp
+        NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS STANDALONE
+        INCLUDES "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core"
+        DEFINES DN2CPP_USE_BOEHM_GC
+        LIBS radical_test_dn2cpp_gc Threads::Threads
+        COMPILE_OPTIONS -O1)
     endif()
   endif()
   radical_add_test(texture_pack_manifest
@@ -951,6 +958,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   add_test(NAME playables_bindings_u2020 COMMAND radical_runtime_tests --run playables_bindings u2020 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
   radical_add_test(timing SOURCES tests/player/timing_test.cpp RUNTIME BUILD_DIR)
+  # Memory stats reporting: dn2cpp_bridge breakdown and portable numeric block-count formatting.
+  radical_add_test(stats_memory SOURCES tests/player/stats_memory_test.cpp RUNTIME BUILD_DIR)
   # Test-calls path canonicalization and sandbox boundary checks.
   radical_add_test(test_calls SOURCES tests/player/test_calls_test.cpp RUNTIME BUILD_DIR)
   # Real-time pacing for a hidden window: no vblank wait in the present, the loop holds the rate.

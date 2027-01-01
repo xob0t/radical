@@ -683,8 +683,9 @@ std::string scene_load_log_line(int32_t build_index, const std::string& name, in
     char head[96];
     std::snprintf(head, sizeof head, "LoadScene(%d '", int(build_index));
     char tail[160];
-    std::snprintf(tail, sizeof tail, "', mode=%s) -> handle %d (%zu GameObjects, %zu scripts) ",
-                  load_mode == 0 ? "Single" : "Additive", int(handle), game_objects, scripts);
+    std::snprintf(tail, sizeof tail, "', mode=%s) -> handle %d (%llu GameObjects, %llu scripts) ",
+                  load_mode == 0 ? "Single" : "Additive", int(handle),
+                  static_cast<unsigned long long>(game_objects), static_cast<unsigned long long>(scripts));
     const std::string at = frame >= 0 ? "[frame " + std::to_string(frame) + "]" : "[before frame 0]";
     return head + name + tail + at;
 }
