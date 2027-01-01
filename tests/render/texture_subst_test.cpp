@@ -1588,6 +1588,8 @@ RADICAL_TEST_MAIN() {
         class MockScratchDevice final : public gfx::Device {
         public:
             bool fail_scratch = false;
+            size_t max_single_scratch_bytes = SIZE_MAX;
+            int max_simultaneous_scratch_blocks = INT_MAX;
             bool support_paletted = true;
             bool support_bc7 = true;
             int scratch_alloc_calls = 0;
@@ -1629,7 +1631,9 @@ RADICAL_TEST_MAIN() {
             std::unique_ptr<gfx::DeviceImage> alloc_texture_decode_scratch(size_t bytes) override {
                 scratch_alloc_calls++;
                 scratch_alloc_sizes.push_back(bytes);
-                if (fail_scratch || !bytes) return nullptr;
+                if (fail_scratch || !bytes || bytes > max_single_scratch_bytes ||
+                    g_live_test_images >= max_simultaneous_scratch_blocks)
+                    return nullptr;
                 return std::make_unique<TrackedDeviceImage>(std::vector<uint8_t>(bytes, 0));
             }
             bool upload_device_image(gfx::Texture* t, const gfx::DeviceImage& image) override {
@@ -1804,7 +1808,7 @@ RADICAL_TEST_MAIN() {
             e.codec = texture_subst::kCodecLz4;
             entries.push_back(std::move(e));
         }
-        // Entry 54: 512x256 Linear RGBA8, 1 mip (512 KiB >= 512 KiB), uncompressed (kCodecNone).
+        // Entry 54: 512x256 Linear RGBA8, 1 mip (512 KiB >= 256 KiB), uncompressed (kCodecNone).
         {
             Entry e;
             e.id = 54;
@@ -1817,6 +1821,21 @@ RADICAL_TEST_MAIN() {
             e.linear = make_pattern(size_t(512) * 256 * 4, 53);
             e.stored = e.linear;
             e.codec = texture_subst::kCodecNone;
+            entries.push_back(std::move(e));
+        }
+        // Entry 55: 512x512 Linear DXT5, 1 mip (256 KiB = 0.25 MiB, matching Vita's CDRAM granule), LZ4.
+        {
+            Entry e;
+            e.id = 55;
+            e.name = "atlas_256k_dxt5";
+            e.fmt = texture_subst::kDXT5;
+            e.layout = texture_subst::kLayoutLinear;
+            e.sw = 512;
+            e.sh = 512;
+            e.mips = 1;
+            e.linear = make_pattern(size_t(texture_subst::chain_bytes(e.fmt, e.sw, e.sh, e.mips)), 71);
+            e.stored = lz4_compress(e.linear);
+            e.codec = texture_subst::kCodecLz4;
             entries.push_back(std::move(e));
         }
 
@@ -1954,6 +1973,7 @@ RADICAL_TEST_MAIN() {
             const Entry& small_dxt5 = entries[42]; // id 52
             const Entry& lin_p8 = entries[43];     // id 53
             const Entry& raw_rgba8 = entries[44];  // id 54
+            const Entry& med_dxt5 = entries[45];   // id 55 (256 KiB = 0.25 MiB)
 
             // 2a. Ample C-heap (64 MiB): uses normal heap decode (0 scratch calls).
             g_fake_heap_free = int64_t(64) << 20;
@@ -2061,7 +2081,8 @@ RADICAL_TEST_MAIN() {
             }
             radical::test::set_env("RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS", "");
 
-            // 2f. Scratch allocation returns nullptr (CDRAM low): falls back to normal heap decode cleanly.
+            // 2f. Scratch allocation returns nullptr (CDRAM low): tries combined block then texel-only
+            //     dual-block, marks texel scratch tried, and falls back cleanly to normal heap decode.
             g_fake_heap_free = int64_t(4) << 20;
             scratch_dev.fail_scratch = true;
             scratch_dev.updated_mips.clear();
@@ -2073,9 +2094,9 @@ RADICAL_TEST_MAIN() {
                 expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
                                            nullptr) == Load::Loaded,
                        "scratch fallback: loads via C-heap when alloc_texture_decode_scratch returns nullptr");
-                expect(scratch_dev.scratch_alloc_calls == before_calls + 1 && t->staged_image == nullptr &&
+                expect(scratch_dev.scratch_alloc_calls == before_calls + 2 && t->staged_image == nullptr &&
                            t->pixels == lin_dxt5.linear && g_live_test_images == 0,
-                       "scratch fallback: falls back cleanly to heap pixels");
+                       "scratch fallback: tries combined then texel scratch, then falls back cleanly to heap pixels");
                 expect(t->gpu() != nullptr, "scratch fallback: gpu upload succeeds");
             }
             scratch_dev.fail_scratch = false;
@@ -2257,6 +2278,160 @@ RADICAL_TEST_MAIN() {
                 radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
                 expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
                        "restored oom/scratch pack reopens");
+            }
+
+            // 2i. 256 KiB (0.25 MiB) LZ4 low-heap path + dual-block CDRAM scratch fallback (success, NoMemory,
+            //     SHA-256 verify/corrupt, LZ4 corrupt, and single-scratch-slot non-poisoning fallback).
+            {
+                // 256 KiB (0.25 MiB) LZ4 texture under free_heap == 0 uses device scratch directly (zero C-heap).
+                g_fake_heap_free = 0;
+                scratch_dev.updated_mips.clear();
+                scratch_dev.scratch_alloc_sizes.clear();
+                texture_pack::inject_read_alloc_failures(1);
+                {
+                    auto* t = new Texture2D();
+                    t->width = med_dxt5.sw;
+                    t->height = med_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", med_dxt5.id, make_entry_asset(med_dxt5),
+                                               nullptr) == Load::Loaded,
+                           "256 KiB LZ4 free_heap=0: loads via device scratch without touching C-heap");
+                    expect(scratch_dev.scratch_alloc_sizes.size() == 1 &&
+                               scratch_dev.scratch_alloc_sizes[0] == med_dxt5.linear.size() + med_dxt5.stored.size() &&
+                               t->staged_image != nullptr && t->pixels.empty() && g_live_test_images == 1,
+                           "256 KiB LZ4 free_heap=0: allocates device scratch and keeps C-heap pixels empty");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0 && scratch_dev.updated_mips.size() == 1 &&
+                               scratch_dev.updated_mips[0].second == med_dxt5.linear,
+                           "256 KiB LZ4 free_heap=0: uploads exact pixels and frees scratch immediately");
+                }
+                texture_pack::inject_read_alloc_failures(0);
+
+                // Dual-block CDRAM scratch fallback when single combined [decoded|stored] block doesn't fit
+                // (simulated by capping max_single_scratch_bytes to lin_dxt5.linear.size()).
+                scratch_dev.max_single_scratch_bytes = lin_dxt5.linear.size();
+                g_fake_heap_free = 0;
+                scratch_dev.updated_mips.clear();
+                scratch_dev.scratch_alloc_sizes.clear();
+                texture_pack::inject_read_alloc_failures(1);
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded,
+                           "dual-block LZ4 low-heap: recovers when combined scratch exceeds single-block cap");
+                    expect(scratch_dev.scratch_alloc_sizes.size() == 3 &&
+                               scratch_dev.scratch_alloc_sizes[0] == lin_dxt5.linear.size() + lin_dxt5.stored.size() &&
+                               scratch_dev.scratch_alloc_sizes[1] == lin_dxt5.linear.size() &&
+                               scratch_dev.scratch_alloc_sizes[2] == lin_dxt5.stored.size() &&
+                               g_live_test_images == 1 && t->staged_image != nullptr && t->pixels.empty(),
+                           "dual-block LZ4 low-heap: allocates dst+src separately and frees src immediately after decode");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0,
+                           "dual-block LZ4 low-heap: uploads cleanly and releases destination scratch");
+                    std::vector<uint8_t> got;
+                    for (int m = 0; m < int(lin_dxt5.mips); m++) {
+                        const auto& mb = scratch_dev.updated_mips[size_t(m)].second;
+                        got.insert(got.end(), mb.begin(), mb.end());
+                    }
+                    expect(got == lin_dxt5.linear, "dual-block LZ4 low-heap: decoded pixels are byte-identical");
+                }
+                texture_pack::inject_read_alloc_failures(0);
+
+                // Dual-block CDRAM scratch fallback on ReadResult::NoMemory under high C-heap.
+                g_fake_heap_free = int64_t(64) << 20;
+                scratch_dev.updated_mips.clear();
+                scratch_dev.scratch_alloc_sizes.clear();
+                texture_pack::inject_read_alloc_failures(1);
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded &&
+                               scratch_dev.scratch_alloc_sizes.size() == 3 && g_live_test_images == 1,
+                           "dual-block LZ4 NoMemory: recovers cleanly via two-block scratch");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0,
+                           "dual-block LZ4 NoMemory: uploads and frees scratch");
+                }
+                texture_pack::inject_read_alloc_failures(0);
+
+                // Dual-block CDRAM scratch + VERIFY=1: passes valid bytes and rejects 1-byte corruption with 0 leaks.
+                const fs::path oom_bin = oom_pack / "textures.bin";
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "1");
+                expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
+                       "dual-block VERIFY=1: pack reopens");
+                g_fake_heap_free = 0;
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded &&
+                               texture_subst::stored_hashes_for_test() == 1 && g_live_test_images == 1,
+                           "dual-block VERIFY=1: verifies SHA-256 of stored scratch buffer");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0, "dual-block VERIFY=1: uploads cleanly");
+                }
+                texture_subst::close();
+
+                std::vector<uint8_t> bad_container = container;
+                bad_container[size_t(lin_dxt5.off)] ^= 0xFF;
+                std::ofstream(oom_bin, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(bad_container.data()), std::streamsize(bad_container.size()));
+                expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
+                       "dual-block corrupt VERIFY=1: pack opens");
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Failed &&
+                               g_live_test_images == 0,
+                           "dual-block VERIFY=1: rejects corrupted stored bytes and frees both scratch blocks");
+                }
+                texture_subst::close();
+
+                // Corrupt LZ4 stream with VERIFY=0 (triggers LZ4_decompress_safe error in dual-block path).
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
+                std::fill(bad_container.begin() + ptrdiff_t(lin_dxt5.off),
+                          bad_container.begin() + ptrdiff_t(lin_dxt5.off + lin_dxt5.stored.size()), uint8_t(0xFF));
+                std::ofstream(oom_bin, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(bad_container.data()), std::streamsize(bad_container.size()));
+                expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
+                       "dual-block corrupt LZ4: pack opens");
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Failed &&
+                               g_live_test_images == 0,
+                           "dual-block corrupt LZ4: rejects invalid LZ4 payload and frees both scratch blocks");
+                }
+                texture_subst::close();
+                std::ofstream(oom_bin, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(container.data()), std::streamsize(container.size()));
+                expect(texture_subst::open_for_data(oom_data.generic_string(), ""),
+                       "dual-block tests: restored pack reopens");
+
+                // Single simultaneous scratch slot: combined fails (> cap) and dual-block src fails (max_simultaneous == 1),
+                // but tried_texel_scratch_alloc stays false so after read_stored_bytes succeeds on C-heap, destination
+                // still decodes into device scratch instead of allocating texel_bytes on C-heap!
+                scratch_dev.max_simultaneous_scratch_blocks = 1;
+                scratch_dev.scratch_alloc_sizes.clear();
+                scratch_dev.updated_mips.clear();
+                g_fake_heap_free = 0;
+                {
+                    auto* t = new Texture2D();
+                    t->width = lin_dxt5.sw;
+                    t->height = lin_dxt5.sh;
+                    expect(texture_subst::load(*t, "sharedassets0.assets", lin_dxt5.id, make_entry_asset(lin_dxt5),
+                                               nullptr) == Load::Loaded &&
+                               t->staged_image != nullptr && t->pixels.empty() && g_live_test_images == 1,
+                           "single-slot scratch fallback: still uses texel device scratch after dual-block src fails");
+                    expect(t->gpu() != nullptr && g_live_test_images == 0,
+                           "single-slot scratch fallback: uploads cleanly and frees scratch");
+                }
+                scratch_dev.max_single_scratch_bytes = SIZE_MAX;
+                scratch_dev.max_simultaneous_scratch_blocks = INT_MAX;
             }
 
             texture_subst::set_c_heap_probe_for_test(nullptr);

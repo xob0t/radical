@@ -2466,6 +2466,108 @@ void test_rename_would_lose_mips() {
     expect(rename_would_lose_mips(9, 2, 0b111u), "uploading non-base mip 2 blocks rename");
 }
 
+void test_detach_empty_shared_for_oom() {
+    constexpr size_t kBlock = 4 * 1024 * 1024;
+    constexpr size_t kGranule = 4096;
+    FakeBackend be;
+    be.max_bytes = 32 * 1024 * 1024;
+    GxmHeap heap(be, kBlock, kGranule, "LPDDR");
+
+    // Prewarm 4 shared blocks (16 MiB), keep 1 live alloc in block #0 and 1 dedicated own block (3 MiB).
+    expect(heap.prewarm(4 * kBlock) == 4 * kBlock, "detach OOM: prewarms 4x4 MiB shared blocks");
+    size_t g_live = 0, g_own = 0;
+    uint8_t* p_live = heap.alloc(512 * 1024, 256, g_live);
+    uint8_t* p_own = heap.alloc(3 * 1024 * 1024, 256, g_own);
+    expect(p_live && p_own && heap.stats().blocks == 5 && heap.stats().reserved == 4 * kBlock + g_own,
+           "detach OOM: setup has 1 live shared, 3 empty shared, 1 dedicated own block");
+
+    // Drain with a small batch size (max_out = 2) to verify multi-batch draining, zero backend callbacks
+    // inside detach_empty_shared(), and exact accounting.
+    GxmHeap::DetachedBlock batch[2];
+    const int frees_before = be.free_calls;
+    const size_t n1 = heap.detach_empty_shared(batch, 2);
+    expect(n1 == 2 && be.free_calls == frees_before,
+           "detach OOM: batch #1 detaches 2 empty shared blocks without calling backend::free_block");
+    expect(heap.stats().blocks == 3 && heap.stats().reserved == 2 * kBlock + g_own &&
+               heap.stats().used == g_live + g_own && heap.stats().allocations == 2,
+           "detach OOM: batch #1 updates reserved/blocks while keeping live stats intact");
+    for (size_t i = 0; i < n1; ++i) {
+        expect(batch[i].size == kBlock && batch[i].handle && batch[i].meta != nullptr,
+               "detach OOM: detached block descriptor is valid");
+        be.free_block(batch[i].handle, batch[i].size, false);
+        GxmHeap::destroy_detached(batch[i]);
+        expect(batch[i].meta == nullptr, "detach OOM: destroy_detached clears meta");
+    }
+
+    const size_t n2 = heap.detach_empty_shared(batch, 2);
+    expect(n2 == 1, "detach OOM: batch #2 detaches remaining 1 empty shared block");
+    for (size_t i = 0; i < n2; ++i) {
+        be.free_block(batch[i].handle, batch[i].size, false);
+        GxmHeap::destroy_detached(batch[i]);
+    }
+    expect(heap.detach_empty_shared(batch, 2) == 0 && !heap.has_empty_shared(),
+           "detach OOM: preserves live shared block and dedicated own block");
+    expect(heap.stats().blocks == 2 && heap.stats().reserved == kBlock + g_own,
+           "detach OOM: 1 live shared + 1 own block remain");
+
+    // Heap remains fully usable after detached blocks are released.
+    size_t g_next = 0;
+    uint8_t* p_next = heap.alloc(256 * 1024, 256, g_next);
+    expect(p_next != nullptr, "detach OOM: subsequent allocation succeeds");
+    heap.free(p_next, g_next);
+    heap.free(p_live, g_live);
+    heap.free(p_own, g_own);
+    expect(heap.release_empty_shared() == kBlock && be.live_bytes == 0 && be.bad_frees == 0,
+           "detach OOM: final cleanup releases all blocks cleanly");
+}
+
+void test_lpddr_periodic_idle_trim_policy() {
+    constexpr size_t kBlock = 4 * 1024 * 1024;
+    constexpr size_t kGranule = 4096;
+    FakeBackend be;
+    be.max_bytes = 32 * 1024 * 1024;
+    GxmHeap heap(be, kBlock, kGranule, "LPDDR");
+
+    // Simulate 3x 4 MiB LPDDR blocks: 2 pinned live, 3rd holds a transient spike that frees at frame 10.
+    std::vector<std::pair<uint8_t*, size_t>> pinned;
+    for (int i = 0; i < 4; ++i) {
+        size_t g = 0;
+        uint8_t* p = heap.alloc(1536 * 1024, 256, g);  // 1.5 MiB each -> 2 per 4 MiB block (blocks #0 and #1)
+        expect(p != nullptr, "LPDDR trim: pinned alloc fits");
+        pinned.push_back({p, g});
+    }
+    size_t g_spike = 0;
+    uint8_t* p_spike = heap.alloc(1536 * 1024, 256, g_spike);  // opens 3rd 4 MiB block
+    expect(p_spike != nullptr && heap.stats().blocks == 3 && heap.stats().reserved == 3 * kBlock,
+           "LPDDR trim: transient spike opens 3rd 4 MiB LPDDR block");
+    heap.free(p_spike, g_spike);
+    expect(heap.has_empty_shared(), "LPDDR trim: 3rd block is now empty");
+
+    // Kernel user RAM low (< kLpddrTrimUserHeadroom = 24 MiB): 3rd block stays resident through idle_frames - 1
+    // (no thrash), then releases at frame 10 + kLpddrTrimIdleFrames (60).
+    const size_t low_user_free = kLpddrTrimUserHeadroom - 2 * kBlock;
+    const size_t need = kLpddrTrimUserHeadroom - low_user_free;
+    for (uint64_t f = 10; f < 10 + kLpddrTrimIdleFrames; ++f) {
+        const size_t rel = heap.trim_empty_shared(need, f, kLpddrTrimIdleFrames, false);
+        expect(rel == 0, "LPDDR trim: holds empty block before idle hysteresis expires");
+    }
+    const size_t rel_at_60 = heap.trim_empty_shared(need, 10 + kLpddrTrimIdleFrames, kLpddrTrimIdleFrames, false);
+    expect(rel_at_60 == kBlock && heap.stats().blocks == 2 && heap.stats().reserved == 2 * kBlock,
+           "LPDDR trim: releases 4 MiB idle empty block after 60 frames when kernel_user < 24 MiB");
+
+    // Deferred OOM trim (idle_frames == 0) releases a freshly emptied 3rd block immediately.
+    p_spike = heap.alloc(1536 * 1024, 256, g_spike);
+    expect(p_spike != nullptr && heap.stats().blocks == 3, "LPDDR trim: second spike opens 3rd block");
+    heap.free(p_spike, g_spike);
+    const size_t rel_oom = heap.trim_empty_shared(SIZE_MAX, 100, /*idle_frames=*/0, /*include_upload_reserve=*/true);
+    expect(rel_oom == kBlock && heap.stats().blocks == 2,
+           "LPDDR trim: deferred OOM request releases empty block immediately");
+
+    for (auto [p, g] : pinned) heap.free(p, g);
+    expect(heap.release_empty_shared() == 2 * kBlock && be.live_bytes == 0 && be.bad_frees == 0,
+           "LPDDR trim: final cleanup succeeds");
+}
+
 }  // namespace
 
 RADICAL_TEST_MAIN() {
@@ -2501,6 +2603,8 @@ RADICAL_TEST_MAIN() {
     test_two_tier_stepdown_uses_effective_grow_bytes();
     test_flat_freelist_splits_and_coalescing();
     test_rename_would_lose_mips();
+    test_detach_empty_shared_for_oom();
+    test_lpddr_periodic_idle_trim_policy();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

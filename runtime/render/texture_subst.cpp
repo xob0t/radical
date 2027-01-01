@@ -85,10 +85,11 @@ int64_t query_c_heap_free_bytes() {
     return fn ? fn() : platform::c_heap_free_bytes();
 }
 
-// Low-C-heap decode scratch fallback thresholds: when decoding a large LZ4 texture (>= 512 KiB) while C-heap
-// headroom is tighter than texel_bytes + 8 MiB (or RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS=1), prefer the device's
+// Low-C-heap decode scratch fallback thresholds: when decoding a texture >= 256 KiB (matching Vita's
+// 256 KiB CDRAM granule and Texture2D::stream_upload's scratch threshold) while C-heap headroom is
+// tighter than heap_need + 8 MiB (or RADICAL_TEXTURE_DECODE_SCRATCH_ALWAYS=1), prefer the device's
 // temporary decode scratch memory (CDRAM on Vita) instead of allocating a large contiguous C-heap buffer.
-constexpr uint64_t kDecodeScratchMinBytes = 512 * 1024;
+constexpr uint64_t kDecodeScratchMinBytes = 256 * 1024;
 constexpr int64_t kDecodeLowHeapMargin = int64_t(8) << 20;
 
 bool decode_scratch_always() {
@@ -623,25 +624,53 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
 
     std::vector<uint8_t> texels;
     std::unique_ptr<gfx::DeviceImage> scratch_image;
-    bool tried_scratch_alloc = false;
+    bool tried_full_scratch_load = false;
+    bool tried_texel_scratch_alloc = false;
     double t1 = t0;
     double t2 = t0;
 
     enum class ScratchRead { NotUsed, Ok, Failed };
-    auto try_single_block_scratch_load = [&]() -> ScratchRead {
+    auto try_scratch_load = [&]() -> ScratchRead {
         if (!can_use_decode_scratch) return ScratchRead::NotUsed;
         if (t.codec == kCodecLz4) {
             if (t.texel_bytes == 0 || t.stored_size == 0 || t.stored_size > uint64_t(INT_MAX) ||
-                t.texel_bytes > uint64_t(INT_MAX) || t.texel_bytes > uint64_t(SIZE_MAX) - t.stored_size)
+                t.texel_bytes > uint64_t(INT_MAX))
                 return ScratchRead::NotUsed;
-            const size_t total = size_t(t.texel_bytes + t.stored_size);
-            tried_scratch_alloc = true;
-            std::unique_ptr<gfx::DeviceImage> img = dev->alloc_texture_decode_scratch(total);
-            if (!img || !img->mutable_data() || img->size() < total) return ScratchRead::NotUsed;
-            uint8_t* tail = img->mutable_data() + size_t(t.texel_bytes);
+            tried_full_scratch_load = true;
+            std::unique_ptr<gfx::DeviceImage> dst;
+            std::unique_ptr<gfx::DeviceImage> src_buf;
+            uint8_t* stored_dst = nullptr;
+            // Fast path: single combined [decoded | stored] scratch block (one kernel alloc).
+            if (t.texel_bytes <= uint64_t(SIZE_MAX) - t.stored_size) {
+                const size_t total = size_t(t.texel_bytes + t.stored_size);
+                std::unique_ptr<gfx::DeviceImage> img = dev->alloc_texture_decode_scratch(total);
+                if (img && img->mutable_data() && img->size() >= total) {
+                    dst = std::move(img);
+                    stored_dst = dst->mutable_data() + size_t(t.texel_bytes);
+                }
+            }
+            // Fallback when a single combined block doesn't fit (e.g. CDRAM fragmentation):
+            // allocate destination decoded scratch and a temporary compressed-bytes scratch
+            // separately, releasing `src_buf` immediately after LZ4 decompression.
+            if (!dst) {
+                std::unique_ptr<gfx::DeviceImage> d = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
+                if (!d || !d->mutable_data() || d->size() < size_t(t.texel_bytes)) {
+                    tried_texel_scratch_alloc = true;
+                    return ScratchRead::NotUsed;
+                }
+                std::unique_ptr<gfx::DeviceImage> s = dev->alloc_texture_decode_scratch(size_t(t.stored_size));
+                if (!s || !s->mutable_data() || s->size() < size_t(t.stored_size)) {
+                    // Destination alone fit, so leave tried_texel_scratch_alloc false in case
+                    // read_stored_bytes() succeeds on the C heap and only texel scratch is needed.
+                    return ScratchRead::NotUsed;
+                }
+                dst = std::move(d);
+                src_buf = std::move(s);
+                stored_dst = src_buf->mutable_data();
+            }
             std::string scratch_why;
             const double r0 = platform::now();
-            if (g->folder.read_into(g->containers[t.container], t.offset, t.stored_size, tail, scratch_why) !=
+            if (g->folder.read_into(g->containers[t.container], t.offset, t.stored_size, stored_dst, scratch_why) !=
                 texture_pack::ReadResult::Ok) {
                 RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(),
                        scratch_why.c_str());
@@ -653,7 +682,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
             serialize::add_this_thread_io_ns(uint64_t((t1 - r0) * 1e9));
             if (g->verify_stored) {
                 uint8_t digest[32];
-                sha256(tail, size_t(t.stored_size), digest);
+                sha256(stored_dst, size_t(t.stored_size), digest);
                 g->stored_hashes++;
                 t2 = platform::now();
                 if (std::memcmp(digest, t.sha256, 32) != 0) {
@@ -665,17 +694,18 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
             } else {
                 t2 = t1;
             }
-            const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(tail),
-                                              reinterpret_cast<char*>(img->mutable_data()),
+            const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored_dst),
+                                              reinterpret_cast<char*>(dst->mutable_data()),
                                               int(t.stored_size), int(t.texel_bytes));
+            src_buf.reset();  // Release compressed-bytes scratch immediately after decompression.
             if (n < 0 || uint64_t(n) != t.texel_bytes) {
                 RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
                        (unsigned long long)t.texel_bytes);
                 g->failed++;
                 return ScratchRead::Failed;
             }
-            img->truncate(size_t(t.texel_bytes));
-            scratch_image = std::move(img);
+            dst->truncate(size_t(t.texel_bytes));
+            scratch_image = std::move(dst);
             RLOG("texture-subst", "%s: decoded %.2f MiB via device scratch (C heap free %.1f MiB)",
                  t.asset_name.c_str(), t.texel_bytes / 1048576.0,
                  free_heap >= 0 ? free_heap / 1048576.0 : -1.0);
@@ -684,7 +714,8 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         if (t.codec == kCodecNone) {
             if (t.texel_bytes == 0 || t.stored_size != t.texel_bytes || t.texel_bytes > uint64_t(SIZE_MAX))
                 return ScratchRead::NotUsed;
-            tried_scratch_alloc = true;
+            tried_full_scratch_load = true;
+            tried_texel_scratch_alloc = true;
             std::unique_ptr<gfx::DeviceImage> img = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
             if (!img || !img->mutable_data() || img->size() < size_t(t.texel_bytes)) return ScratchRead::NotUsed;
             std::string scratch_why;
@@ -724,7 +755,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
     };
 
     if (!checked && want_scratch && can_use_decode_scratch) {
-        const ScratchRead sr = try_single_block_scratch_load();
+        const ScratchRead sr = try_scratch_load();
         if (sr == ScratchRead::Failed) return Load::Failed;
     }
 
@@ -738,8 +769,8 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
                 std::vector<uint8_t>().swap(g->seq_buf);
                 drop_prefetched(nullptr);
                 free_heap = query_c_heap_free_bytes();
-                if (can_use_decode_scratch && !tried_scratch_alloc) {
-                    const ScratchRead sr = try_single_block_scratch_load();
+                if (can_use_decode_scratch && !tried_full_scratch_load) {
+                    const ScratchRead sr = try_scratch_load();
                     if (sr == ScratchRead::Failed) return Load::Failed;
                 }
                 if (!scratch_image) {
@@ -772,8 +803,8 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
             if (kind == State::Kind::Texels) {
                 texels = std::move(stored);  // decoded ahead (stage_stored)
             } else if (t.codec == kCodecLz4) {
-                if (want_scratch && can_use_decode_scratch && !tried_scratch_alloc) {
-                    tried_scratch_alloc = true;
+                if (want_scratch && can_use_decode_scratch && !tried_texel_scratch_alloc) {
+                    tried_texel_scratch_alloc = true;
                     scratch_image = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
                     if (scratch_image &&
                         (!scratch_image->mutable_data() || scratch_image->size() < size_t(t.texel_bytes))) {
@@ -792,8 +823,8 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
                         std::vector<uint8_t>().swap(g->seq_buf);
                         drop_prefetched(nullptr);
                         free_heap = query_c_heap_free_bytes();
-                        if (can_use_decode_scratch && !tried_scratch_alloc) {
-                            tried_scratch_alloc = true;
+                        if (can_use_decode_scratch && !tried_texel_scratch_alloc) {
+                            tried_texel_scratch_alloc = true;
                             scratch_image = dev->alloc_texture_decode_scratch(size_t(t.texel_bytes));
                             if (scratch_image &&
                                 (!scratch_image->mutable_data() || scratch_image->size() < size_t(t.texel_bytes))) {

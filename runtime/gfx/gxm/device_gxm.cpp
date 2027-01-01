@@ -46,12 +46,14 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "core/env_switch.h"
 #include "core/log.h"
+#include "core/mutex.h"
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/trophy.h"
@@ -182,6 +184,8 @@ public:
         return cap_ > held_ ? cap_ - held_ : 0;
     }
 
+    void note_detached_free(size_t size) noexcept { held_ -= std::min(held_, size); }
+
 private:
     SceKernelMemBlockType type_;
     const char* name_;
@@ -197,6 +201,10 @@ public:
     uint8_t* alloc(size_t size, size_t align, size_t& got) { return heap_.alloc(size, align, got); }
     void free(uint8_t* p, size_t size) { heap_.free(p, size); }
     size_t release_empty_shared() { return heap_.release_empty_shared(); }
+    size_t detach_empty_shared(gxm::GxmHeap::DetachedBlock* out, size_t max_out) noexcept {
+        return heap_.detach_empty_shared(out, max_out);
+    }
+    void note_detached_free(size_t size) noexcept { backend_.note_detached_free(size); }
     size_t trim_empty_shared(size_t target_release_bytes, uint64_t current_frame, uint64_t idle_frames,
                              bool include_upload_reserve = false) {
         return heap_.trim_empty_shared(target_release_bytes, current_frame, idle_frames, include_upload_reserve);
@@ -839,7 +847,7 @@ public:
     const void* bound_fragment_program_for_tests() const { return state_cache_.fp; }
     int depth_heap_ = 1;  // where depth/stencil targets go: 0 CDRAM, 1 LPDDR (gxm::set_depth_memory_for_tests)
     size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
-    size_t prewarm_lpddr(size_t target_bytes) { return heaps_[1] ? heaps_[1]->prewarm(target_bytes) : 0; }
+    size_t prewarm_lpddr(size_t target_bytes);
     void collect_retired_now() { collect_retired(); }
     static constexpr size_t kCdramGranule = 256 * 1024;
     // Shared CDRAM floors reserved for live gameplay textures, render targets, and fonts
@@ -904,6 +912,7 @@ private:
         return alloc(0, size, align, !fast_only, AllocKind::Texture, !no_reclaim);
     }
     size_t query_kernel_cdram_free() const;
+    size_t query_kernel_user_free() const;
     void collect_retired();
     void* fixed_alloc(SceKernelMemBlockType type, size_t size);
     void* usse_alloc(bool vertex, size_t size, unsigned& offset);
@@ -1376,6 +1385,23 @@ private:
 GxmDevice* g_device = nullptr;
 bool g_tried = false;
 
+// Synchronization and lifetime state for non-blocking OOM reclaim of empty shared GXM LPDDR blocks.
+// All GxmDevice accesses to heaps_[1] acquire g_lpddr_mu (a 4-byte WordLock on Vita, zero kernel
+// objects). try_reclaim_empty_lpddr_for_oom() uses try_lock() only on the GXM owner thread when
+// the device is not lost, so reentrancy from inside heaps_[1] or cross-thread calls never block or
+// race with sceGxm* calls. Background threads flag g_lpddr_reclaim_requested for the next present().
+platform::Mutex g_lpddr_mu;
+Heap* g_lpddr_heap = nullptr;
+std::atomic<SceUID> g_gxm_owner_tid{-1};
+std::atomic<bool> g_gxm_lost{false};
+std::atomic<bool> g_lpddr_reclaim_requested{false};
+
+size_t GxmDevice::prewarm_lpddr(size_t target_bytes) {
+    if (!heaps_[1]) return 0;
+    std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+    return heaps_[1]->prewarm(target_bytes);
+}
+
 void* GxmDevice::fixed_alloc(SceKernelMemBlockType type, size_t size) {
     size = align_up(size, type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? 256 * 1024 : 4096);
     SceUID uid = sceKernelAllocMemBlock("radical_gxm_fixed", type, SceSize(size), nullptr);
@@ -1438,6 +1464,13 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
     // CDRAM blocks are 256 KiB-granular; heap blocks of 16 MiB, LPDDR ones of 4 MiB.
     heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, kCdramBlock, 256 * 1024, "CDRAM");
     heaps_[1] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) << 20, 4096, "LPDDR");
+    {
+        std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+        g_lpddr_heap = heaps_[1];
+    }
+    g_gxm_lost.store(false, std::memory_order_release);
+    g_lpddr_reclaim_requested.store(false, std::memory_order_release);
+    g_gxm_owner_tid.store(sceKernelGetThreadId(), std::memory_order_release);
     cdram_reclaim_cfg_.target_kernel_free = kDefaultCdramHeadroom;
     cdram_reclaim_cfg_.emergency_kernel_free = kDefaultCdramEmergencyHeadroom;
     cdram_reclaim_cfg_.min_reclaim_bytes = kProactiveReclaimMinBytes;
@@ -1676,6 +1709,12 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
 }
 
 void GxmDevice::shutdown() {
+    // Disarm OOM LPDDR reclaim before any GXM/heap teardown begins.
+    g_gxm_owner_tid.store(-1, std::memory_order_release);
+    {
+        std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+        g_lpddr_heap = nullptr;
+    }
     // Reverse order of init. Also runs after a failed init, so every step checks what exists.
     if (!skip_draws_.empty()) RLOG("gxm", "RADICAL_GXM_SKIP_DRAWS: %llu draws not submitted", (unsigned long long)skipped_draws_);
     if (cdram_reclaim_state_.proactive_triggers > 0 || cdram_reclaim_state_.oom_reclaims > 0) {
@@ -1774,6 +1813,7 @@ void GxmDevice::shutdown() {
 void GxmDevice::lose(const char* why) {
     if (lost_) return;
     lost_ = true;
+    g_gxm_lost.store(true, std::memory_order_release);
     RERROR("gxm", "GXM device lost: %s. Nothing more is drawn, and memory the GPU may still use is never reused", why);
 }
 
@@ -1996,6 +2036,14 @@ size_t GxmDevice::query_kernel_cdram_free() const {
     return kfree;
 }
 
+size_t GxmDevice::query_kernel_user_free() const {
+    SceKernelFreeMemorySizeInfo fm;
+    std::memset(&fm, 0, sizeof fm);
+    fm.size = sizeof fm;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0) return gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user));
+    return SIZE_MAX;
+}
+
 Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind, bool allow_reclaim) {
     collect_retired();
     Allocation a;
@@ -2053,10 +2101,20 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
         }
         if (p) return record(p, 0);
     } else {
-        if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) return record(p, heap);
+        uint8_t* p = nullptr;
+        {
+            std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+            p = heaps_[heap]->alloc(size, align, got);
+        }
+        if (p) return record(p, heap);
     }
     if (fallback && heap == 0) {
-        if (uint8_t* p = heaps_[1]->alloc(size, align, got)) {
+        uint8_t* p = nullptr;
+        {
+            std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+            p = heaps_[1]->alloc(size, align, got);
+        }
+        if (p) {
             if (kind == AllocKind::Texture) {
                 RWARN_ONCE("gxm", "CDRAM is full: textures go to LPDDR from now on (%zu KiB)", size >> 10);
                 static const bool mem_log = [] {
@@ -2065,7 +2123,11 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
                 }();
                 if (lpddr_spill_logs_ < (mem_log ? size_t(256) : size_t(8))) {
                     const gxm::HeapStats cs = heaps_[0]->stats();
-                    const gxm::HeapStats ls = heaps_[1]->stats();
+                    gxm::HeapStats ls;
+                    {
+                        std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+                        ls = heaps_[1]->stats();
+                    }
                     const gxm::FreeMemory fm = gxm::free_memory();
                     RLOG("gxm",
                          "LPDDR spill #%zu: req %.1f KiB (got %.1f KiB); CDRAM used %.1f/%.1f MiB (%zu blks, heap_free %.1f, "
@@ -2099,7 +2161,12 @@ void GxmDevice::free_now(Allocation a) {
     } else if (a.kind == AllocKind::Buffer) {
         buffer_bytes_ -= a.size;
     }
-    heaps_[a.heap]->free(a.ptr, a.size);
+    if (a.heap == 1) {
+        std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+        heaps_[1]->free(a.ptr, a.size);
+    } else {
+        heaps_[a.heap]->free(a.ptr, a.size);
+    }
 }
 
 void GxmDevice::retire(Allocation a, uint64_t scene) {
@@ -5341,6 +5408,33 @@ void GxmDevice::present(int vsync) {
             }
         }
     }
+    if (heaps_[1]) {
+        const bool oom_requested = g_lpddr_reclaim_requested.exchange(false, std::memory_order_acq_rel);
+        size_t released = 0;
+        size_t kfree_user = SIZE_MAX;
+        {
+            std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+            heaps_[1]->set_frame(frame_index_);
+            if (heaps_[1]->has_empty_shared()) {
+                kfree_user = query_kernel_user_free();
+                if (oom_requested) {
+                    released = heaps_[1]->trim_empty_shared(SIZE_MAX, frame_index_, /*idle_frames=*/0,
+                                                            /*include_upload_reserve=*/true);
+                } else if (kfree_user < gxm::kLpddrTrimUserHeadroom) {
+                    const size_t need = gxm::kLpddrTrimUserHeadroom - kfree_user;
+                    released = heaps_[1]->trim_empty_shared(need, frame_index_, gxm::kLpddrTrimIdleFrames,
+                                                            /*include_upload_reserve=*/false);
+                }
+            }
+        }
+        if (released > 0) {
+            const size_t kfree_after = query_kernel_user_free();
+            RLOG("gxm",
+                 "LPDDR headroom trim released %.1f MiB of empty shared block(s) (kernel user free %.1f -> %.1f MiB)",
+                 double(released) / 1048576.0, kfree_user == SIZE_MAX ? -1.0 : double(kfree_user) / 1048576.0,
+                 kfree_after == SIZE_MAX ? -1.0 : double(kfree_after) / 1048576.0);
+        }
+    }
     bind(c, d);
     viewport_ = vp;
 }
@@ -5757,7 +5851,10 @@ void GxmDevice::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush
 gxm::MemoryStats GxmDevice::stats() const {
     gxm::MemoryStats s;
     if (heaps_[0]) s.cdram = heaps_[0]->stats();
-    if (heaps_[1]) s.lpddr = heaps_[1]->stats();
+    if (heaps_[1]) {
+        std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+        s.lpddr = heaps_[1]->stats();
+    }
     s.fixed = fixed_bytes_;
     s.buffers = buffer_bytes_ + transient_mem_.size;
     s.textures = texture_bytes_;
@@ -5782,10 +5879,18 @@ gxm::MemoryStats GxmDevice::stats() const {
 }
 
 void GxmDevice::log_heap_layout(const char* when) const {
-    auto dump = [&](const Heap* h) {
+    auto dump = [&](const Heap* h, bool lock_lpddr) {
         if (!h) return;
-        const gxm::HeapStats st = h->stats();
-        const auto infos = h->block_infos();
+        gxm::HeapStats st;
+        std::vector<gxm::GxmHeap::BlockInfo> infos;
+        if (lock_lpddr) {
+            std::lock_guard<platform::Mutex> lk(g_lpddr_mu);
+            st = h->stats();
+            infos = h->block_infos();
+        } else {
+            st = h->stats();
+            infos = h->block_infos();
+        }
         std::string line;
         for (size_t i = 0; i < infos.size(); i++) {
             const auto& b = infos[i];
@@ -5810,8 +5915,8 @@ void GxmDevice::log_heap_layout(const char* when) const {
          retired_.size(), double(fm.heap_cdram) / 1048576.0, double(fm.kernel_cdram) / 1048576.0,
          double(fm.cdram_for_textures) / 1048576.0, double(fm.heap_lpddr) / 1048576.0,
          double(fm.kernel_user) / 1048576.0);
-    dump(heaps_[0]);
-    dump(heaps_[1]);
+    dump(heaps_[0], false);
+    dump(heaps_[1], true);
 }
 
 // Textures and buffers give their memory back through the device, once no draw reads it.
@@ -5915,6 +6020,44 @@ FreeMemory free_memory() {
 
 size_t prewarm_cdram(size_t target_bytes) { return g_device ? g_device->prewarm_cdram(target_bytes) : 0; }
 size_t prewarm_lpddr(size_t target_bytes) { return g_device ? g_device->prewarm_lpddr(target_bytes) : 0; }
+
+size_t try_reclaim_empty_lpddr_for_oom() noexcept {
+    if (g_gxm_lost.load(std::memory_order_acquire)) return 0;
+    const SceUID owner = g_gxm_owner_tid.load(std::memory_order_acquire);
+    if (owner < 0) return 0;
+    if (sceKernelGetThreadId() != owner) {
+        // Never invoke sceGxmUnmapMemory concurrently from a non-GXM thread; request immediate
+        // empty-block trimming on the owner thread's next present().
+        g_lpddr_reclaim_requested.store(true, std::memory_order_release);
+        return 0;
+    }
+
+    constexpr size_t kBatch = 16;
+    GxmHeap::DetachedBlock batch[kBatch];
+    size_t total_freed = 0;
+    for (;;) {
+        size_t count = 0;
+        {
+            std::unique_lock<platform::Mutex> lk(g_lpddr_mu, std::try_to_lock);
+            if (!lk.owns_lock() || !g_lpddr_heap || g_gxm_lost.load(std::memory_order_acquire)) break;
+            count = g_lpddr_heap->detach_empty_shared(batch, kBatch);
+            if (count == 0) break;
+            size_t batch_bytes = 0;
+            for (size_t i = 0; i < count; ++i) batch_bytes += batch[i].size;
+            g_lpddr_heap->note_detached_free(batch_bytes);
+        }
+        // Unmap, return kernel USER_RW memblocks, and delete Block metadata strictly outside g_lpddr_mu
+        // without allocating, taking the log lock, or touching non-atomic frame counters.
+        for (size_t i = 0; i < count; ++i) {
+            sceGxmUnmapMemory(batch[i].handle.base);
+            sceKernelFreeMemBlock(SceUID(batch[i].handle.uid));
+            total_freed += batch[i].size;
+            GxmHeap::destroy_detached(batch[i]);
+        }
+        if (count < kBatch) break;
+    }
+    return total_freed;
+}
 
 void collect_retired_memory() {
     if (g_device) g_device->collect_retired_now();

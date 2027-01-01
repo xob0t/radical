@@ -99,6 +99,12 @@ inline size_t clamp_kernel_free_bytes(uint32_t raw) {
 // blocks and bypass the shared heap. Empty shared blocks remain reclaimable for GXM allocations.
 size_t prewarm_cdram(size_t target_bytes);
 size_t prewarm_lpddr(size_t target_bytes);
+// Strictly non-blocking, zero-allocation reclaim of empty shared GXM LPDDR blocks for OOM
+// handlers (operator new / Boehm GC kernel-memblock OOM). Only unmaps and frees blocks when called
+// on the GXM owner thread with the LPDDR heap lock uncontended (try_lock) and the device not lost;
+// calls from other threads flag a deferred trim for the next present() and return 0 so GXM syscalls
+// never run concurrently across threads. Returns kernel user bytes reclaimed (0 if none or skipped).
+size_t try_reclaim_empty_lpddr_for_oom() noexcept;
 
 // Per-frame GPU figures for the probes: how long the CPU waited for the GPU (fences, read-back,
 // finish) since the last call.
