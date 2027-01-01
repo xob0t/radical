@@ -2280,6 +2280,43 @@ namespace RadicalBridgeTest
             if (Type.GetType("RadicalBridgeTest.IndexOuter+NoSuchNested") != null) return 63;
             if (self.GetType("RadicalBridgeTest.IndexOuter+IndexMid+IndexInner") != typeof(IndexOuter.IndexMid.IndexInner)) return 64;
 
+            // 5. Compact sorted forwarder lookup (mscorlib -> System.Private.CoreLib) + miss + case-insensitive.
+            if (Type.GetType("System.Int32, mscorlib") != typeof(int)) return 70;
+            if (Type.GetType("System.Collections.Generic.List`1, mscorlib") != typeof(List<>)) return 71;
+            if (Type.GetType("system.int32, mscorlib", false, true) != typeof(int)) return 72;
+            if (Type.GetType("System.NoSuchForwardedType, mscorlib") != null) return 73;
+
+            // 6. Open-addressed String.Intern / String.IsInterned: empty string, miss/hit identity,
+            //    rehash past initial capacity (64 -> 512), and GC survival under incremental barriers.
+            string emptyDyn = new string(new char[0]);
+            string emptyInterned = string.Intern(emptyDyn);
+            if (!object.ReferenceEquals(string.IsInterned(""), emptyInterned)) return 80;
+            if (!object.ReferenceEquals(string.Intern(new string(new char[0])), emptyInterned)) return 81;
+
+            const int internCount = 320;
+            string[] sampleRefs = new string[16];
+            for (int i = 0; i < internCount; i++)
+            {
+                char[] chars = ("compact_intern_" + i.ToString()).ToCharArray();
+                string fresh = new string(chars);
+                if (string.IsInterned(fresh) != null) return 82;
+                string pinned = string.Intern(fresh);
+                if (!object.ReferenceEquals(pinned, fresh)) return 83;
+                if (i < sampleRefs.Length) sampleRefs[i] = pinned;
+            }
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            for (int i = 0; i < internCount; i++)
+            {
+                char[] chars = ("compact_intern_" + i.ToString()).ToCharArray();
+                string copy = new string(chars);
+                string found = string.IsInterned(copy);
+                if (found == null) return 84;
+                if (!object.ReferenceEquals(string.Intern(copy), found)) return 85;
+                if (i < sampleRefs.Length && !object.ReferenceEquals(found, sampleRefs[i])) return 86;
+            }
+
             return 0;
         }
     }

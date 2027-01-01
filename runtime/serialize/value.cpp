@@ -194,7 +194,7 @@ void format_scalar(std::string& out, const TypeTree& t, const Value& v) {
     case Value::Kind::Float: format_float(out, v.f, t.nodes[v.node].prim == Prim::Double); break;
     case Value::Kind::String: escape(out, v.s); break;
     case Value::Kind::Bytes:
-        std::snprintf(buf, sizeof buf, "bytes:%zu:", v.s.size());
+        std::snprintf(buf, sizeof buf, "bytes:%llu:", static_cast<unsigned long long>(v.s.size()));
         out += buf;
         std::snprintf(buf, sizeof buf, "%08x", crc32(v.s.data(), v.s.size()));
         out += buf;

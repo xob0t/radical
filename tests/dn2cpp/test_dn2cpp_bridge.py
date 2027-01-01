@@ -538,6 +538,12 @@ def check_bridge(p, csc, roslyn_csc, cli, fw, work, runtime_build):
     #     trimmed generic hierarchies), reusing rt_build.
     check_trimmed_open_generic_assignability(p, roslyn_csc, cli, fw, work, rt_build, env)
 
+    # 5d. Direct C++ runtime unit probe against libdn2cpp_runtime.a + libdn2cpp_gc.a covering
+    #     compact sorted registry/forwarder indexes (including empty tables & UnityEngine facade),
+    #     lazy constraint declarations (single/multi registration, last-write-wins), and the
+    #     open-addressed Dn2CppStringInternPool.
+    check_compact_runtime_probe(p, work, rt_build)
+
     # 6. Verify the binary file produced by BinaryFormatter parses cleanly with Radical's MS-NRBF reader!
     if not bf_file.is_file():
         sys.exit(f"FAIL: BinaryFormatter test did not write {bf_file}")
@@ -1287,6 +1293,38 @@ namespace TrimmedOpenGenericApp
     if out != "TRIMMED_OPEN_GENERIC_OK":
         sys.exit(f"FAIL (trimmed-open-generic): got {out!r}, stderr={res.stderr!r}")
     print("trimmed open generic assignability + sibling hierarchy checks OK")
+
+
+def check_compact_runtime_probe(p, work, rt_build):
+    """Direct C++ unit probe against the patched libdn2cpp_runtime.a + libdn2cpp_gc.a."""
+    probe_dir = work / "compact-runtime-probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_src = ROOT / "tests" / "dn2cpp" / "compact_runtime_probe.cpp"
+    common_flags = [
+        "-std=gnu++17", "-O1", "-fexceptions", "-Wno-invalid-offsetof",
+        "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
+        f"-I{p.dn2cpp / 'runtime' / 'core'}",
+        f"-I{p.dn2cpp / 'third_party' / 'bdwgc-upstream' / 'include'}",
+    ]
+    link_libs = [
+        rt_build / "libdn2cpp_runtime.a",
+        rt_build / "libdn2cpp_gc.a",
+        "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
+        "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
+        "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
+    ]
+    for label, extra_defs, want_marker in (
+        ("populated", [], "COMPACT_RUNTIME_PROBE_OK"),
+        ("empty", ["-DTEST_EMPTY_TABLES=1"], "COMPACT_RUNTIME_PROBE_EMPTY_OK"),
+    ):
+        exe = probe_dir / f"compact_runtime_probe_{label}.exe"
+        run(["g++", *common_flags, *extra_defs, probe_src, "-static-libgcc", "-static-libstdc++",
+             "-o", exe, *link_libs],
+            f"g++ compact_runtime_probe ({label})", 600)
+        res = run([exe], f"compact_runtime_probe ({label})", 120)
+        if want_marker not in res.stdout:
+            sys.exit(f"FAIL (compact_runtime_probe {label}): missing {want_marker}\n{res.stdout}\n{res.stderr}")
+    print("compact dn2cpp runtime probe (populated + empty tables, constraints, string intern) OK")
 
 
 if __name__ == "__main__":

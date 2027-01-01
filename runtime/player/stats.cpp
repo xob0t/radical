@@ -836,11 +836,14 @@ void log_memory(const char* when) {
     const HeapBytes particle_mesh_shapes = particles::mesh_shape_cache_memory();
     const HeapBytes particle_cfg_cache = particles::system_config_cache_memory();
     const particles::SystemConfigCacheStats particle_cfg_stats = particles::system_config_cache_stats();
+    RadicalDn2CppBridgeMemoryStats dn2cpp_bridge{};
+    if (il2cpp::radical_dn2cpp_bridge_memory_stats) il2cpp::radical_dn2cpp_bridge_memory_stats(&dn2cpp_bridge);
     anim_mem.pools = anim::pool_memory_bytes();
     shader_mem.frame_cache = render::frame_shader_cache_memory();
     const size_t tables_cost = ptm.find_index.cost + ptm.script_lists.cost + first_use_list.cost + physics_steps.cost +
                                p2d_world.heap.cost + particle_plays.cost + particle_mesh_shapes.cost +
-                               particle_cfg_cache.cost + anim_mem.pools.cost + shader_mem.frame_cache.cost;
+                               particle_cfg_cache.cost + anim_mem.pools.cost + shader_mem.frame_cache.cost +
+                               static_cast<size_t>(dn2cpp_bridge.total_bytes);
     const double db_cache_structs_mib = mib(double(dbm.cached_structs.cost));
     const double db_cache_raw_mib = mib(double(dbm.cached_raw_blobs.cost));
     const double asset_tables_mib = mib(double(atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.exec_order.cost));
@@ -892,6 +895,7 @@ void log_memory(const char* when) {
          "particle_seed_plays %.2f MiB, particle_cfg_cache %.2f MiB (%zu live, %llu hits/%llu misses), "
          "anim_subsystems %.2f MiB (runtimes %.2f/%zu, bind_caches %.2f/%zu, timelines %.2f/%zu, ctrl_plans %.2f/%zu, pools %.2f), "
          "shader_subsystems %.2f MiB (shader_data %.2f/%zu, mat_pass_caches %.2f/%zu, frame_cache %.2f), "
+         "dn2cpp_bridge %.2f MiB (classes %.2f/%u+%u, tables %.2f, members %.2f/%u+%u, dyn %.2f, icalls %.2f, %llu blks), "
          "audio bank headers %.2f MiB (%zu banks), reverb delays %.2f MiB",
          when, mib(double(first_use_list.cost)), mib(double(ptm.find_index.cost)), mib(double(ptm.script_lists.cost)),
          mib(double(physics_steps.cost)), mib(double(p2d_world.heap.cost)), p2d_world.bodies, p2d_world.fixtures,
@@ -906,7 +910,13 @@ void log_memory(const char* when) {
          mib(double(shader_mem.shader_data.cost + shader_mem.material_caches.cost + shader_mem.frame_cache.cost)),
          mib(double(shader_mem.shader_data.cost)), shader_mem.shader_data_count,
          mib(double(shader_mem.material_caches.cost)), shader_mem.material_cache_count,
-         mib(double(shader_mem.frame_cache.cost)), mib(double(aum.fsb5_bank_bytes)), aum.fsb5_banks,
+         mib(double(shader_mem.frame_cache.cost)), mib(double(dn2cpp_bridge.total_bytes)),
+         mib(double(dn2cpp_bridge.static_classes_bytes)), dn2cpp_bridge.static_class_count,
+         dn2cpp_bridge.dynamic_class_count, mib(double(dn2cpp_bridge.static_tables_bytes)),
+         mib(double(dn2cpp_bridge.lazy_members_bytes)), dn2cpp_bridge.loaded_field_classes,
+         dn2cpp_bridge.loaded_method_classes, mib(double(dn2cpp_bridge.dynamic_meta_bytes)),
+         mib(double(dn2cpp_bridge.icalls_bytes)), (unsigned long long)dn2cpp_bridge.total_blocks,
+         mib(double(aum.fsb5_bank_bytes)), aum.fsb5_banks,
          mib(double(aum.reverb_bytes)));
 
     std::vector<std::pair<ClassID, HeapBytes>> ranked(class_bytes.begin(), class_bytes.end());
@@ -919,8 +929,11 @@ void log_memory(const char* when) {
         const HeapBytes& hb = ranked[i].second;
         const int n = count[cid];
         char entry[128];
-        std::snprintf(entry, sizeof entry, "%s%s %d (%.2f MiB, %.0f B/obj, %zu blks)", i ? ", " : "",
-                      class_id_name(cid), n, mib(double(hb.cost)), n > 0 ? double(hb.cost) / double(n) : 0.0, hb.blocks);
+        // Avoid C99 %zu in direct std::snprintf: vitasdk newlib printf prints literal "zu"
+        // (RLOG rewrites %zu through portable_format(), direct std::snprintf does not).
+        std::snprintf(entry, sizeof entry, "%s%s %d (%.2f MiB, %.0f B/obj, %llu blks)", i ? ", " : "",
+                      class_id_name(cid), n, mib(double(hb.cost)), n > 0 ? double(hb.cost) / double(n) : 0.0,
+                      static_cast<unsigned long long>(hb.blocks));
         cls_line += entry;
     }
     RLOG("mem", "%s classes: %s", when, cls_line.c_str());

@@ -43,6 +43,22 @@ typedef const Il2CppNativeChar* (*Il2CppSetFindPlugInCallback)(const Il2CppNativ
 typedef void (*Il2CppLogCallback)(const char*);
 typedef void* Il2CppGCHandle;
 
+// Read-only C-heap memory breakdown reported by optional hook radical_dn2cpp_bridge_memory_stats
+// (zeroed when running against a shipped Unity libil2cpp GameAssembly.dll).
+struct RadicalDn2CppBridgeMemoryStats {
+    uint64_t static_classes_bytes;
+    uint64_t static_tables_bytes;
+    uint64_t lazy_members_bytes;
+    uint64_t dynamic_meta_bytes;
+    uint64_t icalls_bytes;
+    uint64_t total_bytes;
+    uint64_t total_blocks;
+    uint32_t static_class_count;
+    uint32_t dynamic_class_count;
+    uint32_t loaded_field_classes;
+    uint32_t loaded_method_classes;
+};
+
 // METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL, from ECMA-335 II.23.1.11.
 constexpr uint32_t kMethodImplInternalCall = 0x1000;
 // FIELD_ATTRIBUTE_STATIC, ECMA-335 II.23.1.5.
@@ -204,7 +220,9 @@ enum Il2CppTypeEnum : int {
     X(void*, radical_method_direct_bool0, (const MethodInfo* method), false)                         \
     X(Il2CppException*, radical_invoke_direct_bool0, (void* fn, Il2CppObject* self, bool* out_result), false) \
     X(void*, radical_method_direct_obj0, (const MethodInfo* method), false)                          \
-    X(Il2CppException*, radical_invoke_direct_obj0, (void* fn, Il2CppObject* self, Il2CppObject** out_result), false)
+    X(Il2CppException*, radical_invoke_direct_obj0, (void* fn, Il2CppObject* self, Il2CppObject** out_result), false) \
+    /* optional backend hook (dn2cpp): C-heap memory breakdown of the bridge's metadata tables */    \
+    X(void, radical_dn2cpp_bridge_memory_stats, (RadicalDn2CppBridgeMemoryStats* out), false)
 
 namespace il2cpp {
 

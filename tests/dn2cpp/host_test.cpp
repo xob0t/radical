@@ -1279,6 +1279,27 @@ int main(int argc, char** argv) {
         std::printf("ECMA-335 pseudo-custom attributes checks OK\n");
     }
 
+    // 17. dn2cpp bridge C-heap memory stats export.
+    {
+        CHECK(il2cpp::radical_dn2cpp_bridge_memory_stats != nullptr,
+              "radical_dn2cpp_bridge_memory_stats exported by dn2cpp bridge");
+        RadicalDn2CppBridgeMemoryStats ms{};
+        il2cpp::radical_dn2cpp_bridge_memory_stats(&ms);
+        CHECK(ms.static_class_count > 0 && ms.static_classes_bytes > 0,
+              "bridge memory stats reports non-zero static classes");
+        CHECK(ms.static_tables_bytes > 0 && ms.lazy_members_bytes > 0 && ms.icalls_bytes > 0,
+              "bridge memory stats reports non-zero static tables, lazy members, and icalls");
+        CHECK(ms.loaded_field_classes > 0 && ms.loaded_method_classes > 0,
+              "bridge memory stats tracks loaded field and method classes");
+        CHECK(ms.total_bytes == ms.static_classes_bytes + ms.static_tables_bytes + ms.lazy_members_bytes +
+                                    ms.dynamic_meta_bytes + ms.icalls_bytes,
+              "bridge memory stats total_bytes equals sum of subcategories");
+        CHECK(ms.total_blocks > 0, "bridge memory stats total_blocks > 0");
+        std::printf("Bridge C-heap memory stats OK (total=%.2f KiB, %llu blks, %u+%u classes)\n",
+                    double(ms.total_bytes) / 1024.0, (unsigned long long)ms.total_blocks,
+                    ms.static_class_count, ms.dynamic_class_count);
+    }
+
     std::printf("DN2CPP_RADICAL_HOST_TEST_OK ret=%d report=%s exc=%s\n", ret, g_last_report.c_str(), exc_buf);
     return 0;
 }

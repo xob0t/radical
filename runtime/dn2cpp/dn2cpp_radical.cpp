@@ -128,13 +128,17 @@ struct Il2CppClass {
     // Cached SZ-array allocation plan for il2cpp_array_new(this, length):
     // 0 = uncached, 1 = ref, 2 = i4, 3 = struct (GC-scanned), 4 = pod (atomic), 5 = fallback.
     const Dn2CppTypeInfo* sz_array_ti = nullptr;
+    // Lazy field/method arrays: null until first query (counts live in desc->field_count / method_count).
+    std::unique_ptr<FieldInfo[]> fields;
+    std::unique_ptr<MethodInfo[]> methods;
     int32_t sz_array_elem_size = 0;
     std::atomic<bool> fields_loaded{false};
     std::atomic<bool> methods_loaded{false};
     std::atomic<uint8_t> sz_array_kind{0};
-    std::vector<FieldInfo> fields;
-    std::vector<MethodInfo> methods;
 };
+
+static_assert(sizeof(Il2CppClass) == (sizeof(void*) == 4 ? 64u : 120u),
+              "Keep Il2CppClass compact (14 pointers + 8 bytes; no embedded std::vector)");
 
 namespace {
 
@@ -230,6 +234,49 @@ std::unordered_map<std::string_view, Il2CppClass*> g_dyn_name_to_class;
 std::unordered_map<const RadicalTypeDesc*, Il2CppType*> g_dyn_td_to_type;
 
 std::atomic<bool> g_tables_ready{false};
+
+// O(1) accounting for lazily allocated FieldInfo[] / MethodInfo[] arrays (guarded by g_meta_mu).
+uint64_t g_loaded_field_bytes = 0;
+uint64_t g_loaded_method_bytes = 0;
+uint32_t g_loaded_field_classes = 0;
+uint32_t g_loaded_method_classes = 0;
+
+struct BridgeHeap {
+    uint64_t cost = 0;
+    uint64_t blocks = 0;
+
+    static uint64_t block_cost(size_t n) { return n ? static_cast<uint64_t>((n + 8 + 15) & ~size_t(15)) : 0; }
+    void add(size_t n) {
+        if (!n) return;
+        blocks++;
+        cost += block_cost(n);
+    }
+    void add_repeated(size_t count, size_t n) {
+        if (!count || !n) return;
+        blocks += count;
+        cost += static_cast<uint64_t>(count) * block_cost(n);
+    }
+    void add_string(const std::string& s) {
+        if (s.capacity() > 15) add(s.capacity() + 1);
+    }
+    template <typename V>
+    void add_vector(const V& v) {
+        add(v.capacity() * sizeof(typename V::value_type));
+    }
+    template <typename C>
+    void add_unordered(const C& c) {
+        add_repeated(c.size(), sizeof(void*) + sizeof(size_t) + sizeof(typename C::value_type));
+        if (c.bucket_count() > 1) add(c.bucket_count() * sizeof(void*));
+    }
+};
+
+inline uint32_t class_field_count(const Il2CppClass* k) {
+    return (k && k->fields && k->desc) ? k->desc->field_count : 0u;
+}
+
+inline uint32_t class_method_count(const Il2CppClass* k) {
+    return (k && k->methods && k->desc) ? k->desc->method_count : 0u;
+}
 
 inline bool is_main_thread() {
 #if defined(__vita__)
@@ -657,13 +704,16 @@ void build_tables() {
             &dn2cpp_string_type, &dn2cpp_intptr_type, &dn2cpp_uintptr_type,
             &dn2cpp_object_type, &dn2cpp_type_type,
         };
+        bool corlib_grew = false;
         for (const Dn2CppTypeInfo* bti : builtins) {
             Il2CppClass* bk = class_from_ti(bti);
             if (bk && !bk->image) {
                 bk->image = corlib;
                 corlib->classes.push_back(bk);
+                corlib_grew = true;
             }
         }
+        if (corlib_grew) corlib->classes.shrink_to_fit();
     }
 
     // Pass 3: wire parents, declaring types, and type descriptors.
@@ -689,13 +739,16 @@ void ensure_fields(Il2CppClass* k) {
     if (k->fields_loaded.load(std::memory_order_relaxed)) return;
     const RadicalClassDesc* cd = k->desc;
     if (cd && cd->field_count > 0 && cd->fields) {
-        k->fields.resize(cd->field_count);
+        auto arr = std::make_unique<FieldInfo[]>(cd->field_count);
         for (uint32_t fi = 0; fi < cd->field_count; ++fi) {
             const RadicalFieldDesc* fd = &cd->fields[fi];
-            k->fields[fi].desc = fd;
-            k->fields[fi].parent = k;
-            k->fields[fi].type = type_from_desc(fd->type);
+            arr[fi].desc = fd;
+            arr[fi].parent = k;
+            arr[fi].type = type_from_desc(fd->type);
         }
+        k->fields = std::move(arr);
+        g_loaded_field_bytes += BridgeHeap::block_cost(size_t(cd->field_count) * sizeof(FieldInfo));
+        g_loaded_field_classes++;
     }
     k->fields_loaded.store(true, std::memory_order_release);
 }
@@ -706,11 +759,14 @@ void ensure_methods(Il2CppClass* k) {
     if (k->methods_loaded.load(std::memory_order_relaxed)) return;
     const RadicalClassDesc* cd = k->desc;
     if (cd && cd->method_count > 0 && cd->methods) {
-        k->methods.resize(cd->method_count);
+        auto arr = std::make_unique<MethodInfo[]>(cd->method_count);
         for (uint32_t mi = 0; mi < cd->method_count; ++mi) {
-            k->methods[mi].desc = &cd->methods[mi];
-            k->methods[mi].klass = k;
+            arr[mi].desc = &cd->methods[mi];
+            arr[mi].klass = k;
         }
+        k->methods = std::move(arr);
+        g_loaded_method_bytes += BridgeHeap::block_cost(size_t(cd->method_count) * sizeof(MethodInfo));
+        g_loaded_method_classes++;
     }
     k->methods_loaded.store(true, std::memory_order_release);
 }
@@ -1382,8 +1438,9 @@ RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_from_name(const Il2CppImage* ima
 RADICAL_DN2CPP_EXPORT const MethodInfo* il2cpp_class_get_methods(Il2CppClass* klass, void** iter) {
     if (!klass || !iter) return nullptr;
     ensure_methods(klass);
+    const uint32_t count = class_method_count(klass);
     uintptr_t idx = reinterpret_cast<uintptr_t>(*iter);
-    if (idx >= klass->methods.size()) return nullptr;
+    if (idx >= count) return nullptr;
     *iter = reinterpret_cast<void*>(idx + 1);
     return &klass->methods[idx];
 }
@@ -1392,7 +1449,9 @@ RADICAL_DN2CPP_EXPORT const MethodInfo* il2cpp_class_get_method_from_name(Il2Cpp
     if (!klass || !name) return nullptr;
     for (Il2CppClass* cur = klass; cur; cur = cur->parent) {
         ensure_methods(cur);
-        for (const MethodInfo& m : cur->methods) {
+        const uint32_t count = class_method_count(cur);
+        for (uint32_t i = 0; i < count; ++i) {
+            const MethodInfo& m = cur->methods[i];
             if (std::strcmp(m.desc->name, name) == 0 &&
                 (argc < 0 || static_cast<int>(m.desc->param_count) == argc)) {
                 return &m;
@@ -1405,8 +1464,9 @@ RADICAL_DN2CPP_EXPORT const MethodInfo* il2cpp_class_get_method_from_name(Il2Cpp
 RADICAL_DN2CPP_EXPORT FieldInfo* il2cpp_class_get_fields(Il2CppClass* klass, void** iter) {
     if (!klass || !iter) return nullptr;
     ensure_fields(klass);
+    const uint32_t count = class_field_count(klass);
     uintptr_t idx = reinterpret_cast<uintptr_t>(*iter);
-    if (idx >= klass->fields.size()) return nullptr;
+    if (idx >= count) return nullptr;
     *iter = reinterpret_cast<void*>(idx + 1);
     return &klass->fields[idx];
 }
@@ -1415,7 +1475,9 @@ RADICAL_DN2CPP_EXPORT FieldInfo* il2cpp_class_get_field_from_name(Il2CppClass* k
     if (!klass || !name) return nullptr;
     for (Il2CppClass* cur = klass; cur; cur = cur->parent) {
         ensure_fields(cur);
-        for (FieldInfo& f : cur->fields) {
+        const uint32_t count = class_field_count(cur);
+        for (uint32_t i = 0; i < count; ++i) {
+            FieldInfo& f = cur->fields[i];
             if (std::strcmp(f.desc->name, name) == 0) return &f;
         }
     }
@@ -2328,6 +2390,81 @@ RADICAL_DN2CPP_EXPORT int32_t radical_gc_set_rate(int32_t rate) {
     (void)rate;
     return 0;
 #endif
+}
+
+RADICAL_DN2CPP_EXPORT void radical_dn2cpp_bridge_memory_stats(RadicalDn2CppBridgeMemoryStats* out) {
+    if (!out) return;
+    std::memset(out, 0, sizeof(*out));
+
+    BridgeHeap h_static_classes;
+    BridgeHeap h_static_tables;
+    BridgeHeap h_lazy_members;
+    BridgeHeap h_dynamic;
+    BridgeHeap h_icalls;
+
+    {
+        std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
+        if (g_static_classes && g_static_class_count > 0) {
+            h_static_classes.add(g_static_class_count * sizeof(Il2CppClass));
+        }
+        out->static_class_count = static_cast<uint32_t>(g_static_class_count);
+
+        h_static_tables.add_vector(g_static_ti_to_class);
+        h_static_tables.add_vector(g_static_name_to_class);
+        h_static_tables.add_vector(g_static_td_to_type);
+        h_static_tables.add_vector(g_images);
+        h_static_tables.add_vector(g_assemblies);
+        h_static_tables.add_repeated(g_images.size(), sizeof(Il2CppImage));
+        h_static_tables.add_repeated(g_assemblies.size(), sizeof(Il2CppAssembly));
+        for (const Il2CppImage* img : g_images) {
+            if (!img) continue;
+            h_static_tables.add_vector(img->classes);
+            if (img->class_index_ready.load(std::memory_order_acquire)) {
+                h_static_tables.add_vector(img->class_index);
+            }
+        }
+
+        h_lazy_members.cost = g_loaded_field_bytes + g_loaded_method_bytes;
+        h_lazy_members.blocks = static_cast<uint64_t>(g_loaded_field_classes) + g_loaded_method_classes;
+        out->loaded_field_classes = g_loaded_field_classes;
+        out->loaded_method_classes = g_loaded_method_classes;
+
+        // std::deque allocates fixed chunks (~512 B or 1 element if larger) plus a small map array.
+        auto add_deque = [&](size_t count, size_t elem_size) {
+            if (!count) return;
+            const size_t per_chunk = elem_size < 512 ? (512 / elem_size) : 1;
+            const size_t chunks = (count + per_chunk - 1) / per_chunk;
+            h_dynamic.add_repeated(chunks, per_chunk * elem_size);
+        };
+        add_deque(g_dyn_classes.size(), sizeof(Il2CppClass));
+        add_deque(g_dyn_class_data.size(), sizeof(DynamicClassData));
+        add_deque(g_dyn_types.size(), sizeof(Il2CppType));
+        for (const DynamicClassData& d : g_dyn_class_data) {
+            h_dynamic.add_string(d.ns);
+            h_dynamic.add_string(d.name);
+            h_dynamic.add_string(d.full_name);
+        }
+        h_dynamic.add_unordered(g_dyn_ti_to_class);
+        h_dynamic.add_unordered(g_dyn_name_to_class);
+        h_dynamic.add_unordered(g_dyn_td_to_type);
+        h_dynamic.add_unordered(g_array_classes);
+        out->dynamic_class_count = static_cast<uint32_t>(g_dyn_classes.size());
+    }
+
+    {
+        std::lock_guard<radical::platform::Mutex> lk(g_icall_mu);
+        h_icalls.add_unordered(g_icalls);
+        for (const auto& kv : g_icalls) h_icalls.add_string(kv.first);
+    }
+
+    out->static_classes_bytes = h_static_classes.cost;
+    out->static_tables_bytes = h_static_tables.cost;
+    out->lazy_members_bytes = h_lazy_members.cost;
+    out->dynamic_meta_bytes = h_dynamic.cost;
+    out->icalls_bytes = h_icalls.cost;
+    out->total_bytes = h_static_classes.cost + h_static_tables.cost + h_lazy_members.cost + h_dynamic.cost + h_icalls.cost;
+    out->total_blocks =
+        h_static_classes.blocks + h_static_tables.blocks + h_lazy_members.blocks + h_dynamic.blocks + h_icalls.blocks;
 }
 
 // The attributes `klass` itself declares (not inherited) that are `attr_class` or derive from it, over dn2cpp's
