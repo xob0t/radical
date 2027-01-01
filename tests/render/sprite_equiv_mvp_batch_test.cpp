@@ -706,6 +706,11 @@ void test_end_to_end_sprite_batching(TestDevice& dev) {
     // 1. Cloned identical materials with glstate_matrix_mvp shader batch into 1 dynamic draw call!
     set_sprite_extended_batch_for_test(1);
     set_sprite_static_batch_for_test(1);
+    // Warm persistent white color span in geometry_pool so spans_before isolates StaticSpriteBatchCache spans.
+    gfx::Buffer* warm_wb = nullptr;
+    uint32_t warm_woff = 0;
+    expect(constant_white_color_buffer(warm_wb, warm_woff) && warm_wb != nullptr,
+           "e2e: warm persistent white color span");
     const size_t spans_before = geometry::stats(gfx::BufferKind::Vertex).spans;
     dev.draw_calls = 0;
     dev.last_index_count = 0;

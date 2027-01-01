@@ -1676,7 +1676,10 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
     const uint16_t lay_ch_mask = packed_layout_channel_mask(lay);
     if (!d->gpu_cache) d->gpu_cache = std::make_unique<CanvasRenderer::Data::GpuCache>();
     CanvasRenderer::Data::GpuCache& gc = *d->gpu_cache;
-    if (gc.dev != dev) gc.release_all();
+    if (gc.dev != dev || (gc.vb.valid() && !geometry::buffer(gfx::BufferKind::Vertex, gc.vb)) ||
+        (gc.ib.valid() && !geometry::buffer(gfx::BufferKind::Index, gc.ib))) {
+        gc.release_all();
+    }
     gc.dev = dev;
 
     const bool same_state = gc.has_state && gc.mesh_version == d->mesh_version &&
@@ -1693,9 +1696,9 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
 
     // 1. Fast path: both VB and IB are already promoted for this exact state and packed layout.
     if (same_state && gc.vb.valid() && gc.ib.valid()) {
-        vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
+        vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb);
         vb_off = gc.vb.offset;
-        ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
+        ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib);
         ib_off = gc.ib.offset;
     } else {
         const size_t vbytes = size_t(vc) * lay.vertex_stride;
@@ -2962,19 +2965,21 @@ void replay_cached_draw_list(std::vector<CanvasDrawCache::CachedDraw>& draws,
                            color_bits_equal(g->color, cr->color()) &&
                            float_bits_equal(g->eff_a, cmd.single_eff_a);
                 };
+                gfx::Buffer* gc_vb = (gc && gc->dev == dev) ? geometry::buffer(gfx::BufferKind::Vertex, gc->vb) : nullptr;
+                gfx::Buffer* gc_ib = (gc && gc->dev == dev) ? geometry::buffer(gfx::BufferKind::Index, gc->ib) : nullptr;
                 const bool gc_fast =
-                    gc && gc->dev == dev && gc->vb.valid() && gc->ib.valid() && gc->mesh_version == d->mesh_version &&
+                    gc_vb && gc_ib && gc->mesh_version == d->mesh_version &&
                     gc->vb_stride == cmd.layout.vertex_stride && gc->vb_channel_mask == lay_ch_mask &&
                     (cmd.single_gpu_synced || gc_matches_state(gc));
                 if (gc_fast) {
                     cmd.single_gpu_synced = true;
                     gfx::DrawCall call;
-                    call.streams[0] = {geometry::buffer(gfx::BufferKind::Vertex, gc->vb.page), cmd.layout.vertex_stride,
+                    call.streams[0] = {gc_vb, cmd.layout.vertex_stride,
                                        gc->vb.offset};
                     call.stream_count = 1;
                     call.attribs = cmd.layout.attribs;
                     call.attrib_count = cmd.layout.attrib_count;
-                    call.index_buffer = geometry::buffer(gfx::BufferKind::Index, gc->ib.page);
+                    call.index_buffer = gc_ib;
                     call.index32 = sm.index32;
                     call.first_index = gc->ib.offset / (sm.index32 ? 4u : 2u);
                     call.index_count = sm.index_count;
@@ -3022,11 +3027,17 @@ void replay_cached_draw_list(std::vector<CanvasDrawCache::CachedDraw>& draws,
                 cmd.merged_stable_frames = 0;
             }
             if (cmd.vb.valid() && cmd.ib.valid()) {
-                vb_buf = geometry::buffer(gfx::BufferKind::Vertex, cmd.vb.page);
+                vb_buf = geometry::buffer(gfx::BufferKind::Vertex, cmd.vb);
                 vb_off = cmd.vb.offset;
-                ib_buf = geometry::buffer(gfx::BufferKind::Index, cmd.ib.page);
+                ib_buf = geometry::buffer(gfx::BufferKind::Index, cmd.ib);
                 ib_off = cmd.ib.offset;
-            } else {
+                if (!vb_buf || !ib_buf) {
+                    cmd.release_vb_ib();
+                    cmd.merged_stable_frames = 0;
+                    vb_buf = ib_buf = nullptr;
+                }
+            }
+            if (!vb_buf || !ib_buf) {
                 static std::vector<uint8_t> scratch_verts;
                 static std::vector<uint16_t> scratch_indices;
                 if (pack_merged_batch_items(cmd, scratch_verts, scratch_indices)) {

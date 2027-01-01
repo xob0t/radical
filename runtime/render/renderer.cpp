@@ -568,9 +568,8 @@ GLVertex g_imm_current;
 struct ImmVbState {
     std::unique_ptr<gfx::Buffer> imm_vb;
     gfx::Device* imm_vb_dev = nullptr;
-    std::unique_ptr<gfx::Buffer> blit_vb_std;
-    std::unique_ptr<gfx::Buffer> blit_vb_flip;
-    gfx::Device* blit_vb_dev = nullptr;
+    geometry::StaticSpan blit_vb_std;
+    geometry::StaticSpan blit_vb_flip;
 };
 // Never destroyed at CRT static teardown (device/counters may already be torn down on process exit).
 ImmVbState& imm_vb_state() {
@@ -588,28 +587,22 @@ bool ensure_imm_vb(gfx::Device* dev, size_t bytes) {
     return st.imm_vb != nullptr;
 }
 
-// Static 6-vertex fullscreen quad buffers for Graphics.Blit (normal UV and vertically flipped UV),
-// eliminating per-blit dynamic vertex uploads and keeping GXM vertex stream bindings constant.
-gfx::Buffer* blit_full_quad_vb(gfx::Device* dev, bool flip_v) {
-    if (!dev) return nullptr;
+// Static 6-vertex fullscreen quad spans in geometry_pool for Graphics.Blit (normal UV and vertically
+// flipped UV), eliminating per-blit dynamic vertex uploads and standalone static vertex buffers.
+bool blit_full_quad_vb(gfx::Device* dev, bool flip_v, gfx::Buffer*& out_buf, uint32_t& out_offset) {
+    out_buf = nullptr;
+    out_offset = 0;
+    if (!dev) return false;
     auto& st = imm_vb_state();
-    if (st.blit_vb_dev != dev) {
-        st.blit_vb_std.reset();
-        st.blit_vb_flip.reset();
-        st.blit_vb_dev = dev;
-    }
     auto& slot = flip_v ? st.blit_vb_flip : st.blit_vb_std;
-    if (!slot) {
-        const float tv0 = flip_v ? 1.0f : 0.0f;
-        const float tv1 = flip_v ? 0.0f : 1.0f;
-        const ImmVertex verts[6] = {
-            {{0, 0, 0.1f}, {0, tv0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {0, tv1, 0}, {1, 1, 1, 1}},
-            {{1, 1, 0.1f}, {1, tv1, 0}, {1, 1, 1, 1}}, {{0, 0, 0.1f}, {0, tv0, 0}, {1, 1, 1, 1}},
-            {{1, 1, 0.1f}, {1, tv1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {1, tv0, 0}, {1, 1, 1, 1}},
-        };
-        slot = dev->create_buffer(gfx::BufferKind::Vertex, sizeof(verts), verts, gfx::BufferUsage::Static);
-    }
-    return slot.get();
+    const float tv0 = flip_v ? 1.0f : 0.0f;
+    const float tv1 = flip_v ? 0.0f : 1.0f;
+    const ImmVertex verts[6] = {
+        {{0, 0, 0.1f}, {0, tv0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {0, tv1, 0}, {1, 1, 1, 1}},
+        {{1, 1, 0.1f}, {1, tv1, 0}, {1, 1, 1, 1}}, {{0, 0, 0.1f}, {0, tv0, 0}, {1, 1, 1, 1}},
+        {{1, 1, 0.1f}, {1, tv1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {1, tv0, 0}, {1, 1, 1, 1}},
+    };
+    return slot.get(gfx::BufferKind::Vertex, verts, sizeof(verts), out_buf, out_offset);
 }
 
 // Draws `count` vertices of `stride` bytes laid out as `attribs` from the immediate vertex buffer.
@@ -792,12 +785,12 @@ void set_device_for_test(gfx::Device* dev) {
         st.imm_vb_dev = nullptr;
         st.blit_vb_std.reset();
         st.blit_vb_flip.reset();
-        st.blit_vb_dev = nullptr;
     }
     g_deferred_blit = {};
     g_device_target_dirty = false;
     update_deferred_dirty_flag();
     particles::release_gpu_resources();
+    geometry::reset_for_device_change();
     g_test_device = dev;
     for (Ring& r : g_ring) {
         r.buf.reset();
@@ -1687,13 +1680,10 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
         {-1, 1, 1}, {-1, 1,-1}, { 1, 1,-1}, {-1, 1, 1}, { 1, 1,-1}, { 1, 1, 1},
         {-1,-1,-1}, {-1,-1, 1}, { 1,-1, 1}, {-1,-1,-1}, { 1,-1, 1}, { 1,-1,-1},
     };
-    static gfx::Device* owner = nullptr;
-    static std::unique_ptr<gfx::Buffer> vb;
-    if (!vb || owner != dev) {
-        vb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof cube, cube, gfx::BufferUsage::Static);
-        if (!vb) return;
-        owner = dev;
-    }
+    static geometry::StaticSpan vb_cache;
+    gfx::Buffer* vb = nullptr;
+    uint32_t vb_off = 0;
+    if (!vb_cache.get(gfx::BufferKind::Vertex, cube, sizeof cube, vb, vb_off)) return;
     // Single-pass skybox shaders can read the direction from POSITION or TEXCOORD0.
     static const gfx::VertexAttrib attribs[] = {
         {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
@@ -1702,7 +1692,7 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
     gfx::DrawCall call;
     call.attribs = attribs;
     call.attrib_count = std::size(attribs);
-    call.streams[0] = {vb.get(), sizeof(Vector3), 0};
+    call.streams[0] = {vb, sizeof(Vector3), vb_off};
     call.stream_count = 1;
     call.topology = gfx::Topology::Triangles;
     call.index_count = std::size(cube);
@@ -2486,8 +2476,9 @@ void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, b
 
     const bool full_uv = (u0 == 0.0f && v0 == 0.0f && u1 == 1.0f && v1 == 1.0f);
     gfx::Buffer* vb = nullptr;
+    uint32_t vb_off = 0;
     if (full_uv) {
-        vb = blit_full_quad_vb(dev, flip_v);
+        blit_full_quad_vb(dev, flip_v, vb, vb_off);
     } else {
         const float tv0 = flip_v ? (1.0f - v0) : v0, tv1 = flip_v ? (1.0f - v1) : v1;
         const ImmVertex verts[6] = {
@@ -2503,7 +2494,7 @@ void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, b
         gfx::DrawCall call;
         call.attribs = kImmVertexAttribs;
         call.attrib_count = 3;
-        call.streams[0] = {vb, uint32_t(sizeof(ImmVertex)), 0};
+        call.streams[0] = {vb, uint32_t(sizeof(ImmVertex)), vb_off};
         call.stream_count = 1;
         call.topology = gfx::Topology::Triangles;
         call.index_count = 6;

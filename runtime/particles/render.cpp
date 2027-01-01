@@ -443,11 +443,15 @@ bool get_quad_index_buffer(size_t quads, gfx::Buffer*& out_buf, uint32_t& out_fi
     gfx::Device* dev = render::device();
     if (!dev || quads == 0 || quads > kMaxBatchQuads) return false;
     if (g_quad_ib.dev == dev && g_quad_ib.span.valid() && g_quad_ib.cap_quads >= quads) {
-        if (gfx::Buffer* b = render::geometry::buffer(gfx::BufferKind::Index, g_quad_ib.span.page)) {
+        if (gfx::Buffer* b = render::geometry::buffer(gfx::BufferKind::Index, g_quad_ib.span)) {
             out_buf = b;
             out_first_index = g_quad_ib.span.offset / 2;
             return true;
         }
+    }
+    if (g_quad_ib.dev != dev ||
+        (g_quad_ib.span.valid() && !render::geometry::buffer(gfx::BufferKind::Index, g_quad_ib.span))) {
+        g_quad_ib = {};
     }
     const size_t want_quads =
         std::min<size_t>(kMaxBatchQuads, std::max<size_t>(1024, std::max(quads, g_quad_ib.cap_quads * 2)));
@@ -463,7 +467,7 @@ bool get_quad_index_buffer(size_t quads, gfx::Buffer*& out_buf, uint32_t& out_fi
             g_quad_ib.dev = dev;
             g_quad_ib.span = next_span;
             g_quad_ib.cap_quads = want_quads;
-            if (gfx::Buffer* b = render::geometry::buffer(gfx::BufferKind::Index, g_quad_ib.span.page)) {
+            if (gfx::Buffer* b = render::geometry::buffer(gfx::BufferKind::Index, g_quad_ib.span)) {
                 out_buf = b;
                 out_first_index = g_quad_ib.span.offset / 2;
                 return true;
@@ -3812,6 +3816,7 @@ void forget_mesh(const render::Mesh* m) {
 
 void release_gpu_resources() {
     g_pvb_cache.clear(false);
+    g_quad_ib = {};
     for (size_t i = 0; i < kMeshTemplates; ++i) {
         g_mesh_templates[i].vb.reset();
         g_mesh_templates[i].vb_dev = nullptr;

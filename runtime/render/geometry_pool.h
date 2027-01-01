@@ -18,6 +18,7 @@ namespace radical::render::geometry {
 struct Span {
     uint32_t offset = 0;
     uint16_t page = 0xffff;
+    uint16_t gen = 0;
     bool valid() const { return page != 0xffff; }
 };
 
@@ -27,6 +28,27 @@ bool alloc(gfx::BufferKind kind, const void* data, size_t size, Span& out);
 // Gives a span of size bytes back (reused once the GPU is done with this frame).
 void release(gfx::BufferKind kind, Span s, size_t size);
 gfx::Buffer* buffer(gfx::BufferKind kind, uint16_t page);
+// Returns null if `s` is invalid or belongs to a previous pool generation.
+gfx::Buffer* buffer(gfx::BufferKind kind, Span s);
+// Monotonic generation incremented whenever the pool resets (e.g. on device switch in tests).
+uint64_t pool_generation();
+// Drops all pooled pages and increments pool_generation(). Called on test device switch.
+void reset_for_device_change();
+// Lazily-allocated persistent immutable span cached per (device, pool_generation). Never
+// released individually; re-allocates automatically if the device or pool resets.
+struct StaticSpan {
+    gfx::Device* dev = nullptr;
+    uint64_t gen = 0;
+    Span span;
+
+    void reset() {
+        dev = nullptr;
+        gen = 0;
+        span = {};
+    }
+
+    bool get(gfx::BufferKind kind, const void* data, size_t size, gfx::Buffer*& out_buf, uint32_t& out_offset);
+};
 // Once per frame, after the present: fences the spans released this frame, and frees those whose
 // fence the GPU has passed.
 void end_frame(int frame);

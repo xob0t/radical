@@ -1,6 +1,7 @@
 // The built-in legacy deferred path accumulates irradiance in RGB and monochrome specular in A.
 // Adjacent meshes with the same receivers and encoding can share a single screen-space resolve.
 #include "core/profile.h"
+#include "render/geometry_pool.h"
 #include "render/renderer_internal.h"
 #include "render/lighting.h"
 #include "assets/settings.h"
@@ -296,7 +297,7 @@ struct Prepass {
 #ifdef __vita__
     std::unique_ptr<gfx::Program> ps_copy, ps_unshadowed;
 #endif
-    std::unique_ptr<gfx::Buffer> triangle;
+    geometry::StaticSpan triangle;
     std::unique_ptr<gfx::Texture> normals, buffer, projected;
     bool copy_normals = false;
     std::vector<uint8_t> cb_data;
@@ -381,11 +382,10 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
 #else
         if (!vs || !ps) return false;
 #endif
-        if (!triangle) {
-            constexpr float vertices[] = {-1, -1, -1, 3, 3, -1};
-            triangle = dev->create_buffer(gfx::BufferKind::Vertex, sizeof vertices, vertices, gfx::BufferUsage::Static);
-            if (!triangle) return false;
-        }
+        constexpr float vertices[] = {-1, -1, -1, 3, 3, -1};
+        gfx::Buffer* tri_buf = nullptr;
+        uint32_t tri_off = 0;
+        if (!triangle.get(gfx::BufferKind::Vertex, vertices, sizeof vertices, tri_buf, tri_off)) return false;
         return true;
     };
     auto ensure = [&](std::unique_ptr<gfx::Texture>& t, int w, int h, gfx::Format format) {
@@ -544,6 +544,11 @@ void Prepass::draw_screen() {
         dev->set_sampler(gfx::Stage::Fragment, 4, point_clamp);
     }
 
+    constexpr float vertices[] = {-1, -1, -1, 3, 3, -1};
+    gfx::Buffer* tri_buf = nullptr;
+    uint32_t tri_off = 0;
+    if (!triangle.get(gfx::BufferKind::Vertex, vertices, sizeof vertices, tri_buf, tri_off)) return;
+
     gfx::DrawCall call;
     call.vs = vs.get();
     call.ps = ps.get();
@@ -553,7 +558,7 @@ void Prepass::draw_screen() {
     const gfx::VertexAttrib pos{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 2};
     call.attribs = &pos;
     call.attrib_count = call.stream_count = 1;
-    call.streams[0] = {triangle.get(), 2 * sizeof(float), 0};
+    call.streams[0] = {tri_buf, 2 * sizeof(float), tri_off};
     call.index_count = 3;
 
 #ifdef __vita__

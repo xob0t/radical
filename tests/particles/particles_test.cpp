@@ -39,6 +39,7 @@
 #include "player/active.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/geometry_pool.h"
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -2836,7 +2837,8 @@ RADICAL_TEST_MAIN() {
             void generate_mips(gfx::Texture*) override {}
             std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
                                                        gfx::BufferUsage usage) override {
-                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static && fail_static_index_create)
+                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static && data != nullptr &&
+                    fail_static_index_create)
                     return nullptr;
                 auto b = std::make_unique<McMockBuffer>();
                 b->kind = kind;
@@ -2844,7 +2846,7 @@ RADICAL_TEST_MAIN() {
                 b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
                 b->data.assign(b->size, 0);
                 if (data && size) std::memcpy(b->data.data(), data, size);
-                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static) {
+                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static && data != nullptr) {
                     ++static_index_creates;
                     ++live_static_index_buffers;
                     b->live_counter = &live_static_index_buffers;
@@ -3832,6 +3834,69 @@ RADICAL_TEST_MAIN() {
             set_particle_frustum_cull_for_test(-1);
             for (Component* c : go_fc->components) retire_object(c);
             retire_object(go_fc);
+        }
+
+        // Shared particle quad index buffer survives geometry::reset_for_device_change() on the same device
+        // and device switch without stale aliasing.
+        {
+            auto [go_qib, ps_qib, pr_qib] = make_ps_r("qib_reset", 4, 1, 7, 0);
+            (void)ps_qib;
+            (void)pr_qib;
+            cam1->culling_mask = 1u << 7;
+
+            render::end_transient_ring_frame_for_test();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            expect(!dev.draws.empty(), "quad IB reset: initial particle draw emits on dev");
+
+            render::geometry::reset_for_device_change();
+            const uint16_t ib_sentinel[8] = {99, 99, 99, 99, 99, 99, 99, 99};
+            render::geometry::Span pre_ib;
+            expect(render::geometry::alloc(gfx::BufferKind::Index, ib_sentinel, sizeof(ib_sentinel), pre_ib) &&
+                       pre_ib.page == 0 && pre_ib.offset == 0,
+                   "quad IB reset: sentinel occupies index page 0 offset 0 after reset");
+
+            render::end_transient_ring_frame_for_test();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            gfx::Buffer* live_ib = render::geometry::buffer(gfx::BufferKind::Index, pre_ib);
+            bool found_valid_quad = false;
+            for (const auto& d : dev.draws) {
+                if (d.ib == live_ib && d.first_index >= 8u && d.indices.size() >= 6 &&
+                    d.indices[0] == 0 && d.indices[1] == 1 && d.indices[2] == 2 &&
+                    d.indices[3] == 0 && d.indices[4] == 2 && d.indices[5] == 3) {
+                    found_valid_quad = true;
+                    break;
+                }
+            }
+            expect(found_valid_quad,
+                   "quad IB reset: get_quad_index_buffer re-allocates cleanly after pool reset without stale aliasing");
+
+            // Device switch also clears g_quad_ib via particles::release_gpu_resources() and re-allocates on dev2.
+            McMockDevice dev2;
+            render::set_device_for_test(&dev2);
+            render::geometry::Span pre_ib2;
+            expect(render::geometry::alloc(gfx::BufferKind::Index, ib_sentinel, sizeof(ib_sentinel), pre_ib2) &&
+                       pre_ib2.page == 0 && pre_ib2.offset == 0,
+                   "quad IB device switch: sentinel occupies index page 0 offset 0 on dev2");
+            render::end_transient_ring_frame_for_test();
+            dev2.draws.clear();
+            render::render_camera_scene(cam1);
+            gfx::Buffer* live_ib2 = render::geometry::buffer(gfx::BufferKind::Index, pre_ib2);
+            bool found_valid_quad2 = false;
+            for (const auto& d : dev2.draws) {
+                if (d.ib == live_ib2 && d.first_index >= 8u && d.indices.size() >= 6 &&
+                    d.indices[0] == 0 && d.indices[1] == 1 && d.indices[2] == 2 &&
+                    d.indices[3] == 0 && d.indices[4] == 2 && d.indices[5] == 3) {
+                    found_valid_quad2 = true;
+                    break;
+                }
+            }
+            expect(found_valid_quad2,
+                   "quad IB device switch: get_quad_index_buffer re-allocates cleanly on new device without stale aliasing");
+            render::set_device_for_test(nullptr);
+            for (Component* c : go_qib->components) retire_object(c);
+            retire_object(go_qib);
         }
 
         render::set_device_for_test(nullptr);

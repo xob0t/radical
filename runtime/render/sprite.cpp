@@ -123,8 +123,8 @@ bool Sprite::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Bu
     if (!dev) return false;
     if (gpu_geo_.dev && gpu_geo_.dev != dev) release_gpu_geometry();
     if (gpu_geo_.vb.valid() && gpu_geo_.ib.valid()) {
-        vb_out = geometry::buffer(gfx::BufferKind::Vertex, gpu_geo_.vb.page);
-        ib_out = geometry::buffer(gfx::BufferKind::Index, gpu_geo_.ib.page);
+        vb_out = geometry::buffer(gfx::BufferKind::Vertex, gpu_geo_.vb);
+        ib_out = geometry::buffer(gfx::BufferKind::Index, gpu_geo_.ib);
         if (vb_out && ib_out) {
             vb_off = gpu_geo_.vb.offset;
             ib_off = gpu_geo_.ib.offset;
@@ -2555,6 +2555,7 @@ struct TiledSlicedSpriteGpuCache {
     };
 
     const gfx::Device* dev = nullptr;
+    uint64_t pool_gen = 0;
     size_t total_gpu_bytes = 0;
     int last_prune_frame = -1;
     std::vector<Entry> entries;
@@ -2594,13 +2595,16 @@ struct TiledSlicedSpriteGpuCache {
         std::fill_n(hash_table, kHashSlots, kEmptySlot);
         total_gpu_bytes = 0;
         dev = nullptr;
+        pool_gen = 0;
         last_prune_frame = -1;
     }
 
     void sync_context(const gfx::Device* cur_dev, int cur_frame) {
-        if (dev != cur_dev) {
+        const uint64_t cur_pgen = geometry::pool_generation();
+        if (dev != cur_dev || pool_gen != cur_pgen) {
             clear();
             dev = cur_dev;
+            pool_gen = cur_pgen;
         }
         if (!entries.empty() && cur_frame != last_prune_frame &&
             (cur_frame < last_prune_frame || cur_frame - last_prune_frame >= 10)) {
@@ -2943,8 +2947,9 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
         const bool same_world = !fx && !fy;
         if (white_tint) {
             gfx::Buffer* white_buf = nullptr;
-            if (constant_white_color_buffer(white_buf)) {
-                call.streams[1] = {white_buf, 0, 0};
+            uint32_t white_off = 0;
+            if (constant_white_color_buffer(white_buf, white_off)) {
+                call.streams[1] = {white_buf, 0, white_off};
                 call.stream_count = 2;
                 call.attribs = kTintedAttribs;
                 call.attrib_count = 3;
@@ -3515,8 +3520,9 @@ bool submit_sprite_batch_buffers(const SpriteBatchKey& key, SpriteBatchVertexLay
     if (layout == SpriteBatchVertexLayout::WhitePosUv) {
         call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
         gfx::Buffer* white_buf = nullptr;
-        if (constant_white_color_buffer(white_buf)) {
-            call.streams[1] = {white_buf, 0, 0};
+        uint32_t white_off = 0;
+        if (constant_white_color_buffer(white_buf, white_off)) {
+            call.streams[1] = {white_buf, 0, white_off};
             call.stream_count = 2;
             call.attribs = kTintedAttribs;
             call.attrib_count = 3;
@@ -3646,6 +3652,7 @@ struct StaticSpriteBatchCache {
     };
 
     const gfx::Device* dev = nullptr;
+    uint64_t pool_gen = 0;
     uint32_t tcache_epoch = 0;
     size_t total_gpu_bytes = 0;
     int last_prune_frame = -1;
@@ -3721,14 +3728,17 @@ struct StaticSpriteBatchCache {
         std::fill_n(first_sr_table, kHashSlots, kEmptySlot);
         total_gpu_bytes = 0;
         dev = nullptr;
+        pool_gen = 0;
         tcache_epoch = 0;
         last_prune_frame = -1;
     }
 
     void sync_context(const gfx::Device* cur_dev, uint32_t cur_epoch, int cur_frame) {
-        if (dev != cur_dev || tcache_epoch != cur_epoch) {
+        const uint64_t cur_pgen = geometry::pool_generation();
+        if (dev != cur_dev || pool_gen != cur_pgen || tcache_epoch != cur_epoch) {
             clear();
             dev = cur_dev;
+            pool_gen = cur_pgen;
             tcache_epoch = cur_epoch;
         }
         if (cur_frame != last_prune_frame && (cur_frame < last_prune_frame || cur_frame - last_prune_frame >= 10)) {
@@ -4817,7 +4827,7 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
             bool color_ok = true;
             if (!has_colors) {
                 if (white_tint) {
-                    use_const_color = constant_white_color_buffer(col_buf);
+                    use_const_color = constant_white_color_buffer(col_buf, col_off);
                 } else {
                     color_ok = upload_transient_constant_color(ss->color, col_buf, col_off);
                     use_const_color = color_ok;
@@ -5134,8 +5144,8 @@ bool SpriteShapeRenderer::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb
             return true;
         }
         if (gpu_geo_.vb.valid() && gpu_geo_.ib.valid()) {
-            vb_out = geometry::buffer(gfx::BufferKind::Vertex, gpu_geo_.vb.page);
-            ib_out = geometry::buffer(gfx::BufferKind::Index, gpu_geo_.ib.page);
+            vb_out = geometry::buffer(gfx::BufferKind::Vertex, gpu_geo_.vb);
+            ib_out = geometry::buffer(gfx::BufferKind::Index, gpu_geo_.ib);
             if (vb_out && ib_out) {
                 vb_off = gpu_geo_.vb.offset;
                 ib_off = gpu_geo_.ib.offset;
