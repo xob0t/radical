@@ -10,11 +10,23 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
 #include <gc.h>
 #include "dn2cpp.h"
+
+// This standalone probe links the runtime statically. Count scalar new on the
+// calling thread, including first-use initialization outside the managed heap.
+static thread_local size_t native_allocations = 0;
+void* operator new(size_t n) {
+    ++native_allocations;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc{};
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -229,7 +241,12 @@ bool try_make_generic_method_passes(const Dn2CppTypeInfo* arg) {
 void test_string_intern_pool() {
     // 1. IsInterned miss before pool is ever populated (zero-capacity fast path).
     Dn2CppString* probe_miss = make_str("never-interned-yet");
-    expect(dn2cpp_string_is_interned(probe_miss) == nullptr, "IsInterned returns nullptr on empty pool");
+    const size_t gc_before = GC_get_total_bytes();
+    const size_t native_before = native_allocations;
+    auto* miss = dn2cpp_string_is_interned(probe_miss);
+    const bool no_alloc = native_allocations == native_before && GC_get_total_bytes() == gc_before;
+    expect(miss == nullptr, "IsInterned returns nullptr on empty pool");
+    expect(no_alloc, "first empty IsInterned lookup avoids native and pinned allocations");
 
     // 2. Null checks throw ArgumentNullException.
     bool caught_intern_null = false;

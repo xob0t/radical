@@ -3494,10 +3494,18 @@ index 163165a..a6d53d7 100644
          return;
      }
 diff --git a/runtime/core/intrinsics/dn2cpp_system_string.cpp b/runtime/core/intrinsics/dn2cpp_system_string.cpp
-index e2f54a2..d3525d1 100644
+index e2f54a2..87f5534 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_string.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_string.cpp
-@@ -2735,23 +2735,20 @@ char16_t dn2cpp_convert_i32_to_char(int32_t v)
+@@ -15,6 +15,7 @@
+ #include <cstdlib>
+ #include <cmath>
+ #include <mutex>
++#include <new>
+ #include <string_view>
+ #include <unordered_map>
+ #include <vector>
+@@ -2735,34 +2736,90 @@ char16_t dn2cpp_convert_i32_to_char(int32_t v)
  }
  
  // ---- string.Intern / IsInterned ----
@@ -3528,7 +3536,12 @@ index e2f54a2..d3525d1 100644
  };
  
  Dn2CppStringInternPool& dn2cpp_string_intern_pool()
-@@ -2760,9 +2757,65 @@ Dn2CppStringInternPool& dn2cpp_string_intern_pool()
+ {
+-    static Dn2CppStringInternPool& pool = dn2cpp_never_destroyed<Dn2CppStringInternPool>();
++    // Keep the mutex alive through shutdown like dn2cpp_never_destroyed, but
++    // let the first IsInterned miss work even when the native heap is full.
++    alignas(Dn2CppStringInternPool) static unsigned char storage[sizeof(Dn2CppStringInternPool)];
++    static auto& pool = *::new (storage) Dn2CppStringInternPool{};
      return pool;
  }
  
@@ -3596,7 +3609,7 @@ index e2f54a2..d3525d1 100644
  }
  } // namespace
  
-@@ -2770,14 +2823,36 @@ Dn2CppString* dn2cpp_string_intern(Dn2CppString* s)
+@@ -2770,14 +2827,36 @@ Dn2CppString* dn2cpp_string_intern(Dn2CppString* s)
  {
      if (s == nullptr)
          dn2cpp_throw_argument_null_param("str");
@@ -3639,7 +3652,7 @@ index e2f54a2..d3525d1 100644
      return s;
  }
  
-@@ -2785,8 +2860,20 @@ Dn2CppString* dn2cpp_string_is_interned(Dn2CppString* s)
+@@ -2785,8 +2864,20 @@ Dn2CppString* dn2cpp_string_is_interned(Dn2CppString* s)
  {
      if (s == nullptr)
          dn2cpp_throw_argument_null_param("str");
