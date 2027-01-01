@@ -238,6 +238,24 @@ bool try_make_generic_method_passes(const Dn2CppTypeInfo* arg) {
 }
 #endif
 
+// Intern table growth allocates a replacement before releasing the old slots.
+// Exercise both a small size class across free-list refills and large blocks.
+void test_pinned_accounting() {
+    for (size_t size : {size_t(512), size_t(16384)}) {
+        const auto before = GC_get_non_gc_bytes();
+        void* blocks[24]{};
+        size_t bytes = 0;
+        for (void*& block : blocks) {
+            block = dn2cpp_alloc_pinned(size);
+            bytes += GC_size(block);
+        }
+        expect(GC_get_non_gc_bytes() == before + bytes,
+               "pinned allocation counts each block at its actual size");
+        for (void* block : blocks) dn2cpp_free_pinned(block);
+        expect(GC_get_non_gc_bytes() == before, "pinned frees restore the baseline");
+    }
+}
+
 void test_string_intern_pool() {
     // 1. IsInterned miss before pool is ever populated (zero-capacity fast path).
     Dn2CppString* probe_miss = make_str("never-interned-yet");
@@ -326,6 +344,7 @@ void test_string_intern_pool() {
 
 int main() {
     dn2cpp_runtime_init();
+    test_pinned_accounting();
 
 #if defined(TEST_EMPTY_TABLES)
     // Empty registry & forwarder tables: every lookup must cleanly return nullptr without crashing.

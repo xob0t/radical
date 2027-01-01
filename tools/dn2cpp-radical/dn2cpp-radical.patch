@@ -6622,6 +6622,32 @@ index a398e48..adf995b 100644
  
  # define GC_auto_incremental (GC_incremental && !GC_manual_vdb)
  
+diff --git a/third_party/bdwgc-upstream/malloc.c b/third_party/bdwgc-upstream/malloc.c
+index 6abf654..fb174d0 100644
+--- a/third_party/bdwgc-upstream/malloc.c
++++ b/third_party/bdwgc-upstream/malloc.c
+@@ -390,6 +390,13 @@ GC_API GC_ATTR_MALLOC void * GC_CALL GC_generic_malloc_uncollectable(
+             UNLOCK();
+             op = GC_generic_malloc(lb, k);
+             /* For small objects, the free lists are completely marked. */
++            if (op != NULL) {
++                /* A refill bypasses the fast path's accounting.  Charge
++                 * the same rounded object size that GC_free subtracts. */
++                LOCK();
++                GC_non_gc_bytes += HDR(op)->hb_sz;
++                UNLOCK();
++            }
+         }
+         GC_ASSERT(0 == op || GC_is_marked(op));
+     } else {
+@@ -402,6 +409,7 @@ GC_API GC_ATTR_MALLOC void * GC_CALL GC_generic_malloc_uncollectable(
+         /* pointer.  We do need to hold the lock while we adjust        */
+         /* mark bits.                                                   */
+         LOCK();
++        GC_non_gc_bytes += hhdr->hb_sz;
+         set_mark_bit_from_hdr(hhdr, 0); /* Only object. */
+ #       ifndef THREADS
+           GC_ASSERT(hhdr -> hb_n_marks == 0);
 diff --git a/third_party/bdwgc-upstream/mark.c b/third_party/bdwgc-upstream/mark.c
 index 50e6cfd..56693d6 100644
 --- a/third_party/bdwgc-upstream/mark.c
