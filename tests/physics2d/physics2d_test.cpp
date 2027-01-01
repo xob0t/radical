@@ -43,6 +43,7 @@
 #include "player/player.h"
 #include "render/camera.h"
 #include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
@@ -9898,6 +9899,85 @@ RADICAL_TEST_MAIN() {
 
             for (size_t i = gos.size(); i-- > 0;) destroy(gos[i]);
             flush_graveyard();
+        }
+
+        // 48d. Replace either a jointed body's Transform or its parent, then edit the replacement
+        // after the swap itself has been synced. Each case starts with a fresh joint and hierarchy.
+        for (bool swap_body : {true, false}) {
+            begin();
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = false;
+            set_substep_cache_enabled_for_test(true);
+            GameObject* root = make_go("root_48d", {});
+            GameObject* parent = make_go("parent_48d", {});
+            GameObject* body = make_go("body_48d", {});
+            parent->transform()->set_parent(root->transform(), false);
+            body->transform()->set_parent(parent->transform(), false);
+            Rigidbody2D* rb = add_body(body);
+            add_box(body, {1.0f, 1.0f});
+            Joint2D* joint = add_spring(body, nullptr, {0.5f, 0.0f}, {0.5f, 2.0f}, 2.0f, 4.0f, true);
+            sync_transforms();
+
+            // Supply just the managed type checks used by AddComponent and its RequireComponent lookup.
+            static int component_cls, rect_cls;
+            const auto prev_component = managed::classes.component;
+            const auto prev_rect = managed::classes.rect_transform;
+            const auto prev_subclass = il2cpp::il2cpp_class_is_subclass_of;
+            const auto prev_lookup = il2cpp::il2cpp_class_from_name;
+            managed::classes.component = reinterpret_cast<Il2CppClass*>(&component_cls);
+            managed::classes.rect_transform = reinterpret_cast<Il2CppClass*>(&rect_cls);
+            il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) {
+                return k == managed::classes.rect_transform && base == managed::classes.component;
+            };
+            il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char*, const char*) -> Il2CppClass* {
+                return nullptr;
+            };
+            GameObject* target = swap_body ? body : parent;
+            const uint64_t before_swap = joint2d_transform_generation();
+            auto* rt = fast_object_cast<RectTransform>(player::add_component(target, managed::classes.rect_transform));
+            managed::classes.component = prev_component;
+            managed::classes.rect_transform = prev_rect;
+            il2cpp::il2cpp_class_is_subclass_of = prev_subclass;
+            il2cpp::il2cpp_class_from_name = prev_lookup;
+
+            const auto anchor_is = [joint](float x) {
+                return std::fabs(joint->built_anchor_a.x - x) < 1e-4f && std::fabs(joint->built_anchor_a.y) < 1e-4f;
+            };
+            const auto watched = [](GameObject* go) {
+                return (go->transform()->has_changed_flags_ & Transform::kJoint2DWatched) != 0;
+            };
+            expect(rt && target->transform() == rt && watched(body) && watched(parent) && watched(root) &&
+                       joint2d_transform_generation() > before_swap,
+                   swap_body ? "48d: swapping the body preserves the joint watch chain and bumps generation"
+                             : "48d: swapping the parent preserves the joint watch chain and bumps generation");
+            sync_transforms();
+            rb->body->SetAwake(false);
+            const uint64_t before_edit = joint2d_transform_generation();
+            set_scale(target, {3.0f, 3.0f, 1.0f});
+            expect(joint2d_transform_generation() > before_edit,
+                   "48d: editing the replacement increments the joint transform generation");
+            (void)overlap_point({}, ContactFilter{});
+            expect(anchor_is(1.5f) && rb->body->IsAwake(),
+                   "48d: query with autoSyncTransforms=false updates the anchor and wakes the body");
+
+            set_scale(target, {2.0f, 2.0f, 1.0f});
+            simulate(1.0f / 60.0f);
+            expect(anchor_is(1.0f), "48d: Simulate updates the anchor");
+            set_scale(target, {4.0f, 4.0f, 1.0f});
+            sync_transforms();
+            expect(anchor_is(2.0f), "48d: SyncTransforms updates the anchor");
+
+            // Simulate a missed watch notification. The pose pass still sees the changed basis.
+            target->transform()->has_changed_flags_ &= uint8_t(~Transform::kJoint2DWatched);
+            const uint64_t before_missed_edit = joint2d_transform_generation();
+            set_scale(target, {6.0f, 6.0f, 1.0f});
+            sync_transforms();
+            expect(joint2d_transform_generation() == before_missed_edit && anchor_is(3.0f),
+                   "48d: a detected basis change updates the anchor even with unchanged generation");
+
+            destroy(body);
+            destroy(parent);
+            destroy(root);
         }
     }
 

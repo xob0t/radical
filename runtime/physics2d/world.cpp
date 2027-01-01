@@ -57,7 +57,7 @@ struct BrokenJoint {
 std::vector<BrokenJoint> g_broken_joints;
 JointBreakSink g_break_sink = nullptr;
 JointBreakSink g_default_break_sink = nullptr;
-uint64_t g_joint_transform_gen = 0;  // physics_transform_change_generation() at the last anchor check
+uint64_t g_joint_transform_gen = 0;  // Joint transform generation at the last anchor check
 bool g_joints_dirty = true;
 std::vector<Joint2D*> g_live_joints;  // subset of g_joints currently in g_world (j->joint != nullptr)
 // The registries' members that are in the Box2D world (a body with its b2Body, a collider with a host), in registry
@@ -414,7 +414,7 @@ void refresh_live() {
 }
 
 inline float wrap_angle(float a) {
-    if (a >= -kPi && a < kPi) return a;
+    if (a >= -kPi && a < kPi) return a + 0.0f;  // Preserve the fallback's +0 for -0.
     if (a >= kPi && a < 3.0f * kPi) return a - 2.0f * kPi;
     if (a < -kPi && a >= -3.0f * kPi) return a + 2.0f * kPi;
     a = std::fmod(a + kPi, 2.0f * kPi);
@@ -2540,11 +2540,13 @@ void apply_joint_params(Joint2D* j) {
 // changed (a body left and came back, connectedBody set) or whose enableCollision changed is made again, and auto
 // configured again as Unity does when it makes a joint; anchors and per-joint parameters change in place.
 void sync_joints(bool check_anchors) {
+    // A basis change measured by pose_sync() takes precedence over the transform generation hint.
+    const bool force_anchors = std::exchange(g_joint_anchors_dirty, false);
     if (g_joints.empty()) return;
     const bool cache_on = substep_cache_enabled();
     const uint64_t tgen = cache_on ? joint2d_transform_generation() : transform_change_generation();
-    const bool transforms_moved = !cache_on || (tgen != g_joint_transform_gen);
-    if (!g_joints_dirty && (!check_anchors || (cache_on && !transforms_moved))) return;
+    const bool transforms_moved = !cache_on || tgen != g_joint_transform_gen;
+    if (!g_joints_dirty && !force_anchors && (!check_anchors || !transforms_moved)) return;
     g_joint_transform_gen = tgen;
     if (cache_on && !g_joints_dirty) {
         // Structural state is clean: no inactive joint can become wanted and no live joint's bodies or params changed.
@@ -2592,7 +2594,6 @@ void sync_joints(bool check_anchors) {
     }
     g_joint_sync_calls_for_test++;
     g_joints_dirty = false;
-    g_joint_anchors_dirty = false;
     refresh_live();
     for (Rigidbody2D* rb_clear : g_live_bodies) rb_clear->has_live_joint = false;
     g_live_joints.clear();
@@ -3429,8 +3430,7 @@ void sync(bool poses, bool for_step) {
         if (need_structural) structural();
         if (need_shapes) apply_pending_shapes();
         if (need_joints || g_joints_dirty) {
-            const bool check_anchors = for_step || !poses || g_joint_anchors_dirty || !cache_on;
-            g_joint_anchors_dirty = false;
+            const bool check_anchors = for_step || !poses || !cache_on;
             sync_joints(check_anchors);
         }
     }
@@ -3439,7 +3439,6 @@ void sync(bool poses, bool for_step) {
         if (g_joint_anchors_dirty && !g_joints.empty()) {
             static profile::Counter* p_struct = nullptr;
             profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
-            g_joint_anchors_dirty = false;
             sync_joints(true);
         } else if (cache_on && !g_joints_dirty) {
             // pose_sync() verified every dirty Transform up to g_last_pose_transform_gen and found no joint
