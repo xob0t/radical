@@ -65,6 +65,7 @@ The native build reads Git history from the pack directory and records `vita_bui
 | `RADICAL_VITA_CUBEMAP_MAX_SIZE` | `256` uncomp / `512` BC (`32..4096`) | Preferred max cubemap face side from supplied mips |
 | `RADICAL_VITA_GXM_PREWARM_CDRAM_MIB` | `48` (`0..96`, `0` off) | Prewarmed 16 MiB GXM CDRAM blocks at boot (keeps >= 32 MiB kernel CDRAM free) |
 | `RADICAL_VITA_GXM_PREWARM_LPDDR_MIB` | `0` (`0..64`, opt-in) | Prewarmed 4 MiB GXM LPDDR blocks at boot (keeps >= 64 MiB user RAM free) |
+| `RADICAL_VITA_PREVENT_AUTO_SUSPEND` | `1` (`0`/`false`/`off` disables) | Periodically calls `sceKernelPowerTick(DISABLE_AUTO_SUSPEND)` every 10 s while active so long loads, cutscenes, and unattended runs do not trigger OS auto-suspend (preserves OLED dimming and `--screen off`) |
 
 Cross-platform overrides (`RADICAL_VSYNC`, `RADICAL_RENDER_SCALE`, `RADICAL_SKIN_POSE_EPS`, `RADICAL_AUDIO_RATE`, `RADICAL_AUDIO_REAL_VOICES`) are in [run-harness.md](run-harness.md).
 

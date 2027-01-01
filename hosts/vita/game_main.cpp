@@ -131,6 +131,7 @@
 #include "render/program_source.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
+#include "power_tick_logic.h"
 #include "shader_screen.h"
 #include "scripting/gc.h"
 #include "scripting/gc_rules.h"
@@ -982,36 +983,46 @@ void check_stall() {
 
 platform::NativeThread g_resume_thread;
 std::atomic<bool> g_resume_stop{false};
+std::atomic<bool> g_power_suspended{false};
+bool g_prevent_auto_suspend = true;
 
 // ScePower's notifications: a system resume (SCE_POWER_CB_SYSTEM_RESUME, or the one after it) applies the clocks again.
 // Every notification is logged, so a run shows what the console sent.
 int on_power(int, int, int info, void*) {
     if (g_resume_stop.load(std::memory_order_acquire)) return 0;
     RLOG("host", "power notification 0x%08X", unsigned(info));
-    if (info & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND))
+    if (info & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND)) {
+        g_power_suspended.store(true, std::memory_order_release);
         trophy::set_suspended(true);
+    }
     // Flush buffered frames.tsv rows and log before the OS suspends or terminates the app
     // (including PS-button LiveArea suspend, reported as bit 0x20000000 on Vita hardware).
     if (info & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND | 0x20000000)) {
         player::stats::flush();
         log_flush();
     }
-    if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME | SCE_POWER_CB_APP_RESUME))
+    if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME | SCE_POWER_CB_APP_RESUME)) {
+        g_power_suspended.store(false, std::memory_order_release);
         trophy::set_suspended(false);
+    }
     if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME)) apply_clocks("resumed: power callback");
     return 0;
 }
 
 // The resume watch: a native engine thread (never runs managed code and is not registered with the GC, so
 // it doesn't need SCE_KERNEL_THREAD_ATTR_VM or a 256 KiB stack) that holds the power callback (callbacks run
-// on the thread that made them, while it waits with CB) and polls AppMgr's system events, whose
-// SCE_APPMGR_SYSTEMEVENT_ON_RESUME comes when the app is resumed from the LiveArea. Either one applies the
-// clocks again. Stopped and joined before log_close().
+// on the thread that made them, while it waits with CB), polls AppMgr's system events, whose
+// SCE_APPMGR_SYSTEMEVENT_ON_RESUME comes when the app is resumed from the LiveArea, and periodically
+// issues sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND) while active so long loading
+// screens, cutscenes, or unattended runs don't trigger OS auto-suspend (while preserving OLED dimming
+// and --screen off). Either resume event applies the clocks again. Stopped and joined before log_close().
 void watch_resume() {
     const SceUID cb = sceKernelCreateCallback("radical_power", 0, on_power, nullptr);
     const int r = cb < 0 ? cb : scePowerRegisterCallback(cb);
     RLOG("host", "resume watch: power callback %s (0x%08X); AppMgr's resume event polled every 500 ms",
          r >= 0 ? "registered" : "NOT registered", unsigned(r));
+    uint64_t last_power_tick_us = 0;
+    bool power_tick_warned = false;
     int ticks = 0;
     while (!g_resume_stop.load(std::memory_order_acquire)) {
         sceKernelDelayThreadCB(50 * 1000);
@@ -1025,9 +1036,23 @@ void watch_resume() {
             if (sceAppMgrReceiveSystemEvent(&ev) < 0) break;
             RLOG("host", "AppMgr system event 0x%08X", unsigned(ev.systemEvent));
             if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) {
+                g_power_suspended.store(false, std::memory_order_release);
                 trophy::set_suspended(false);
                 apply_clocks("resumed: AppMgr event");
             }
+        }
+        // Only disable auto-suspend (never DEFAULT / DISABLE_OLED_OFF / DISABLE_OLED_DIMMING)
+        // so OLED dimming and --screen off remain intact.
+        const uint64_t now_us = uint64_t(sceKernelGetProcessTimeWide());
+        if (vita::power_tick::should_tick(g_prevent_auto_suspend,
+                                          g_power_suspended.load(std::memory_order_acquire),
+                                          now_us, last_power_tick_us)) {
+            const int tr = sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+            if (tr < 0 && !power_tick_warned) {
+                power_tick_warned = true;
+                RWARN("host", "sceKernelPowerTick(DISABLE_AUTO_SUSPEND) failed: 0x%08X", unsigned(tr));
+            }
+            last_power_tick_us = now_us;
         }
     }
     if (r >= 0) scePowerUnregisterCallback(cb);
@@ -1037,6 +1062,18 @@ void watch_resume() {
 void start_resume_watch() {
     if (const char* e = std::getenv("RADICAL_STALL_SECONDS"); e && *e) g_stall_seconds = std::atof(e);
     std::snprintf(g_stall_path, sizeof g_stall_path, "%s/stall.txt", g_out.c_str());
+    const char* prevent_env = std::getenv("RADICAL_VITA_PREVENT_AUTO_SUSPEND");
+    const vita::power_tick::ParseResult prevent_cfg = vita::power_tick::parse_env(prevent_env);
+    g_prevent_auto_suspend = prevent_cfg.enabled;
+    if (!prevent_cfg.valid) {
+        RWARN("host",
+              "RADICAL_VITA_PREVENT_AUTO_SUSPEND=%s invalid (expected 0/false/off or 1/true/on); using default enabled",
+              prevent_env ? prevent_env : "");
+    }
+    RLOG("host", "auto-suspend prevention: %s (%s)",
+         g_prevent_auto_suspend ? "enabled" : "disabled",
+         prevent_cfg.valid && prevent_cfg.explicit_value ? "RADICAL_VITA_PREVENT_AUTO_SUSPEND" : "default");
+    g_power_suspended.store(false, std::memory_order_release);
     g_resume_stop.store(false, std::memory_order_release);
     if (!g_resume_thread.start("radical_resume", watch_resume, 64 * 1024, platform::NativeThread::Priority::Normal,
                                platform::NativeThread::Affinity::Core1))
