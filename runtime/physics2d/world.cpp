@@ -187,6 +187,8 @@ uint64_t g_pose_sync_walks_for_test = 0;
 uint64_t g_pose_sync_full_walks_for_test = 0;
 uint64_t g_pose_sync_dirty_visits_for_test = 0;
 uint64_t g_joint_sync_calls_for_test = 0;
+uint64_t g_joint_basis_recomputes_for_test = 0;
+uint64_t g_start_in_aabb_walks_for_test = 0;
 uint64_t g_write_pose_calls_for_test = 0;
 uint64_t g_step_saved_bodies_for_test = 0;
 uint64_t g_trigger_bucket_builds_for_test = 0;
@@ -291,7 +293,18 @@ std::vector<int32_t> g_step_dirty_indices;
 std::vector<DirtyTriggerTodo> g_dirty_trig_todo;
 std::vector<DirtyTriggerTodo> g_dirty_solid_todo;
 bool g_trigger_used_tree_query = false;
-std::vector<Transform*> g_written_parent_transforms;
+bool g_multi_fixture_layers_dirty = true;
+uint64_t g_multi_fixture_cache_live_gen = 0;
+uint64_t g_multi_fixture_cache_layer_gen = 0;
+uint32_t g_multi_fixture_solid_layers = 0;
+uint32_t g_multi_fixture_sensor_layers = 0;
+struct WrittenParent {
+    Transform* t = nullptr;
+    uint64_t ver_before = 0;
+    uint64_t ver_after = 0;
+    bool own_rigid = false;
+};
+std::vector<WrittenParent> g_written_parent_transforms;
 
 constexpr float kTriggerAabbPad = 1e-4f;
 constexpr uint32_t kLinearScanThreshold = 128;
@@ -400,9 +413,12 @@ void refresh_live() {
         if (c->host) g_live_colliders.push_back(c);
 }
 
-float wrap_angle(float a) {
-    a = std::fmod(a + kPi, 2 * kPi);
-    if (a < 0) a += 2 * kPi;
+inline float wrap_angle(float a) {
+    if (a >= -kPi && a < kPi) return a;
+    if (a >= kPi && a < 3.0f * kPi) return a - 2.0f * kPi;
+    if (a < -kPi && a >= -3.0f * kPi) return a + 2.0f * kPi;
+    a = std::fmod(a + kPi, 2.0f * kPi);
+    if (a < 0.0f) a += 2.0f * kPi;
     return a - kPi;
 }
 
@@ -694,6 +710,7 @@ void on_physics2d_layer_changed(GameObject* go) {
             const_cast<b2Filter&>(f->GetFilterData()).groupIndex = layer;
             f->RefreshQueryLayers();
         }
+        if (c->multi_fixture) g_multi_fixture_layers_dirty = true;
         invalidate_step_cols();
     }
 }
@@ -956,13 +973,14 @@ inline bool is_pos_zero(float v) noexcept {
 
 // Evaluates (and when cache_on, caches on `rb`) ancestor-chain properties above `t` for write_pose() and
 // write_visual_pose(): max transform_version, 2D rigidity flags, and whether ancestors form a pure-translation
-// plain-Transform chain with <= 1 non-zero translation (allowing bit-exact O(1) world_pose / inverse / after_pose
+// plain-Transform chain with <= 4 non-zero translations (allowing bit-exact O(1) world_pose / inverse / after_pose
 // without walking ancestors or dirtying/rebuilding Transform's world cache).
 const Rigidbody2D::ParentChainCache& resolve_parent_chain(Rigidbody2D* rb, const Transform* t, bool cache_on) {
     Rigidbody2D::ParentChainCache& pc = rb->parent_chain;
     const Transform* parent = t->parent;
     if (!parent) {
         pc.valid = false;
+        pc.depth = 0;
         pc.max_version = 0;
         pc.rigid_2d = true;
         pc.uniform_pos_3d = true;
@@ -971,11 +989,23 @@ const Rigidbody2D::ParentChainCache& resolve_parent_chain(Rigidbody2D* rb, const
         return pc;
     }
     const uint64_t rgen = cache_on ? physics2d_reparent_generation() : 0;
-    const uint64_t pgen = cache_on ? physics_transform_change_generation() : 0;
-    if (cache_on && pc.valid && pc.parent == parent && pc.reparent_gen == rgen &&
-        (pc.depth_one ? (pc.parent_ver == parent->transform_version) : (pc.phys_gen == pgen))) {
-        return pc;
+    if (cache_on && pc.valid && pc.parent == parent && pc.reparent_gen == rgen) {
+        if (pc.depth == 1) {
+            if (pc.parent_ver == parent->transform_version) return pc;
+        } else if (pc.depth == 2) {
+            if (pc.parent_ver == parent->transform_version &&
+                pc.grandparent_ver == pc.grandparent->transform_version)
+                return pc;
+        } else if (pc.depth == 3) {
+            if (pc.parent_ver == parent->transform_version &&
+                pc.grandparent_ver == pc.grandparent->transform_version &&
+                pc.great_grandparent_ver == pc.great_grandparent->transform_version)
+                return pc;
+        } else if (pc.phys_gen == physics_transform_change_generation()) {
+            return pc;
+        }
     }
+    const uint64_t pgen = cache_on ? physics_transform_change_generation() : 0;
     uint64_t max_v = 0;
     bool rigid_2d = true;
     bool uniform_pos_3d = true;
@@ -983,10 +1013,12 @@ const Rigidbody2D::ParentChainCache& resolve_parent_chain(Rigidbody2D* rb, const
     bool all_plain = true;
     bool pure_trans = (t->class_id == ClassID::Transform);
     uint8_t nonzero_pos = 0;
-    Vector3 single_pos{0, 0, 0};
+    Vector3 trans_pos[4] = {};
     bool has_zero_below = false;
     bool has_zero_above = false;
+    uint8_t depth = 0;
     for (const Transform* cur = parent; cur; cur = cur->parent) {
+        if (depth < 4) depth++;
         if (cur->transform_version > max_v) max_v = cur->transform_version;
         if (cur->class_id != ClassID::Transform) {
             all_plain = false;
@@ -1006,23 +1038,25 @@ const Rigidbody2D::ParentChainCache& resolve_parent_chain(Rigidbody2D* rb, const
                 if (is_pos_zero(lp.x) && is_pos_zero(lp.y) && is_pos_zero(lp.z)) {
                     if (nonzero_pos == 0) has_zero_below = true;
                     else has_zero_above = true;
-                } else if (nonzero_pos == 0) {
-                    single_pos = lp;
-                    nonzero_pos = 1;
+                } else if (nonzero_pos < 4) {
+                    trans_pos[nonzero_pos++] = lp;
                 } else {
-                    nonzero_pos = 2;
                     pure_trans = false;
                 }
             }
         }
     }
     pc.parent = parent;
+    pc.grandparent = parent->parent;
+    pc.great_grandparent = pc.grandparent ? pc.grandparent->parent : nullptr;
     pc.reparent_gen = rgen;
     pc.phys_gen = pgen;
     pc.parent_ver = parent->transform_version;
+    pc.grandparent_ver = pc.grandparent ? pc.grandparent->transform_version : 0;
+    pc.great_grandparent_ver = pc.great_grandparent ? pc.great_grandparent->transform_version : 0;
     pc.max_version = max_v;
-    pc.single_pos = single_pos;
-    pc.depth_one = (parent->parent == nullptr);
+    for (uint8_t i = 0; i < nonzero_pos; i++) pc.trans_pos[i] = trans_pos[i];
+    pc.depth = depth;
     pc.rigid_2d = rigid_2d;
     pc.uniform_pos_3d = uniform_pos_3d;
     pc.any_3d_rot = any_3d_rot;
@@ -1046,14 +1080,26 @@ inline Vector3 pure_trans_world_pos(const Vector3& lp, const Rigidbody2D::Parent
             p.y += 0.0f;
             p.z += 0.0f;
         }
-        p.x += pc.single_pos.x;
-        p.y += pc.single_pos.y;
-        p.z += pc.single_pos.z;
+        for (uint8_t i = 0; i < pc.nonzero_pos_count; i++) {
+            p.x += pc.trans_pos[i].x;
+            p.y += pc.trans_pos[i].y;
+            p.z += pc.trans_pos[i].z;
+        }
         if (pc.has_zero_above) {
             p.x += 0.0f;
             p.y += 0.0f;
             p.z += 0.0f;
         }
+    }
+    return p;
+}
+
+inline Vector3 pure_trans_local_pos(const Vector3& world_target, const Rigidbody2D::ParentChainCache& pc) noexcept {
+    Vector3 p = world_target;
+    for (uint8_t i = pc.nonzero_pos_count; i-- > 0;) {
+        p.x -= pc.trans_pos[i].x;
+        p.y -= pc.trans_pos[i].y;
+        p.z -= pc.trans_pos[i].z;
     }
     return p;
 }
@@ -1066,8 +1112,7 @@ inline Vector3 pure_trans_world_pos(const Vector3& lp, const Rigidbody2D::Parent
 //   reflection into XY), and `t`'s composed world rotation must be a pure upright Z rotation (allowing cancelling
 //   3D rotations like parent -90 deg X + child +90 deg X while rejecting genuine 3D tilts and 180 deg X/Y flips).
 inline bool body_chain_rigid_2d(const Transform* t, const Quaternion& world_rot,
-                                const Rigidbody2D::ParentChainCache& pc, uint64_t& max_version) {
-    max_version = std::max(t->transform_version, pc.max_version);
+                                const Rigidbody2D::ParentChainCache& pc) {
     const bool any_3d_rot = pc.any_3d_rot || (t->local_rotation.x != 0.0f || t->local_rotation.y != 0.0f);
     if (!any_3d_rot) return pc.rigid_2d;
     if (!pc.uniform_pos_3d) return false;
@@ -1157,67 +1202,131 @@ bool subtree_is_self_owned(Rigidbody2D* rb, const Transform* t) {
 // A body's pose to its Transform, compared with where the Transform actually is (a parent body written before may
 // have moved it). The written pose becomes the synced one. Returns `t` when Transform position or rotation was
 // actually modified (so child bodies know an ancestor moved).
-Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle, const Pose* pre_expected = nullptr) {
+Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle, const Pose* pre_expected = nullptr,
+                      bool check_written_parents = false, bool* out_own_rigid = nullptr) {
     Transform* t = transform_of(rb);
-    if (!t) return nullptr;
+    if (!t) {
+        if (out_own_rigid) *out_own_rigid = false;
+        return nullptr;
+    }
     g_write_pose_calls_for_test++;
     const bool cache_on = substep_cache_enabled();
     const bool was_physics_dirty = t->physics_dirty();
     const Rigidbody2D::ParentChainCache& pc = resolve_parent_chain(rb, t, cache_on);
-    const bool pure_trans_fast = cache_on && t->parent && t->class_id == ClassID::Transform && pc.pure_trans;
-    // Read world position and rotation once before mutating `t` so updating both position and rotation avoids
-    // intermediate world-cache invalidation and second ancestor walks.
-    Vector3 world_pos;
-    Quaternion world_rot;
-    if (pure_trans_fast) {
-        world_pos = pure_trans_world_pos(t->local_position, pc);
-        world_rot = {t->local_rotation.x + 0.0f, t->local_rotation.y + 0.0f,
-                     t->local_rotation.z + 0.0f, t->local_rotation.w + 0.0f};
+    const bool plain_tf = t->class_id == ClassID::Transform;
+    const bool unparented_plain = !t->parent && plain_tf;
+    const bool pure_trans_fast = cache_on && t->parent && plain_tf && pc.pure_trans;
+    const uint64_t before = std::max(t->transform_version, pc.max_version);
+    const bool now_cached =
+        cache_on && plain_tf && (!t->parent || pc.valid) && rb->has_synced_transform_pose && before != 0 &&
+        (before == rb->written_version || (rb->interp_displayed && before == rb->interp_written_version));
+    // Read world position and rotation lazily (once before mutating `t`) so unchanged poses and pure-2D
+    // consecutive steps avoid redundant ancestor walks and detmath::atan2 calls.
+    Vector3 world_pos{};
+    Quaternion world_rot{};
+    bool have_world_pose = false;
+    auto ensure_world_pose_local = [&]() {
+        if (have_world_pose) return;
+        if (unparented_plain) {
+            world_pos = t->local_position;
+            world_rot = t->local_rotation;
+        } else if (pure_trans_fast) {
+            world_pos = pure_trans_world_pos(t->local_position, pc);
+            world_rot = {t->local_rotation.x + 0.0f, t->local_rotation.y + 0.0f,
+                         t->local_rotation.z + 0.0f, t->local_rotation.w + 0.0f};
+        } else {
+            t->world_pose(world_pos, world_rot);
+        }
+        have_world_pose = true;
+    };
+    Pose now;
+    if (now_cached) {
+        now = rb->synced_transform_pose;
     } else {
-        t->world_pose(world_pos, world_rot);
+        ensure_world_pose_local();
+        now = pose_from_world(world_pos, world_rot);
     }
     // Whether this write may count as the body's own (pose_sync): nothing else changed its Transform chain since
     // pose_sync accounted for it (or since the body's last own write), and a turn of the body keeps where its colliders
     // sit on it (no non-uniform or mirrored scale above it, and composed upright 2D rotation).
-    uint64_t before = 0;
-    const bool rigid = body_chain_rigid_2d(t, world_rot, pc, before);
-    const Pose now = pose_from_world(world_pos, world_rot);
+    const bool any_3d_rot = pc.any_3d_rot || (t->local_rotation.x != 0.0f || t->local_rotation.y != 0.0f);
+    bool rigid;
+    if (!any_3d_rot) {
+        rigid = pc.rigid_2d;
+    } else {
+        ensure_world_pose_local();
+        rigid = body_chain_rigid_2d(t, world_rot, pc);
+    }
+    const float next_angle = wrap_angle(angle);
     const bool write_pos = !(std::fabs(p.x - now.x) <= 1e-6f) || !(std::fabs(p.y - now.y) <= 1e-6f);
     const float delta = wrap_angle(angle - now.angle);
     const bool write_rot = !(std::fabs(delta) <= 1e-6f);
+    bool accounted_match = rb->accounted_version != 0 && before == rb->accounted_version;
+    bool ancestor_own_moved = false;
+    if (!accounted_match && check_written_parents && rb->accounted_version != 0 && t->parent &&
+        !g_written_parent_transforms.empty() && t->transform_version <= rb->accounted_version) {
+        uint64_t eff_before = t->transform_version;
+        bool saw_written_anc = false;
+        for (const Transform* cur = t->parent; cur; cur = cur->parent) {
+            uint64_t cur_ver = cur->transform_version;
+            for (const WrittenParent& wp : g_written_parent_transforms) {
+                if (wp.t == cur) {
+                    if (wp.own_rigid && cur_ver == wp.ver_after) {
+                        cur_ver = wp.ver_before;
+                        saw_written_anc = true;
+                    }
+                    break;
+                }
+            }
+            if (cur_ver > eff_before) eff_before = cur_ver;
+        }
+        if (saw_written_anc && eff_before == rb->accounted_version) {
+            accounted_match = true;
+            ancestor_own_moved = true;
+        }
+    }
     const Pose& expected = pre_expected ? *pre_expected : rb->synced;
     const bool pre_aligned =
-        !rb->has_synced || (!write_pos && !write_rot) ||
-        (pose_is_finite(now) && pose_is_finite(expected) && now.x == expected.x && now.y == expected.y &&
-         std::fabs(wrap_angle(now.angle - expected.angle)) <= 1e-6f);
+        ancestor_own_moved
+            ? (rb->has_synced && pose_is_finite(now) && pose_is_finite(expected))
+            : (!rb->has_synced || (!write_pos && !write_rot) ||
+               (pose_is_finite(now) && pose_is_finite(expected) && now.x == expected.x && now.y == expected.y &&
+                (now.angle == expected.angle || std::fabs(wrap_angle(now.angle - expected.angle)) <= 1e-6f)));
     const bool can_suppress_pre = cache_on && !g_has_detached_host_collider && !was_physics_dirty && rigid &&
-                                  rb->accounted_version != 0 && before == rb->accounted_version && pre_aligned &&
+                                  accounted_match && !ancestor_own_moved && pre_aligned &&
                                   subtree_is_self_owned(rb, t);
     Vector3 new_lp{};
     if (write_pos) {
+        ensure_world_pose_local();
         const float z = std::isfinite(world_pos.z) ? world_pos.z : 0.0f;
         const Vector3 world_target{p.x, p.y, z};
-        if (pure_trans_fast) {
-            new_lp = pc.nonzero_pos_count == 0
-                         ? world_target
-                         : Vector3{world_target.x - pc.single_pos.x, world_target.y - pc.single_pos.y,
-                                   world_target.z - pc.single_pos.z};
+        if (unparented_plain) {
+            new_lp = world_target;
+        } else if (pure_trans_fast) {
+            new_lp = pure_trans_local_pos(world_target, pc);
         } else {
             new_lp = t->parent ? t->parent->inverse_transform_point(world_target) : world_target;
         }
     }
     Quaternion raw_lr{};
+    bool direct_z_rot = false;
     if (write_rot) {
+        ensure_world_pose_local();
         Quaternion target_world_rot;
-        if (std::isfinite(now.angle)) {
+        if (world_rot.x == 0.0f && world_rot.y == 0.0f && std::isfinite(next_angle)) {
+            const detmath::SinCos h = detmath::sincos(next_angle * 0.5f);
+            target_world_rot = {0.0f, 0.0f, h.s, h.c};
+            direct_z_rot = true;
+        } else if (std::isfinite(now.angle)) {
             const detmath::SinCos h = detmath::sincos(delta * 0.5f);
             const Quaternion q{0, 0, h.s, h.c};
             target_world_rot = q * world_rot;
         } else {
-            const detmath::SinCos h = detmath::sincos(wrap_angle(angle) * 0.5f);
-            target_world_rot = {0, 0, h.s, h.c};
+            const detmath::SinCos h = detmath::sincos(next_angle * 0.5f);
+            target_world_rot = {0.0f, 0.0f, h.s, h.c};
+            direct_z_rot = std::isfinite(next_angle);
         }
-        if (pure_trans_fast) {
+        if (unparented_plain || pure_trans_fast) {
             raw_lr = target_world_rot;
         } else {
             if (t->parent && t->parent->parent && !(t->parent->world_cache_flags_ & Transform::kWorldPoseValid))
@@ -1228,26 +1337,32 @@ Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle, const Pose*
     const bool changed = (write_pos || write_rot)
                              ? t->set_local_pose(write_pos, new_lp, write_rot, raw_lr, can_suppress_pre)
                              : false;
-    const Pose next_synced{p.x, p.y, wrap_angle(angle)};
+    const Pose next_synced{p.x, p.y, next_angle};
     Pose after_pose;
     if (!changed) {
         after_pose = now;
+    } else if (unparented_plain) {
+        if (!write_rot) {
+            after_pose = {t->local_position.x, t->local_position.y, now.angle};
+        } else if (direct_z_rot) {
+            after_pose = {t->local_position.x, t->local_position.y, next_angle};
+        } else {
+            after_pose = pose_from_world(t->local_position, t->local_rotation);
+        }
     } else if (pure_trans_fast) {
         const Vector3 ap = pure_trans_world_pos(t->local_position, pc);
         if (!write_rot) {
             after_pose = {ap.x, ap.y, now.angle};
+        } else if (direct_z_rot) {
+            after_pose = {ap.x, ap.y, next_angle};
         } else {
             const Quaternion ar{t->local_rotation.x + 0.0f, t->local_rotation.y + 0.0f,
                                 t->local_rotation.z + 0.0f, t->local_rotation.w + 0.0f};
             after_pose = pose_from_world(ap, ar);
         }
     } else if (!write_rot) {
-        if (!t->parent && t->class_id == ClassID::Transform) {
-            after_pose = {t->local_position.x, t->local_position.y, now.angle};
-        } else {
-            const Vector3 ap = t->position();
-            after_pose = {ap.x, ap.y, now.angle};
-        }
+        const Vector3 ap = t->position();
+        after_pose = {ap.x, ap.y, now.angle};
     } else {
         after_pose = transform_pose(t);
     }
@@ -1257,14 +1372,17 @@ Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle, const Pose*
     const bool post_aligned = pose_is_finite(after_pose) && pose_is_finite(next_synced) &&
                               std::fabs(after_pose.x - next_synced.x) <= 1e-5f &&
                               std::fabs(after_pose.y - next_synced.y) <= 1e-5f;
-    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version && pre_aligned && post_aligned;
+    const bool own = rigid && accounted_match && pre_aligned && post_aligned;
+    if (out_own_rigid) *out_own_rigid = own;
     // Clear the rigid-body basis cache whenever Transform's pose or unrotated linear basis may no longer
-    // exactly match next_synced / synced_body_basis (e.g. a sub-tolerance skip leaving rb->synced !=
-    // transform_pose(t), a rotation write, a non-rigid/external-edit write, or parent/RectTransform position
-    // rounding). Unparented plain Transforms translating without rotating pay zero extra work.
+    // match next_synced / synced_body_basis (e.g. a sub-tolerance skip leaving rb->synced != transform_pose(t),
+    // a non-rigid/external-edit write, or parent/RectTransform position rounding). Rigid own 2D rotation writes
+    // preserve the unrotated linear basis (R(-angle) * linear(w) is invariant to pure Z rotation).
     if (rb->has_synced_body_basis) {
-        if (!own || write_rot || after_pose.x != next_synced.x || after_pose.y != next_synced.y ||
-            after_pose.angle != next_synced.angle) {
+        const bool angle_ok = write_rot ? (pose_is_finite(after_pose) && pose_is_finite(next_synced) &&
+                                           std::fabs(wrap_angle(after_pose.angle - next_synced.angle)) <= 1e-6f)
+                                        : (after_pose.angle == next_synced.angle);
+        if (!own || after_pose.x != next_synced.x || after_pose.y != next_synced.y || !angle_ok) {
             rb->has_synced_body_basis = false;
         }
     }
@@ -1302,8 +1420,8 @@ Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle, const Pose*
 bool ancestor_written(const Transform* t) {
     if (!t || g_written_parent_transforms.empty()) return false;
     for (const Transform* p = t->parent; p; p = p->parent) {
-        for (const Transform* w : g_written_parent_transforms)
-            if (w == p) return true;
+        for (const WrittenParent& w : g_written_parent_transforms)
+            if (w.t == p) return true;
     }
     return false;
 }
@@ -1339,19 +1457,46 @@ Transform* write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     const bool cache_on = substep_cache_enabled();
     const bool was_physics_dirty = t->physics_dirty();
     const Rigidbody2D::ParentChainCache& pc = resolve_parent_chain(rb, t, cache_on);
-    const bool pure_trans_fast = cache_on && t->parent && t->class_id == ClassID::Transform && pc.pure_trans;
-    Vector3 world_pos;
-    Quaternion world_rot;
-    if (pure_trans_fast) {
-        world_pos = pure_trans_world_pos(t->local_position, pc);
-        world_rot = {t->local_rotation.x + 0.0f, t->local_rotation.y + 0.0f,
-                     t->local_rotation.z + 0.0f, t->local_rotation.w + 0.0f};
+    const bool plain_tf = t->class_id == ClassID::Transform;
+    const bool unparented_plain = !t->parent && plain_tf;
+    const bool pure_trans_fast = cache_on && t->parent && plain_tf && pc.pure_trans;
+    const uint64_t before = std::max(t->transform_version, pc.max_version);
+    const bool now_cached =
+        cache_on && plain_tf && (!t->parent || pc.valid) && rb->has_synced_transform_pose && before != 0 &&
+        (before == rb->written_version || (rb->interp_displayed && before == rb->interp_written_version));
+    Vector3 world_pos{};
+    Quaternion world_rot{};
+    bool have_world_pose = false;
+    auto ensure_world_pose_local = [&]() {
+        if (have_world_pose) return;
+        if (unparented_plain) {
+            world_pos = t->local_position;
+            world_rot = t->local_rotation;
+        } else if (pure_trans_fast) {
+            world_pos = pure_trans_world_pos(t->local_position, pc);
+            world_rot = {t->local_rotation.x + 0.0f, t->local_rotation.y + 0.0f,
+                         t->local_rotation.z + 0.0f, t->local_rotation.w + 0.0f};
+        } else {
+            t->world_pose(world_pos, world_rot);
+        }
+        have_world_pose = true;
+    };
+    Pose now;
+    if (now_cached) {
+        now = rb->synced_transform_pose;
     } else {
-        t->world_pose(world_pos, world_rot);
+        ensure_world_pose_local();
+        now = pose_from_world(world_pos, world_rot);
     }
-    uint64_t before = 0;
-    const bool rigid = body_chain_rigid_2d(t, world_rot, pc, before);
-    const Pose now = pose_from_world(world_pos, world_rot);
+    const bool any_3d_rot = pc.any_3d_rot || (t->local_rotation.x != 0.0f || t->local_rotation.y != 0.0f);
+    bool rigid;
+    if (!any_3d_rot) {
+        rigid = pc.rigid_2d;
+    } else {
+        ensure_world_pose_local();
+        rigid = body_chain_rigid_2d(t, world_rot, pc);
+    }
+    const float next_angle = wrap_angle(angle);
     const bool write_pos = !(std::fabs(p.x - now.x) <= 1e-6f) || !(std::fabs(p.y - now.y) <= 1e-6f);
     const float delta = wrap_angle(angle - now.angle);
     const bool write_rot = !(std::fabs(delta) <= 1e-6f);
@@ -1360,29 +1505,36 @@ Transform* write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
                                   subtree_is_self_owned(rb, t);
     Vector3 new_lp{};
     if (write_pos) {
+        ensure_world_pose_local();
         const float z = std::isfinite(world_pos.z) ? world_pos.z : 0.0f;
         const Vector3 world_target{p.x, p.y, z};
-        if (pure_trans_fast) {
-            new_lp = pc.nonzero_pos_count == 0
-                         ? world_target
-                         : Vector3{world_target.x - pc.single_pos.x, world_target.y - pc.single_pos.y,
-                                   world_target.z - pc.single_pos.z};
+        if (unparented_plain) {
+            new_lp = world_target;
+        } else if (pure_trans_fast) {
+            new_lp = pure_trans_local_pos(world_target, pc);
         } else {
             new_lp = t->parent ? t->parent->inverse_transform_point(world_target) : world_target;
         }
     }
     Quaternion raw_lr{};
+    bool direct_z_rot = false;
     if (write_rot) {
+        ensure_world_pose_local();
         Quaternion target_world_rot;
-        if (std::isfinite(now.angle)) {
+        if (world_rot.x == 0.0f && world_rot.y == 0.0f && std::isfinite(next_angle)) {
+            const detmath::SinCos h = detmath::sincos(next_angle * 0.5f);
+            target_world_rot = {0.0f, 0.0f, h.s, h.c};
+            direct_z_rot = true;
+        } else if (std::isfinite(now.angle)) {
             const detmath::SinCos h = detmath::sincos(delta * 0.5f);
             const Quaternion q{0, 0, h.s, h.c};
             target_world_rot = q * world_rot;
         } else {
-            const detmath::SinCos h = detmath::sincos(wrap_angle(angle) * 0.5f);
-            target_world_rot = {0, 0, h.s, h.c};
+            const detmath::SinCos h = detmath::sincos(next_angle * 0.5f);
+            target_world_rot = {0.0f, 0.0f, h.s, h.c};
+            direct_z_rot = std::isfinite(next_angle);
         }
-        if (pure_trans_fast) {
+        if (unparented_plain || pure_trans_fast) {
             raw_lr = target_world_rot;
         } else {
             if (t->parent && t->parent->parent && !(t->parent->world_cache_flags_ & Transform::kWorldPoseValid))
@@ -1394,26 +1546,32 @@ Transform* write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
                              ? t->set_local_pose(write_pos, new_lp, write_rot, raw_lr, can_suppress_pre)
                              : false;
     const uint64_t after = std::max(before, t->transform_version);
-    const Pose next_visual{p.x, p.y, wrap_angle(angle)};
+    const Pose next_visual{p.x, p.y, next_angle};
     Pose after_pose;
     if (!changed) {
         after_pose = now;
+    } else if (unparented_plain) {
+        if (!write_rot) {
+            after_pose = {t->local_position.x, t->local_position.y, now.angle};
+        } else if (direct_z_rot) {
+            after_pose = {t->local_position.x, t->local_position.y, next_angle};
+        } else {
+            after_pose = pose_from_world(t->local_position, t->local_rotation);
+        }
     } else if (pure_trans_fast) {
         const Vector3 ap = pure_trans_world_pos(t->local_position, pc);
         if (!write_rot) {
             after_pose = {ap.x, ap.y, now.angle};
+        } else if (direct_z_rot) {
+            after_pose = {ap.x, ap.y, next_angle};
         } else {
             const Quaternion ar{t->local_rotation.x + 0.0f, t->local_rotation.y + 0.0f,
                                 t->local_rotation.z + 0.0f, t->local_rotation.w + 0.0f};
             after_pose = pose_from_world(ap, ar);
         }
     } else if (!write_rot) {
-        if (!t->parent && t->class_id == ClassID::Transform) {
-            after_pose = {t->local_position.x, t->local_position.y, now.angle};
-        } else {
-            const Vector3 ap = t->position();
-            after_pose = {ap.x, ap.y, now.angle};
-        }
+        const Vector3 ap = t->position();
+        after_pose = {ap.x, ap.y, now.angle};
     } else {
         after_pose = transform_pose(t);
     }
@@ -1670,6 +1828,7 @@ void destroy_fixtures(Collider2D* c) {
     c->synced_go_id = 0;
     c->trigger_cache.valid = false;
     c->trigger_cache.aabb_valid = false;  // as build_step_cols leaves a collider out of the world
+    if (c->multi_fixture) g_multi_fixture_layers_dirty = true;
     c->multi_fixture = false;
     c->reach = -1.0f;
     c->all_polygons = false;
@@ -1807,6 +1966,7 @@ void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Po
     }
     c->multi_fixture =
         c->fixtures.size() > 1 || (c->fixtures.size() == 1 && c->fixtures[0]->GetShape()->GetChildCount() > 1);
+    if (c->multi_fixture) g_multi_fixture_layers_dirty = true;
     c->reach = collider_reach(c);
     c->all_polygons = !c->fixtures.empty();
     for (const b2Fixture* f : c->fixtures)
@@ -1860,6 +2020,7 @@ void rebuild_fixtures_in_place(Collider2D* c, Rigidbody2D* rb, const KnownPose* 
         host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
     }
     const int32_t old_step_idx = c->step_idx;
+    if (c->multi_fixture) g_multi_fixture_layers_dirty = true;
     c->step_idx = -1;
     c->error_state = ColliderErrorState::None;
     c->multi_fixture = false;
@@ -1910,6 +2071,7 @@ void apply_body_settings(Rigidbody2D* rb) {
     b->SetSleepingAllowed(rb->sleep_mode != 0);
     if (b->IsEnabled() != rb->simulated) {
         b->SetEnabled(rb->simulated);
+        g_multi_fixture_layers_dirty = true;
         invalidate_step_cols();
     }
     apply_mass(rb);
@@ -2054,17 +2216,21 @@ void update_collider(Collider2D* c) {
     if (!c->host) build_fixtures(c, rb);
 }
 
-// The bodies and colliders on `go` and below it.
-void collect(GameObject* go, std::vector<Rigidbody2D*>& bodies, std::vector<Collider2D*>& colliders) {
+// The bodies and colliders on `go` and below it (and whether any Joint2D is present).
+void collect(GameObject* go, std::vector<Rigidbody2D*>& bodies, std::vector<Collider2D*>& colliders,
+             bool& found_joint) {
     if (!go || !alive(go)) return;
+    Transform* t = go->transform();
+    if (t && t->physics_subtree_count == 0) return;
     for (Component* comp : go->components) {
         if (!comp || !alive(comp)) continue;
         if (comp->class_id == ClassID::Rigidbody2D) bodies.push_back(static_cast<Rigidbody2D*>(comp));
         else if (is_collider(comp->class_id)) colliders.push_back(static_cast<Collider2D*>(comp));
+        else if (class_is_joint2d_base(comp->class_id)) found_joint = true;
     }
-    if (Transform* t = go->transform())
+    if (t)
         for (Transform* ch : t->children)
-            if (ch) collect(ch->game_object, bodies, colliders);
+            if (ch && ch->physics_subtree_count > 0) collect(ch->game_object, bodies, colliders, found_joint);
 }
 
 // Bodies and colliders join or leave the world as they became active or inactive: all of them after a full mark,
@@ -2082,12 +2248,13 @@ void structural() {
         return;
     }
     if (g_dirty_roots.empty() && g_pending.empty()) return;
-    g_joints_dirty = true;
+    bool found_joint = false;
     std::vector<Rigidbody2D*> bodies;
     std::vector<Collider2D*> colliders;
     for (int32_t id : g_dirty_roots) {
         Object* o = find_object(id);
-        if (o && o->class_id == ClassID::GameObject) collect(static_cast<GameObject*>(o), bodies, colliders);
+        if (o && o->class_id == ClassID::GameObject)
+            collect(static_cast<GameObject*>(o), bodies, colliders, found_joint);
     }
     g_dirty_roots.clear();
     for (Object* o : g_pending) {
@@ -2095,12 +2262,13 @@ void structural() {
         if (o->class_id == ClassID::Rigidbody2D) {
             // A body that comes or goes changes which body the colliders under it attach to.
             bodies.push_back(static_cast<Rigidbody2D*>(o));
-            collect(static_cast<Rigidbody2D*>(o)->game_object, bodies, colliders);
+            collect(static_cast<Rigidbody2D*>(o)->game_object, bodies, colliders, found_joint);
         } else if (is_collider(o->class_id)) {
             colliders.push_back(static_cast<Collider2D*>(o));
         }
     }
     g_pending.clear();
+    if (found_joint) g_joints_dirty = true;
     // In creation order (Object::creation), not by address or instance_id (runtime ids are negative and decreasing):
     // the order bodies and fixtures enter the world is the order Box2D solves their contacts in, and heap addresses
     // differ from run to run.
@@ -2240,6 +2408,7 @@ void record_joint_basis(Rigidbody2D* rb, uint64_t version) {
         rb->joint_anchor_version = 0;
         return;
     }
+    g_joint_basis_recomputes_for_test++;
     const Affine w = world_affine(t);
     const Pose p = transform_pose(t);
     compute_unrotated_joint_basis(w, p.angle, rb->synced_joint_basis);
@@ -2373,7 +2542,7 @@ void apply_joint_params(Joint2D* j) {
 void sync_joints(bool check_anchors) {
     if (g_joints.empty()) return;
     const bool cache_on = substep_cache_enabled();
-    const uint64_t tgen = cache_on ? physics_transform_change_generation() : transform_change_generation();
+    const uint64_t tgen = cache_on ? joint2d_transform_generation() : transform_change_generation();
     const bool transforms_moved = !cache_on || (tgen != g_joint_transform_gen);
     if (!g_joints_dirty && (!check_anchors || (cache_on && !transforms_moved))) return;
     g_joint_transform_gen = tgen;
@@ -2424,10 +2593,8 @@ void sync_joints(bool check_anchors) {
     g_joint_sync_calls_for_test++;
     g_joints_dirty = false;
     g_joint_anchors_dirty = false;
-    for (Rigidbody2D* rb_clear : g_bodies) {
-        rb_clear->has_live_joint = false;
-        rb_clear->has_synced_joint_basis = false;
-    }
+    refresh_live();
+    for (Rigidbody2D* rb_clear : g_live_bodies) rb_clear->has_live_joint = false;
     g_live_joints.clear();
     const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
     for (Joint2D* j : g_joints) {
@@ -2448,8 +2615,10 @@ void sync_joints(bool check_anchors) {
         if (j->joint && (!want || j->joint_a != a || j->joint_b != b || j->built_version != j->config_version))
             destroy_joint(j);
         if (!want) continue;
-        const Transform* ta = cache_on ? transform_of(j) : nullptr;
-        const Transform* tb = cache_on && other ? transform_of(other) : nullptr;
+        const Transform* ta = transform_of(j);
+        const Transform* tb = other ? transform_of(other) : nullptr;
+        if (ta) ta->watch_joint2d();
+        if (tb) tb->watch_joint2d();
         const uint64_t wva = cache_on && ta ? effective_world_version(ta, epoch) : 0;
         const uint64_t wvb = cache_on && tb ? effective_world_version(tb, epoch) : 0;
         const uint64_t eff_a = cache_on ? joint_effective_version(rb, wva) : 0;
@@ -2457,15 +2626,17 @@ void sync_joints(bool check_anchors) {
         if (j->joint) {
             g_live_joints.push_back(j);
             rb->has_live_joint = true;
-            if (!rb->has_synced_joint_basis) record_joint_basis(rb, eff_a);
+            if (!rb->has_synced_joint_basis || (cache_on && rb->joint_anchor_version != eff_a))
+                record_joint_basis(rb, eff_a);
             if (other) {
                 other->has_live_joint = true;
-                if (!other->has_synced_joint_basis) record_joint_basis(other, eff_b);
+                if (!other->has_synced_joint_basis || (cache_on && other->joint_anchor_version != eff_b))
+                    record_joint_basis(other, eff_b);
             }
-            // In place: what a script set (params_changed), or anchors a Transform's scale changed.
+            // In place: what a script set (params_changed), or anchors a Transform's scale/owner changed.
             const bool has_anchors = j->class_id != ClassID::RelativeJoint2D;
             const bool need_anchor_check =
-                has_anchors && transforms_moved && (!cache_on || eff_a != j->synced_ver_a || eff_b != j->synced_ver_b);
+                has_anchors && (!cache_on || eff_a != j->synced_ver_a || eff_b != j->synced_ver_b);
             if (!j->reconfigure && j->built_params == j->params_version && !need_anchor_check) continue;
             const bool by_script = j->built_params != j->params_version;
             if (j->reconfigure) {
@@ -2575,10 +2746,12 @@ void sync_joints(bool check_anchors) {
         }
         g_live_joints.push_back(j);
         rb->has_live_joint = true;
-        record_joint_basis(rb, eff_a);
+        if (!rb->has_synced_joint_basis || (cache_on && rb->joint_anchor_version != eff_a))
+            record_joint_basis(rb, eff_a);
         if (other) {
             other->has_live_joint = true;
-            record_joint_basis(other, eff_b);
+            if (!other->has_synced_joint_basis || (cache_on && other->joint_anchor_version != eff_b))
+                record_joint_basis(other, eff_b);
         }
         apply_joint_params(j);
         if (j->joint && !j->joint->GetCollideConnected()) {
@@ -2589,6 +2762,12 @@ void sync_joints(bool check_anchors) {
         }
         a->SetAwake(true);
         b->SetAwake(true);
+    }
+    for (Rigidbody2D* rb_clear : g_live_bodies) {
+        if (!rb_clear->has_live_joint && rb_clear->has_synced_joint_basis) {
+            rb_clear->has_synced_joint_basis = false;
+            rb_clear->joint_anchor_version = 0;
+        }
     }
 }
 
@@ -3222,6 +3401,7 @@ void sync(bool poses, bool for_step) {
         }
         if (!g_joints.empty()) {
             g_joints_dirty = true;
+            g_joint_transform_gen = 0;
             for (Joint2D* j : g_joints) {
                 j->synced_ver_a = 0;
                 j->synced_ver_b = 0;
@@ -3235,7 +3415,7 @@ void sync(bool poses, bool for_step) {
         !g_joints.empty() &&
         (g_joints_dirty || g_joint_anchors_dirty || !cache_on ||
          (!poses && !g_live_joints.empty() &&
-          physics_transform_change_generation() != g_joint_transform_gen));
+          joint2d_transform_generation() != g_joint_transform_gen));
     const bool need_poses =
         poses && (!cache_on || g_pose_full_dirty ||
                   physics_transform_change_generation() != g_last_pose_transform_gen ||
@@ -3264,7 +3444,7 @@ void sync(bool poses, bool for_step) {
         } else if (cache_on && !g_joints_dirty) {
             // pose_sync() verified every dirty Transform up to g_last_pose_transform_gen and found no joint
             // linear-basis change, so subsequent autoSyncTransforms=false queries need not rescan g_live_joints.
-            g_joint_transform_gen = g_last_pose_transform_gen;
+            g_joint_transform_gen = joint2d_transform_generation();
         }
     }
 }
@@ -5599,8 +5779,12 @@ void step(float dt, uint32_t layers) {
                     b->SetTransform(target_pos, target_ang);
                 }
                 if (!b->IsAwake()) b->SetAwake(true);
-                Transform* written_t = write_pose(rb, target_pos, target_ang);
-                if (written_t && entry.has_rb_descendant) g_written_parent_transforms.push_back(written_t);
+                const uint64_t tr_ver_before = tr->transform_version;
+                bool own_rigid = false;
+                Transform* written_t = write_pose(rb, target_pos, target_ang, nullptr, false, &own_rigid);
+                if (written_t && entry.has_rb_descendant)
+                    g_written_parent_transforms.push_back(
+                        {written_t, tr_ver_before, written_t->transform_version, own_rigid});
                 rb->step_driver_serial = g_write_driver_serial;
                 if (entry.has_rb_descendant) any_driver_with_children = true;
                 rb->interp_to = {target_pos.x, target_pos.y, target_ang};
@@ -5644,8 +5828,14 @@ void step(float dt, uint32_t layers) {
             rb->interp_displayed = false;
             rb->interp_written_version = 0;
             rb->body_pose_dirty = false;
-            Transform* written_t = write_pose(rb, p, ang);
-            if (written_t && entry.has_rb_descendant) g_written_parent_transforms.push_back(written_t);
+            const uint64_t tr_ver_before = tr ? tr->transform_version : 0;
+            bool own_rigid = false;
+            Transform* written_t =
+                write_pose(rb, p, ang, nullptr, entry.has_rb_ancestor && !g_written_parent_transforms.empty(),
+                           &own_rigid);
+            if (written_t && entry.has_rb_descendant)
+                g_written_parent_transforms.push_back(
+                    {written_t, tr_ver_before, written_t->transform_version, own_rigid});
             if (!held && !static_body && b->IsAwake()) {
                 rb->step_driver_serial = g_write_driver_serial;
                 if (entry.has_rb_descendant) any_driver_with_children = true;
@@ -5762,7 +5952,8 @@ void interpolate(double time) {
             written_t = write_visual_pose(rb, {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t},
                                           a.angle + wrap_angle(b.angle - a.angle) * t);
         }
-        if (written_t && !written_t->children.empty()) g_written_parent_transforms.push_back(written_t);
+        if (written_t && !written_t->children.empty())
+            g_written_parent_transforms.push_back({written_t, 0, 0, false});
     }
 }
 }  // namespace
@@ -5968,10 +6159,9 @@ void mark_dirty() {
 }
 
 void mark_dirty(GameObject* root) {
-    if (root && !root->persistent_asset) {
-        g_dirty_roots.insert(root->instance_id);
-        g_joints_dirty = true;
-    }
+    if (!root || root->persistent_asset) return;
+    if (Transform* t = root->transform(); t && t->physics_subtree_count == 0) return;
+    g_dirty_roots.insert(root->instance_id);
 }
 
 void behaviour_enabled_changed(Behaviour* b) {
@@ -5991,13 +6181,34 @@ void behaviour_enabled_changed(Behaviour* b) {
 namespace {
 
 // The colliders on `go` and below it, active or not.
-void collect_colliders(GameObject* go, std::vector<Collider2D*>& out) {
+void collect_colliders(GameObject* go, std::vector<Collider2D*>& out, bool* found_body_or_joint = nullptr) {
     if (!go || !alive(go)) return;
-    for (Component* comp : go->components)
-        if (comp && alive(comp) && is_collider(comp->class_id)) out.push_back(static_cast<Collider2D*>(comp));
-    if (Transform* t = go->transform())
+    Transform* t = go->transform();
+    if (t && t->physics_subtree_count == 0) return;
+    for (Component* comp : go->components) {
+        if (!comp || !alive(comp)) continue;
+        if (is_collider(comp->class_id)) out.push_back(static_cast<Collider2D*>(comp));
+        else if (found_body_or_joint &&
+                 (comp->class_id == ClassID::Rigidbody2D || class_is_joint2d_base(comp->class_id)))
+            *found_body_or_joint = true;
+    }
+    if (t)
         for (Transform* ch : t->children)
-            if (ch) collect_colliders(ch->game_object, out);
+            if (ch && ch->physics_subtree_count > 0) collect_colliders(ch->game_object, out, found_body_or_joint);
+}
+
+bool subtree_has_body_or_joint(GameObject* go) {
+    if (!go || !alive(go)) return false;
+    Transform* t = go->transform();
+    if (t && t->physics_subtree_count == 0) return false;
+    for (Component* comp : go->components) {
+        if (!comp || !alive(comp)) continue;
+        if (comp->class_id == ClassID::Rigidbody2D || class_is_joint2d_base(comp->class_id)) return true;
+    }
+    if (t)
+        for (Transform* ch : t->children)
+            if (ch && ch->physics_subtree_count > 0 && subtree_has_body_or_joint(ch->game_object)) return true;
+    return false;
 }
 
 // Ends every contact of the colliders `ids` (sorted) has: their pairs go, and with callbacksOnDisable the Exits of
@@ -6033,16 +6244,26 @@ void end_contacts(const std::vector<int32_t>& ids, std::vector<Event>& exits) {
 }  // namespace
 
 void colliders_leaving(Object* o, bool destroyed, const ExitBatch& batch) {
-    if (o && !g_joints.empty()) g_joints_dirty = true;
-    // No Collider2D anywhere (registered ones include inactive and pooled): nothing to walk for.
-    if (!o || g_colliders.empty() || !alive(o)) return;
+    if (!o || !alive(o)) return;
     std::vector<Collider2D*> cols;
     if (o->class_id == ClassID::GameObject) {
         auto* go = static_cast<GameObject*>(o);
         if (go->persistent_asset) return;
-        collect_colliders(go, cols);
+        if (Transform* t = go->transform(); t && t->physics_subtree_count == 0) return;
+        if (g_colliders.empty()) {
+            if (!g_joints.empty() && subtree_has_body_or_joint(go)) g_joints_dirty = true;
+            return;
+        }
+        bool found_body_or_joint = false;
+        collect_colliders(go, cols, g_joints.empty() ? nullptr : &found_body_or_joint);
+        if (found_body_or_joint) g_joints_dirty = true;
     } else if (is_collider(o->class_id)) {
+        if (g_colliders.empty()) return;
         cols.push_back(static_cast<Collider2D*>(o));
+    } else {
+        if (!g_joints.empty() && (o->class_id == ClassID::Rigidbody2D || class_is_joint2d_base(o->class_id)))
+            g_joints_dirty = true;
+        return;
     }
     if (cols.empty()) return;
     std::vector<int32_t> ids;
@@ -6446,6 +6667,10 @@ uint64_t pose_sync_dirty_visits_for_test() { return g_pose_sync_dirty_visits_for
 
 uint64_t joint_sync_calls_for_test() { return g_joint_sync_calls_for_test; }
 
+uint64_t joint_basis_recomputes_for_test() { return g_joint_basis_recomputes_for_test; }
+
+uint64_t start_in_aabb_walks_for_test() { return g_start_in_aabb_walks_for_test; }
+
 uint64_t write_pose_calls_for_test() { return g_write_pose_calls_for_test; }
 
 uint64_t step_saved_bodies_for_test() { return g_step_saved_bodies_for_test; }
@@ -6465,6 +6690,8 @@ void reset_for_test() {
     g_pose_sync_full_walks_for_test = 0;
     g_pose_sync_dirty_visits_for_test = 0;
     g_joint_sync_calls_for_test = 0;
+    g_joint_basis_recomputes_for_test = 0;
+    g_start_in_aabb_walks_for_test = 0;
     g_write_pose_calls_for_test = 0;
     g_step_saved_bodies_for_test = 0;
     g_trigger_bucket_builds_for_test = 0;
@@ -6520,6 +6747,11 @@ void reset_for_test() {
     g_override_ct_count = 0;
     g_override_ct_moving_count = 0;
     g_trigger_used_tree_query = false;
+    g_multi_fixture_layers_dirty = true;
+    g_multi_fixture_cache_live_gen = 0;
+    g_multi_fixture_cache_layer_gen = 0;
+    g_multi_fixture_solid_layers = 0;
+    g_multi_fixture_sensor_layers = 0;
     g_written_parent_transforms.clear();
     g_collider_retire_gen++;
     g_pairs_retire_gen = 0;
@@ -6677,6 +6909,28 @@ float depth_of(const Collider2D* c) {
     Transform* t = transform_of(c);
     return t ? t->position().z : 0.0f;
 }
+void multi_fixture_layers(uint32_t& solid, uint32_t& sensor) {
+    refresh_live();
+    const uint64_t lgen = physics2d_layer_generation();
+    if (g_multi_fixture_layers_dirty || g_multi_fixture_cache_live_gen != g_live_gen ||
+        g_multi_fixture_cache_layer_gen != lgen) {
+        uint32_t s = 0, trig = 0;
+        for (const Collider2D* c : g_live_colliders) {
+            if (!c->multi_fixture || !c->host || c->fixtures.empty() || !c->host->IsEnabled()) continue;
+            const uint32_t bit = 1u << (layer_of(c) & 31);
+            if (c->fixtures[0]->IsSensor()) trig |= bit;
+            else s |= bit;
+        }
+        g_multi_fixture_solid_layers = s;
+        g_multi_fixture_sensor_layers = trig;
+        g_multi_fixture_layers_dirty = false;
+        g_multi_fixture_cache_live_gen = g_live_gen;
+        g_multi_fixture_cache_layer_gen = lgen;
+    }
+    solid = g_multi_fixture_solid_layers;
+    sensor = g_multi_fixture_sensor_layers;
+}
+void note_start_in_aabb_walk_for_test() { g_start_in_aabb_walks_for_test++; }
 
 }  // namespace detail
 

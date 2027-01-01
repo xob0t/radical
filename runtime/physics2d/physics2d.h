@@ -169,17 +169,21 @@ public:
     uint64_t subtree_check_reparent_gen = 0;
     uint64_t subtree_check_move_gen = 0;
     // Cached ancestor-chain properties above this body's Transform (for write_pose / write_visual_pose),
-    // keyed on parent->transform_version (depth 1) or physics_transform_change_generation (depth >= 2)
+    // keyed on ancestor transform_versions (depth <= 3) or physics_transform_change_generation (depth >= 4)
     // and physics2d_reparent_generation().
     struct ParentChainCache {
         const Transform* parent = nullptr;
+        const Transform* grandparent = nullptr;
+        const Transform* great_grandparent = nullptr;
         uint64_t reparent_gen = 0;
         uint64_t phys_gen = 0;
         uint64_t parent_ver = 0;
+        uint64_t grandparent_ver = 0;
+        uint64_t great_grandparent_ver = 0;
         uint64_t max_version = 0;
-        Vector3 single_pos{0, 0, 0};
+        Vector3 trans_pos[4] = {};
         bool valid = false;
-        bool depth_one = false;
+        uint8_t depth = 0;
         bool rigid_2d = false;
         bool uniform_pos_3d = false;
         bool any_3d_rot = false;
@@ -648,11 +652,16 @@ void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f
              int start_in_colliders_override = -1);
 void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out,
              int start_in_colliders_override = -1);
+// Bounded-count raycast: fills up to the first `max_hits` nearest hits in sorted order, clipping BVH maxFraction
+// once `max_hits` hits are found (used by RaycastNonAlloc / RaycastArray_Internal_Injected).
+void raycast_limited(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, size_t max_hits,
+                     SmallBuf<Hit, 32>& out, int start_in_colliders_override = -1);
 // The first hit of raycast() (false: none), the ray clipped at the nearest hit so far.
 bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit,
                    int start_in_colliders_override = -1);
 // Linecast from `a` to `b` (computes segment length once, single BVH walk).
 void linecast(Vector2 a, Vector2 b, const ContactFilter& f, SmallBuf<Hit, 32>& out);
+void linecast_limited(Vector2 a, Vector2 b, const ContactFilter& f, size_t max_hits, SmallBuf<Hit, 32>& out);
 bool linecast_first(Vector2 a, Vector2 b, const ContactFilter& f, Hit& hit);
 // Shapes cast along dir: kind 0 circle (size.x radius), 1 box (size, angle degrees), 2 capsule (size, direction).
 std::vector<Hit> shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
@@ -745,6 +754,8 @@ uint64_t pose_sync_walks_for_test();
 uint64_t pose_sync_full_walks_for_test();
 uint64_t pose_sync_dirty_visits_for_test();
 uint64_t joint_sync_calls_for_test();
+uint64_t joint_basis_recomputes_for_test();
+uint64_t start_in_aabb_walks_for_test();
 uint64_t write_pose_calls_for_test();
 uint64_t step_saved_bodies_for_test();
 uint64_t trigger_bucket_builds_for_test();

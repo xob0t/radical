@@ -317,6 +317,7 @@ std::atomic<uint64_t> g_live_classes_generation{1};
 std::atomic<uint64_t> g_managed_class_epoch{1};
 std::atomic<uint32_t> g_quiet_transform_gen{1};
 std::atomic<uint64_t> g_bone_transform_gen{1};
+std::atomic<uint64_t> g_joint2d_transform_gen{1};
 
 template <size_t Bits>
 size_t hash_ptr_bits(const Object* p) {
@@ -1597,6 +1598,7 @@ void Transform::unlink_transform() {
         mark_world_pose_dirty();
         if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
         if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
+        if (has_changed_flags_ & kJoint2DWatched) bump_joint2d_transform_generation();
         if (!self_destroying) {
             mark_transform_changed();
             bump_transform_reparent_generation();
@@ -1645,6 +1647,7 @@ void Transform::unlink_transform() {
             child->mark_world_pose_dirty();
             if (child->has_changed_flags_ & kSubtreeHasQuiet) child->clear_quiet_subtree_slow();
             if (child->has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
+            if (child->has_changed_flags_ & kJoint2DWatched) bump_joint2d_transform_generation();
             if (!child->destroying && (!child->game_object || !child->game_object->destroying))
                 child->mark_transform_changed();
         }
@@ -1670,6 +1673,7 @@ void Transform::on_retire() {
     world_cache_flags_ &= ~kTcacheWorldValid;
     if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
     if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
+    if (has_changed_flags_ & kJoint2DWatched) bump_joint2d_transform_generation();
     unlink_transform();
     Component::on_retire();
 }
@@ -2112,6 +2116,14 @@ void bump_bone_transform_generation() noexcept {
     g_bone_transform_gen.fetch_add(1, std::memory_order_relaxed);
 }
 
+uint64_t joint2d_transform_generation() noexcept {
+    return g_joint2d_transform_gen.load(std::memory_order_relaxed);
+}
+
+void bump_joint2d_transform_generation() noexcept {
+    g_joint2d_transform_gen.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Transform::clear_quiet_subtree_slow() noexcept {
     constexpr uint8_t kClearMask = uint8_t(~(kQuietTransform | kSubtreeHasQuiet));
     has_changed_flags_ = uint8_t((has_changed_flags_ & kClearMask) | kQuietBanned);
@@ -2478,14 +2490,20 @@ bool Transform::set_local_pose(bool set_pos, const Vector3& lp, bool set_rot, co
         }
     }
     if (set_rot) {
-        const float xx = raw_lr.x * raw_lr.x, yy = raw_lr.y * raw_lr.y, zz = raw_lr.z * raw_lr.z,
-                    ww = raw_lr.w * raw_lr.w;
-        const float xz = std::sqrt((xx + yy) + (zz + ww));
-        const float yw = std::sqrt((yy + zz) + (ww + xx));
-        const Quaternion q = xz > 1e-15f && yw > 1e-15f
-                                 ? Quaternion{raw_lr.x / xz + 0.0f, raw_lr.y / yw + 0.0f, raw_lr.z / xz + 0.0f,
-                                              raw_lr.w / yw + 0.0f}
-                                 : Quaternion{0, 0, 0, 1};
+        Quaternion q;
+        if (raw_lr.x == 0.0f && raw_lr.y == 0.0f) {
+            const float len = std::sqrt(raw_lr.z * raw_lr.z + raw_lr.w * raw_lr.w);
+            q = len > 1e-15f ? Quaternion{0.0f, 0.0f, raw_lr.z / len + 0.0f, raw_lr.w / len + 0.0f}
+                             : Quaternion{0, 0, 0, 1};
+        } else {
+            const float xx = raw_lr.x * raw_lr.x, yy = raw_lr.y * raw_lr.y, zz = raw_lr.z * raw_lr.z,
+                        ww = raw_lr.w * raw_lr.w;
+            const float xz = std::sqrt((xx + yy) + (zz + ww));
+            const float yw = std::sqrt((yy + zz) + (ww + xx));
+            q = xz > 1e-15f && yw > 1e-15f
+                    ? Quaternion{raw_lr.x / xz + 0.0f, raw_lr.y / yw + 0.0f, raw_lr.z / xz + 0.0f, raw_lr.w / yw + 0.0f}
+                    : Quaternion{0, 0, 0, 1};
+        }
         if (local_rotation.x != q.x || local_rotation.y != q.y || local_rotation.z != q.z || local_rotation.w != q.w) {
             local_rotation = q;
             changed = true;
@@ -2589,6 +2607,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     mark_world_pose_dirty();
     if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
     if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
+    if (has_changed_flags_ & kJoint2DWatched) bump_joint2d_transform_generation();
     bump_transform_reparent_generation();
     if (sub_phys > 0) bump_physics2d_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
@@ -2600,6 +2619,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         if (physics3d_watched) parent->watch_physics3d();
 #endif
         if (has_changed_flags_ & kBoneWatched) parent->watch_skin_bone();
+        if (has_changed_flags_ & kJoint2DWatched) parent->watch_joint2d();
         parent->children.push_back(this);
         parent->bump_subtree_structure();
         propagate_clean_hint_up();
@@ -2819,6 +2839,10 @@ void Transform::attach_parent_direct(Transform* new_parent) noexcept {
     if (has_changed_flags_ & kBoneWatched) {
         bump_bone_transform_generation();
         if (new_parent) new_parent->watch_skin_bone();
+    }
+    if (has_changed_flags_ & kJoint2DWatched) {
+        bump_joint2d_transform_generation();
+        if (new_parent) new_parent->watch_joint2d();
     }
     if (new_parent) {
         if (physics_subtree_count > 0) new_parent->adjust_physics_subtree_count(int32_t(physics_subtree_count));
