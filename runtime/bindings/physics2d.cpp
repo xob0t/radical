@@ -816,14 +816,18 @@ RADICAL_ICALL("UnityEngine.PhysicsScene2D::RaycastArray_Internal_Injected(UnityE
               int32_t, physics_scene2d_raycast_array,
               (int32_t * scene, Vector2* origin, Vector2* dir, float distance, ContactFilter* f, ManagedSpanWrapper* out)) {
     if (!origin || !dir) return 0;
-    if (out && out->begin && out->length == 1) {
+    if (!out || !out->begin || out->length <= 0) {
+        prepare_query();
+        return 0;
+    }
+    if (out->length == 1) {
         Hit h;
         if (!raycast_first(*origin, *dir, distance, legacy_filter(f), h)) return 0;
         *static_cast<RaycastHit2D*>(out->begin) = to_managed(h);
         return 1;
     }
     SmallBuf<Hit, 32> hits;
-    raycast(*origin, *dir, distance, legacy_filter(f), hits);
+    raycast_limited(*origin, *dir, distance, legacy_filter(f), size_t(out->length), hits);
     return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::RaycastArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D[])",
@@ -869,14 +873,18 @@ RADICAL_ICALL("UnityEngine.PhysicsScene2D::LinecastArray_Internal_Injected(Unity
               int32_t, physics_scene2d_linecast_array,
               (int32_t * scene, Vector2* a, Vector2* b, ContactFilter* f, ManagedSpanWrapper* out)) {
     if (!a || !b) return 0;
-    if (out && out->begin && out->length == 1) {
+    if (!out || !out->begin || out->length <= 0) {
+        prepare_query();
+        return 0;
+    }
+    if (out->length == 1) {
         Hit h;
         if (!linecast_first(*a, *b, legacy_filter(f), h)) return 0;
         *static_cast<RaycastHit2D*>(out->begin) = to_managed(h);
         return 1;
     }
     SmallBuf<Hit, 32> hits;
-    linecast(*a, *b, legacy_filter(f), hits);
+    linecast_limited(*a, *b, legacy_filter(f), size_t(out->length), hits);
     return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::LinecastList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",

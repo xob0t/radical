@@ -43,6 +43,7 @@
 #include "player/player.h"
 #include "render/camera.h"
 #include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
@@ -9529,6 +9530,454 @@ RADICAL_TEST_MAIN() {
             }
             expect(wp_exact,
                    "47d: parented write_pose & write_visual_pose ParentChainCache matches uncached bit-for-bit across translated, rotated, scaled, and moving parents");
+        }
+
+        // 48a. sync_joints() / sync (structural) dirty scoping, kJoint2DWatched isolation, and joint-basis preservation.
+        {
+            begin();
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = false;
+            set_substep_cache_enabled_for_test(true);
+            const ContactFilter all_filter{};
+
+            std::vector<GameObject*> cleanup;
+            std::vector<Joint2D*> joints;
+            std::vector<Rigidbody2D*> j_bodies;
+            for (int i = 0; i < 6; i++) {
+                GameObject* g = make_go("j_48a", {float(i) * 4.0f, 0.0f, 0.0f});
+                Rigidbody2D* rb = add_body(g, 0);
+                add_box(g, {1.0f, 1.0f});
+                Joint2D* j = add_spring(g, nullptr, {0.5f, 0.0f}, {float(i) * 4.0f + 0.5f, 2.0f}, 2.0f, 4.0f, true);
+                j->auto_configure_connected_anchor = false;
+                j->auto_configure_distance = false;
+                cleanup.push_back(g);
+                j_bodies.push_back(rb);
+                joints.push_back(j);
+            }
+            GameObject* unrelated_col_go = make_go("unrel_col_48a", {50.0f, 0.0f, 0.0f});
+            Collider2D* unrelated_col = add_box(unrelated_col_go, {1.0f, 1.0f});
+            GameObject* unrelated_rb_go = make_go("unrel_rb_48a", {60.0f, 0.0f, 0.0f});
+            add_body(unrelated_rb_go, 0);
+            add_box(unrelated_rb_go, {1.0f, 1.0f});
+            GameObject* vis_a = make_go("vis_a_48a", {0.0f, 0.0f, 0.0f});
+            GameObject* vis_b = make_go("vis_b_48a", {5.0f, 0.0f, 0.0f});
+            cleanup.push_back(unrelated_col_go);
+            cleanup.push_back(unrelated_rb_go);
+            cleanup.push_back(vis_a);
+            cleanup.push_back(vis_b);
+
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            const uint64_t jc0 = joint_sync_calls_for_test();
+            const uint64_t jb0 = joint_basis_recomputes_for_test();
+
+            // Reparenting a non-physics visual GameObject triggers 0 joint syncs and 0 basis recomputes.
+            player::set_parent(vis_a->transform(), vis_b->transform(), false);
+            (void)overlap_point({50.0f, 0.0f}, all_filter);
+            expect(joint_sync_calls_for_test() == jc0 && joint_basis_recomputes_for_test() == jb0,
+                   "48a: reparenting non-physics GameObject triggers 0 sync_joints calls and 0 basis recomputes");
+
+            // Disabling/enabling an unrelated Collider2D and toggling a collider-only GameObject triggers 0 joint syncs.
+            unrelated_col->enabled = false;
+            behaviour_enabled_changed(unrelated_col);
+            (void)overlap_point({50.0f, 0.0f}, all_filter);
+            unrelated_col->enabled = true;
+            behaviour_enabled_changed(unrelated_col);
+            (void)overlap_point({50.0f, 0.0f}, all_filter);
+            player::set_active(unrelated_col_go, false);
+            (void)overlap_point({50.0f, 0.0f}, all_filter);
+            player::set_active(unrelated_col_go, true);
+            (void)overlap_point({50.0f, 0.0f}, all_filter);
+            expect(joint_sync_calls_for_test() == jc0 && joint_basis_recomputes_for_test() == jb0,
+                   "48a: toggling unrelated Collider2D or collider-only GameObject triggers 0 sync_joints calls");
+
+            // Moving an unrelated physics Rigidbody2D under autoSyncTransforms=false triggers 0 sync_joints on query.
+            unrelated_rb_go->transform()->set_position({65.0f, 0.0f, 0.0f});
+            Hit h;
+            (void)raycast_first({-5.0f, 0.0f}, {1.0f, 0.0f}, 20.0f, all_filter, h);
+            expect(joint_sync_calls_for_test() == jc0 && joint_basis_recomputes_for_test() == jb0,
+                   "48a: moving unrelated physics body under autoSyncTransforms=false triggers 0 sync_joints on query");
+
+            // Disabling ONE joint forces g_joints_dirty=true, but preserves has_synced_joint_basis on the 5
+            // unchanged jointed bodies (0 redundant record_joint_basis calls!).
+            const uint64_t jb_before_toggle = joint_basis_recomputes_for_test();
+            joints[0]->enabled = false;
+            behaviour_enabled_changed(joints[0]);
+            prepare_query();
+            expect(joints[0]->joint == nullptr && !j_bodies[0]->has_live_joint && !j_bodies[0]->has_synced_joint_basis &&
+                       j_bodies[1]->has_live_joint && j_bodies[1]->has_synced_joint_basis &&
+                       joint_basis_recomputes_for_test() == jb_before_toggle,
+                   "48a: disabling 1 joint clears only its body's basis and does 0 basis recomputes on 5 unchanged jointed bodies");
+
+            // Re-enabling that 1 joint recomputes basis ONLY for j_bodies[0] (1 recompute, not 6).
+            joints[0]->enabled = true;
+            behaviour_enabled_changed(joints[0]);
+            prepare_query();
+            expect(joints[0]->joint != nullptr && j_bodies[0]->has_synced_joint_basis &&
+                       joint_basis_recomputes_for_test() == jb_before_toggle + 1,
+                   "48a: re-enabling 1 joint recomputes basis only for that 1 body");
+
+            // Scaling a jointed body under autoSyncTransforms=false still updates its anchor and wakes it immediately.
+            j_bodies[2]->body->SetAwake(false);
+            set_scale(cleanup[2], {3.0f, 1.0f, 1.0f});
+            (void)overlap_point({8.0f, 0.0f}, all_filter);
+            expect(std::fabs(joints[2]->built_anchor_a.x - 1.5f) < 1e-4f && j_bodies[2]->body->IsAwake(),
+                   "48a: scaling jointed body under autoSyncTransforms=false updates anchor and wakes sleeping body");
+
+            // Scaling an ancestor of a jointed body under autoSyncTransforms=false also wakes and updates anchor.
+            GameObject* j_anc = make_go("j_anc_48a", {0.0f, 0.0f, 0.0f});
+            cleanup.push_back(j_anc);
+            cleanup[3]->transform()->set_parent(j_anc->transform(), false);
+            sync_transforms();
+            j_bodies[3]->body->SetAwake(false);
+            set_scale(j_anc, {2.0f, 2.0f, 1.0f});
+            (void)overlap_point({0.0f, 0.0f}, all_filter);
+            expect(std::fabs(joints[3]->built_anchor_a.x - 1.0f) < 1e-4f && j_bodies[3]->body->IsAwake(),
+                   "48a: scaling ancestor of jointed body under autoSyncTransforms=false updates anchor and wakes body");
+
+            for (size_t i = cleanup.size(); i-- > 0;) destroy(cleanup[i]);
+            flush_graveyard();
+        }
+
+        // 48b. write_pose() rigid 2D rotation preserves has_synced_body_basis with zero drift, and nested
+        //      parent->child Rigidbody2D hierarchies preserve child own/basis/joint caches across steps.
+        {
+            begin();
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = true;
+            set_substep_cache_enabled_for_test(true);
+            const ContactFilter all_filter{};
+
+            // 1. Unparented spinning dynamic body with child collider: preserves has_synced_body_basis, 0 pose_sync
+            //    walks across 120 rotating steps, and < 1e-6 rad angle parity with Box2D (zero drift).
+            GameObject* spinner = make_go("spinner_48b", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* spin_rb = add_body(spinner, 0);
+            spin_rb->angular_damping = 0.0f;
+            spin_rb->linear_damping = 0.0f;
+            GameObject* spin_child = make_go("spin_child_48b", {1.5f, 0.0f, 0.0f});
+            spin_child->transform()->set_parent(spinner->transform(), false);
+            Collider2D* spin_col = add_box(spin_child, {0.5f, 0.5f});
+            sync_transforms();
+            expect(spin_rb->has_synced_body_basis, "48b: spinner initial sync records synced_body_basis");
+            set_body_velocity(spin_rb, {1.2f, -0.4f});
+            set_body_angular_velocity(spin_rb, 217.0f);
+            const uint64_t walks_spin0 = pose_sync_walks_for_test();
+            const uint32_t build_spin0 = spin_col->build_seq;
+            bool basis_kept = true;
+            bool angle_exact = true;
+            for (int s = 0; s < 120; s++) {
+                simulate(1.0f / 60.0f);
+                if (!spin_rb->has_synced_body_basis) basis_kept = false;
+                const float t_ang = transform_pose(spinner->transform()).angle;
+                const float b_ang = body_pose(spin_rb).angle;
+                constexpr float kPiF = 3.14159265358979323846f;
+                float diff = std::fmod(t_ang - b_ang + kPiF, 2.0f * kPiF);
+                if (diff < 0.0f) diff += 2.0f * kPiF;
+                diff -= kPiF;
+                if (std::fabs(diff) > 1e-6f) angle_exact = false;
+                (void)overlap_point({spin_rb->synced.x, spin_rb->synced.y}, all_filter);
+            }
+            expect(basis_kept && angle_exact && pose_sync_walks_for_test() == walks_spin0 &&
+                       spin_col->build_seq == build_spin0,
+                   "48b: 120 rotating steps preserve has_synced_body_basis, keep <1e-6 angle parity, and run 0 pose_sync walks");
+
+            // External rotation back to 0 skips redundant collider rebuild because basis stayed valid.
+            spinner->transform()->set_local_rotation({0.0f, 0.0f, 0.0f, 1.0f});
+            sync_transforms();
+            expect(spin_col->build_seq == build_spin0,
+                   "48b: returning rigid spinner to angle 0 externally skips redundant child collider rebuild");
+
+            // 2. Rotating child Rigidbody2D under an origin parent preserves has_synced_body_basis across steps.
+            GameObject* origin_p = make_go("origin_p_48b", {0.0f, 0.0f, 0.0f});
+            GameObject* origin_c = make_go("origin_c_48b", {1.0f, 0.5f, 0.0f});
+            origin_c->transform()->set_parent(origin_p->transform(), false);
+            Rigidbody2D* origin_rb = add_body(origin_c, 0);
+            origin_rb->linear_damping = 0.0f;
+            origin_rb->angular_damping = 0.0f;
+            add_box(origin_c, {1.0f, 1.0f});
+            sync_transforms();
+            set_body_velocity(origin_rb, {2.5f, -1.0f});
+            set_body_angular_velocity(origin_rb, 135.0f);
+            bool origin_kept_basis = true;
+            for (int s = 0; s < 10; s++) {
+                simulate(1.0f / 60.0f);
+                if (!origin_rb->has_synced_body_basis) origin_kept_basis = false;
+            }
+            expect(origin_kept_basis,
+                   "48b: rotating child Rigidbody2D under identity parent preserves has_synced_body_basis");
+            destroy(origin_c);
+            destroy(origin_p);
+
+            // 3. Nested parent Rigidbody2D -> child Rigidbody2D (with collider + joint):
+            //    Both translating and rotating parents preserve child own write_pose state (written_version != 0,
+            //    pose_written_version == synced_transform_version) so pose_sync skips child collider rebuilds and
+            //    sync_joints skips redundant anchor recomputations across steps.
+            GameObject* p_rb_go = make_go("p_rb_48b", {20.0f, 0.0f, 0.0f});
+            Rigidbody2D* p_rb = add_body(p_rb_go, 0);
+            p_rb->linear_damping = 0.0f;
+            p_rb->angular_damping = 0.0f;
+            add_box(p_rb_go, {1.0f, 1.0f});
+            GameObject* c_rb_go = make_go("c_rb_48b", {2.0f, 0.0f, 0.0f});
+            c_rb_go->transform()->set_parent(p_rb_go->transform(), false);
+            Rigidbody2D* c_rb = add_body(c_rb_go, 0);
+            c_rb->linear_damping = 0.0f;
+            c_rb->angular_damping = 0.0f;
+            Collider2D* c_col = add_box(c_rb_go, {1.0f, 1.0f});
+            Joint2D* c_joint = add_spring(c_rb_go, p_rb, {0.25f, 0.0f}, {0.0f, 0.0f}, 2.0f, 6.0f, true);
+            c_joint->auto_configure_connected_anchor = false;
+            c_joint->auto_configure_distance = false;
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            // (a) Translating parent + rotating child.
+            set_body_velocity(p_rb, {3.0f, 1.0f});
+            set_body_angular_velocity(p_rb, 0.0f);
+            set_body_velocity(c_rb, {2.0f, -1.5f});
+            set_body_angular_velocity(c_rb, -90.0f);
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            const uint32_t c_build0 = c_col->build_seq;
+            const uint64_t jcalls_nest0 = joint_sync_calls_for_test();
+            bool child_kept_own_trans = true;
+            for (int s = 0; s < 8; s++) {
+                simulate(1.0f / 60.0f);
+                if (c_rb->written_version == 0 || c_rb->pose_written_version != c_rb->synced_transform_version)
+                    child_kept_own_trans = false;
+                (void)overlap_point({c_rb->synced.x, c_rb->synced.y}, all_filter);
+            }
+            expect(child_kept_own_trans && c_col->build_seq == c_build0 &&
+                       joint_sync_calls_for_test() == jcalls_nest0,
+                   "48b: nested translating parent + rotating child Rigidbody2D preserves own write_pose with 0 rebuilds and 0 joint resyncs");
+
+            // (b) Rotating parent + rotating child.
+            set_body_angular_velocity(p_rb, 60.0f);
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            const uint32_t c_build1 = c_col->build_seq;
+            const uint64_t jcalls_nest1 = joint_sync_calls_for_test();
+            bool child_kept_own_rot = true;
+            for (int s = 0; s < 8; s++) {
+                simulate(1.0f / 60.0f);
+                if (c_rb->written_version == 0 || c_rb->pose_written_version != c_rb->synced_transform_version)
+                    child_kept_own_rot = false;
+                (void)overlap_point({c_rb->synced.x, c_rb->synced.y}, all_filter);
+            }
+            expect(child_kept_own_rot && c_col->build_seq == c_build1 &&
+                       joint_sync_calls_for_test() == jcalls_nest1,
+                   "48b: nested rotating parent + rotating child Rigidbody2D preserves own write_pose with 0 collider rebuilds and 0 joint resyncs");
+
+            destroy(c_rb_go);
+            destroy(p_rb_go);
+            destroy(spin_child);
+            destroy(spinner);
+            flush_graveyard();
+        }
+
+        // 48c. queriesStartInColliders=false multi-fixture layer-mask skip/pruning AND raycast_limited /
+        //      linecast_limited bounded clipping & tie-breaking parity against unbounded raycast/linecast.
+        {
+            begin();
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = true;
+            settings().queries_start_in_colliders = false;
+            set_substep_cache_enabled_for_test(true);
+
+            std::vector<GameObject*> gos;
+            // Row of 10 single-fixture boxes on layer 0 + 3 exact-X tie boxes at different Z depths.
+            for (int i = 0; i < 10; i++) {
+                GameObject* g = make_go("box_48c", {float(i) * 3.0f, 0.0f, float(i) * 0.1f});
+                add_box(g, {1.0f, 2.0f});
+                gos.push_back(g);
+            }
+            for (int t = 0; t < 3; t++) {
+                GameObject* g = make_go("tie_48c", {6.0f, 0.0f, 2.0f - float(t) * 1.5f});
+                add_box(g, {1.0f, 2.0f});
+                gos.push_back(g);
+            }
+            sync_transforms();
+
+            // 1. With only single-fixture colliders, queriesStartInColliders=false skips start-in AABB walk (0 walks!).
+            const uint64_t aabb0 = start_in_aabb_walks_for_test();
+            ContactFilter layer0_filter{};
+            layer0_filter.use_layer_mask = true;
+            layer0_filter.layer_mask = 1 << 0;
+            SmallBuf<Hit, 32> limited;
+            Hit h1;
+            raycast_limited({-5.0f, 0.0f}, {1.0f, 0.0f}, 50.0f, layer0_filter, 4, limited);
+            (void)raycast_first({-5.0f, 0.0f}, {1.0f, 0.0f}, 50.0f, layer0_filter, h1);
+            linecast_limited({-5.0f, 0.0f}, {45.0f, 0.0f}, layer0_filter, 4, limited);
+            (void)shape_cast(0, {-5.0f, 0.0f}, {0.3f, 0.3f}, 0.0f, 0, {1.0f, 0.0f}, 50.0f, layer0_filter);
+            expect(start_in_aabb_walks_for_test() == aabb0,
+                   "48c: queriesStartInColliders=false skips start-in AABB walk when no multi-fixture colliders exist");
+
+            // 2. Add a solid multi-fixture CapsuleCollider2D on layer 5 and a trigger multi-fixture capsule on layer 6.
+            GameObject* cap_solid_go = make_go("cap_solid_48c", {0.0f, 10.0f, 0.0f});
+            cap_solid_go->layer = 5;
+            auto* cap_solid = new Collider2D(ClassID::CapsuleCollider2D);
+            cap_solid->size = {2.0f, 6.0f};
+            cap_solid->direction = 0;
+            cap_solid_go->add_component(cap_solid);
+            gos.push_back(cap_solid_go);
+
+            GameObject* cap_trig_go = make_go("cap_trig_48c", {0.0f, 20.0f, 0.0f});
+            cap_trig_go->layer = 6;
+            auto* cap_trig = new Collider2D(ClassID::CapsuleCollider2D);
+            cap_trig->size = {2.0f, 6.0f};
+            cap_trig->direction = 0;
+            cap_trig->is_trigger = true;
+            cap_trig_go->add_component(cap_trig);
+            gos.push_back(cap_trig_go);
+            sync_transforms();
+            expect(cap_solid->multi_fixture && cap_trig->multi_fixture, "48c: test capsules are multi_fixture");
+
+            // Layer 0 query still skips start-in AABB walk; layer 6 query with use_triggers=false also skips it!
+            const uint64_t aabb1 = start_in_aabb_walks_for_test();
+            raycast_limited({-5.0f, 0.0f}, {1.0f, 0.0f}, 50.0f, layer0_filter, 4, limited);
+            ContactFilter layer6_no_trig{};
+            layer6_no_trig.use_layer_mask = true;
+            layer6_no_trig.layer_mask = 1 << 6;
+            layer6_no_trig.use_triggers = false;
+            raycast_limited({0.0f, 20.0f}, {0.0f, 1.0f}, 10.0f, layer6_no_trig, 4, limited);
+            expect(start_in_aabb_walks_for_test() == aabb1,
+                   "48c: start-in AABB walk skipped when multi-fixture colliders are outside queried layer/trigger mask");
+
+            // Querying layer 5 starting INSIDE cap_solid runs the pruned AABB walk and excludes cap_solid's internal seam!
+            ContactFilter layer5_filter{};
+            layer5_filter.use_layer_mask = true;
+            layer5_filter.layer_mask = 1 << 5;
+            raycast_limited({0.0f, 10.0f}, {0.0f, 1.0f}, 10.0f, layer5_filter, 4, limited);
+            expect(start_in_aabb_walks_for_test() == aabb1 + 1 && limited.empty(),
+                   "48c: start-in raycast inside multi-fixture capsule runs pruned AABB walk and ignores internal seam");
+
+            // Moving cap_solid from layer 5 -> layer 7 updates the multi-fixture mask immediately.
+            cap_solid_go->layer = 7;
+            bump_layer_generation_for(cap_solid_go);
+            const uint64_t aabb2 = start_in_aabb_walks_for_test();
+            raycast_limited({0.0f, 10.0f}, {0.0f, 1.0f}, 10.0f, layer5_filter, 4, limited);
+            expect(start_in_aabb_walks_for_test() == aabb2,
+                   "48c: moving multi-fixture collider off layer 5 lets layer 5 queries skip start-in AABB walk");
+            ContactFilter layer7_filter{};
+            layer7_filter.use_layer_mask = true;
+            layer7_filter.layer_mask = 1 << 7;
+            raycast_limited({0.0f, 10.0f}, {0.0f, 1.0f}, 10.0f, layer7_filter, 4, limited);
+            expect(start_in_aabb_walks_for_test() == aabb2 + 1 && limited.empty(),
+                   "48c: layer 7 query now excludes cap_solid's internal seam after layer change");
+
+            // 3. raycast_limited & linecast_limited exact parity with unbounded raycast/linecast across all counts
+            //    and start_in modes (including exact-fraction Z-depth ties and max_hits == 0).
+            auto hits_equal = [&](const Hit& a, const Hit& b) {
+                return a.collider == b.collider && bits_eq(a.distance, b.distance) &&
+                       bits_eq(a.fraction, b.fraction) && bits_eq(a.point.x, b.point.x) &&
+                       bits_eq(a.point.y, b.point.y) && bits_eq(a.normal.x, b.normal.x) &&
+                       bits_eq(a.normal.y, b.normal.y);
+            };
+            bool limited_exact = true;
+            for (int start_in = 0; start_in <= 1; start_in++) {
+                settings().queries_start_in_colliders = (start_in != 0);
+                // Test both outside origin (-5, 0) and overlapping-ties origin (6.0, 0) (inside 4 boxes at x=6).
+                const Vector2 origins[2] = {{-5.0f, 0.0f}, {6.0f, 0.0f}};
+                for (const Vector2& org : origins) {
+                    SmallBuf<Hit, 32> full_ray, full_line;
+                    raycast(org, {1.0f, 0.0f}, 50.0f, layer0_filter, full_ray);
+                    linecast(org, {org.x + 50.0f, 0.0f}, layer0_filter, full_line);
+                    for (size_t k : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(4), size_t(5), size_t(8),
+                                     size_t(16)}) {
+                        SmallBuf<Hit, 32> lim_ray, lim_line;
+                        raycast_limited(org, {1.0f, 0.0f}, 50.0f, layer0_filter, k, lim_ray);
+                        linecast_limited(org, {org.x + 50.0f, 0.0f}, layer0_filter, k, lim_line);
+                        const size_t want_r = std::min(k, full_ray.size());
+                        const size_t want_l = std::min(k, full_line.size());
+                        if (lim_ray.size() != want_r || lim_line.size() != want_l) limited_exact = false;
+                        for (size_t i = 0; limited_exact && i < want_r; i++)
+                            if (!hits_equal(lim_ray[i], full_ray[i])) limited_exact = false;
+                        for (size_t i = 0; limited_exact && i < want_l; i++)
+                            if (!hits_equal(lim_line[i], full_line[i])) limited_exact = false;
+                    }
+                }
+            }
+            expect(limited_exact,
+                   "48c: raycast_limited & linecast_limited match unbounded raycast/linecast bit-for-bit across all counts, Z-ties, and start-in modes");
+
+            for (size_t i = gos.size(); i-- > 0;) destroy(gos[i]);
+            flush_graveyard();
+        }
+
+        // 48d. Replace either a jointed body's Transform or its parent, then edit the replacement
+        // after the swap itself has been synced. Each case starts with a fresh joint and hierarchy.
+        for (bool swap_body : {true, false}) {
+            begin();
+            settings().gravity = {0.0f, 0.0f};
+            settings().auto_sync_transforms = false;
+            set_substep_cache_enabled_for_test(true);
+            GameObject* root = make_go("root_48d", {});
+            GameObject* parent = make_go("parent_48d", {});
+            GameObject* body = make_go("body_48d", {});
+            parent->transform()->set_parent(root->transform(), false);
+            body->transform()->set_parent(parent->transform(), false);
+            Rigidbody2D* rb = add_body(body);
+            add_box(body, {1.0f, 1.0f});
+            Joint2D* joint = add_spring(body, nullptr, {0.5f, 0.0f}, {0.5f, 2.0f}, 2.0f, 4.0f, true);
+            sync_transforms();
+
+            // Supply just the managed type checks used by AddComponent and its RequireComponent lookup.
+            static int component_cls, rect_cls;
+            const auto prev_component = managed::classes.component;
+            const auto prev_rect = managed::classes.rect_transform;
+            const auto prev_subclass = il2cpp::il2cpp_class_is_subclass_of;
+            const auto prev_lookup = il2cpp::il2cpp_class_from_name;
+            managed::classes.component = reinterpret_cast<Il2CppClass*>(&component_cls);
+            managed::classes.rect_transform = reinterpret_cast<Il2CppClass*>(&rect_cls);
+            il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) {
+                return k == managed::classes.rect_transform && base == managed::classes.component;
+            };
+            il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char*, const char*) -> Il2CppClass* {
+                return nullptr;
+            };
+            GameObject* target = swap_body ? body : parent;
+            const uint64_t before_swap = joint2d_transform_generation();
+            auto* rt = fast_object_cast<RectTransform>(player::add_component(target, managed::classes.rect_transform));
+            managed::classes.component = prev_component;
+            managed::classes.rect_transform = prev_rect;
+            il2cpp::il2cpp_class_is_subclass_of = prev_subclass;
+            il2cpp::il2cpp_class_from_name = prev_lookup;
+
+            const auto anchor_is = [joint](float x) {
+                return std::fabs(joint->built_anchor_a.x - x) < 1e-4f && std::fabs(joint->built_anchor_a.y) < 1e-4f;
+            };
+            const auto watched = [](GameObject* go) {
+                return (go->transform()->has_changed_flags_ & Transform::kJoint2DWatched) != 0;
+            };
+            expect(rt && target->transform() == rt && watched(body) && watched(parent) && watched(root) &&
+                       joint2d_transform_generation() > before_swap,
+                   swap_body ? "48d: swapping the body preserves the joint watch chain and bumps generation"
+                             : "48d: swapping the parent preserves the joint watch chain and bumps generation");
+            sync_transforms();
+            rb->body->SetAwake(false);
+            const uint64_t before_edit = joint2d_transform_generation();
+            set_scale(target, {3.0f, 3.0f, 1.0f});
+            expect(joint2d_transform_generation() > before_edit,
+                   "48d: editing the replacement increments the joint transform generation");
+            (void)overlap_point({}, ContactFilter{});
+            expect(anchor_is(1.5f) && rb->body->IsAwake(),
+                   "48d: query with autoSyncTransforms=false updates the anchor and wakes the body");
+
+            set_scale(target, {2.0f, 2.0f, 1.0f});
+            simulate(1.0f / 60.0f);
+            expect(anchor_is(1.0f), "48d: Simulate updates the anchor");
+            set_scale(target, {4.0f, 4.0f, 1.0f});
+            sync_transforms();
+            expect(anchor_is(2.0f), "48d: SyncTransforms updates the anchor");
+
+            // Simulate a missed watch notification. The pose pass still sees the changed basis.
+            target->transform()->has_changed_flags_ &= uint8_t(~Transform::kJoint2DWatched);
+            const uint64_t before_missed_edit = joint2d_transform_generation();
+            set_scale(target, {6.0f, 6.0f, 1.0f});
+            sync_transforms();
+            expect(joint2d_transform_generation() == before_missed_edit && anchor_is(3.0f),
+                   "48d: a detected basis change updates the anchor even with unchanged generation");
+
+            destroy(body);
+            destroy(parent);
+            destroy(root);
         }
     }
 

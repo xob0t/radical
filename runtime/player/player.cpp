@@ -2678,6 +2678,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             // render/culling caches cannot retain stale quiet-generation assumptions across the swap.
             old->clear_quiet_subtree();
             const bool old_bone_watched = (old->has_changed_flags_ & Transform::kBoneWatched) != 0;
+            const bool old_joint2d_watched = (old->has_changed_flags_ & Transform::kJoint2DWatched) != 0;
             rt->name = old->name;
             rt->local_position = old->local_position;
             rt->local_rotation = old->local_rotation;
@@ -2702,10 +2703,12 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
                 if (rt->physics_subtree_count > 0) bump_physics2d_reparent_generation();
             }
             bool need_bone_watch = old_bone_watched;
+            bool need_joint2d_watch = old_joint2d_watched;
             for (Transform* ch : rt->children) {
                 if (ch) {
                     ch->parent = rt;
                     if (ch->has_changed_flags_ & Transform::kBoneWatched) need_bone_watch = true;
+                    if (ch->has_changed_flags_ & Transform::kJoint2DWatched) need_joint2d_watch = true;
                     ch->mark_world_pose_dirty();
                     ch->propagate_clean_hint_up();
                 }
@@ -2713,6 +2716,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             if (need_bone_watch) {
                 rt->watch_skin_bone();
                 bump_bone_transform_generation();
+            }
+            if (need_joint2d_watch) {
+                rt->watch_joint2d();
+                bump_joint2d_transform_generation();
             }
             rt->mark_transform_changed();
             rt->game_object = go;

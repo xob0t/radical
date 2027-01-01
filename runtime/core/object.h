@@ -381,6 +381,10 @@ void bump_quiet_transform_generation() noexcept;
 // moves, reparents, or retires.
 uint64_t bone_transform_generation() noexcept;
 void bump_bone_transform_generation() noexcept;
+// Incremented when a Transform watched by a live Physics2D Joint2D (or any ancestor) changes externally,
+// reparents, or retires (suppressed own write_pose writes skip bumping this).
+uint64_t joint2d_transform_generation() noexcept;
+void bump_joint2d_transform_generation() noexcept;
 // First of a contiguous range for a callback-free run of Animator TRS writes.
 uint64_t reserve_transform_versions(size_t count) noexcept;
 // Incremented whenever a Transform bearing (or ancestor of) a Physics2D component changes, or when a Physics2D
@@ -508,6 +512,7 @@ public:
             if (has_changed_flags_ & kSubtreeHasCleanChanged) mark_has_changed_slow();
             if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
             if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
+            if (notify_physics2d && (has_changed_flags_ & kJoint2DWatched)) bump_joint2d_transform_generation();
         }
 #ifdef RADICAL_PHYSICS3D
         if (physics3d_watched && physics3d_dirty_slot == ~uint32_t(0)) mark_physics3d_dirty();
@@ -646,6 +651,7 @@ public:
     // Invariant: if any node has kQuietTransform, kSubtreeHasQuiet is set on that node and every ancestor up
     // to the root; any move/reparent/retire clears the subtree and bumps quiet_transform_generation().
     // Invariant: if any node has kBoneWatched, every ancestor up to the root has kBoneWatched.
+    // Invariant: if any node has kJoint2DWatched, every ancestor up to the root has kJoint2DWatched.
     static constexpr uint8_t kHasChanged = 1u << 0;
     static constexpr uint8_t kSubtreeHasCleanChanged = 1u << 1;
     static constexpr uint8_t kQuietTransform = 1u << 2;
@@ -655,8 +661,9 @@ public:
     // Transient flag set on active SortingGroup Transforms during a camera cull pass (scene_collect.cpp)
     // and always cleared before after_cull or camera return. Excluded from kTransformChangeSlowMask.
     static constexpr uint8_t kHasActiveSortingGroup = 1u << 6;
+    static constexpr uint8_t kJoint2DWatched = 1u << 7;
     static constexpr uint8_t kTransformChangeSlowMask =
-        kSubtreeHasCleanChanged | kQuietTransform | kSubtreeHasQuiet | kBoneWatched;
+        kSubtreeHasCleanChanged | kQuietTransform | kSubtreeHasQuiet | kBoneWatched | kJoint2DWatched;
     mutable uint8_t has_changed_flags_ = kHasChanged;
 
     bool mark_quiet_transform() const noexcept {
@@ -679,6 +686,11 @@ public:
     void watch_skin_bone() const noexcept {
         for (const Transform* cur = this; cur && !(cur->has_changed_flags_ & kBoneWatched); cur = cur->parent) {
             cur->has_changed_flags_ |= kBoneWatched;
+        }
+    }
+    void watch_joint2d() const noexcept {
+        for (const Transform* cur = this; cur && !(cur->has_changed_flags_ & kJoint2DWatched); cur = cur->parent) {
+            cur->has_changed_flags_ |= kJoint2DWatched;
         }
     }
     // Hierarchical lazy world-space transform cache: world position & rotation (kWorldPoseValid)

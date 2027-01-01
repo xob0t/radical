@@ -25,5 +25,9 @@ void sync_fixture_layers();
 inline int32_t fixture_layer(const b2Fixture* f) { return f->GetFilterData().groupIndex & 31; }
 // Live colliders currently in a trigger pair with `c` at the last step (appends to `out`).
 void touching_trigger_colliders(const Collider2D* c, SmallBuf<Collider2D*, 32>& out);
+// Bitmasks of layers that currently contain at least one live in-world multi-fixture solid or sensor collider.
+void multi_fixture_layers(uint32_t& solid, uint32_t& sensor);
+// TEST-ONLY: increments the counter for start-in multi-fixture exclusion AABB walks in query.cpp.
+void note_start_in_aabb_walk_for_test();
 
 }  // namespace radical::physics2d::detail

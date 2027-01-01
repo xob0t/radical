@@ -161,6 +161,19 @@ QueryLayers layers_of(const ContactFilter& f) {
     return layers_of(f.use_layer_mask ? uint32_t(f.layer_mask) : ~0u, f.use_triggers);
 }
 
+// Returns true when at least one in-world multi-fixture collider exists on a layer/sensor-kind accepted by `f`,
+// and writes the pruned QueryLayers mask for the queriesStartInColliders=false exclusion walk into `out_layers`.
+inline bool multi_fixture_start_in_layers(const ContactFilter& f, QueryLayers full_layers, QueryLayers& out_layers) {
+    uint32_t mf_solid = 0, mf_sensor = 0;
+    detail::multi_fixture_layers(mf_solid, mf_sensor);
+    const uint32_t query_mask = f.use_layer_mask ? uint32_t(f.layer_mask) : ~0u;
+    const uint32_t need_solid = query_mask & mf_solid;
+    const uint32_t need_sensor = f.use_triggers ? (query_mask & mf_sensor) : 0u;
+    if ((need_solid | need_sensor) == 0u) return false;
+    out_layers = layer_pruning() ? QueryLayers{need_solid, need_sensor} : full_layers;
+    return true;
+}
+
 // Every fixture whose fattened box touches `box`, on a layer `layers` takes, to `fn` (b2World::QueryAABB's walk).
 template <class Fn>
 void query_aabb(const b2AABB& box, QueryLayers layers, Fn&& fn) {
@@ -378,11 +391,14 @@ void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t
 
     // When queriesStartInColliders is false, pre-collect multi-fixture colliders (such as CapsuleCollider2D or
     // decomposed PolygonCollider2D) that already overlap the starting pose so internal seams between their fixtures
-    // cannot produce spurious hits later in the sweep.
+    // cannot produce spurious hits later in the sweep. Skip the BVH walk in O(1) when no multi-fixture collider
+    // exists on the queried layers, and prune to multi-fixture layers otherwise.
     SmallBuf<Collider2D*, 8> start_in_excluded;
     const QueryLayers layers = layers_of(f);
-    if (!start_in) {
-        query_aabb(start_box, layers, [&](b2Fixture* fx) {
+    QueryLayers mf_layers{};
+    if (!start_in && multi_fixture_start_in_layers(f, layers, mf_layers)) {
+        detail::note_start_in_aabb_walk_for_test();
+        query_aabb(start_box, mf_layers, [&](b2Fixture* fx) {
             if (!fixture_may_pass(fx, f)) return;
             Collider2D* c = collider_of(fx);
             if (!c || !c->multi_fixture || (skip_mark && c->skip_mark == skip_mark) ||
@@ -523,12 +539,16 @@ inline bool aabb_contains_point_slop(const b2AABB& aabb, const b2Vec2& p) {
            p.y >= aabb.lowerBound.y - b2_linearSlop && p.y <= aabb.upperBound.y + b2_linearSlop;
 }
 
-// Single-walk BVH raycast for all hits: every fixture containing p1 has p1 strictly inside its fat AABB (padded by
-// b2_aabbExtension = 0.1) and inside segmentAABB, so b2DynamicTree::RayCast visits all start-in candidates in the same
-// tree walk as the ray itself (eliminating the redundant point_box QueryAABB walk when dist > 0).
+// Single-walk BVH raycast for all hits (or up to `max_hits` nearest hits when bounded): every fixture containing p1
+// has p1 strictly inside its fat AABB (padded by b2_aabbExtension = 0.1) and inside segmentAABB, so
+// b2DynamicTree::RayCast visits all start-in candidates in the same tree walk as the ray itself (eliminating the
+// redundant point_box QueryAABB walk when dist > 0). When `max_hits != SIZE_MAX`, clips BVH maxFraction once
+// `max_hits` distinct colliders have been found (with a tie-preserving margin so depth/instance_id tie breaking stays
+// identical to an unclipped walk).
 template <class OutVec>
 void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, OutVec& out,
-                  int start_in_override = -1) {
+                  int start_in_override = -1, size_t max_hits = SIZE_MAX) {
+    if (max_hits == 0) return;
     const uint32_t mark = next_mark();
     const b2Vec2 p1 = to_b2(origin);
     const b2Vec2 p2 = p1 + dist * d;
@@ -557,9 +577,13 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
 
     // When queriesStartInColliders is false, pre-collect multi-fixture colliders containing p1 so internal seams
     // between their fixtures (e.g. CapsuleCollider2D box/cap seams or decomposed PolygonCollider2D pieces) are ignored.
+    // Skip this BVH walk in O(1) when no multi-fixture collider exists on the queried layers, and prune to
+    // multi-fixture layers otherwise.
     SmallBuf<Collider2D*, 8> start_in_excluded;
-    if (!start_in_ok) {
-        query_aabb(point_box(p1), layers, [&](b2Fixture* fx) {
+    QueryLayers mf_layers{};
+    if (!start_in_ok && multi_fixture_start_in_layers(f, layers, mf_layers)) {
+        detail::note_start_in_aabb_walk_for_test();
+        query_aabb(point_box(p1), mf_layers, [&](b2Fixture* fx) {
             if (!fixture_may_pass(fx, f)) return;
             Collider2D* c = collider_of(fx);
             if (!c || !c->multi_fixture || contains_collider(start_in_excluded, c) || !filter_collider(c, f)) return;
@@ -579,6 +603,9 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
         bool start_in_ok;
         const SmallBuf<Collider2D*, 8>* start_in_excluded;
         OutVec* out;
+        size_t max_hits;
+        bool have_kth = false;
+        float kth_fraction = 1.0f;
         bool LayersPass(uint32 solid, uint32 sensor) const {
             return ((solid & layers.solid) | (sensor & layers.sensor)) != 0;
         }
@@ -586,6 +613,23 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
             if (!start_in_ok) return false;
             box = point_box(p1);
             return true;
+        }
+        float update_kth_clip(float current_max_fraction) {
+            const size_t n = out->size();
+            if (n == max_hits) {
+                float mx = (*out)[0].fraction;
+                for (size_t i = 1; i < n; i++)
+                    if ((*out)[i].fraction > mx) mx = (*out)[i].fraction;
+                kth_fraction = mx;
+            } else {
+                SmallBuf<float, 32> fracs;
+                for (size_t i = 0; i < n; i++) fracs.push_back((*out)[i].fraction);
+                std::nth_element(fracs.begin(), fracs.begin() + std::ptrdiff_t(max_hits - 1), fracs.end());
+                kth_fraction = fracs[max_hits - 1];
+            }
+            have_kth = true;
+            const float clip = std::min(kth_fraction + std::max(kth_fraction * 1e-4f, 1e-6f), 1.0f);
+            return clip < current_max_fraction ? clip : -1.0f;
         }
         float RayCastCallback(const b2RayCastInput& input, int32 proxy_id) {
             const auto* proxy = static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id));
@@ -599,11 +643,14 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
                     h.centroid = h.point = origin;
                     h.normal = start_in_normal;
                     keep_nearest(*out, mark, h);
+                    if (max_hits != SIZE_MAX && out->size() >= max_hits && (!have_kth || 0.0f < kth_fraction))
+                        return update_kth_clip(input.maxFraction);
                 }
                 return -1.0f;
             }
             b2RayCastOutput o;
             if (!fx->RayCast(&o, input, proxy->childIndex)) return -1.0f;
+            if (have_kth && o.fraction > kth_fraction) return -1.0f;
             Collider2D* c = collider_of(fx);
             if (!c || (!start_in_excluded->empty() && contains_collider(*start_in_excluded, c)) ||
                 !filter_collider(c, *f) || !filter_normal(from_b2(o.normal), *f))
@@ -616,11 +663,13 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
             h.fraction = o.fraction;
             h.distance = o.fraction * dist;
             keep_nearest(*out, mark, h);
+            if (max_hits != SIZE_MAX && out->size() >= max_hits && (!have_kth || h.fraction < kth_fraction))
+                return update_kth_clip(input.maxFraction);
             // Returning -1 keeps maxFraction unchanged without making b2DynamicTree recompute segmentAABB.
             return -1.0f;
         }
     } walk{&detail::world()->GetContactManager().m_broadPhase, &f, layers, origin, p1, start_in_normal, dist, mark,
-           start_in_ok, &start_in_excluded, &out};
+           start_in_ok, &start_in_excluded, &out, max_hits};
 
     b2RayCastInput input;
     input.maxFraction = 1.0f;
@@ -667,8 +716,10 @@ bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance
     }
 
     SmallBuf<Collider2D*, 8> start_in_excluded;
-    if (!start_in_ok) {
-        query_aabb(point_box(p1), layers, [&](b2Fixture* fx) {
+    QueryLayers mf_layers{};
+    if (!start_in_ok && multi_fixture_start_in_layers(f, layers, mf_layers)) {
+        detail::note_start_in_aabb_walk_for_test();
+        query_aabb(point_box(p1), mf_layers, [&](b2Fixture* fx) {
             if (!fixture_may_pass(fx, f)) return;
             Collider2D* c = collider_of(fx);
             if (!c || !c->multi_fixture || contains_collider(start_in_excluded, c) || !filter_collider(c, f)) return;
@@ -1048,6 +1099,28 @@ void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f
     raycast_impl(origin, dir, distance, f, out, start_in_colliders_override);
 }
 
+void raycast_limited(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, size_t max_hits,
+                     SmallBuf<Hit, 32>& out, int start_in_colliders_override) {
+    out.clear();
+    if (max_hits == 0) {
+        prepare_query();
+        return;
+    }
+    if (max_hits == 1) {
+        Hit h;
+        if (raycast_first(origin, dir, distance, f, h, start_in_colliders_override)) out.push_back(h);
+        return;
+    }
+    prepare_query();
+    b2Vec2 d;
+    float dist = 0.0f, abs_distance = 0.0f;
+    if (!detail::world() || !prepare_ray_motion(origin, dir, distance, d, dist, abs_distance)) return;
+    raycast_hits(origin, d, dist, f, out, start_in_colliders_override, max_hits);
+    sort_hits(out);
+    out.truncate(max_hits);
+    rescale_fractions(out, abs_distance);
+}
+
 std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f,
                          int start_in_colliders_override) {
     std::vector<Hit> out;
@@ -1078,6 +1151,34 @@ void linecast(Vector2 a, Vector2 b, const ContactFilter& f, SmallBuf<Hit, 32>& o
     const b2Vec2 d{delta.x / len, delta.y / len};
     raycast_hits(a, d, query_distance(len), f, out);
     sort_hits(out);
+    rescale_fractions(out, len);
+}
+
+void linecast_limited(Vector2 a, Vector2 b, const ContactFilter& f, size_t max_hits, SmallBuf<Hit, 32>& out) {
+    out.clear();
+    if (max_hits == 0) {
+        prepare_query();
+        return;
+    }
+    if (max_hits == 1) {
+        Hit h;
+        if (linecast_first(a, b, f, h)) out.push_back(h);
+        return;
+    }
+    prepare_query();
+    if (!detail::world() || !std::isfinite(a.x) || !std::isfinite(a.y)) return;
+    const Vector2 delta{b.x - a.x, b.y - a.y};
+    const float len = detmath::hypot(delta.x, delta.y);
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || len < b2_epsilon) {
+        raycast_hits(a, {0.0f, 0.0f}, 0.0f, f, out, -1, max_hits);
+        sort_hits(out);
+        out.truncate(max_hits);
+        return;
+    }
+    const b2Vec2 d{delta.x / len, delta.y / len};
+    raycast_hits(a, d, query_distance(len), f, out, -1, max_hits);
+    sort_hits(out);
+    out.truncate(max_hits);
     rescale_fractions(out, len);
 }
 

@@ -1268,7 +1268,8 @@ RADICAL_TEST_MAIN() {
     }
 
     // Engine Review M1: AddComponent<RectTransform> replacing a Transform clears quiet flags before
-    // transferring children, propagates kBoneWatched onto replacement + ancestors, and bumps bone_tgen.
+    // transferring children, propagates kBoneWatched and kJoint2DWatched onto replacement + ancestors,
+    // and bumps bone_tgen and joint2d_tgen.
     {
         Transform* p = make_node("M1Parent", nullptr);
         Transform* mid = make_node("M1Mid", p);
@@ -1278,12 +1279,17 @@ RADICAL_TEST_MAIN() {
         expect((mid->has_changed_flags_ & Transform::kSubtreeHasQuiet) != 0,
                "M1: mid carries kSubtreeHasQuiet before RectTransform swap");
         leaf->watch_skin_bone();
+        leaf->watch_joint2d();
         expect((mid->has_changed_flags_ & Transform::kBoneWatched) != 0 &&
                    (p->has_changed_flags_ & Transform::kBoneWatched) != 0,
                "M1: mid and parent carry kBoneWatched before RectTransform swap");
+        // Exercise recovery from the transferred child alone, even if the old ancestor flags were lost.
+        mid->has_changed_flags_ &= uint8_t(~Transform::kJoint2DWatched);
+        p->has_changed_flags_ &= uint8_t(~Transform::kJoint2DWatched);
 
         const uint64_t qt_before = quiet_transform_generation();
         const uint64_t bt_before = bone_transform_generation();
+        const uint64_t jt_before = joint2d_transform_generation();
         GameObject* mid_go = mid->game_object;
         auto* rt = static_cast<RectTransform*>(
             player::add_component(mid_go, managed::classes.rect_transform));
@@ -1298,10 +1304,18 @@ RADICAL_TEST_MAIN() {
         expect((rt->has_changed_flags_ & Transform::kBoneWatched) != 0 &&
                    (p->has_changed_flags_ & Transform::kBoneWatched) != 0,
                "M1: RectTransform swap propagates kBoneWatched onto replacement and ancestors");
+        expect(joint2d_transform_generation() > jt_before,
+               "M1: RectTransform swap bumps joint2d_transform_generation for watched subtree");
+        expect((rt->has_changed_flags_ & Transform::kJoint2DWatched) != 0 &&
+                   (p->has_changed_flags_ & Transform::kJoint2DWatched) != 0,
+               "M1: RectTransform swap propagates kJoint2DWatched onto replacement and ancestors");
         const uint64_t bt_after_swap = bone_transform_generation();
+        const uint64_t jt_after_swap = joint2d_transform_generation();
         rt->set_local_position({3.0f, 4.0f, 0.0f});
         expect(bone_transform_generation() > bt_after_swap,
                "M1: moving replacement RectTransform bumps bone_transform_generation");
+        expect(joint2d_transform_generation() > jt_after_swap,
+               "M1: moving ancestor replacement RectTransform bumps joint2d_transform_generation");
 
         retire_object(leaf->game_object);
         retire_object(rt->game_object);
