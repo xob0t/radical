@@ -2836,7 +2836,8 @@ RADICAL_TEST_MAIN() {
             void generate_mips(gfx::Texture*) override {}
             std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
                                                        gfx::BufferUsage usage) override {
-                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static && fail_static_index_create)
+                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static && data != nullptr &&
+                    fail_static_index_create)
                     return nullptr;
                 auto b = std::make_unique<McMockBuffer>();
                 b->kind = kind;
@@ -2844,7 +2845,7 @@ RADICAL_TEST_MAIN() {
                 b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
                 b->data.assign(b->size, 0);
                 if (data && size) std::memcpy(b->data.data(), data, size);
-                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static) {
+                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static && data != nullptr) {
                     ++static_index_creates;
                     ++live_static_index_buffers;
                     b->live_counter = &live_static_index_buffers;

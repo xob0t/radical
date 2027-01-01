@@ -312,7 +312,7 @@ struct MeshBlob {
     uint8_t kind = Vertex;
     uint8_t flags = 0;  // kUploaded, kNoCpuData, kInterned
     uint16_t gpu_page = 0;
-    uint16_t reserved = 0;
+    uint16_t gpu_gen = 0;
     uint32_t gpu_offset = 0;
     static constexpr uint8_t kUploaded = 1, kNoCpuData = 2, kInterned = 4;
 
@@ -521,8 +521,10 @@ private:
         struct PackedIB {
             uint32_t offset = 0;
             uint16_t page = 0xffff;
+            uint16_t gen = 0;
             size_t bytes = 0;
             const gfx::Device* dev = nullptr;
+            uint64_t pool_gen = 0;
             uint32_t rev = 0;
             bool index32 = false;
             bool attempted = false;
@@ -536,6 +538,7 @@ private:
         } gpu_skin;
         struct GeoCache {
             const gfx::Device* dev = nullptr;
+            uint64_t pool_gen = 0;
             uint64_t rev = 0;
             int attrib_count = 0;
             int stream_count = 0;

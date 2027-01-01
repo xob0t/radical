@@ -191,6 +191,7 @@ void unref(MeshBlob* b) {
         geometry::Span s;
         s.page = b->gpu_page;
         s.offset = b->gpu_offset;
+        s.gen = b->gpu_gen;
         geometry::release(gpu_kind(b), s, gpu_bytes(b));
     }
     b->~MeshBlob();
@@ -200,7 +201,7 @@ void unref(MeshBlob* b) {
 // Writes src's data, as the device reads it, into target's own span. Vertex elements are padded
 // to 4 bytes; quads become triangles.
 bool upload_from(MeshBlob* target, const MeshBlob* src) {
-    if (target->flags & MeshBlob::kUploaded) return true;
+    if ((target->flags & MeshBlob::kUploaded) && target->gpu_gen == uint16_t(geometry::pool_generation())) return true;
     if (src->flags & MeshBlob::kNoCpuData) return false;
     size_t bytes = gpu_bytes(src);
     if (!bytes) return false;
@@ -226,6 +227,7 @@ bool upload_from(MeshBlob* target, const MeshBlob* src) {
     if (!geometry::alloc(gpu_kind(src), data, bytes, s)) return false;
     target->gpu_page = s.page;
     target->gpu_offset = s.offset;
+    target->gpu_gen = s.gen;
     target->flags |= MeshBlob::kUploaded;
     return true;
 }
@@ -470,12 +472,15 @@ void Mesh::release_packed_ib() {
         geometry::Span s;
         s.page = pib.page;
         s.offset = pib.offset;
+        s.gen = pib.gen;
         geometry::release(gfx::BufferKind::Index, s, pib.bytes);
         pib.page = 0xffff;
+        pib.gen = 0;
         pib.offset = 0;
         pib.bytes = 0;
     }
     pib.dev = nullptr;
+    pib.pool_gen = 0;
     pib.rev = 0;
     pib.attempted = false;
     pib.first_index.clear();
@@ -487,13 +492,16 @@ bool Mesh::try_build_packed_ib() {
     gfx::Device* dev = device();
     if (!dev || submesh_count_ <= 1 || ever_mutated_ || !extra_) return false;
     auto& pib = extra_->packed_ib;
-    if (pib.attempted && pib.dev == dev && pib.rev == index_revision_) return pib.page != 0xffff;
+    const uint64_t pgen = geometry::pool_generation();
+    if (pib.attempted && pib.dev == dev && pib.pool_gen == pgen && pib.rev == index_revision_)
+        return pib.page != 0xffff;
     if (auto_dropped_ && !has_cpu_data() && extra_->source) {
         if (!reload_from_source()) return false;
     }
     release_packed_ib();
     pib.attempted = true;
     pib.dev = dev;
+    pib.pool_gen = pgen;
     pib.rev = index_revision_;
 
     bool fmt_set = false;
@@ -553,7 +561,9 @@ bool Mesh::try_build_packed_ib() {
         if (pib.index_count[size_t(i)]) pib.first_index[size_t(i)] += base_idx;
     }
     pib.page = s.page;
+    pib.gen = s.gen;
     pib.offset = s.offset;
+    pib.pool_gen = geometry::pool_generation();
     pib.bytes = total_bytes;
     pib.index32 = (fmt == gfx::AttribFormat::UInt32);
     return true;
@@ -1839,9 +1849,11 @@ bool Mesh::drop_cpu_data(bool preserve_packed_ib, bool reuse_uploaded) {
     for (int ch = 0; ch < kChannels && ok; ch++) {
         MeshBlob* src = all[ch];
         if (!src) continue;
-        if (reuse_uploaded && src->refs == 1 && (src->flags & MeshBlob::kUploaded)) {
+        if (reuse_uploaded && src->refs == 1 && (src->flags & MeshBlob::kUploaded) &&
+            src->gpu_gen == uint16_t(geometry::pool_generation())) {
             MeshBlob* b = gpu_only_header(src);
             b->gpu_page = src->gpu_page;
+            b->gpu_gen = src->gpu_gen;
             b->gpu_offset = src->gpu_offset;
             b->flags |= MeshBlob::kUploaded;
             copies[ch] = b;
@@ -1856,9 +1868,11 @@ bool Mesh::drop_cpu_data(bool preserve_packed_ib, bool reuse_uploaded) {
         if (using_packed_ib) {
             // All submeshes already live in extra_->packed_ib; keep only the metadata header.
             index_copies[size_t(i)] = gpu_only_header(src);
-        } else if (reuse_uploaded && src->refs == 1 && (src->flags & MeshBlob::kUploaded)) {
+        } else if (reuse_uploaded && src->refs == 1 && (src->flags & MeshBlob::kUploaded) &&
+                   src->gpu_gen == uint16_t(geometry::pool_generation())) {
             MeshBlob* b = gpu_only_header(src);
             b->gpu_page = src->gpu_page;
+            b->gpu_gen = src->gpu_gen;
             b->gpu_offset = src->gpu_offset;
             b->flags |= MeshBlob::kUploaded;
             index_copies[size_t(i)] = b;
@@ -2117,8 +2131,8 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
 
     if (extra_) {
         auto& gc = extra_->geo_cache;
-        if (gc.dev == dev && gc.rev == revision_ && gc.skinned == bool(skinned) &&
-            gc.gpu_skin == gpu_skin && gc.attrib_count > 0) {
+        if (gc.dev == dev && gc.pool_gen == geometry::pool_generation() && gc.rev == revision_ &&
+            gc.skinned == bool(skinned) && gc.gpu_skin == gpu_skin && gc.attrib_count > 0) {
             if (submesh == 0 && gc.sub0_valid) {
                 c.index_buffer = gc.sub0_index_buffer;
                 c.index32 = gc.sub0_index32;
@@ -2205,6 +2219,7 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
         gc.skinned = skinned != nullptr;
         gc.gpu_skin = gpu_skin;
         gc.dev = dev;
+        gc.pool_gen = geometry::pool_generation();
         gc.rev = revision_;
         gc.attrib_count = n;
         gc.stream_count = streams;

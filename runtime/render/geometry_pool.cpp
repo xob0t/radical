@@ -37,6 +37,24 @@ struct Pool {
 
 // Never destroyed: the device outlives every frame, and exit needs no cleanup.
 Pool* const g_pools = new Pool[2];
+gfx::Device* g_pool_dev = nullptr;
+uint64_t g_pool_gen = 1;
+
+void bump_pool_generation() {
+    ++g_pool_gen;
+    if ((g_pool_gen & 0xffffu) == 0) ++g_pool_gen;  // keep low 16 bits non-zero for Span::gen
+}
+
+void reset_pools(gfx::Device* dev) {
+    for (int k = 0; k < 2; ++k) {
+        g_pools[k].pages.clear();
+        g_pools[k].pending.clear();
+        g_pools[k].used = 0;
+        g_pools[k].spans = 0;
+    }
+    g_pool_dev = dev;
+    bump_pool_generation();
+}
 
 void give_back(Page& p, uint32_t off, uint32_t size) {
     auto next = p.free.lower_bound(off);
@@ -60,9 +78,51 @@ static int g_fail_next = 0;  // TEST-ONLY, see fail_next_allocs
 
 void fail_next_allocs(int n) { g_fail_next = n; }
 
+uint64_t pool_generation() { return g_pool_gen; }
+
+void reset_for_device_change() { reset_pools(nullptr); }
+
+bool StaticSpan::get(gfx::BufferKind kind, const void* data, size_t size, gfx::Buffer*& out_buf, uint32_t& out_offset) {
+    out_buf = nullptr;
+    out_offset = 0;
+    gfx::Device* cur = device();
+    if (!cur) return false;
+    if (dev == cur && gen == g_pool_gen && span.valid()) {
+        if (gfx::Buffer* b = buffer(kind, span)) {
+            out_buf = b;
+            out_offset = span.offset;
+            return true;
+        }
+    }
+    Span fresh;
+    if (!alloc(kind, data, size, fresh)) {
+        reset();
+        return false;
+    }
+    gfx::Buffer* b = buffer(kind, fresh);
+    if (!b) {
+        release(kind, fresh, size);
+        reset();
+        return false;
+    }
+    dev = cur;
+    gen = g_pool_gen;
+    span = fresh;
+    out_buf = b;
+    out_offset = fresh.offset;
+    return true;
+}
+
 bool alloc(gfx::BufferKind kind, const void* data, size_t size, Span& out) {
     gfx::Device* dev = device();
     if (!dev || !size) return false;
+    if (g_pool_dev != dev) {
+        if (g_pool_dev != nullptr || !g_pools[0].pages.empty() || !g_pools[1].pages.empty()) {
+            reset_pools(dev);
+        } else {
+            g_pool_dev = dev;
+        }
+    }
     Pool& pool = g_pools[int(kind)];
     size_t want = round16(size);
     int page = -1;
@@ -113,6 +173,7 @@ bool alloc(gfx::BufferKind kind, const void* data, size_t size, Span& out) {
     }
     out.page = uint16_t(page);
     out.offset = off;
+    out.gen = uint16_t(g_pool_gen);
     pool.used += want;
     pool.spans++;
     return true;
@@ -120,10 +181,13 @@ bool alloc(gfx::BufferKind kind, const void* data, size_t size, Span& out) {
 
 void release(gfx::BufferKind kind, Span s, size_t size) {
     if (!s.valid()) return;
+    if (s.gen != 0 && s.gen != uint16_t(g_pool_gen)) return;
     Pool& pool = g_pools[int(kind)];
-    pool.pending.push_back({0, s, uint32_t(round16(size))});
-    pool.used -= round16(size);
-    pool.spans--;
+    if (s.page >= pool.pages.size() || !pool.pages[s.page].buf) return;
+    const uint32_t want = uint32_t(round16(size));
+    pool.pending.push_back({0, s, want});
+    pool.used = pool.used >= want ? pool.used - want : 0;
+    if (pool.spans > 0) pool.spans--;
 }
 
 gfx::Buffer* buffer(gfx::BufferKind kind, uint16_t page) {
@@ -131,9 +195,15 @@ gfx::Buffer* buffer(gfx::BufferKind kind, uint16_t page) {
     return page < pool.pages.size() ? pool.pages[page].buf.get() : nullptr;
 }
 
+gfx::Buffer* buffer(gfx::BufferKind kind, Span s) {
+    if (!s.valid()) return nullptr;
+    if (s.gen != 0 && s.gen != uint16_t(g_pool_gen)) return nullptr;
+    return buffer(kind, s.page);
+}
+
 void end_frame(int frame) {
     (void)frame;
-    gfx::Device* dev = gfx::existing_device();
+    gfx::Device* dev = g_pool_dev ? g_pool_dev : gfx::existing_device();
     if (!dev) return;
     bool any = !g_pools[0].pending.empty() || !g_pools[1].pending.empty();
     if (!any) return;
@@ -154,6 +224,7 @@ void end_frame(int frame) {
                 pool.pending[keep++] = p;
                 continue;
             }
+            if (p.span.page >= pool.pages.size()) continue;
             Page& pg = pool.pages[p.span.page];
             if (pg.dedicated) pg = Page();  // the buffer goes; the slot can be reused
             else give_back(pg, p.span.offset, p.size);

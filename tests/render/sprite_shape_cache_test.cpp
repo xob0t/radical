@@ -315,13 +315,18 @@ RADICAL_TEST_MAIN() {
 
     expect(ss->prepared, "Prepare marks SpriteShapeRenderer as prepared");
 
-    // 1. First render uploads VB + IB once into geometry_pool and draws both segments.
+    // 1. First render uploads VB + IB once into geometry_pool (plus persistent white color span) and draws both segments.
     const size_t vspans0 = geometry::stats(gfx::BufferKind::Vertex).spans;
     const size_t ispans0 = geometry::stats(gfx::BufferKind::Index).spans;
     dev.draws.clear();
     render_camera_scene_components(cam);
+    gfx::Buffer* white_buf = nullptr;
+    uint32_t white_off = 0;
+    expect(constant_white_color_buffer(white_buf, white_off) && white_buf != nullptr,
+           "persistent white color span is cached in geometry_pool");
     expect_eq(dev.draws.size(), size_t(2), "2-segment prepared shape emits 2 draw calls");
-    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 1, "first draw allocates 1 geometry_pool VB span");
+    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 2,
+              "first draw allocates 1 shape VB span + 1 pooled white color span");
     expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ispans0 + 1, "first draw allocates 1 geometry_pool IB span");
     expect(ss->gpu_geo_.ready && ss->gpu_geo_.vb.valid() && ss->gpu_geo_.ib.valid(),
            "gpu_geo_ is populated after first draw");
@@ -329,15 +334,18 @@ RADICAL_TEST_MAIN() {
         expect_eq(dev.draws[0].stream_count, 2, "white fill segment uses unified 2-stream layout (PosUv + white Color)");
         expect_eq(dev.draws[0].vb0_stride, uint32_t(20), "white fill segment stride is 20 bytes (pos+uv)");
         expect_eq(dev.draws[0].vb1_stride, uint32_t(0), "white fill segment constant color stream has stride 0");
-        expect(dev.draws[0].vb1 != nullptr && dev.draws[0].vb1_offset == 0u,
-               "white fill segment binds persistent white color buffer at offset 0");
+        expect(dev.draws[0].vb1 == white_buf && dev.draws[0].vb1_offset == white_off,
+               "white fill segment binds pooled white color buffer at its suballocated offset");
+        expect(dev.draws[0].vb1 == dev.draws[0].vb0,
+               "white fill segment shares geometry_pool vertex page with shape VB");
         expect_eq(dev.draws[0].vb0_offset % 16u, 0u, "fill segment VB offset is 16-byte aligned");
         expect_eq(dev.draws[0].index_count, 3u, "fill segment draws 3 indices");
         expect(dev.draws[0].ps_tex0 == tex_fill->gpu(), "fill segment binds fill_texture");
 
         expect_eq(dev.draws[1].stream_count, 2, "white edge segment uses unified 2-stream layout");
-        expect(dev.draws[1].vb1 == dev.draws[0].vb1 && dev.draws[1].vb1_stride == 0u,
-               "white edge segment shares persistent white color buffer");
+        expect(dev.draws[1].vb1 == dev.draws[0].vb1 && dev.draws[1].vb1_offset == dev.draws[0].vb1_offset &&
+                   dev.draws[1].vb1_stride == 0u,
+               "white edge segment shares pooled white color buffer and offset");
         expect_eq(dev.draws[1].vb0_stride, uint32_t(20), "edge segment stride is 20 bytes (pos+uv)");
         expect_eq(dev.draws[1].vb0_offset % 16u, 0u, "edge segment VB offset is 16-byte aligned after odd-vertex fill");
         expect_eq(dev.draws[1].vb0_offset - dev.draws[0].vb0_offset, 64u, "3x20=60 bytes padded to 64 for segment 1");
@@ -360,7 +368,7 @@ RADICAL_TEST_MAIN() {
     render_camera_scene_components(cam);
     expect_eq(dev.draws.size(), size_t(2), "cached 2nd draw emits 2 draw calls");
     expect_eq(dev.write_buffer_calls, writes_before, "cached white shape performs 0 buffer writes on steady frames");
-    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 1, "steady frame adds 0 VB spans");
+    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 2, "steady frame adds 0 VB spans");
     expect(dev.draws[0].vb0 == first_vb0 && dev.draws[0].ib == first_ib, "steady frame binds exact same VB and IB");
 
     // 3. Changing ss->color on !has_colors shape does NOT rebuild VB/IB; uses stride-0 constant color stream.
@@ -370,7 +378,7 @@ RADICAL_TEST_MAIN() {
     const int writes_before_tint = dev.write_buffer_calls;
     render_camera_scene_components(cam);
     expect_eq(dev.draws.size(), size_t(2), "tinted cached shape emits 2 draw calls");
-    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 1, "tint change does not rebuild geometry_pool VB");
+    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 2, "tint change does not rebuild geometry_pool VB");
     expect(dev.draws[0].vb0 == first_vb0 && dev.draws[0].ib == first_ib, "tint change reuses exact same VB and IB");
     expect_eq(dev.draws[0].stream_count, 2, "tinted !has_colors shape binds 2 streams (pos+uv + constant color)");
     expect_eq(dev.draws[0].vb1_stride, 0u, "constant color stream has stride 0");
@@ -408,7 +416,8 @@ RADICAL_TEST_MAIN() {
     expect(!ss->prepared && !ss->gpu_geo_.ready && !ss->gpu_geo_.vb.valid(),
            "GetDataInfo(Index) invalidates cache and clears prepared");
     geometry::end_frame(1);
-    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0, "invalidation releases VB span after end_frame");
+    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 1,
+              "invalidation releases shape VB span after end_frame (persistent white span kept)");
     expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ispans0, "invalidation releases IB span after end_frame");
 
     // Unprepared draw runs transient path and sees in-place index mutation (out-of-range index skips segment 0).
@@ -482,7 +491,8 @@ RADICAL_TEST_MAIN() {
     player::destroy_immediate(go);
     player::destroy_immediate(cam_go);
     geometry::end_frame(3);
-    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0, "destroying shape releases VB span");
+    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans0 + 1,
+              "destroying shape releases shape VB span (persistent white span kept)");
     expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ispans0, "destroying shape releases IB span");
 
     set_device_for_test(nullptr);

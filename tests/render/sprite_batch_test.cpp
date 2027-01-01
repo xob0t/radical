@@ -3478,8 +3478,12 @@ RADICAL_TEST_MAIN() {
             expect_eq(dev.draw_calls, 1, "14a: frame 4 promotes high-vertex static run to 1 draw");
             expect_eq(dev.last_stream_count, 2, "14a: white static batch uses unified 2 streams (PosUv + const white)");
             expect_eq(dev.last_stream1.stride, uint32_t(0), "14a: white static batch stream 1 stride is 0");
-            expect(dev.last_stream1.buffer != nullptr && dev.last_stream1.offset == 0u,
-                   "14a: white static batch binds persistent white color buffer at offset 0");
+            gfx::Buffer* white_buf14 = nullptr;
+            uint32_t white_off14 = 0;
+            expect(constant_white_color_buffer(white_buf14, white_off14) && white_buf14 != nullptr,
+                   "14a: persistent white color buffer is cached in geometry_pool");
+            expect(dev.last_stream1.buffer == white_buf14 && dev.last_stream1.offset == white_off14,
+                   "14a: white static batch binds persistent white color buffer at its pooled offset");
             expect_eq(dev.last_stream0_stride, uint32_t(20), "14a: white static batch uses 20-byte SpritePosUv stride");
             expect_eq(dev.last_index_count, uint32_t(18), "14a: merged batch draws all 18 indices");
 
@@ -3562,8 +3566,8 @@ RADICAL_TEST_MAIN() {
             expect_eq(dev.draw_calls, 1, "14c: white dynamic quad run batches into 1 draw");
             expect_eq(dev.last_stream_count, 2, "14c: white dynamic batch uses unified 2 streams (PosUv + const white)");
             expect_eq(dev.last_stream1.stride, uint32_t(0), "14c: white dynamic batch stream 1 stride is 0");
-            expect(dev.last_stream1.buffer != nullptr && dev.last_stream1.offset == 0u,
-                   "14c: white dynamic batch binds persistent white buffer at offset 0");
+            expect(dev.last_stream1.buffer == white_buf14 && dev.last_stream1.offset == white_off14,
+                   "14c: white dynamic batch binds persistent white buffer at its pooled offset");
             expect_eq(dev.last_stream0_stride, uint32_t(20), "14c: white dynamic batch uses 20-byte SpritePosUv stride");
 
             sr_d1->color = sr_d2->color = tint;
@@ -6072,45 +6076,102 @@ RADICAL_TEST_MAIN() {
         CountingDevice dev_a;
         CountingDevice dev_b;
 
-        // (a) Persistent white color buffer lifecycle & device-switch recreation.
+        // (a) Persistent white color buffer lifecycle: geometry_pool suballocation, device-switch & pool-reset
+        //     recreation without aliasing, and fallback on allocation failure.
         {
             CountingDevice dev_err;
             dev_err.fail_create_buffer_at = 1;
             set_device_for_test(&dev_err);
             gfx::Buffer* wb_fail = reinterpret_cast<gfx::Buffer*>(0x1);
-            expect(!constant_white_color_buffer(wb_fail) && wb_fail == nullptr,
+            uint32_t woff_fail = 123u;
+            expect(!constant_white_color_buffer(wb_fail, woff_fail) && wb_fail == nullptr && woff_fail == 0u,
                    "23a: constant_white_color_buffer returns false when create_buffer fails");
         }
 
         set_device_for_test(&dev_a);
         const int cb_a0 = dev_a.create_buffer_calls;
+        const size_t pages_a0 = geometry::stats(gfx::BufferKind::Vertex).pages;
         gfx::Buffer* wb_a1 = nullptr;
+        uint32_t woff_a1 = 0;
         gfx::Buffer* wb_a2 = nullptr;
-        expect(constant_white_color_buffer(wb_a1) && wb_a1 != nullptr,
-               "23a: constant_white_color_buffer creates buffer on dev_a");
-        expect_eq(dev_a.create_buffer_calls, cb_a0 + 1, "23a: creates exactly 1 buffer on first call");
-        expect(constant_white_color_buffer(wb_a2) && wb_a2 == wb_a1,
-               "23a: subsequent calls on same device reuse exact persistent white buffer");
+        uint32_t woff_a2 = 0;
+        expect(constant_white_color_buffer(wb_a1, woff_a1) && wb_a1 != nullptr,
+               "23a: constant_white_color_buffer allocates from geometry_pool on dev_a");
+        expect_eq(geometry::stats(gfx::BufferKind::Vertex).pages, pages_a0 + 1,
+                  "23a: first call on fresh pool allocates 1 geometry_pool vertex page");
+        expect_eq(dev_a.create_buffer_calls, cb_a0 + 1, "23a: creates exactly 1 pooled page on first call");
+        expect(wb_a1 == geometry::buffer(gfx::BufferKind::Vertex, 0),
+               "23a: white buffer lives in geometry_pool vertex page 0");
+        expect(constant_white_color_buffer(wb_a2, woff_a2) && wb_a2 == wb_a1 && woff_a2 == woff_a1,
+               "23a: subsequent calls on same device reuse exact pooled white buffer and offset");
         expect_eq(dev_a.create_buffer_calls, cb_a0 + 1, "23a: reuse allocates 0 additional buffers");
         if (auto* cb = dynamic_cast<CountingBuffer*>(wb_a1)) {
             Color stored{};
-            if (cb->data.size() >= sizeof(Color)) std::memcpy(&stored, cb->data.data(), sizeof(Color));
+            if (woff_a1 + sizeof(Color) <= cb->data.size())
+                std::memcpy(&stored, cb->data.data() + woff_a1, sizeof(Color));
             expect(stored.r == 1.0f && stored.g == 1.0f && stored.b == 1.0f && stored.a == 1.0f,
-                   "23a: persistent white buffer contains exact {1,1,1,1}");
+                   "23a: pooled white buffer contains exact {1,1,1,1}");
         }
 
-        // Switching to dev_b creates a fresh buffer on dev_b; switching back recreates on dev_a.
+        // Switching to dev_b with an already-live geometry_pool vertex page reuses that page with ZERO
+        // standalone create_buffer calls and binds at a non-zero suballocated offset.
         set_device_for_test(&dev_b);
+        const float sentinel_b[8] = {9, 9, 9, 9, 8, 8, 8, 8};
+        geometry::Span pre_b;
+        expect(geometry::alloc(gfx::BufferKind::Vertex, sentinel_b, sizeof(sentinel_b), pre_b),
+               "23a: pre-allocate vertex span on dev_b");
+        const int cb_b_live = dev_b.create_buffer_calls;
+        const size_t pages_b_live = geometry::stats(gfx::BufferKind::Vertex).pages;
+        const size_t spans_b_live = geometry::stats(gfx::BufferKind::Vertex).spans;
+        const int64_t live_vb_before = gfx::counters().buffers_live[int(gfx::BufferKind::Vertex)];
         gfx::Buffer* wb_b = nullptr;
-        expect(constant_white_color_buffer(wb_b) && wb_b != nullptr && wb_b != wb_a1,
-               "23a: switching device creates a new persistent white buffer on dev_b");
-        expect_eq(dev_b.create_buffer_calls, 1, "23a: dev_b created 1 white buffer");
+        uint32_t woff_b = 0;
+        expect(constant_white_color_buffer(wb_b, woff_b) && wb_b != nullptr && wb_b != wb_a1,
+               "23a: switching device allocates fresh pooled white span on dev_b");
+        expect(wb_b == geometry::buffer(gfx::BufferKind::Vertex, pre_b),
+               "23a: white span shares already-live geometry_pool vertex page");
+        expect(woff_b >= sizeof(sentinel_b) && (woff_b % 16u) == 0u,
+               "23a: white span gets 16-byte-aligned non-zero offset after existing span");
+        expect_eq(dev_b.create_buffer_calls, cb_b_live,
+                  "23a: white span adds 0 create_buffer calls when vertex page is already live");
+        expect_eq(geometry::stats(gfx::BufferKind::Vertex).pages, pages_b_live,
+                  "23a: white span adds 0 geometry_pool pages when vertex page is already live");
+        expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, spans_b_live + 1,
+                  "23a: white span increments geometry_pool vertex spans by 1");
+        expect_eq(gfx::counters().buffers_live[int(gfx::BufferKind::Vertex)], live_vb_before,
+                  "23a: white span does not increase live vertex buffer count");
+        if (auto* cb = dynamic_cast<CountingBuffer*>(wb_b)) {
+            Color stored{};
+            if (woff_b + sizeof(Color) <= cb->data.size())
+                std::memcpy(&stored, cb->data.data() + woff_b, sizeof(Color));
+            expect(stored.r == 1.0f && stored.g == 1.0f && stored.b == 1.0f && stored.a == 1.0f,
+                   "23a: pooled white span on dev_b contains exact {1,1,1,1} at suballocated offset");
+        }
 
+        // Switching back to the same dev_a pointer after pool reset must NOT alias page 0 offset 0
+        // even when another span now occupies page 0 offset 0.
         set_device_for_test(&dev_a);
+        const float sentinel_a[8] = {7, 7, 7, 7, 6, 6, 6, 6};
+        geometry::Span pre_a;
+        expect(geometry::alloc(gfx::BufferKind::Vertex, sentinel_a, sizeof(sentinel_a), pre_a) &&
+                   pre_a.page == 0 && pre_a.offset == 0,
+               "23a: sentinel occupies dev_a page 0 offset 0 after reset");
+        const int cb_a_after_pre = dev_a.create_buffer_calls;
         gfx::Buffer* wb_a3 = nullptr;
-        expect(constant_white_color_buffer(wb_a3) && wb_a3 != nullptr,
-               "23a: switching back to dev_a recreates persistent white buffer");
-        expect_eq(dev_a.create_buffer_calls, cb_a0 + 2, "23a: dev_a created a fresh white buffer after switch");
+        uint32_t woff_a3 = 0;
+        expect(constant_white_color_buffer(wb_a3, woff_a3) && wb_a3 != nullptr,
+               "23a: switching back to dev_a re-allocates white span cleanly");
+        expect(woff_a3 >= sizeof(sentinel_a),
+               "23a: same-device pool reset never aliases new page 0 offset 0");
+        expect_eq(dev_a.create_buffer_calls, cb_a_after_pre,
+                  "23a: dev_a re-allocated white span into existing pooled page with 0 extra buffers");
+        if (auto* cb = dynamic_cast<CountingBuffer*>(wb_a3)) {
+            Color stored{};
+            if (woff_a3 + sizeof(Color) <= cb->data.size())
+                std::memcpy(&stored, cb->data.data() + woff_a3, sizeof(Color));
+            expect(stored.r == 1.0f && stored.g == 1.0f && stored.b == 1.0f && stored.a == 1.0f,
+                   "23a: dev_a re-allocated white span contains exact {1,1,1,1}");
+        }
 
         // Fallback to 1-stream kWhiteAttribs when constant_white_color_buffer fails create_buffer.
         auto make_simple_sprite_mat = [&](CountingDevice& d) -> std::pair<Shader*, Material*> {
@@ -6198,8 +6259,8 @@ RADICAL_TEST_MAIN() {
         render_camera_scene_components(cam23, 500);
         expect_eq(dev_a.draw_calls, 1, "23a: white singleton emits 1 draw");
         expect(is_unified_tinted_layout(dev_a), "23a: white singleton uses unified 2-stream kTintedAttribs");
-        expect(dev_a.last_stream1.buffer == wb_a3 && dev_a.last_stream1.offset == 0u,
-               "23a: white singleton binds cached persistent white buffer at offset 0");
+        expect(dev_a.last_stream1.buffer == wb_a3 && dev_a.last_stream1.offset == woff_a3,
+               "23a: white singleton binds cached pooled white buffer at its suballocated offset");
         expect((dev_a.last_present_semantics & gfx::DrawCall::kSemanticMaskValid) != 0,
                "23a: white singleton sets kSemanticMaskValid");
 
@@ -6228,25 +6289,40 @@ RADICAL_TEST_MAIN() {
         expect((dev_a.last_present_semantics & gfx::DrawCall::kSemanticMaskValid) != 0,
                "23a: submit_sprite_batch_buffers sets kSemanticMaskValid");
 
-        // Fallback to 1-stream kWhiteAttribs when persistent white buffer allocation fails on a fresh device.
+        // Fallback to 1-stream kWhiteAttribs when geometry_pool alloc fails for the white span,
+        // and zero-buffer reuse when a vertex page is already live even if create_buffer would fail.
         sr_pair->enabled = false;
         set_device_for_test(&dev_b);
-        // Switch back to a fresh CountingDevice whose white buffer creation fails after geometry upload.
         CountingDevice dev_fail;
         set_device_for_test(&dev_fail);
         auto [sh_f, mat_f] = make_simple_sprite_mat(dev_fail);
         sr_single->set_shared_material(0, mat_f);
-        // Pre-upload sprite GPU geometry before arming create_buffer failure for the white buffer.
+        // Pre-upload sprite GPU geometry (allocates vertex page 0 in geometry_pool on dev_fail).
         gfx::Buffer *gvb = nullptr, *gib = nullptr;
         uint32_t gvoff = 0, gioff = 0;
         expect(sp_w->ensure_gpu_geometry(gvb, gvoff, gib, gioff), "23a: pre-upload sprite geometry on dev_fail");
-        dev_fail.fail_create_buffer_at = 1;
+        geometry::fail_next_allocs(1);
         dev_fail.draw_calls = 0;
         player::state.frame_count = 503;
         render_camera_scene_components(cam23, 503);
+        geometry::fail_next_allocs(0);
         expect_eq(dev_fail.draw_calls, 1, "23a: fallback white draw still emits 1 draw");
-        expect_eq(dev_fail.last_stream_count, 1, "23a: falls back to 1-stream kWhiteAttribs if white buffer fails");
+        expect_eq(dev_fail.last_stream_count, 1, "23a: falls back to 1-stream kWhiteAttribs if white span alloc fails");
         expect_eq(dev_fail.last_attrib_count, 2, "23a: fallback white draw uses 2 attribs (Pos, UV)");
+
+        // Even with create_buffer armed to fail, white span succeeds by suballocating from gvb's live page.
+        const int cb_fail_before = dev_fail.create_buffer_calls;
+        dev_fail.fail_create_buffer_at = 1;
+        dev_fail.draw_calls = 0;
+        player::state.frame_count = 504;
+        render_camera_scene_components(cam23, 504);
+        dev_fail.fail_create_buffer_at = 0;
+        expect_eq(dev_fail.draw_calls, 1, "23a: pooled white draw emits 1 draw with create_buffer armed to fail");
+        expect(is_unified_tinted_layout(dev_fail), "23a: pooled white draw uses unified 2-stream layout");
+        expect(dev_fail.last_stream1.buffer == gvb && dev_fail.last_stream1.offset > 0u,
+               "23a: pooled white draw shares sprite's live geometry_pool vertex page");
+        expect_eq(dev_fail.create_buffer_calls, cb_fail_before,
+                  "23a: pooled white draw creates 0 standalone vertex buffers");
         sr_single->set_shared_material(0, mat23);
         set_device_for_test(&dev_a);
 

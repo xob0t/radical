@@ -1258,15 +1258,11 @@ const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, std::optional
     const bool add_n = (need_mask & 1u) != 0 && !has_n;
     const bool add_t = (need_mask & 2u) != 0 && !has_t;
     if ((!add_n && !add_t) || in.stream_count >= 16 || in.stream_count < 0 || in.attrib_count > 16) return in;
-    gfx::Device* dev = device();
-    static gfx::Device* buf_dev = nullptr;
-    static std::unique_ptr<gfx::Buffer>& buf = *new std::unique_ptr<gfx::Buffer>();  // never destroyed (exit order)
-    if (buf_dev != dev || !buf) {
-        const float data[8] = {0, 0, -1, 0, 1, 0, 0, -1};
-        buf = dev ? dev->create_buffer(gfx::BufferKind::Vertex, sizeof data, data, gfx::BufferUsage::Static) : nullptr;
-        buf_dev = dev;
-    }
-    if (!buf) return in;
+    static constexpr float data[8] = {0, 0, -1, 0, 1, 0, 0, -1};
+    static geometry::StaticSpan cache;
+    gfx::Buffer* buf = nullptr;
+    uint32_t off = 0;
+    if (!cache.get(gfx::BufferKind::Vertex, data, sizeof data, buf, off)) return in;
     auto& [out, attribs] = fallback.emplace(in);
     int n = 0;
     for (; n < in.attrib_count; n++) attribs[n] = in.attribs[n];
@@ -1275,7 +1271,7 @@ const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, std::optional
     if (add_t) attribs[n++] = {gfx::Semantic::Tangent, 0, gfx::AttribFormat::Float32, 4, s, 16};
     out.attribs = attribs;
     out.attrib_count = n;
-    out.streams[s] = {buf.get(), 0, 0};
+    out.streams[s] = {buf, 0, off};
     out.stream_count = in.stream_count + 1;
     out.present_semantics = gfx::DrawCall::kSemanticMaskValid |
                             ((has_n || add_n) ? gfx::DrawCall::kSemanticNormal : 0u) |
@@ -2015,17 +2011,10 @@ uint64_t transient_ring_epoch(gfx::BufferKind kind) { return g_ring[int(kind)].e
 
 void end_transient_ring_frame_for_test() { rings_end_frame(device()); }
 
-bool constant_white_color_buffer(gfx::Buffer*& out_buf) {
-    gfx::Device* dev = device();
-    static gfx::Device* buf_dev = nullptr;
-    static std::unique_ptr<gfx::Buffer>& buf = *new std::unique_ptr<gfx::Buffer>();  // never destroyed (exit order)
-    if (buf_dev != dev || !buf) {
-        const float data[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        buf = dev ? dev->create_buffer(gfx::BufferKind::Vertex, sizeof data, data, gfx::BufferUsage::Static) : nullptr;
-        buf_dev = dev;
-    }
-    out_buf = buf.get();
-    return out_buf != nullptr;
+bool constant_white_color_buffer(gfx::Buffer*& out_buf, uint32_t& out_offset) {
+    static constexpr float data[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    static geometry::StaticSpan cache;
+    return cache.get(gfx::BufferKind::Vertex, data, sizeof data, out_buf, out_offset);
 }
 
 bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset) {

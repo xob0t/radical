@@ -19,6 +19,7 @@
 #include "gfx/device.h"
 #include "render/camera.h"
 #include "render/formats.h"
+#include "render/geometry_pool.h"
 #include "render/material.h"
 #include "render/matrix.h"
 #include "render/objects.h"
@@ -300,7 +301,10 @@ void test_blit_quad_rect_vertices(SpyDevice& spy) {
             {{1, 1, 0.1f}, {1, 1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {1, 0, 0}, {1, 1, 1, 1}},
         };
         const auto& vb = rd.stream_snapshots[0];
-        expect(vb.size() >= sizeof(expected) && std::memcmp(vb.data(), expected, sizeof(expected)) == 0,
+        const size_t off0 = rd.call.streams[0].offset;
+        expect(rd.call.streams[0].buffer == geometry::buffer(gfx::BufferKind::Vertex, 0),
+               "blit: static fullscreen quad lives in geometry_pool vertex page");
+        expect(off0 + sizeof(expected) <= vb.size() && std::memcmp(vb.data() + off0, expected, sizeof(expected)) == 0,
                "blit: uploaded 6-vertex quad matches ImmVertex layout bit-for-bit");
     }
     set_active_target(nullptr);

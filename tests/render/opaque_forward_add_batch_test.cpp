@@ -41,6 +41,7 @@
 #include "gfx/device.h"
 #include "render/camera.h"
 #include "render/formats.h"
+#include "render/geometry_pool.h"
 #include "render/lighting.h"
 #include "render/lightmap.h"
 #include "render/matrix.h"
@@ -100,6 +101,7 @@ struct SpyDevice final : gfx::Device {
     bool cur_has_depth = true;
     int set_scissor_calls = 0;
     int set_texture_calls = 0;
+    int create_buffer_calls = 0;
     int grab_copies = 0;
     std::vector<std::string> events;
     std::vector<RecordedDraw> draws;
@@ -143,6 +145,7 @@ struct SpyDevice final : gfx::Device {
     void generate_mips(gfx::Texture*) override {}
     std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
                                                gfx::BufferUsage usage) override {
+        ++create_buffer_calls;
         auto b = std::make_unique<TestBuffer>();
         b->kind = kind;
         b->usage = usage;
@@ -1612,6 +1615,7 @@ void test_lightmapped_opaque_forward_add_batch(SpyDevice& spy) {
 
 // 5. with_default_normals fast path (present_semantics bitmask + VS input reflection).
 void test_with_default_normals_fast_path(SpyDevice& spy) {
+    {
     ObjectJanitor j;
     Camera* cam = make_ortho_camera(j, 10.0f);
     Mesh* mesh_nt = make_mesh(j, true, true);    // Position + Normal + Tangent (3 streams)
@@ -1657,9 +1661,29 @@ void test_with_default_normals_fast_path(SpyDevice& spy) {
     add_mesh_object(j, mesh_n, mat_with_tan, {0, 0, 3});   // has N, VS reads N+T -> 3 streams (adds default T stream!)
     add_mesh_object(j, mesh_p, mat_no_tan, {0, 0, 4});     // has P only, VS reads N -> 2 streams (adds default N stream!)
 
+    // Pre-upload mesh geometry so geometry_pool already has a live vertex page, then verify
+    // with_default_normals() suballocates its 32-byte default normal+tangent record from that page
+    // with ZERO standalone create_buffer calls.
+    {
+        detail::MeshCall warm;
+        expect(mesh_nt->geometry(0, warm.call, warm.attribs), "normals fast path: warm mesh_nt");
+        expect(mesh_n->geometry(0, warm.call, warm.attribs), "normals fast path: warm mesh_n");
+        expect(mesh_p->geometry(0, warm.call, warm.attribs), "normals fast path: warm mesh_p");
+    }
+    const int cb_before = spy.create_buffer_calls;
+    const size_t vpages_before = geometry::stats(gfx::BufferKind::Vertex).pages;
+    const int64_t live_vb_before = gfx::counters().buffers_live[int(gfx::BufferKind::Vertex)];
+
     spy.reset_recording();
     prepare_camera_render(cam);
     render_camera_scene(cam);
+
+    expect_eq(spy.create_buffer_calls, cb_before,
+              "normals fast path: with_default_normals creates 0 standalone buffers when vertex page is live");
+    expect_eq(geometry::stats(gfx::BufferKind::Vertex).pages, vpages_before,
+              "normals fast path: with_default_normals reuses existing geometry_pool vertex page");
+    expect_eq(gfx::counters().buffers_live[int(gfx::BufferKind::Vertex)], live_vb_before,
+              "normals fast path: with_default_normals does not increase live vertex buffer count");
 
     expect_eq(spy.draws.size(), size_t(4), "normals fast path: 4 lit draws submitted");
     if (spy.draws.size() != 4) return;
@@ -1670,6 +1694,71 @@ void test_with_default_normals_fast_path(SpyDevice& spy) {
               "normals fast path: Normal-only mesh with tangent-reading VS injects default Tangent stream");
     expect_eq(spy.draws[3].stream_count, 2,
               "normals fast path: Position-only mesh injects default Normal stream");
+
+    gfx::Buffer* pool_vb0 = geometry::buffer(gfx::BufferKind::Vertex, 0);
+    expect(spy.draws[2].streams[2].buffer == pool_vb0 && spy.draws[2].streams[2].stride == 0u,
+           "normals fast path: default Tangent stream binds pooled geometry_pool vertex page with stride 0");
+    expect(spy.draws[3].streams[1].buffer == pool_vb0 && spy.draws[3].streams[1].stride == 0u &&
+               spy.draws[3].streams[1].offset == spy.draws[2].streams[2].offset,
+           "normals fast path: default Normal stream shares exact pooled buffer and offset");
+    if (auto* tb = dynamic_cast<TestBuffer*>(pool_vb0)) {
+        const uint32_t off = spy.draws[3].streams[1].offset;
+        const float expected[8] = {0, 0, -1, 0, 1, 0, 0, -1};
+        expect(off > 0u && (off % 16u) == 0u && off + sizeof(expected) <= tb->data.size() &&
+                   std::memcmp(tb->data.data() + off, expected, sizeof(expected)) == 0,
+               "normals fast path: pooled default normal/tangent payload matches {0,0,-1,0, 1,0,0,-1}");
+    }
+
+    // Pool reset + sentinel at page 0 offset 0 on same SpyDevice: with_default_normals re-allocates
+    // cleanly without aliasing page 0 offset 0, and falls back gracefully when geometry_pool fails.
+    }
+    {
+        ObjectJanitor j_sub;
+        Camera* cam_sub = make_ortho_camera(j_sub, 10.0f);
+        Mesh* mesh_p_sub = make_mesh(j_sub, false, false);
+        LitShaderSpec spec_no_tan;
+        spec_no_tan.name = "LitNoTanReset";
+        spec_no_tan.vs_inputs = {{gfx::Semantic::Position, 0, 0, 3}, {gfx::Semantic::Normal, 0, 1, 3}};
+        Shader* sh_sub = make_test_shader(spy, j_sub, spec_no_tan);
+        Material* mat_sub = make_material(j_sub, sh_sub, {1, 1, 1, 1});
+        add_light(j_sub, Light::Directional, {0, 0, -5}, 10.0f, {1, 1, 1, 1});
+        add_mesh_object(j_sub, mesh_p_sub, mat_sub, {0, 0, 4});
+
+        geometry::reset_for_device_change();
+        const float sentinel[8] = {5, 5, 5, 5, 4, 4, 4, 4};
+        geometry::Span pre;
+        expect(geometry::alloc(gfx::BufferKind::Vertex, sentinel, sizeof(sentinel), pre) &&
+                   pre.page == 0 && pre.offset == 0,
+               "normals fast path: sentinel occupies page 0 offset 0 after reset");
+        detail::MeshCall warm;
+        expect(mesh_p_sub->geometry(0, warm.call, warm.attribs), "normals fast path: upload mesh_p after reset");
+
+        // Failure fallback: when geometry_pool fails the default-normals alloc, draw still emits without extra stream.
+        geometry::fail_next_allocs(1);
+        spy.reset_recording();
+        prepare_camera_render(cam_sub);
+        render_camera_scene(cam_sub);
+        geometry::fail_next_allocs(0);
+        expect_eq(spy.draws.size(), size_t(1), "normals fast path: fallback draw still emits on alloc failure");
+        if (spy.draws.size() == 1) {
+            expect_eq(spy.draws[0].stream_count, 1,
+                      "normals fast path: alloc failure falls back to original 1-stream DrawCall");
+        }
+
+        // Next draw recovers cleanly and allocates at a non-zero offset (no page 0 offset 0 aliasing).
+        const int cb_rec = spy.create_buffer_calls;
+        spy.reset_recording();
+        prepare_camera_render(cam_sub);
+        render_camera_scene(cam_sub);
+        expect_eq(spy.create_buffer_calls, cb_rec, "normals fast path: recovery adds 0 standalone buffers");
+        expect_eq(spy.draws.size(), size_t(1), "normals fast path: recovery draw emits");
+        if (spy.draws.size() == 1) {
+            expect_eq(spy.draws[0].stream_count, 2, "normals fast path: recovery restores default Normal stream");
+            expect(spy.draws[0].streams[1].buffer == geometry::buffer(gfx::BufferKind::Vertex, pre) &&
+                       spy.draws[0].streams[1].offset >= sizeof(sentinel),
+                   "normals fast path: recovery re-allocates at non-zero offset with zero aliasing");
+        }
+    }
 }
 
 // 6. Static-batch scan skip (batch_count == 0) and full coalescing + ForwardAdd batching (batch_count > 0).
