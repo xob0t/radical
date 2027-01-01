@@ -35,6 +35,13 @@ inline size_t prewarm_target(size_t desired, size_t reserved, size_t kernel_free
     return reserved + std::min(need, headroom);
 }
 
+// Periodic end-of-frame trim policy for empty shared GXM LPDDR blocks: when kernel user RAM
+// falls below kLpddrTrimUserHeadroom (24 MiB), release empty shared LPDDR blocks that have stayed
+// continuously empty for at least kLpddrTrimIdleFrames (60) frames so temporary 4 MiB LPDDR spikes
+// do not stay pinned forever.
+inline constexpr size_t kLpddrTrimUserHeadroom = size_t(24) << 20;
+inline constexpr uint64_t kLpddrTrimIdleFrames = 60;
+
 // Shared CDRAM usable-free floors preserved by optional prewarm (scene/first-use/tilemap).
 // On PS Vita, ~90 MiB of CDRAM remains after GXM init + 3 display buffers: 5x16 = 80 MiB of
 // whole shared blocks plus a ~10 MiB kernel tail. Optional prewarm conservatively ignores that
@@ -295,6 +302,38 @@ public:
             return;
         }
         backend_.log_bad_free(name_, static_cast<void*>(p));
+    }
+
+    // An empty shared block unlinked from GxmHeap for lock-free/out-of-lock unmapping and free
+    // (zero heap allocations during OOM reclaim). Destroy `meta` via destroy_detached() after
+    // returning the OS memory block.
+    struct DetachedBlock {
+        BlockHandle handle;
+        size_t size = 0;
+        void* meta = nullptr;
+    };
+
+    // Unlinks up to `max_out` empty shared blocks without calling `backend_.free_block()` or
+    // `delete`, writing them into caller-provided stack storage so an OOM handler can drop its
+    // mutex before unmapping/freeing OS memory blocks and deleting Block metadata. Performs zero
+    // heap allocations.
+    size_t detach_empty_shared(DetachedBlock* out, size_t max_out) noexcept {
+        if (!out || max_out == 0) return 0;
+        size_t count = 0;
+        for (size_t i = blocks_.size(); i-- > 0 && count < max_out;) {
+            Block* b = blocks_[i];
+            if (!is_empty_shared(*b)) continue;
+            out[count++] = DetachedBlock{b->handle, b->size, b};
+            stats_.reserved -= b->size;
+            stats_.blocks--;
+            blocks_.erase(blocks_.begin() + ptrdiff_t(i));
+        }
+        return count;
+    }
+
+    static void destroy_detached(DetachedBlock& blk) noexcept {
+        delete static_cast<Block*>(blk.meta);
+        blk.meta = nullptr;
     }
 
     // Releases every shared block that holds no live allocations; returns the bytes returned to the

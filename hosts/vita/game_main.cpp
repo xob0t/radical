@@ -117,6 +117,7 @@
 #include "core/kernel_objects.h"
 #include "core/log.h"
 #include "core/native_thread.h"
+#include "core/oom_handler.h"
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/trophy.h"
@@ -1501,7 +1502,7 @@ _Unwind_Reason_Code print_frame_nowait(struct _Unwind_Context* context, void* ar
 }
 
 std::atomic<bool> g_in_fatal{false};
-std::atomic<bool> g_new_failed{false};  // on_new_failed ran: the heap is full
+core::OomLogLimiter g_oom_limiter;  // lock-free OOM failure count + 5 s diagnostic rate limiter
 
 // `detail`, when given, is logged after the first line (once the log is in emergency mode).
 void fatal(const char* why, const char* detail = nullptr) {
@@ -1536,28 +1537,29 @@ void on_terminate() {
         __real_abort();
     }
     // Name what was thrown, when that is why: a C++ exception no one caught (the engine's own code; dn2cpp's managed
-    // exceptions aren't C++ ones). The mangled name only (no demangling, which allocates), logged by fatal() after it
-    // entered emergency mode, and not looked up at all after a failed operator new: that exception is the bad_alloc.
-    char detail[160] = "uncaught C++ exception: std::bad_alloc after the failed operator new above";
-    if (!g_new_failed.load()) {
-        const std::type_info* t = abi::__cxa_current_exception_type();
-        char name[40];
-        thread_name(name, sizeof name);
-        if (t) {
-            // What it says, too: rethrown and caught here (the exception exists already; nothing is allocated).
-            char what[96] = "";
-            if (std::exception_ptr ep = std::current_exception()) {
-                try {
-                    std::rethrow_exception(ep);
-                } catch (const std::exception& e) {
-                    std::snprintf(what, sizeof what, ": %s", e.what());
-                } catch (...) {
-                }
+    // exceptions aren't C++ ones). Inspect abi::__cxa_current_exception_type() directly (zero allocation) instead of
+    // using a sticky OOM latch so an earlier caught/recovered std::bad_alloc never mislabels a later unrelated
+    // exception. Skip std::current_exception() / rethrow when the active exception is std::bad_alloc.
+    char detail[192] = "";
+    const std::type_info* t = abi::__cxa_current_exception_type();
+    char name[40];
+    thread_name(name, sizeof name);
+    if (core::is_bad_alloc_exception_type(t)) {
+        std::snprintf(detail, sizeof detail,
+                      "uncaught C++ exception on thread '%s': std::bad_alloc (oom_failures=%u)",
+                      name, unsigned(g_oom_limiter.failure_count()));
+    } else if (t) {
+        // What it says, too: rethrown and caught here (the exception exists already; nothing is allocated).
+        char what[96] = "";
+        if (std::exception_ptr ep = std::current_exception()) {
+            try {
+                std::rethrow_exception(ep);
+            } catch (const std::exception& e) {
+                std::snprintf(what, sizeof what, ": %s", e.what());
+            } catch (...) {
             }
-            std::snprintf(detail, sizeof detail, "uncaught C++ exception on thread '%s': %s%s", name, t->name(), what);
-        } else {
-            detail[0] = 0;
         }
+        std::snprintf(detail, sizeof detail, "uncaught C++ exception on thread '%s': %s%s", name, t->name(), what);
     }
     fatal("std::terminate", detail[0] ? detail : nullptr);
     __real_abort();
@@ -1565,8 +1567,8 @@ void on_terminate() {
 
 // Non-blocking, zero-allocation OOM cache evictions shared by operator new (on_new_failed) and
 // Boehm GC's mandatory memblock allocation failure callback (on_gc_mem_reclaim). Every evictor uses
-// try_lock() and only frees C-heap / kernel-backed buffers (empty TLSF pools return to the Vita
-// kernel via sceKernelFreeMemBlock) without waiting or allocating.
+// try_lock() and only frees C-heap / kernel-backed buffers (empty TLSF pools and empty shared GXM
+// LPDDR blocks return to the Vita kernel via sceKernelFreeMemBlock) without waiting or allocating.
 size_t evict_one_cache_for_oom(const char* reason_prefix) {
     // 1. Serialized-file block cache (try_lock, std::free only).
     if (const size_t freed = serialize::BlockCache::try_release_shared_for_oom(); freed > 0) {
@@ -1604,6 +1606,14 @@ size_t evict_one_cache_for_oom(const char* reason_prefix) {
                     reason_prefix, unsigned(freed >> 10));
         return freed;
     }
+    // 7. Empty shared GXM LPDDR blocks (owner-thread-only, try_lock, stack batch, sceGxmUnmapMemory +
+    //    sceKernelFreeMemBlock outside lock, std::free only; safe under GC_allocate_lock when world is
+    //    not stopped because GXM never acquires GC_allocate_lock and background threads defer to present()).
+    if (const size_t freed = gfx::gxm::try_reclaim_empty_lpddr_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "%s: reclaimed empty GXM LPDDR blocks (%u KiB) and retrying",
+                    reason_prefix, unsigned(freed >> 10));
+        return freed;
+    }
     return 0;
 }
 
@@ -1612,31 +1622,35 @@ size_t on_gc_mem_reclaim(void*) {
 }
 
 // operator new found no memory: try non-blocking, zero-allocation cache evictions first so transient caches
-// cannot push a mandatory allocation over the ceiling; if nothing can be freed, log where while the failing
-// call's stack is still there (std::terminate's backtrace, after the throw, can't get past the unwinder), then
-// the C heap's and kernel's state. Once: the handler then goes, and the failed new throws std::bad_alloc.
+// cannot push a mandatory allocation over the ceiling; if nothing can be freed, rate-limit a no-wait
+// diagnostic (first 2 immediately, then at most once per 5 s) while the failing call's stack is still
+// intact, and throw std::bad_alloc directly per C++ [new.handler]. Never uninstalls itself via
+// std::set_new_handler(nullptr), so after any recoverable catch (const std::bad_alloc&) future OOMs still
+// evict newly-refilled caches.
 // Nothing here allocates, waits or blocks on a mutex: the lines go through the log's no-wait route (stack
 // buffers, dropped and counted if the queue is full), so a thread holding up the writer can't block it.
 // The game host's mallinfo reads atomic counters without locking, even if GC stopped the lock owner.
 void on_new_failed() {
-    if (evict_one_cache_for_oom("operator new low on C heap") > 0) return;
-    std::set_new_handler(nullptr);
-    g_new_failed.store(true);
-    char phase[256];
-    icalls::current_phase_copy(phase, sizeof phase);
-    RERROR_NOWAIT("native", "operator new failed on thread 0x%08X [%s], backtrace:", unsigned(sceKernelGetThreadId()),
-                  phase);
-    int n = 0;
-    _Unwind_Backtrace(print_frame_nowait, &n);
-    // Integers only: newlib's floating-point formatting allocates.
-    const auto mi = mallinfo();
-    SceKernelFreeMemorySizeInfo fm{};
-    fm.size = sizeof fm;
-    size_t free_user = 0;
-    if (sceKernelGetFreeMemorySize(&fm) >= 0)
-        free_user = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user));
-    RERROR_NOWAIT("native", "C heap: %u bytes used, %u taken (peak %u); kernel user free: %u bytes",
-                  unsigned(mi.uordblks), unsigned(mi.arena), unsigned(mi.usmblks), unsigned(free_user));
+    core::handle_new_failure(
+        g_oom_limiter, []() { return evict_one_cache_for_oom("operator new low on C heap"); },
+        []() { return uint64_t(sceKernelGetProcessTimeWide()); },
+        [](const core::OomLogDecision& d) {
+            char phase[256];
+            icalls::current_phase_copy(phase, sizeof phase);
+            RERROR_NOWAIT("native", "operator new failed #%u (suppressed %u) on thread 0x%08X [%s], backtrace:",
+                          unsigned(d.failure_index), unsigned(d.suppressed), unsigned(sceKernelGetThreadId()), phase);
+            int n = 0;
+            _Unwind_Backtrace(print_frame_nowait, &n);
+            // Integers only: newlib's floating-point formatting allocates.
+            const auto mi = mallinfo();
+            SceKernelFreeMemorySizeInfo fm{};
+            fm.size = sizeof fm;
+            size_t free_user = 0;
+            if (sceKernelGetFreeMemorySize(&fm) >= 0)
+                free_user = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user));
+            RERROR_NOWAIT("native", "C heap: %u bytes used, %u taken (peak %u); kernel user free: %u bytes",
+                          unsigned(mi.uordblks), unsigned(mi.arena), unsigned(mi.usmblks), unsigned(free_user));
+        });
 }
 
 void configure_heap_reserves() {

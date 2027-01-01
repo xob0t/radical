@@ -649,6 +649,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # The pure-C pieces of dn2cpp's PS Vita GC platform layer (runtime/dn2cpp/gc): stop-the-world flag and heap arena.
   radical_add_test(vita_heap SOURCES tests/core/vita_heap_test.cpp LIBS radical_tlsf INCLUDES hosts/vita)
   radical_add_test(vita_power_tick SOURCES tests/core/vita_power_tick_test.cpp INCLUDES hosts/vita)
+  radical_add_test(oom_handler SOURCES tests/core/oom_handler_test.cpp)
   radical_add_test(vita_gc SOURCES tests/dn2cpp/vita_gc_test.cpp)
   # The missed-barrier check (runtime/dn2cpp/gc/barrier_verify.inc) on upstream bdwgc, built as PC dn2cpp builds
   # build it (runtime/dn2cpp/dn2cpp_gc_pc.c). Needs a dn2cpp checkout for bdwgc (work/dn2cpp by default).
