@@ -1759,6 +1759,79 @@ void test_with_default_normals_fast_path(SpyDevice& spy) {
                    "normals fast path: recovery re-allocates at non-zero offset with zero aliasing");
         }
     }
+
+    // Pre-existing Mesh* across geometry::reset_for_device_change() on the same SpyDevice:
+    // submesh_index_info_on() must check gc.pool_gen so it never returns a freed/stale sub0_index_buffer,
+    // and gen == 0 spans must never bypass geometry_pool generation checks.
+    {
+        ObjectJanitor j_pre;
+        Camera* cam_pre = make_ortho_camera(j_pre, 10.0f);
+        Mesh* mesh_pre = make_mesh(j_pre, false, false);
+        LitShaderSpec spec_pre;
+        spec_pre.name = "LitPreExistingReset";
+        spec_pre.vs_inputs = {{gfx::Semantic::Position, 0, 0, 3}, {gfx::Semantic::Normal, 0, 1, 3}};
+        Shader* sh_pre = make_test_shader(spy, j_pre, spec_pre);
+        Material* mat_pre = make_material(j_pre, sh_pre, {1, 1, 1, 1});
+        add_light(j_pre, Light::Directional, {0, 0, -5}, 10.0f, {1, 1, 1, 1});
+        add_mesh_object(j_pre, mesh_pre, mat_pre, {0, 0, 4});
+
+        spy.reset_recording();
+        prepare_camera_render(cam_pre);
+        render_camera_scene(cam_pre);
+        expect_eq(spy.draws.size(), size_t(1), "pre-existing mesh reset: initial draw emits");
+
+        // Reset the pool on the same SpyDevice and occupy page 0 offset 0 in both VB and IB pools.
+        geometry::reset_for_device_change();
+        const float vb_sentinel[8] = {7, 7, 7, 7, 8, 8, 8, 8};
+        const uint16_t ib_sentinel[8] = {9, 9, 9, 9, 9, 9, 9, 9};
+        geometry::Span pre_vb, pre_ib;
+        expect(geometry::alloc(gfx::BufferKind::Vertex, vb_sentinel, sizeof(vb_sentinel), pre_vb) &&
+                   pre_vb.page == 0 && pre_vb.offset == 0 && pre_vb.gen != 0,
+               "pre-existing mesh reset: VB sentinel occupies page 0 offset 0");
+        expect(geometry::alloc(gfx::BufferKind::Index, ib_sentinel, sizeof(ib_sentinel), pre_ib) &&
+                   pre_ib.page == 0 && pre_ib.offset == 0 && pre_ib.gen != 0,
+               "pre-existing mesh reset: IB sentinel occupies page 0 offset 0");
+
+        // Span with gen == 0 must be rejected by both buffer() and release().
+        geometry::Span zero_gen;
+        zero_gen.page = pre_vb.page;
+        zero_gen.offset = pre_vb.offset;
+        zero_gen.gen = 0;
+        const size_t vspans_before = geometry::stats(gfx::BufferKind::Vertex).spans;
+        expect(geometry::buffer(gfx::BufferKind::Vertex, zero_gen) == nullptr,
+               "geometry_pool: gen==0 Span is rejected by buffer()");
+        geometry::release(gfx::BufferKind::Vertex, zero_gen, sizeof(vb_sentinel));
+        expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, vspans_before,
+                  "geometry_pool: gen==0 Span is rejected by release()");
+
+        // Direct submesh_index_info() on pre-existing mesh_pre must re-upload into the new pool generation.
+        gfx::Buffer* ib_after = nullptr;
+        bool idx32 = false;
+        gfx::Topology topo = gfx::Topology::Triangles;
+        int32_t base_v = 0;
+        uint32_t first_idx = 0, idx_cnt = 0;
+        expect(mesh_pre->submesh_index_info(0, ib_after, idx32, topo, base_v, first_idx, idx_cnt),
+               "pre-existing mesh reset: submesh_index_info succeeds after pool reset");
+        expect(ib_after == geometry::buffer(gfx::BufferKind::Index, pre_ib) && first_idx >= 8u,
+               "pre-existing mesh reset: submesh_index_info returns live new-generation IB without stale aliasing");
+
+        // Re-rendering the pre-existing mesh_pre emits a draw with live new-generation VB and IB.
+        spy.reset_recording();
+        prepare_camera_render(cam_pre);
+        render_camera_scene(cam_pre);
+        expect_eq(spy.draws.size(), size_t(1), "pre-existing mesh reset: re-render emits 1 draw");
+        if (spy.draws.size() == 1) {
+            expect(spy.draws[0].index_buffer == geometry::buffer(gfx::BufferKind::Index, pre_ib) &&
+                       spy.draws[0].first_index >= 8u,
+                   "pre-existing mesh reset: re-render binds live new-generation index buffer");
+            expect(spy.draws[0].stream_count == 2 &&
+                       spy.draws[0].streams[0].buffer == geometry::buffer(gfx::BufferKind::Vertex, pre_vb) &&
+                       spy.draws[0].streams[0].offset >= sizeof(vb_sentinel) &&
+                       spy.draws[0].streams[1].buffer == geometry::buffer(gfx::BufferKind::Vertex, pre_vb) &&
+                       spy.draws[0].streams[1].offset >= sizeof(vb_sentinel),
+                   "pre-existing mesh reset: re-render binds live new-generation vertex & default-normal buffers");
+        }
+    }
 }
 
 // 6. Static-batch scan skip (batch_count == 0) and full coalescing + ForwardAdd batching (batch_count > 0).

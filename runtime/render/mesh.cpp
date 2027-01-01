@@ -1825,14 +1825,18 @@ Mesh::SubMeshDesc Mesh::get_submesh(int32_t index) const {
 bool Mesh::drop_cpu_data(bool preserve_packed_ib, bool reuse_uploaded) {
     const gfx::Device* dev = device();
     const bool using_packed_ib = preserve_packed_ib && extra_ && extra_->packed_ib.page != 0xffff &&
-                                 extra_->packed_ib.dev == dev && extra_->packed_ib.rev == index_revision_;
+                                 extra_->packed_ib.dev == dev &&
+                                 extra_->packed_ib.pool_gen == geometry::pool_generation() &&
+                                 extra_->packed_ib.rev == index_revision_;
     if (!using_packed_ib) {
         if (reuse_uploaded) {
             // Preserve GPU index offsets if a caller (e.g. multi-submesh fallback run) already queried
             // submesh_index_info() on a shared interned index blob before calling geometry().
             for (int i = 0; i < submesh_count_; ++i) {
                 const MeshBlob* ib = sub(i)->indices;
-                if (ib && (ib->flags & MeshBlob::kUploaded) && !(ib->flags & MeshBlob::kNoCpuData) && ib->refs > 1)
+                if (ib && (ib->flags & MeshBlob::kUploaded) &&
+                    ib->gpu_gen == uint16_t(geometry::pool_generation()) &&
+                    !(ib->flags & MeshBlob::kNoCpuData) && ib->refs > 1)
                     return false;
             }
         }
@@ -1953,7 +1957,7 @@ bool Mesh::submesh_index_info_on(gfx::Device* dev, int submesh, gfx::Buffer*& in
     if (vertex_count_ <= 0 || !has_channel(0) || !dev) return false;
     if (submesh == 0 && extra_) {
         const auto& gc = extra_->geo_cache;
-        if (gc.dev == dev && gc.rev == revision_ && gc.sub0_valid) {
+        if (gc.dev == dev && gc.pool_gen == geometry::pool_generation() && gc.rev == revision_ && gc.sub0_valid) {
             index_buffer = gc.sub0_index_buffer;
             index32 = gc.sub0_index32;
             topology = gc.sub0_topology;
@@ -1985,7 +1989,7 @@ bool Mesh::submesh_index_info_on(gfx::Device* dev, int submesh, gfx::Buffer*& in
     topology = mesh_topology_of(s->topology);
     if (submesh == 0 && extra_) {
         auto& gc = extra_->geo_cache;
-        if (gc.dev == dev && gc.rev == revision_) {
+        if (gc.dev == dev && gc.pool_gen == geometry::pool_generation() && gc.rev == revision_) {
             gc.sub0_index_buffer = index_buffer;
             gc.sub0_index32 = index32;
             gc.sub0_topology = topology;
@@ -2619,6 +2623,7 @@ bool Mesh::reload_from_source() {
             geometry::Span sp;
             sp.page = old_packed_ib.page;
             sp.offset = old_packed_ib.offset;
+            sp.gen = old_packed_ib.gen;
             geometry::release(gfx::BufferKind::Index, sp, old_packed_ib.bytes);
         }
         for (MeshBlob* b : old_ch) unref(b);

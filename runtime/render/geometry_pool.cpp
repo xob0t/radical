@@ -181,7 +181,7 @@ bool alloc(gfx::BufferKind kind, const void* data, size_t size, Span& out) {
 
 void release(gfx::BufferKind kind, Span s, size_t size) {
     if (!s.valid()) return;
-    if (s.gen != 0 && s.gen != uint16_t(g_pool_gen)) return;
+    if (s.gen != uint16_t(g_pool_gen)) return;
     Pool& pool = g_pools[int(kind)];
     if (s.page >= pool.pages.size() || !pool.pages[s.page].buf) return;
     const uint32_t want = uint32_t(round16(size));
@@ -197,7 +197,7 @@ gfx::Buffer* buffer(gfx::BufferKind kind, uint16_t page) {
 
 gfx::Buffer* buffer(gfx::BufferKind kind, Span s) {
     if (!s.valid()) return nullptr;
-    if (s.gen != 0 && s.gen != uint16_t(g_pool_gen)) return nullptr;
+    if (s.gen != uint16_t(g_pool_gen)) return nullptr;
     return buffer(kind, s.page);
 }
 

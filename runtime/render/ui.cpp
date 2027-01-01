@@ -3033,6 +3033,7 @@ void replay_cached_draw_list(std::vector<CanvasDrawCache::CachedDraw>& draws,
                 ib_off = cmd.ib.offset;
                 if (!vb_buf || !ib_buf) {
                     cmd.release_vb_ib();
+                    cmd.merged_stable_frames = 0;
                     vb_buf = ib_buf = nullptr;
                 }
             }
