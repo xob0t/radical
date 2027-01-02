@@ -42,6 +42,7 @@ namespace Radical.Fmod
             public float Attack;
             public int Trim;
             public double AttackStartDsp;
+            public double TriggerOffset;
             public double OriginOffset;
             public double LoopEndDsp;
             public double FadeInEnd;
@@ -1933,6 +1934,17 @@ namespace Radical.Fmod
                 }
                 if (liveVoice != null)
                 {
+                    // A queued return may already own this placement. Restore the
+                    // offset belonging to the occurrence that is actually playing.
+                    if (HasStreamOccurrences && liveVoice.Occurrence != placementState[i].Epoch)
+                    {
+                        foreach (StreamOccurrence saved in streamOccurrences)
+                        {
+                            if (saved.Placement != i || saved.State.Epoch != liveVoice.Occurrence) continue;
+                            placementState[i].TriggerOffset = saved.State.TriggerOffset;
+                            break;
+                        }
+                    }
                     placementState[i].AttackStartDsp = liveVoice.AttackStartDsp;
                     if (liveVoice.LeafInstrument >= 0)
                         SaveSelection(ref placementState[i], liveVoice);
@@ -3226,10 +3238,7 @@ namespace Radical.Fmod
                 double regionOrigin = planDsp + (p.start - planPos) / Rate;
                 double playbackOrigin = regionOrigin;
                 if (Instrument(i).delayMax > 0f)
-                {
-                    double initialOffset = Math.Max(0, segmentPos[segments - 1] - p.start);
-                    playbackOrigin = state.AttackStartDsp - initialOffset / Rate;
-                }
+                    playbackOrigin = state.AttackStartDsp - state.TriggerOffset / Rate;
                 double end = active[i] ? jumpDsp + fadeOut : state.EndDsp;
                 state.EndDsp = Math.Min(end, regionOrigin + p.length / Rate);
                 for (int v = 0; v < voices.Count; v++)
@@ -3520,7 +3529,20 @@ namespace Radical.Fmod
             if (!resumeKeep)
             {
                 placementState[placement].AttackStartDsp = dsp;
+                placementState[placement].TriggerOffset = offset;
                 placementState[placement].FadeInEnd = jumpFadeIn > 0 ? dsp + jumpFadeIn / Rate : 0;
+            }
+            else if (instrument.delayMax > 0f && Event.Streams && Event.HasStoppingTransition)
+            {
+                // Resume the same delayed occurrence. The resumed timeline
+                // position includes the delay, but the clip cursor does not.
+                foreach (FmodTransitionData transition in Event.Data.transitions)
+                {
+                    if (!IsStreamReturn(transition)) continue;
+                    PlacementState saved = placementState[placement];
+                    offset = saved.TriggerOffset + Math.Max(0, dsp - saved.AttackStartDsp) * Rate;
+                    break;
+                }
             }
             bool loops = PlacementLoops(placement);
             if (resuming && (where.async || where.sheet) && !loops) return;

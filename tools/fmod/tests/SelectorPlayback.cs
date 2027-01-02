@@ -626,6 +626,58 @@ namespace Radical.Fmod
             }
         }
 
+        static void PausedStreamReturn(float delayMin, float delayMax, bool repeatPause, bool seek)
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/PausedReturn"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,
+                        ""chance"":100,""stopping"":true,""invertStopping"":true}]}]
+            }");
+            data.instruments[0].delayMin = delayMin;
+            data.instruments[0].delayMax = delayMax;
+            Setup(data);
+            var instance = Start();
+            double delay = Voices(instance)[0].StartDsp;
+            instance.SetPaused(true);
+            Tick(instance, seek ? 1.25 : 1.50);
+            if (seek) instance.Seek(1500);
+            instance.SetPaused(false);
+            Tick(instance, 1.75);
+            if (seek) delay = Voices(instance)[0].StartDsp - 1.75;
+            Check(delay >= delayMin - 1e-6 && delay <= delayMax + 1e-6, "stream start delay in range");
+            double resumed = (1.5 - (seek ? 0 : delay)) * 48000;
+            Check(Math.Abs(Voices(instance)[0].Source.timeSamples - resumed) <= 1,
+                "expected resume sample " + resumed + ", got " + Voices(instance)[0].Source.timeSamples);
+            Tick(instance, 1.81);
+            double extraPause = 0;
+            if (repeatPause)
+            {
+                instance.SetPaused(true);
+                Tick(instance, 1.82);
+                instance.SetPaused(false);
+                extraPause = 0.1;
+                Tick(instance, 1.82 + extraPause);
+                Check(Voices(instance).Exists(v => v.StartDsp <= 1.92 + 1e-6 &&
+                    Math.Abs(v.Source.timeSamples - (1.57 - delay) * 48000) <= 1),
+                    "second pause keeps the live occurrence's offset");
+            }
+            instance.Volume = 0;
+            Tick(instance, 1.85 + extraPause);
+            instance.Volume = 1;
+            double now = 2.00 + extraPause;
+            Tick(instance, now);
+            var current = Voices(instance).Find(v => v.StartDsp <= now);
+            double expected = (1.75 - delay) * 48000;
+            Check(current != null && Math.Abs(current.Source.timeSamples - expected) <= 1,
+                "paused stream expected " + expected + ", got " +
+                (current == null ? "no voice" : current.Source.timeSamples.ToString()));
+            Check(Math.Abs(current.EndDsp - (2.25 + extraPause)) < 1e-6, "paused return deadline");
+            instance.Stop(true);
+        }
+
         static void Main()
         {
             Links();
@@ -638,6 +690,10 @@ namespace Radical.Fmod
             ShortStreamReturn();
             StreamReturnVoices();
             DelayedStreamReturn();
+            PausedStreamReturn(0.0625f, 0.0625f, false, false);
+            PausedStreamReturn(0.03125f, 0.0625f, true, false);
+            PausedStreamReturn(0.03125f, 0.0625f, true, true);
+            PausedStreamReturn(0, 0, true, false);
             StreamReturnIntoExit();
             MixedStreamReturn();
             RangeConditions();
