@@ -91,11 +91,16 @@ namespace Radical.Fmod
         int[] lastTrackBusParent;
         float[] lastTrackBusPost;
         float[] parameters = new float[0];
+        float[] previousParameters;
+        int createdAtUpdate, savedAtUpdate;
+        bool everStarted;
         bool[] active = new bool[0];
         bool[] reviveTried = new bool[0];
         double[] spawnAt = new double[0];
         FmodSnapshotUse[] snapshotUses = new FmodSnapshotUse[0];
         PlacementState[] placementState = new PlacementState[0];
+        PlacementState[] outgoingStreams;
+        double streamReturnDsp, streamFadeEnd;
         readonly List<FmodVoice> voices = new List<FmodVoice>();
         readonly List<PausedAsyncVoice> pausedAsyncVoices = new List<PausedAsyncVoice>();
         List<PausedSelection> pausedSelections;
@@ -112,6 +117,7 @@ namespace Radical.Fmod
         float silentFor, stoppingFor, attackElapsed;
 
         readonly double[] segmentDsp = new double[8], segmentPos = new double[8];
+        bool lastSegmentIsStreamReturn;
         int segments;
         double planDsp, planPos;
         int nextEdgeIndex = -1;
@@ -351,6 +357,8 @@ namespace Radical.Fmod
             attackElapsed = 0f;
             compareGain = 1f;
             int count = ev.Data.parameters.Length;
+            everStarted = false;
+            createdAtUpdate = savedAtUpdate = FmodRuntime.ParameterUpdate;
             if (parameters.Length != count) parameters = new float[count];
             for (int i = 0; i < count; i++) parameters[i] = FmodRuntime.Data.parameters[ev.Data.parameters[i]].defaultValue;
             int placements = ev.Data.placements.Length;
@@ -389,6 +397,7 @@ namespace Radical.Fmod
 
         void ClearPlacementState()
         {
+            streamReturnDsp = 0;
             for (int i = 0; i < placementState.Length; i++)
             {
                 spawnAt[i] = double.PositiveInfinity;
@@ -443,6 +452,26 @@ namespace Radical.Fmod
             return -1;
         }
 
+        // Studio exposes the raw user slot before first start. Playback (including
+        // linked parameters) still evaluates against live globals via Parameter().
+        internal void ReadParameter(int slot, out float value, out float finalValue)
+        {
+            if (everStarted)
+            {
+                value = finalValue = Parameter(slot);
+                return;
+            }
+            value = parameters[slot];
+            int index = Event.Data.parameters[slot];
+            if (createdAtUpdate == FmodRuntime.ParameterUpdate) finalValue = 0f;
+            else if (FmodRuntime.Data.parameters[index].global) finalValue = FmodRuntime.FinalGlobal(index);
+            else
+            {
+                float published = savedAtUpdate == FmodRuntime.ParameterUpdate ? previousParameters[slot] : value;
+                finalValue = FmodRuntime.FinalParameterValue(index, published);
+            }
+        }
+
         internal float Parameter(int slot)
         {
             int index = Event.Data.parameters[slot];
@@ -483,6 +512,15 @@ namespace Radical.Fmod
             float clamped = Mathf.Clamp(value, data.minimum, data.maximum);
             if (parameters[slot] != clamped)
             {
+                // Save the published locals only on the first write between updates.
+                // New handles report zero until their first update and need no copy.
+                if (!everStarted && savedAtUpdate != FmodRuntime.ParameterUpdate)
+                {
+                    if (previousParameters == null || previousParameters.Length < parameters.Length)
+                        previousParameters = new float[parameters.Length];
+                    Array.Copy(parameters, previousParameters, parameters.Length);
+                    savedAtUpdate = FmodRuntime.ParameterUpdate;
+                }
                 parameters[slot] = clamped;
                 dirty = true;
             }
@@ -537,6 +575,7 @@ namespace Radical.Fmod
 
         internal void Start()
         {
+            everStarted = true;
             FmodEventData data = Event.Data;
             if (data.snapshot >= 0)
             {
@@ -990,6 +1029,7 @@ namespace Radical.Fmod
 
         internal void StartAt(double dsp, double position)
         {
+            everStarted = true;
             FmodEventData data = Event.Data;
             if (data.snapshot >= 0)
             {
@@ -1527,6 +1567,7 @@ namespace Radical.Fmod
         bool IsPlacementLiveForRevive(int placement, double evalNow)
         {
             if (!placementState[placement].Triggered) return false;
+            if (placementState == outgoingStreams) return placementState[placement].EndDsp > evalNow;
             if (active[placement]) return true;
             FmodPlacementData p = Event.Data.placements[placement];
             if (p.async || p.sheet) return false;
@@ -1537,7 +1578,8 @@ namespace Radical.Fmod
         {
             int epoch = placementState[placement].Epoch;
             for (int v = 0; v < voices.Count; v++)
-                if (voices[v].Placement == placement && voices[v].Occurrence == epoch && voices[v].FadeOutEnd <= 0)
+                if (voices[v].Placement == placement && voices[v].Occurrence == epoch &&
+                    (voices[v].FadeOutEnd <= 0 || placementState == outgoingStreams))
                     return true;
             return false;
         }
@@ -1619,6 +1661,7 @@ namespace Radical.Fmod
                     FmodRuntime.IsRevivalBlockedByPool(true, IsEnvironment, tier))
                     return false;
             }
+            if (streamReturnDsp > now && !StreamReviveBlocked(now)) return true;
             double evalNow = segments > 0 && segmentDsp[segments - 1] > now ? segmentDsp[segments - 1] : now;
             double cursor = Cursor(evalNow);
             bool anyMissing = false;
@@ -2773,6 +2816,13 @@ namespace Radical.Fmod
             FmodEventData data = Event.Data;
             for (int guard = 0; guard < 8 && planDsp < horizon && !timelineDone; guard++)
             {
+                // While a return is queued, use the same lead on the destination
+                // timeline. A stop may take an exit just after the return.
+                if (segments > 1 && lastSegmentIsStreamReturn && !stopping)
+                {
+                    horizon = Math.Min(horizon, now + StreamReturnLead);
+                    if (planDsp >= horizon) return;
+                }
                 double windowEnd = planPos + (horizon - planDsp) * Rate;
                 double playedThrough = planPos + (now - planDsp) * Rate;
                 double jumpAt = double.MaxValue;
@@ -2869,6 +2919,19 @@ namespace Radical.Fmod
                 double jumpDsp = planDsp + (jumpAt - planPos) / Rate;
                 double destination = taken.destination;
                 double fadeOut = taken.fadeOut / Rate;
+                lastSegmentIsStreamReturn = IsStreamReturn(taken);
+                if (lastSegmentIsStreamReturn && jumpDsp > now)
+                {
+                    // Landing can overwrite the same placement's selection and
+                    // attack before the current occurrence has finished playing.
+                    if (outgoingStreams == null || outgoingStreams.Length != placementState.Length)
+                        outgoingStreams = new PlacementState[placementState.Length];
+                    Array.Copy(placementState, outgoingStreams, placementState.Length);
+                    streamReturnDsp = jumpDsp;
+                    streamFadeEnd = jumpDsp + fadeOut;
+                    for (int i = 0; i < active.Length; i++)
+                        if (active[i]) outgoingStreams[i].EndDsp = streamFadeEnd;
+                }
                 for (int i = 0; i < data.placements.Length; i++)
                 {
                     if (!active[i]) continue;
@@ -2933,9 +2996,45 @@ namespace Radical.Fmod
             return Holds(p.parameters, p.minimum, p.maximum, p.invert, p.exclusiveMaximum);
         }
 
+        // Studio 2.01.09 committed streamed returns about 450 ms ahead across
+        // 5 to 33 ms updates, with and without crossfades.
+        const double StreamReturnLead = 0.45;
+
+        bool IsStreamReturn(FmodTransitionData transition)
+        {
+            // Short returns can queue several turns at once. Constrained voices
+            // may still be in use by the outgoing placement until the edge.
+            if (!Event.Streams || !transition.stopping || !transition.invertStopping ||
+                transition.start != transition.end ||
+                transition.start - (double)transition.destination < FmodRuntime.StreamLookahead * Rate ||
+                transition.chance < 100f || (transition.parameters != null && transition.parameters.Length != 0))
+                return false;
+
+            // Event.Streams includes unrelated clips and nested alternatives.
+            // Only direct, synchronous streams can be rescheduled ahead of time
+            // without ending children or removing snapshots before the jump.
+            bool outgoing = false, incoming = false;
+            foreach (FmodPlacementData placement in Event.Data.placements)
+            {
+                if (placement.async || placement.sheet || placement.stopping ||
+                    (placement.parameters != null && placement.parameters.Length != 0)) return false;
+                FmodInstrumentData instrument = FmodRuntime.Data.instruments[placement.instrument];
+                if (instrument.kind != 0 || instrument.maxVoices > 0 || instrument.loopCount != 0 ||
+                    (instrument.children != null && instrument.children.Length != 0) ||
+                    instrument.clip < 0 || instrument.clip >= FmodRuntime.Data.clips.Length ||
+                    !FmodRuntime.Data.clips[instrument.clip].stream) return false;
+                double end = placement.start + (double)placement.length;
+                outgoing |= placement.start < transition.start && transition.start <= end;
+                incoming |= placement.start <= transition.destination && transition.destination < end;
+            }
+            return outgoing && incoming;
+        }
+
         bool PendingReleaseDecision(FmodTransitionData transition, double at, double playedThrough)
         {
-            return transition.stopping && !stopping && transition.chance > 0f && at > playedThrough + 1e-6;
+            if (!transition.stopping || stopping || transition.chance <= 0f) return false;
+            if (IsStreamReturn(transition)) playedThrough += StreamReturnLead * Rate;
+            return at > playedThrough + 1e-6;
         }
 
         static bool TransitionChanceHolds(FmodTransitionData transition)
@@ -3106,7 +3205,31 @@ namespace Radical.Fmod
         void Revive(double now)
         {
             needsRevive = false;
+            if (streamReturnDsp > now && !StreamReviveBlocked(now))
+            {
+                // Restore the currently audible occurrence first. The normal
+                // pass below restores the queued destination at its DSP time.
+                PlacementState[] incoming = placementState;
+                placementState = outgoingStreams;
+                try
+                {
+                    ReviveAt(now, now);
+                    foreach (FmodVoice voice in voices)
+                    {
+                        if (voice.Occurrence != outgoingStreams[voice.Placement].Epoch || voice.EndDsp <= streamReturnDsp)
+                            continue;
+                        voice.FadeOutStart = streamReturnDsp;
+                        voice.FadeOutEnd = streamFadeEnd;
+                    }
+                }
+                finally { placementState = incoming; }
+            }
             double evalNow = segments > 0 && segmentDsp[segments - 1] > now ? segmentDsp[segments - 1] : now;
+            ReviveAt(now, evalNow);
+        }
+
+        void ReviveAt(double now, double evalNow)
+        {
             double cursor = Cursor(evalNow);
             FmodPlacementData[] placements = Event.Data.placements;
             int voiceCap = InstanceVoiceCap();
@@ -3389,6 +3512,7 @@ namespace Radical.Fmod
         internal void JumpAt(double dsp, double position)
         {
             if (State == STOPPED || effectivePaused) return;
+            if (dsp <= streamReturnDsp) streamReturnDsp = 0;
             for (int i = voices.Count - 1; i >= 0; i--)
             {
                 FmodVoice voice = voices[i];
@@ -3418,6 +3542,7 @@ namespace Radical.Fmod
             if (segments == segmentDsp.Length) segments--;
             segmentDsp[segments] = dsp;
             segmentPos[segments] = position;
+            lastSegmentIsStreamReturn = false;
             segments++;
             planDsp = dsp;
             planPos = position;
