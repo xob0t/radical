@@ -105,6 +105,178 @@ namespace Radical.Fmod
             }
         }
 
+        static bool Tick(FmodInstance instance, double now)
+        {
+            AudioSettings.dspTime = now;
+            Time.frameCount++;
+            return instance.Update(now);
+        }
+
+        static void StopConditions()
+        {
+            // Return to the first half until released, then play the second half exactly once.
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":24000,""rate"":48000}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/Cycle"",""snapshot"":-1,""length"":48000,
+                    ""placements"":[{""instrument"":0,""length"":24000},
+                        {""instrument"":0,""start"":24000,""length"":24000,""stopping"":true}],
+                    ""transitions"":[{""start"":24000,""end"":24000,""destination"":0,
+                        ""stopping"":true,""invertStopping"":true,""chance"":100}]}]
+            }");
+            Setup(data);
+            var instance = Start();
+            Check(Tick(instance, 0.60) && Math.Abs(instance.TimelineMilliseconds - 100) <= 1, "returned while running");
+            var returning = Voices(instance)[0];
+            Check(returning.Source.timeSamples == 4800, "return sample " + returning.Source.timeSamples);
+            Check(Math.Abs(returning.EndDsp - 1.0) < 1e-7, "return deadline");
+            Check(Tick(instance, 1.15) && instance.State == FmodInstance.PLAYING, "held past natural end");
+            instance.Stop(false);
+            Check(instance.State == FmodInstance.STOPPING, "release requested");
+            Check(Tick(instance, 1.55) && Math.Abs(instance.TimelineMilliseconds - 550) <= 1, "left loop while stopping");
+            Check(Voices(instance).Count == 1 && Voices(instance)[0].Placement == 1, "release placement");
+            Check(!Tick(instance, 2.01) && instance.State == FmodInstance.STOPPED, "release ended");
+
+            Setup(data);
+            instance = Start();
+            Check(Tick(instance, 0.45), "inside lookahead before the return");
+            instance.Stop(false);
+            Check(Tick(instance, 0.55) && Math.Abs(instance.TimelineMilliseconds - 550) <= 1,
+                "release inside lookahead cancels the pending return");
+            Check(Voices(instance).Count == 1 && Voices(instance)[0].Placement == 1, "entered release on time");
+            var release = Voices(instance)[0];
+            Check(release.Source.timeSamples == 2400, "release sample " + release.Source.timeSamples);
+            Check(Math.Abs(release.EndDsp - 1.0) < 1e-7 && Math.Abs(release.Source.scheduledEnd - 1.0) < 1e-7,
+                "release retained original deadline");
+            Check(!Tick(instance, 1.01), "no extra turn during release");
+
+            // A stop-only exit can take precedence over an unconditional return at the same point.
+            var repeat = data.events[0].transitions[0];
+            var exit = new FmodTransitionData { start = 24000, end = 24000, destination = 24000,
+                chance = 100, stopping = true, parameters = new int[0] };
+            data.events[0].transitions = new[] { exit, repeat };
+            repeat.stopping = repeat.invertStopping = false;
+            Setup(data);
+            instance = Start();
+            Check(Tick(instance, 0.45), "pending stop-only exit");
+            instance.Stop(false);
+            Check(Tick(instance, 0.55) && Voices(instance).Count == 1 && Voices(instance)[0].Placement == 1,
+                "stop-only exit wins over a later unconditional return");
+            Check(!Tick(instance, 1.01), "positive release ended");
+            repeat.stopping = repeat.invertStopping = true;
+            data.events[0].transitions = new[] { repeat };
+
+            // At half speed a 50 ms delay consumes 1,200 frames at 48 kHz.
+            data.events[0].automation = new[] { new FmodAutomationData {
+                property = 1, parameter = -1, x = new[] { 0f, 48000f }, y = new[] { -12f, -12f } } };
+            data.events[0].placements[1].automation = new[] { 0 };
+            Setup(data);
+            instance = Start();
+            Tick(instance, 0.45);
+            instance.Stop(false);
+            Tick(instance, 0.55);
+            release = Voices(instance)[0];
+            Check(release.Source.timeSamples == 1200, "automated release sample " + release.Source.timeSamples);
+            Check(Math.Abs(release.EndDsp - 1.0) < 1e-7, "automated release deadline");
+            instance.Stop(true);
+            data.events[0].placements[1].automation = new int[0];
+
+            // A finite loop may already be on its last turn or entirely elapsed.
+            data.clips[0].samples = 960;
+            data.instruments[0].loopCount = 1;
+            foreach (double now in new[] { 0.53, 0.55 })
+            {
+                Setup(data);
+                instance = Start();
+                Tick(instance, 0.45);
+                instance.Stop(false);
+                Tick(instance, now);
+                if (now < 0.54)
+                {
+                    release = Voices(instance)[0];
+                    Check(release.Source.timeSamples == 480 && Math.Abs(release.EndDsp - 0.54) < 1e-7,
+                        "remaining finite turn");
+                }
+                else Check(Voices(instance).Count == 0, "expired finite loop cannot restart");
+                instance.Stop(true);
+            }
+            data.instruments[0].loopCount = 0;
+
+            // A stream spanning the return can keep playing the same voice through its tail.
+            data.clips[0].stream = true;
+            data.clips[0].samples = 48000;
+            data.events[0].placements = new[] { data.events[0].placements[0] };
+            data.events[0].placements[0].length = 48000;
+            Setup(data);
+            instance = Start();
+            var source = Voices(instance)[0].Source;
+            Check(Tick(instance, 0.25) && Tick(instance, 0.40), "stream lookahead before return");
+            instance.Stop(false);
+            Check(Tick(instance, 0.60) && Voices(instance).Count == 1 && Voices(instance)[0].Source == source &&
+                  source.playCount == 1 && Math.Abs(instance.TimelineMilliseconds - 600) <= 1, "no stream restart");
+            Check(!Tick(instance, 1.01), "stream ended at original deadline");
+
+            // The first eligible grid point is 0.5 s. A zero-chance return must
+            // leave the original timeline alone, even after repeated updates.
+            var transition = data.events[0].transitions[0];
+            transition.start = 19200;
+            transition.end = 28800;
+            transition.quantization = 2;
+            transition.quantizationCount = 2;
+            foreach (int chance in new[] { 0, 100 })
+            {
+                transition.chance = chance;
+                Setup(data);
+                instance = Start();
+                Check(Tick(instance, 0.25) && Tick(instance, 0.45), "pending quantized decision");
+                Check(Tick(instance, 0.55) && Math.Abs(instance.TimelineMilliseconds - (chance == 0 ? 550 : 50)) <= 1,
+                    "quantized chance evaluated on the grid");
+                instance.Stop(true);
+            }
+
+            // A gated instrument can silence its own retrigger, but cannot break an
+            // unconditional timeline loop. Only a transition can supply a release path.
+            data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":48000,""rate"":48000}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/GatedLoop"",""snapshot"":-1,""length"":48000,""release"":0.2,
+                    ""placements"":[{""instrument"":0,""length"":48000,""stopping"":true,""invertStopping"":true}],
+                    ""transitions"":[{""start"":48000,""end"":48000,""destination"":0,""chance"":100}]}]
+            }");
+            Setup(data);
+            instance = Start();
+            Check(Tick(instance, 0.2) && Voices(instance).Count == 1, "gated placement playing");
+            instance.Stop(false);
+            Check(Tick(instance, 0.3) && instance.State == FmodInstance.STOPPING, "normal release envelope");
+            Check(!Tick(instance, 0.41) && instance.State == FmodInstance.STOPPED, "release before next loop");
+        }
+
+        static void RangeConditions()
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""parameters"":[{""maximum"":3,""defaultValue"":1}],
+                ""clips"":[{""samples"":48000,""rate"":48000}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/Boundary"",""snapshot"":-1,""length"":48000,""parameters"":[0],
+                    ""placements"":[{""instrument"":0,""length"":48000,""parameters"":[0],
+                        ""minimum"":[0],""maximum"":[1],""exclusiveMaximum"":[true]}]}]
+            }");
+            var gate = data.events[0].placements[0];
+            Check(gate.exclusiveMaximum[0], "parsed half-open range");
+            foreach (bool discrete in new[] { false, true })
+            {
+                data.parameters[0].discrete = discrete;
+                foreach (bool? exclusive in new bool?[] { null, false, true })
+                {
+                    gate.exclusiveMaximum = exclusive.HasValue ? new[] { exclusive.Value } : null;
+                    Setup(data);
+                    var instance = Start();
+                    Check(Voices(instance).Count == ((exclusive ?? discrete) ? 0 : 1), "upper edge or legacy default");
+                    instance.Stop(true);
+                }
+            }
+        }
+
         static void ShortClips()
         {
             var data = FmodJson.Deserialize(@"{
@@ -183,6 +355,8 @@ namespace Radical.Fmod
         {
             Links();
             Selectors();
+            StopConditions();
+            RangeConditions();
             ShortClips();
             AutomatedPitch();
             SheetLoops();

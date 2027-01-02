@@ -2235,6 +2235,57 @@ namespace Radical.Fmod
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst2) == 0, "Release StaggeredEdges");
         }
 
+        static unsafe void TestEventDescriptions()
+        {
+            ResetRuntime(@"{
+                ""buses"":[{""path"":""bus:/"",""parent"":-1}],
+                ""clips"":[{""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0}],
+                ""events"":[
+                    {""path"":""event:/Conditional"",""snapshot"":-1,""descriptionLength"":96047,
+                     ""descriptionOneshot"":false,""length"":48000,""oneshot"":true,""descriptionStream"":true},
+                    {""path"":""event:/Bounded"",""snapshot"":-1,""length"":24000,""oneshot"":false,
+                     ""descriptionOneshot"":true,""descriptionStream"":false,""placements"":[{""instrument"":0}]},
+                    {""path"":""event:/Legacy"",""snapshot"":-1,""length"":72000,""oneshot"":true,
+                     ""placements"":[{""instrument"":0}]},
+                    {""path"":""snapshot:/Test"",""snapshot"":0,""oneshot"":true},
+                    {""guid"":[42,0,0,0],""snapshot"":-1}
+                ],""snapshots"":[{""path"":""snapshot:/Test""}]
+            }");
+            IntPtr sys, desc;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "system");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "initialize");
+            string[] paths = { "event:/Conditional", "event:/Bounded", "event:/Legacy", "snapshot:/Test" };
+            int[] expectedMs = { 2000, 500, 1500, 0 };
+            bool[] expectedOne = { false, true, true, false };
+            bool[] expectedStream = { true, false, true, false };
+            string path;
+            for (int i = 0; i < paths.Length; i++)
+            {
+                int ms;
+                bool one, stream;
+                Assert(FmodNative.M_System_GetEvent(sys, paths[i], out desc) == 0, paths[i]);
+                Assert(FmodNative.M_EventDescription_GetPath(desc, out path) == 0 && path == paths[i], "named path");
+                Assert(FmodNative.FMOD_Studio_EventDescription_GetLength(desc, out ms) == 0 &&
+                       ms == expectedMs[i], paths[i] + " length");
+                Assert(FmodNative.FMOD_Studio_EventDescription_IsOneshot(desc, out one) == 0 &&
+                       one == expectedOne[i], paths[i] + " one-shot");
+                Assert(FmodNative.FMOD_Studio_EventDescription_IsStream(desc, out stream) == 0 &&
+                       stream == expectedStream[i], paths[i] + " stream");
+            }
+            var data = FmodRuntime.Events[0].Data;
+            Assert(data.length == 48000 && data.oneshot, "scheduler retains playable timing");
+            FmodRuntime.EventClips(FmodRuntime.Events[1]);
+            Assert(FmodRuntime.Events[1].Streams, "stream budget still follows clip policy");
+
+            var guid = new FmodGuidData { Data1 = 42 };
+            Assert(FmodNative.FMOD_Studio_System_GetEventByID(sys, (IntPtr)(&guid), out desc) == 0, "GUID-only event");
+            Assert(FmodNative.M_EventDescription_GetPath(desc, out path) == 74 && path == "", "no managed path");
+            int retrieved;
+            Assert(FmodNative.FMOD_Studio_EventDescription_GetPath(desc, IntPtr.Zero, 0, out retrieved) == 74 &&
+                   retrieved == 0, "no native path");
+        }
+
         static int Main()
         {
             try
@@ -2259,6 +2310,7 @@ namespace Radical.Fmod
                 TestTrackBusFailureDoesNotStrandAllocatedVoice();
                 TestVoiceRejectionDoesNotReserveTrackBus();
                 TestHotpathCachingAndEdgeInvariants();
+                TestEventDescriptions();
                 Console.WriteLine("FMOD_201_FEATURES_OK");
                 return 0;
             }

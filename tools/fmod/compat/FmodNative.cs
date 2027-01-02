@@ -951,16 +951,19 @@ namespace Radical.Fmod
 
         public static int FMOD_Studio_EventDescription_GetPath(IntPtr eventdescription, IntPtr path, int size, out int retrieved)
         {
-            FmodEvent ev = EventOf(eventdescription);
+            string text;
+            int result = M_EventDescription_GetPath(eventdescription, out text);
             retrieved = 0;
-            return ev == null ? ERR_INVALID_HANDLE : WriteText(ev.Data.path, path, size, out retrieved);
+            return result == OK ? WriteText(text, path, size, out retrieved) : result;
         }
 
         public static int M_EventDescription_GetPath(IntPtr eventdescription, out string path)
         {
             FmodEvent ev = EventOf(eventdescription);
             path = ev != null ? ev.Data.path : "";
-            return ev != null ? OK : ERR_INVALID_HANDLE;
+            if (ev == null) return ERR_INVALID_HANDLE;
+            // A nested description may have a GUID but no strings-bank entry.
+            return path.Length == 0 ? ERR_EVENT_NOTFOUND : OK;
         }
 
         public static int FMOD_Studio_EventDescription_GetParameterDescriptionCount(IntPtr eventdescription, out int count)
@@ -1116,7 +1119,7 @@ namespace Radical.Fmod
         public static int FMOD_Studio_EventDescription_GetLength(IntPtr eventdescription, out int length)
         {
             FmodEvent ev = EventOf(eventdescription);
-            length = ev != null ? ev.Data.length / 48 : 0;
+            length = ev != null ? ev.Data.descriptionLength / 48 : 0;
             return ev != null ? OK : ERR_INVALID_HANDLE;
         }
 
@@ -1160,15 +1163,15 @@ namespace Radical.Fmod
         public static int FMOD_Studio_EventDescription_IsOneshot(IntPtr eventdescription, out bool oneshot)
         {
             FmodEvent ev = EventOf(eventdescription);
-            oneshot = ev != null && ev.Data.oneshot && ev.Data.snapshot < 0;
+            oneshot = ev != null && ev.Data.descriptionOneshot && ev.Data.snapshot < 0;
             return ev != null ? OK : ERR_INVALID_HANDLE;
         }
 
         public static int FMOD_Studio_EventDescription_IsStream(IntPtr eventdescription, out bool isStream)
         {
             FmodEvent ev = EventOf(eventdescription);
-            if (ev != null) FmodRuntime.EventClips(ev);
-            isStream = ev != null && ev.Streams;
+            if (ev != null && !ev.Data.hasDescriptionStream) FmodRuntime.EventClips(ev);
+            isStream = ev != null && (ev.Data.hasDescriptionStream ? ev.Data.descriptionStream : ev.Streams);
             return ev != null ? OK : ERR_INVALID_HANDLE;
         }
 
