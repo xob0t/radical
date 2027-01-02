@@ -398,11 +398,21 @@ class Waveform:
 @dataclass
 class Condition:
     ops: list
+    format_version: int = FORMAT_VERSION
+
+    def effective_ops(self):
+        for op in self.ops:
+            # In Studio 2.01.09, 0x5320 passes alone and leaves either AND
+            # partner in control. Preserve the raw word for inspection. This
+            # was measured on 0x87 only, so keep 0x92's existing range handling.
+            if self.format_version == FORMAT_VERSION_201 and op[0] == "parameter" and op[2] == 0x5320:
+                continue
+            yield op
 
     def parameters(self):
         if any(op[0] in ("stopping", "unknown") for op in self.ops):
             return None
-        return [(op[1], op[3], op[4], bool(op[2] & COND_INVERT)) for op in self.ops if op[0] == "parameter"]
+        return [(op[1], op[3], op[4], bool(op[2] & COND_INVERT)) for op in self.effective_ops() if op[0] == "parameter"]
 
 
 @dataclass
@@ -765,7 +775,7 @@ def read_params(body: bytes):
     return values
 
 
-def read_condition(r: Reader):
+def read_condition(r: Reader, version=FORMAT_VERSION):
     size = r.take("I")
     end = r.at + size
     ops = []
@@ -787,7 +797,7 @@ def read_condition(r: Reader):
         else:
             ops.append(("unknown", word))
     r.at = end
-    return Condition(ops)
+    return Condition(ops, version)
 
 
 def read_reference(r: Reader):
@@ -798,7 +808,7 @@ def read_reference(r: Reader):
     return guid, channels
 
 
-def read_inst(body: bytes):
+def read_inst(body: bytes, version=FORMAT_VERSION):
     r = Reader(body)
     owner = r.guid()
     volume, pitch, loop_count, flag28, raw32, probability, delay_min, delay_max = r.take("ffiIIfff")
@@ -806,7 +816,7 @@ def read_inst(body: bytes):
     raw72, raw76, max_voices = r.take("fIi")
     bus, channels = read_reference(r)
     raw110, trim, start_offset, raw122 = r.take("IIfI")
-    trigger = read_condition(r)
+    trigger = read_condition(r, version)
     raw = {"cut": flag28, "raw32": raw32, "raw72": raw72, "raw76": raw76, "raw110": raw110, "raw122": raw122}
     return {
         "owner": owner, "volume": volume, "pitch": pitch, "loop_count": loop_count, "probability": probability,
@@ -1031,7 +1041,7 @@ def read_bank(path: Path, fsb5_key: bytes | str | None = None) -> Bank:
                 t = Reader(tran[b"TRNB"])
                 tguid, destination = t.guid(), t.guid()
                 start, end = t.take("II")
-                condition = read_condition(t)
+                condition = read_condition(t, version)
                 unit, count, chance, kind = t.take("IIfI")
                 timeline = read_transition_timeline(tran[b"TRTL"]) if tran.get(b"TRTL") else None
                 transitions.append(
@@ -1077,6 +1087,9 @@ def read_bank(path: Path, fsb5_key: bytes | str | None = None) -> Bank:
 
 
 def read_instruments(bank, items, remember_props):
+    def common(entry):
+        return read_inst(entry[b"INST"], bank.format_version)
+
     def add(entry, inst):
         inst.props = read_props(entry)
         bank.instruments[inst.guid] = inst
@@ -1085,7 +1098,7 @@ def read_instruments(bank, items, remember_props):
     for entry in items(b"WAIS", b"WAIT"):
         r = Reader(entry[b"WAIB"])
         guid, waveform = r.guid(), r.guid()
-        add(entry, Instrument(guid, "single", **read_inst(entry[b"INST"]), waveform=waveform))
+        add(entry, Instrument(guid, "single", **common(entry), waveform=waveform))
 
     for list_kind, item, head, kind in ((b"MUIS", b"MUIT", b"MUIB", "multi"), (b"SPIS", b"SPIT", b"SPIB", "scatterer")):
         for entry in items(list_kind, item):
@@ -1094,7 +1107,7 @@ def read_instruments(bank, items, remember_props):
             p = Reader(entry[b"PLST"])
             mode, _ = p.take("II")
             playlist = p.array(lambda x: (x.guid(), x.take("f")))
-            inst = Instrument(guid, kind, **read_inst(entry[b"INST"]), playlist=playlist, playlist_mode=mode)
+            inst = Instrument(guid, kind, **common(entry), playlist=playlist, playlist_mode=mode)
             if kind == "scatterer":
                 names = (
                     "count", "raw20", "interval_min", "interval_max", "raw32", "spawn_rate",
@@ -1108,14 +1121,14 @@ def read_instruments(bank, items, remember_props):
         guid, event = r.guid(), r.guid()
         intensity = r.take("f")
         mapping = r.array(lambda x: (x.take("I"), x.guid(), x.take("I")))
-        add(entry, Instrument(guid, "event", **read_inst(entry[b"INST"]), event=event, intensity=intensity,
+        add(entry, Instrument(guid, "event", **common(entry), event=event, intensity=intensity,
                               parameter_map=mapping))
 
     for entry in items(b"CMDS", b"CMDI"):
         r = Reader(entry[b"CMDB"])
         guid = r.guid()
         command = r.take("I"), r.guid()
-        add(entry, Instrument(guid, "command", **read_inst(entry[b"INST"]), command=command))
+        add(entry, Instrument(guid, "command", **common(entry), command=command))
 
 
 def read_flat_list(bank: Bank, data: bytes, start: int, end: int):

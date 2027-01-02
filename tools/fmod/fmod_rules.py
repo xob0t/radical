@@ -538,7 +538,7 @@ class Builder:
     def conditions(self, condition: fb.Condition, slots):
         params, lows, highs, inverts, exclusive = [], [], [], [], []
         result = {"parameters": params, "minimum": lows, "maximum": highs}
-        for op in condition.ops:
+        for op in condition.effective_ops():
             if op[0] == "parameter":
                 if op[1] not in slots:
                     self.notes["condition on a parameter the event lacks"] += 1
