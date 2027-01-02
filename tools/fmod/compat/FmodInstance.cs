@@ -42,13 +42,23 @@ namespace Radical.Fmod
             public float Attack;
             public int Trim;
             public double AttackStartDsp;
+            public double TriggerOffset;
+            public double StreamDelay;
             public double OriginOffset;
             public double LoopEndDsp;
             public double FadeInEnd;
             public double EndDsp;
             public bool Triggered;
+            public bool StreamSkipped;
             public bool MidTailStolen;
             public bool WasActiveBeforePause;
+        }
+
+        struct StreamOccurrence
+        {
+            public int Placement;
+            public PlacementState State;
+            public double OriginDsp, FadeOutStart, FadeOutEnd;
         }
 
         struct PausedSelection
@@ -91,11 +101,16 @@ namespace Radical.Fmod
         int[] lastTrackBusParent;
         float[] lastTrackBusPost;
         float[] parameters = new float[0];
+        float[] previousParameters;
+        int createdAtUpdate, savedAtUpdate;
+        bool everStarted;
         bool[] active = new bool[0];
         bool[] reviveTried = new bool[0];
         double[] spawnAt = new double[0];
         FmodSnapshotUse[] snapshotUses = new FmodSnapshotUse[0];
         PlacementState[] placementState = new PlacementState[0];
+        List<StreamOccurrence> streamOccurrences;
+        bool HasStreamOccurrences { get { return streamOccurrences != null && streamOccurrences.Count > 0; } }
         readonly List<FmodVoice> voices = new List<FmodVoice>();
         readonly List<PausedAsyncVoice> pausedAsyncVoices = new List<PausedAsyncVoice>();
         List<PausedSelection> pausedSelections;
@@ -112,6 +127,7 @@ namespace Radical.Fmod
         float silentFor, stoppingFor, attackElapsed;
 
         readonly double[] segmentDsp = new double[8], segmentPos = new double[8];
+        bool lastSegmentIsStreamReturn;
         int segments;
         double planDsp, planPos;
         int nextEdgeIndex = -1;
@@ -324,6 +340,7 @@ namespace Radical.Fmod
 
         internal void Reset(FmodEvent ev)
         {
+            ClearStreamOccurrences();
             if (ev != null && !ev.CapabilitiesReady) FmodRuntime.EnsureEventCapabilities(ev);
             Event = ev;
             State = STOPPED;
@@ -351,6 +368,8 @@ namespace Radical.Fmod
             attackElapsed = 0f;
             compareGain = 1f;
             int count = ev.Data.parameters.Length;
+            everStarted = false;
+            createdAtUpdate = savedAtUpdate = FmodRuntime.ParameterUpdate;
             if (parameters.Length != count) parameters = new float[count];
             for (int i = 0; i < count; i++) parameters[i] = FmodRuntime.Data.parameters[ev.Data.parameters[i]].defaultValue;
             int placements = ev.Data.placements.Length;
@@ -387,8 +406,15 @@ namespace Radical.Fmod
             localGain = routedLocalGain = routedLocalGainBase = effectiveBusGain = effectiveBelowBusGain = 1f;
         }
 
+        void ClearStreamOccurrences()
+        {
+            if (streamOccurrences != null) streamOccurrences.Clear();
+            lastSegmentIsStreamReturn = false;
+        }
+
         void ClearPlacementState()
         {
+            ClearStreamOccurrences();
             for (int i = 0; i < placementState.Length; i++)
             {
                 spawnAt[i] = double.PositiveInfinity;
@@ -396,6 +422,8 @@ namespace Radical.Fmod
                 placementState[i].OriginOffset = 0;
                 placementState[i].FadeInEnd = 0;
                 placementState[i].AttackStartDsp = 0;
+                placementState[i].StreamDelay = 0;
+                placementState[i].StreamSkipped = false;
                 placementState[i].EndDsp = 0;
                 placementState[i].Triggered = false;
                 placementState[i].MidTailStolen = false;
@@ -443,6 +471,26 @@ namespace Radical.Fmod
             return -1;
         }
 
+        // Studio exposes the raw user slot before first start. Playback (including
+        // linked parameters) still evaluates against live globals via Parameter().
+        internal void ReadParameter(int slot, out float value, out float finalValue)
+        {
+            if (everStarted)
+            {
+                value = finalValue = Parameter(slot);
+                return;
+            }
+            value = parameters[slot];
+            int index = Event.Data.parameters[slot];
+            if (createdAtUpdate == FmodRuntime.ParameterUpdate) finalValue = 0f;
+            else if (FmodRuntime.Data.parameters[index].global) finalValue = FmodRuntime.FinalGlobal(index);
+            else
+            {
+                float published = savedAtUpdate == FmodRuntime.ParameterUpdate ? previousParameters[slot] : value;
+                finalValue = FmodRuntime.FinalParameterValue(index, published);
+            }
+        }
+
         internal float Parameter(int slot)
         {
             int index = Event.Data.parameters[slot];
@@ -483,6 +531,15 @@ namespace Radical.Fmod
             float clamped = Mathf.Clamp(value, data.minimum, data.maximum);
             if (parameters[slot] != clamped)
             {
+                // Save the published locals only on the first write between updates.
+                // New handles report zero until their first update and need no copy.
+                if (!everStarted && savedAtUpdate != FmodRuntime.ParameterUpdate)
+                {
+                    if (previousParameters == null || previousParameters.Length < parameters.Length)
+                        previousParameters = new float[parameters.Length];
+                    Array.Copy(parameters, previousParameters, parameters.Length);
+                    savedAtUpdate = FmodRuntime.ParameterUpdate;
+                }
                 parameters[slot] = clamped;
                 dirty = true;
             }
@@ -537,6 +594,7 @@ namespace Radical.Fmod
 
         internal void Start()
         {
+            everStarted = true;
             FmodEventData data = Event.Data;
             if (data.snapshot >= 0)
             {
@@ -990,6 +1048,7 @@ namespace Radical.Fmod
 
         internal void StartAt(double dsp, double position)
         {
+            everStarted = true;
             FmodEventData data = Event.Data;
             if (data.snapshot >= 0)
             {
@@ -1318,6 +1377,7 @@ namespace Radical.Fmod
 
         void ResetTimeline(double now, double position, bool atStart)
         {
+            ClearStreamOccurrences();
             segments = 1;
             segmentDsp[0] = now;
             segmentPos[0] = position;
@@ -1585,8 +1645,10 @@ namespace Radical.Fmod
             compareVol = compareGain * fadeOutAuto * linearDb / FmodRuntime.VoiceHeadroom;
             fadingOut = IsFadingOut;
 
-            // Future-scheduled revivals (dsp > now) have not entered their fade-in yet, so evaluate sustain audibility.
-            if (dsp > now + 1e-6)
+            // A voice restored exactly at the return starts at zero gain too.
+            // Test sustain audibility so it starts on time alongside the outgoing fade.
+            if (dsp > now + 1e-6 || (fadeInEnd > now && attackStartDsp >= now - 1e-6 &&
+                (lastSegmentIsStreamReturn || HasStreamOccurrences)))
             {
                 preHeadroomAudible = compareGain * fadeOutAuto * linearDb;
                 return;
@@ -1596,6 +1658,13 @@ namespace Radical.Fmod
             if (fadeInEnd > 0 && now < fadeInEnd)
                 env *= Mathf.Clamp01((float)(1.0 - (fadeInEnd - now) / Math.Max(1e-4, fadeInEnd - attackStartDsp)));
             preHeadroomAudible = effectiveGain * env * linearDb;
+        }
+
+        static void RestoreStreamTiming(PlacementState state, ref double dsp, ref double offset)
+        {
+            if (state.StreamDelay <= 0) return;
+            dsp = Math.Max(dsp, state.AttackStartDsp);
+            offset = state.TriggerOffset + (dsp - state.AttackStartDsp) * Rate;
         }
 
         bool CanRevive(double now, int frame)
@@ -1619,6 +1688,7 @@ namespace Radical.Fmod
                     FmodRuntime.IsRevivalBlockedByPool(true, IsEnvironment, tier))
                     return false;
             }
+            if (HasStreamOccurrences && !StreamReviveBlocked(now)) return true;
             double evalNow = segments > 0 && segmentDsp[segments - 1] > now ? segmentDsp[segments - 1] : now;
             double cursor = Cursor(evalNow);
             bool anyMissing = false;
@@ -1633,6 +1703,7 @@ namespace Radical.Fmod
                 if (!async)
                 {
                     offset = cursor - p.start;
+                    RestoreStreamTiming(placementState[i], ref spawnDsp, ref offset);
                     if (offset < 0)
                     {
                         spawnDsp = evalNow - offset / Rate;
@@ -1841,6 +1912,28 @@ namespace Radical.Fmod
             state.Trim = voice.Trim;
         }
 
+        bool KeepStreamDecision(int placement, double now)
+        {
+            // A delayed stream belongs to the current turn once its trigger has
+            // passed, even if only the previous turn's fading voice is audible.
+            PlacementState state = placementState[placement];
+            if (state.AttackStartDsp - state.StreamDelay <= now + 1e-6)
+                return state.StreamDelay > 0 || state.StreamSkipped;
+            if (!HasStreamOccurrences) return false;
+            // Lookahead already replaced the current turn with a future one.
+            for (int j = streamOccurrences.Count - 1; j >= 0; j--)
+            {
+                StreamOccurrence previous = streamOccurrences[j];
+                if (previous.Placement != placement || previous.State.EndDsp <= now ||
+                    previous.State.AttackStartDsp - previous.State.StreamDelay > now + 1e-6) continue;
+                if (previous.State.StreamDelay <= 0 && !previous.State.StreamSkipped) return false;
+                placementState[placement] = previous.State;
+                placementState[placement].FadeInEnd = 0;
+                return true;
+            }
+            return false;
+        }
+
         void SavePauseState(double now)
         {
             pausedAsyncVoices.Clear();
@@ -1873,6 +1966,15 @@ namespace Radical.Fmod
                     if (liveVoice == null || (liveVoice.FadeOutEnd > 0 && candidate.FadeOutEnd <= 0))
                         liveVoice = candidate;
                 }
+                if (placementState[i].StreamSkipped && placementState[i].AttackStartDsp > now)
+                {
+                    // A skipped future occurrence has no voice to save above.
+                    if (pausedSelections == null) pausedSelections = new List<PausedSelection>();
+                    pausedSelections.Add(new PausedSelection { Placement = i,
+                        Delay = placementState[i].AttackStartDsp - now, Choice = placementState[i] });
+                }
+                if (KeepStreamDecision(i, now)) continue;
+                placementState[i].StreamSkipped = false;
                 if (liveVoice != null)
                 {
                     placementState[i].AttackStartDsp = liveVoice.AttackStartDsp;
@@ -1884,12 +1986,14 @@ namespace Radical.Fmod
                     placementState[i].Leaf = -1;
                     placementState[i].OriginOffset = 0;
                     placementState[i].AttackStartDsp = 0;
+                    placementState[i].StreamDelay = 0;
                 }
                 else if (placementState[i].AttackStartDsp > now)
                 {
                     // Placement state belonged to a future lookahead occurrence (e.g., upcoming loop crossfade
                     // while the outgoing voice was stolen): clear its future attack start too.
                     placementState[i].AttackStartDsp = 0;
+                    placementState[i].StreamDelay = 0;
                 }
             }
             if (fading) return;
@@ -1929,7 +2033,7 @@ namespace Radical.Fmod
                     spawnAt[i] = double.PositiveInfinity;
                 else if (pauseDelta > 0.0 && !double.IsPositiveInfinity(spawnAt[i]))
                     spawnAt[i] += pauseDelta;
-                if (pauseDelta > 0.0 && placementState[i].Leaf >= 0)
+                if (pauseDelta > 0.0 && (placementState[i].Leaf >= 0 || placementState[i].StreamDelay > 0))
                 {
                     placementState[i].AttackStartDsp += pauseDelta;
                     if (placementState[i].LoopEndDsp > 0) placementState[i].LoopEndDsp += pauseDelta;
@@ -2198,6 +2302,9 @@ namespace Radical.Fmod
                 }
             }
             ReapEndedVoices(now);
+            if (streamOccurrences != null)
+                for (int i = streamOccurrences.Count - 1; i >= 0; i--)
+                    if (streamOccurrences[i].State.EndDsp <= now) streamOccurrences.RemoveAt(i);
             bool audible = audibleGain > 0.0005f || TappedBusAudible();
             if (audible)
             {
@@ -2773,6 +2880,13 @@ namespace Radical.Fmod
             FmodEventData data = Event.Data;
             for (int guard = 0; guard < 8 && planDsp < horizon && !timelineDone; guard++)
             {
+                // While a return is queued, use the same lead on the destination
+                // timeline. A stop may take an exit just after the return.
+                if (segments > 1 && lastSegmentIsStreamReturn && !stopping)
+                {
+                    horizon = Math.Min(horizon, now + StreamReturnLead);
+                    if (planDsp >= horizon) return;
+                }
                 double windowEnd = planPos + (horizon - planDsp) * Rate;
                 double playedThrough = planPos + (now - planDsp) * Rate;
                 double jumpAt = double.MaxValue;
@@ -2869,6 +2983,10 @@ namespace Radical.Fmod
                 double jumpDsp = planDsp + (jumpAt - planPos) / Rate;
                 double destination = taken.destination;
                 double fadeOut = taken.fadeOut / Rate;
+                bool streamReturn = IsStreamReturn(taken);
+                if (streamReturn || lastSegmentIsStreamReturn || HasStreamOccurrences)
+                    RememberStreamOccurrences(now, jumpDsp, fadeOut);
+                lastSegmentIsStreamReturn = streamReturn;
                 for (int i = 0; i < data.placements.Length; i++)
                 {
                     if (!active[i]) continue;
@@ -2933,9 +3051,53 @@ namespace Radical.Fmod
             return Holds(p.parameters, p.minimum, p.maximum, p.invert, p.exclusiveMaximum);
         }
 
+        // Studio 2.01.09 committed streamed returns about 450 ms ahead across
+        // 5 to 33 ms updates, with and without crossfades.
+        const double StreamReturnLead = 0.45;
+
+        bool HasStreamReturn()
+        {
+            if (!Event.Streams || !Event.HasStoppingTransition) return false;
+            foreach (FmodTransitionData transition in Event.Data.transitions)
+                if (IsStreamReturn(transition)) return true;
+            return false;
+        }
+
+        bool IsStreamReturn(FmodTransitionData transition)
+        {
+            // Short returns can queue several turns at once. Constrained voices
+            // may still be in use by the outgoing placement until the edge.
+            if (!Event.Streams || !transition.stopping || !transition.invertStopping ||
+                transition.start != transition.end ||
+                transition.start - (double)transition.destination < FmodRuntime.StreamLookahead * Rate ||
+                transition.chance < 100f || (transition.parameters != null && transition.parameters.Length != 0))
+                return false;
+
+            // Event.Streams includes unrelated clips and nested alternatives.
+            // Only direct, synchronous streams can be rescheduled ahead of time
+            // without ending children or removing snapshots before the jump.
+            bool outgoing = false, incoming = false;
+            foreach (FmodPlacementData placement in Event.Data.placements)
+            {
+                if (placement.async || placement.sheet || placement.stopping ||
+                    (placement.parameters != null && placement.parameters.Length != 0)) return false;
+                FmodInstrumentData instrument = FmodRuntime.Data.instruments[placement.instrument];
+                if (instrument.kind != 0 || instrument.maxVoices > 0 || instrument.loopCount != 0 ||
+                    (instrument.children != null && instrument.children.Length != 0) ||
+                    instrument.clip < 0 || instrument.clip >= FmodRuntime.Data.clips.Length ||
+                    !FmodRuntime.Data.clips[instrument.clip].stream) return false;
+                double end = placement.start + (double)placement.length;
+                outgoing |= placement.start < transition.start && transition.start <= end;
+                incoming |= placement.start <= transition.destination && transition.destination < end;
+            }
+            return outgoing && incoming;
+        }
+
         bool PendingReleaseDecision(FmodTransitionData transition, double at, double playedThrough)
         {
-            return transition.stopping && !stopping && transition.chance > 0f && at > playedThrough + 1e-6;
+            if (!transition.stopping || stopping || transition.chance <= 0f) return false;
+            if (IsStreamReturn(transition)) playedThrough += StreamReturnLead * Rate;
+            return at > playedThrough + 1e-6;
         }
 
         static bool TransitionChanceHolds(FmodTransitionData transition)
@@ -3103,9 +3265,65 @@ namespace Radical.Fmod
             }
         }
 
+        // A return and a subsequent stop exit can replace the same placement
+        // twice before either jump is heard. Keep each displaced occurrence's
+        // own playback clock until its scheduled end, including any fade tail.
+        void RememberStreamOccurrences(double now, double jumpDsp, double fadeOut)
+        {
+            for (int i = 0; i < placementState.Length; i++)
+            {
+                PlacementState state = placementState[i];
+                if ((!state.Triggered && !state.StreamSkipped) ||
+                    (!active[i] && state.EndDsp <= segmentDsp[segments - 1])) continue;
+                FmodPlacementData p = Event.Data.placements[i];
+                // The region ends on the timeline, but audio advances only after
+                // the chosen delay. A jump into the region already has an offset.
+                double regionOrigin = planDsp + (p.start - planPos) / Rate;
+                double playbackOrigin = regionOrigin;
+                if (Instrument(i).delayMax > 0f)
+                    playbackOrigin = state.AttackStartDsp - state.TriggerOffset / Rate;
+                double end = active[i] ? jumpDsp + (state.StreamSkipped ? 0 : fadeOut) : state.EndDsp;
+                state.EndDsp = Math.Min(end, regionOrigin + p.length / Rate);
+                for (int v = 0; v < voices.Count; v++)
+                {
+                    FmodVoice voice = voices[v];
+                    if (voice.Placement == i && voice.Occurrence == state.Epoch)
+                        state.EndDsp = Math.Min(state.EndDsp, voice.EndDsp);
+                }
+                if (state.EndDsp <= Math.Max(now, state.AttackStartDsp)) continue;
+                if (streamOccurrences == null) streamOccurrences = new List<StreamOccurrence>();
+                streamOccurrences.Add(new StreamOccurrence {
+                    Placement = i, State = state, OriginDsp = playbackOrigin,
+                    FadeOutStart = jumpDsp, FadeOutEnd = state.EndDsp > jumpDsp ? jumpDsp + fadeOut : 0
+                });
+            }
+        }
+
+        void ReviveStreamOccurrence(int index, double now)
+        {
+            StreamOccurrence saved = streamOccurrences[index];
+            if (saved.State.StreamSkipped) return;
+            int i = saved.Placement;
+            for (int v = 0; v < voices.Count; v++)
+                if (voices[v].Placement == i && voices[v].Occurrence == saved.State.Epoch) return;
+            double dsp = Math.Max(now, saved.State.AttackStartDsp);
+            PlacementState latest = placementState[i];
+            placementState[i] = saved.State;
+            try
+            {
+                Spawn(i, dsp, Math.Max(0, (dsp - saved.OriginDsp) * Rate), true, saved.FadeOutStart, saved.FadeOutEnd);
+                // A turn first planned while muted makes its clip selection here.
+                saved.State = placementState[i];
+                streamOccurrences[index] = saved;
+            }
+            finally { placementState[i] = latest; }
+        }
+
         void Revive(double now)
         {
             needsRevive = false;
+            if (HasStreamOccurrences && !StreamReviveBlocked(now))
+                for (int i = 0; i < streamOccurrences.Count; i++) ReviveStreamOccurrence(i, now);
             double evalNow = segments > 0 && segmentDsp[segments - 1] > now ? segmentDsp[segments - 1] : now;
             double cursor = Cursor(evalNow);
             FmodPlacementData[] placements = Event.Data.placements;
@@ -3128,6 +3346,7 @@ namespace Radical.Fmod
                     if (!async)
                     {
                         offset = cursor - p.start;
+                        RestoreStreamTiming(placementState[i], ref spawnDsp, ref offset);
                         if (offset < 0)
                         {
                             spawnDsp = evalNow - offset / Rate;
@@ -3303,7 +3522,17 @@ namespace Radical.Fmod
         {
             FmodPlacementData where = Event.Data.placements[placement];
             FmodInstrumentData instrument = Instrument(placement);
-            bool resumeKeep = resuming && landed && segments == 1 && jumpFadeIn == 0 && placementState[placement].Leaf >= 0;
+            bool resumeCurrent = resuming && landed && segments == 1 && jumpFadeIn == 0;
+            if (resumeCurrent && placementState[placement].StreamSkipped) return;
+            bool resumeKeep = resumeCurrent && (placementState[placement].Leaf >= 0 || placementState[placement].StreamDelay > 0);
+            // Start each new occurrence cleanly, including paths that return
+            // before a selection or delay is made.
+            if (!resumeKeep)
+            {
+                placementState[placement].StreamDelay = 0;
+                placementState[placement].StreamSkipped = false;
+            }
+            double triggerDsp = dsp;
             if (instrument.kind == 2) spawnAt[placement] = double.PositiveInfinity;
             if (!where.sheet && !PlacementConditionsHold(where))
             {
@@ -3323,12 +3552,25 @@ namespace Radical.Fmod
                     saved.Choice.LoopEndDsp = 0;
                     placementState[placement] = saved.Choice;
                     pausedSelections.RemoveAt(i);
+                    if (saved.Choice.StreamSkipped)
+                    {
+                        placementState[placement].AttackStartDsp = dsp;
+                        return;
+                    }
                     dsp = scheduled;
                     restored = true;
                     break;
                 }
             }
-            if (!resumeKeep && !restored && instrument.probability < 100f && FmodRuntime.Rng.NextDouble() * 100.0 >= instrument.probability) return;
+            if (!resumeKeep && !restored && instrument.probability < 100f && FmodRuntime.Rng.NextDouble() * 100.0 >= instrument.probability)
+            {
+                if (HasStreamReturn())
+                {
+                    placementState[placement].StreamSkipped = true;
+                    placementState[placement].AttackStartDsp = dsp;
+                }
+                return;
+            }
             if (!resumeKeep && !restored && instrument.delayMax > 0f) dsp += instrument.delayMin + FmodRuntime.Rng.NextDouble() * (instrument.delayMax - instrument.delayMin);
             switch (instrument.kind)
             {
@@ -3355,8 +3597,12 @@ namespace Radical.Fmod
             if (!resumeKeep)
             {
                 placementState[placement].AttackStartDsp = dsp;
+                placementState[placement].TriggerOffset = offset;
                 placementState[placement].FadeInEnd = jumpFadeIn > 0 ? dsp + jumpFadeIn / Rate : 0;
+                if (instrument.delayMax > 0f && HasStreamReturn())
+                    placementState[placement].StreamDelay = dsp - triggerDsp;
             }
+            else RestoreStreamTiming(placementState[placement], ref dsp, ref offset);
             bool loops = PlacementLoops(placement);
             if (resuming && (where.async || where.sheet) && !loops) return;
             Spawn(placement, dsp, where.async || where.sheet ? 0 : offset);
@@ -3389,6 +3635,19 @@ namespace Radical.Fmod
         internal void JumpAt(double dsp, double position)
         {
             if (State == STOPPED || effectivePaused) return;
+            if (streamOccurrences != null)
+            {
+                for (int i = streamOccurrences.Count - 1; i >= 0; i--)
+                {
+                    StreamOccurrence saved = streamOccurrences[i];
+                    if (saved.State.AttackStartDsp >= dsp) streamOccurrences.RemoveAt(i);
+                    else if (saved.State.EndDsp > dsp)
+                    {
+                        saved.State.EndDsp = dsp;
+                        streamOccurrences[i] = saved;
+                    }
+                }
+            }
             for (int i = voices.Count - 1; i >= 0; i--)
             {
                 FmodVoice voice = voices[i];
@@ -3418,6 +3677,7 @@ namespace Radical.Fmod
             if (segments == segmentDsp.Length) segments--;
             segmentDsp[segments] = dsp;
             segmentPos[segments] = position;
+            lastSegmentIsStreamReturn = false;
             segments++;
             planDsp = dsp;
             planPos = position;
@@ -3434,7 +3694,7 @@ namespace Radical.Fmod
             Spawn(placement, dsp, offset, false);
         }
 
-        void Spawn(int placement, double dsp, double offset, bool reviving)
+        void Spawn(int placement, double dsp, double offset, bool reviving, double returnEdgeDsp = 0, double fadeOutEnd = 0)
         {
             if (virtualVoices) return;
             FmodData data = FmodRuntime.Data;
@@ -3541,10 +3801,11 @@ namespace Radical.Fmod
             if (startOffset > 0f) initial += (long)(frames * Mathf.Clamp(startOffset, 0f, 100f) / 100f);
             long sample = (long)(initial + (late > 0 ? late * freq * ratio + 1e-6 : 0));
             bool loop = loopCount != 0;
-            // The tail cutoff is for reviving a nearly finished voice. A complete
-            // new sound can legitimately be shorter than one update interval.
+            // A committed stream may still be carrying the other side of a
+            // crossfade. Keep its exact end even inside the usual tail cutoff.
+            bool trimTail = reviving && returnEdgeDsp <= 0;
             if (frames <= 0 || freq <= 0 || sample < 0) return;
-            if (sync && (offset >= where.length || (reviving && where.length - offset < MinVoice))) return;
+            if (sync && (offset >= where.length || (trimTail && where.length - offset < MinVoice))) return;
             long remainingLoops = loopCount;
             if (loop)
             {
@@ -3555,7 +3816,7 @@ namespace Radical.Fmod
                 }
                 sample %= frames;
             }
-            else if (sample >= frames || (reviving && sample >= frames - MinVoice * freq / Rate)) return;
+            else if (sample >= frames || (trimTail && sample >= frames - MinVoice * freq / Rate)) return;
             bool stream = clipData.stream;
             if (cacheChoice && placementState[placement].LoopEndDsp > 0 &&
                 placementState[placement].LoopEndDsp <= Math.Max(now, dsp)) return;
@@ -3659,7 +3920,8 @@ namespace Radical.Fmod
                 voice.Pan = 2f;
                 voice.StartDsp = dsp;
                 voice.EndDsp = double.MaxValue;
-                voice.FadeOutStart = voice.FadeOutEnd = 0;
+                voice.FadeOutStart = fadeOutEnd > 0 ? returnEdgeDsp : 0;
+                voice.FadeOutEnd = fadeOutEnd;
                 voice.FadeInEnd = fadeInEnd;
                 voice.Clip = leaf.clip;
                 AudioSource source = voice.Source;
@@ -3671,7 +3933,7 @@ namespace Radical.Fmod
                 ratio = voice.Ratio;
                 bool shortVoice = sync && (where.length - offset <= MinVoice ||
                     (!loop && frames - sample <= MinVoice * freq / Rate));
-                if (dsp <= now || (!shortVoice && dsp <= now + 0.005)) source.Play();
+                if (dsp <= now || (!shortVoice && placementState[placement].StreamDelay <= 0 && dsp <= now + 0.005)) source.Play();
                 else source.PlayScheduled(dsp);
                 if (sync)
                 {

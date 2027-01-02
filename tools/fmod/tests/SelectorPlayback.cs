@@ -210,7 +210,7 @@ namespace Radical.Fmod
             Setup(data);
             instance = Start();
             var source = Voices(instance)[0].Source;
-            Check(Tick(instance, 0.25) && Tick(instance, 0.40), "stream lookahead before return");
+            Check(Tick(instance, 0.01), "stream return still cancellable 490 ms before the edge");
             instance.Stop(false);
             Check(Tick(instance, 0.60) && Voices(instance).Count == 1 && Voices(instance)[0].Source == source &&
                   source.playCount == 1 && Math.Abs(instance.TimelineMilliseconds - 600) <= 1, "no stream restart");
@@ -351,11 +351,503 @@ namespace Radical.Fmod
             }
         }
 
+        static void StreamReturn(bool stream, double stopAt, bool expectReturn)
+        {
+            // At 2 s either continue into the tail or crossfade back to 0.5 s.
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/Return"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,
+                        ""fadeIn"":48000,""fadeOut"":48000,""chance"":100,
+                        ""stopping"":true,""invertStopping"":true}]}]
+            }");
+            data.clips[0].stream = stream;
+            Setup(data);
+            var instance = Start();
+            Check(Tick(instance, 1.51) && Voices(instance).Count == 1, "return still cancellable inside stream lookahead");
+            if (stopAt > 1.51) Check(Tick(instance, stopAt), "before release");
+            Check(Voices(instance).Count == (expectReturn ? 2 : 1), "return scheduled before release at " + stopAt);
+            instance.Stop(false);
+            Check(Tick(instance, 2.05) && Math.Abs(instance.TimelineMilliseconds - (expectReturn ? 550 : 2050)) <= 1,
+                "release respected the planned branch at " + stopAt);
+            if (expectReturn)
+                Check(Tick(instance, 3.55) && Math.Abs(instance.TimelineMilliseconds - 2050) <= 1 &&
+                    Voices(instance).Count == 1, "release skips the following return");
+            Check(!Tick(instance, expectReturn ? 4.51 : 3.01), "tail ended after release");
+        }
+
+        static void StreamReturnIntoExit()
+        {
+            // No fades. The return at 2 s lands in a stop-only region.
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/Exit"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000},
+                        {""instrument"":0,""start"":23040,""length"":4800}],
+                    ""transitions"":[
+                        {""start"":0,""end"":48000,""destination"":48000,""chance"":100,""stopping"":true},
+                        {""start"":96000,""end"":96000,""destination"":0,""chance"":100,
+                            ""stopping"":true,""invertStopping"":true}]}]
+            }");
+            Setup(data);
+            var instance = Start();
+            Check(Voices(instance).Count == 2, "ordinary stream placement at 480 ms uses full lookahead");
+            Check(Tick(instance, 1.56) && Tick(instance, 1.75), "committed no-fade return");
+            instance.Stop(false);
+            instance.Volume = 0;
+            Check(Tick(instance, 1.80) && Voices(instance).Count == 0, "exit planned while muted");
+            instance.Volume = 1;
+            Check(Tick(instance, 1.85) && Voices(instance).Count == 3, "restore outgoing, return and exit");
+            Check(Voices(instance).Exists(v => Math.Abs(v.StartDsp - 2) < 1e-6 &&
+                Math.Abs(v.EndDsp - 2.2) < 1e-6 && v.Source.timeSamples == 0), "restored return fills the gap");
+            instance.Volume = 0;
+            Tick(instance, 1.99);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.1) && Voices(instance).Count == 2 &&
+                Voices(instance).Exists(v => Math.Abs(v.EndDsp - 2.2) < 1e-6 && Math.Abs(v.Source.timeSamples - 4800) <= 1),
+                "second restore resumes inside the intermediate occurrence");
+            Check(Tick(instance, 2.18) && Math.Abs(instance.TimelineMilliseconds - 180) <= 1,
+                "already planned prefix survives release");
+            Check(Voices(instance).Count == 2 && Voices(instance).Exists(v => v.StartDsp < 2.18 && v.EndDsp > 2.18),
+                "return plays until the exit");
+            instance.Volume = 0;
+            Tick(instance, 2.19);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.2) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].Source.timeSamples - 48000) <= 1, "only the exit revives on its boundary");
+            Check(Tick(instance, 2.22) && Voices(instance).Count == 1 && Math.Abs(instance.TimelineMilliseconds - 1020) <= 1,
+                "stop-only region exits at the end of the planned prefix");
+            Check(!Tick(instance, 4.21), "released tail ends without repeating");
+
+            // A parent can seek its child to the same destination as the return.
+            Setup(data);
+            instance = Start();
+            Tick(instance, 1.0);
+            instance.JumpAt(1.2, 0);
+            Check(Tick(instance, 1.19) && Voices(instance).Exists(v => v.Placement == 1 && v.StartDsp > 1.6),
+                "unrelated jump to the same destination keeps full lookahead");
+            instance.Stop(true);
+        }
+
+        static void MixedStreamReturn()
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":48000,""rate"":48000},{""samples"":48000,""rate"":48000,""stream"":true}],
+                ""snapshots"":[{""path"":""snapshot:/Test""}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100},
+                    {""kind"":0,""clip"":1,""probability"":100},
+                    {""kind"":4,""clip"":-1,""snapshot"":0,""probability"":100,""intensity"":100}],
+                ""events"":[{""path"":""event:/Mixed"",""snapshot"":-1,""length"":48000,
+                    ""placements"":[{""instrument"":0,""length"":48000},
+                        {""instrument"":1,""start"":36000,""length"":12000}],
+                    ""transitions"":[{""start"":24000,""end"":24000,""destination"":0,""chance"":100,
+                        ""stopping"":true,""invertStopping"":true}]}]
+            }");
+            Setup(data);
+            var instance = Start();
+            Tick(instance, 0.25);
+            instance.Stop(false);
+            Check(Tick(instance, 0.55) && Math.Abs(instance.TimelineMilliseconds - 550) <= 1,
+                "an unrelated stream cannot commit a resident return");
+            instance.Stop(true);
+
+            var placements = data.events[0].placements;
+            placements[0].instrument = 1;
+            placements[1].instrument = 2;
+            placements[1].start = 9600;
+            placements[1].length = 38400;
+            Setup(data);
+            instance = Start();
+            Check(Tick(instance, 0.25) && FmodRuntime.Snapshots.Count == 1,
+                "a queued stream return cannot remove a live snapshot early");
+            instance.Stop(true);
+        }
+
+        static void ShortStreamReturn()
+        {
+            // A short loop must still decide on each edge, even when multiple
+            // turns would fit in the normal planning window.
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":48000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/Short"",""snapshot"":-1,""length"":48000,
+                    ""markers"":[{""name"":""half"",""position"":1200}],
+                    ""placements"":[{""instrument"":0,""length"":48000}],
+                    ""transitions"":[{""start"":2400,""end"":2400,""destination"":0,""chance"":100,
+                        ""stopping"":true,""invertStopping"":true}]}]
+            }");
+            Setup(data);
+            var instance = Start();
+            Tick(instance, 0.01);
+            instance.Stop(false);
+            Check(Tick(instance, 0.46) && Math.Abs(instance.TimelineMilliseconds - 460) <= 1,
+                "a 10 ms stop cancels all upcoming short returns");
+            instance.Stop(true);
+
+            Setup(data);
+            instance = Start();
+            int markers = 0;
+            instance.Callback = delegate { markers++; return 0; };
+            instance.CallbackMask = FmodNative.CB_TIMELINE_MARKER;
+            for (int turn = 7; turn <= 16; turn++)
+            {
+                Check(Tick(instance, turn * 0.05 + 0.005) && Math.Abs(instance.TimelineMilliseconds - 5) <= 1,
+                    "short return cursor on turn " + turn);
+                Check(markers == turn, "one marker per short turn " + turn);
+            }
+            instance.Stop(true);
+        }
+
+        static void StreamReturnVoices()
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""maxVoices"":1,""probability"":100}],
+                ""events"":[{""path"":""event:/Voices"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":96000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":0,""chance"":100,
+                        ""stopping"":true,""invertStopping"":true}]}]
+            }");
+            Setup(data);
+            var instance = Start();
+            Tick(instance, 1.6);
+            Check(Tick(instance, 2.05) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].Source.timeSamples - 2400) <= 1,
+                "a single-voice return reuses the slot after the outgoing voice ends");
+            instance.Stop(true);
+
+            data.instruments[0].maxVoices = 0;
+            data.events[0].placements[0].length = 144000;
+            var transition = data.events[0].transitions[0];
+            transition.destination = 24000;
+            transition.fadeIn = transition.fadeOut = 48000;
+            Setup(data);
+            instance = Start();
+            Check(Tick(instance, 1.56) && Voices(instance).Count == 2, "stream return queued before mute");
+            instance.Volume = 0;
+            Check(Tick(instance, 1.60) && Voices(instance).Count == 0, "muted streams release both voices");
+            instance.Volume = 1;
+            Check(Tick(instance, 1.65) && Voices(instance).Count == 2, "restore both sides of the queued return");
+            Check(Voices(instance).Exists(v => v.StartDsp <= 1.65 && Math.Abs(v.Source.timeSamples - 79200) <= 1 &&
+                v.FadeOutStart == 2 && v.FadeOutEnd == 3), "outgoing stream resumes at the current sample");
+            Check(Voices(instance).Exists(v => v.StartDsp == 2 && v.Source.timeSamples == 24000 &&
+                v.FadeInEnd == 3), "incoming stream keeps its scheduled sample and fade");
+            instance.Stop(false);
+            Check(Tick(instance, 3.05) && Voices(instance).Count == 1, "only the incoming stream survives its fade");
+            instance.Stop(true);
+
+            foreach (double restore in new[] { 2.01, 2.0, 2.99, 2.75 })
+            {
+                Setup(data);
+                instance = Start();
+                Tick(instance, 1.56);
+                instance.Volume = 0;
+                Check(Tick(instance, 1.99) && Voices(instance).Count == 0, "mute before the crossfade");
+                instance.Volume = 1;
+                Check(Tick(instance, restore) && Voices(instance).Count == 2, "restore across the edge at " + restore);
+                Check(Voices(instance).Exists(v => v.FadeOutEnd == 3 &&
+                    Math.Abs(v.Source.timeSamples - restore * 48000) <= 1 &&
+                    Math.Abs(v.Source.volume - (3 - restore)) < 0.002), "outgoing sample and fade at " + restore);
+                Check(Voices(instance).Exists(v => v.FadeInEnd == 3 &&
+                    Math.Abs(v.Source.timeSamples - (restore - 1.5) * 48000) <= 1 &&
+                    Math.Abs(v.Source.volume - (restore - 2)) < 0.002), "incoming sample and fade at " + restore);
+                instance.Stop(true);
+            }
+
+            // Recycle during the fade. Reviving the next event must not bring
+            // the previous return's overlapping occurrence back with it.
+            instance.Reset(FmodRuntime.Events[0]);
+            instance.StartAt(2.75, 0);
+            instance.Volume = 0;
+            Tick(instance, 2.8);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.85) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].Source.timeSamples - 4800) <= 1, "reused instance has no old fade");
+            instance.Stop(true);
+
+            // The outgoing clip expires before its nominal fade deadline.
+            data.clips[0].samples = 105600;
+            Setup(data);
+            instance = Start();
+            Tick(instance, 1.56);
+            instance.Volume = 0;
+            Tick(instance, 1.99);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.10) && Voices(instance).Exists(v => v.FadeOutEnd == 3 &&
+                v.EndDsp <= 2.25 + 1e-6), "short outgoing clip retains its natural deadline");
+            instance.Volume = 0;
+            Tick(instance, 2.12);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.3) && Voices(instance).Count == 1 && Voices(instance)[0].FadeInEnd == 3,
+                "expired outgoing clip cannot restart");
+            instance.Stop(true);
+        }
+
+        static void DelayedStreamReturn()
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true},
+                    {""samples"":2400,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100},
+                    {""kind"":0,""clip"":1,""probability"":100,""delayMin"":0.0625,""delayMax"":0.0625}],
+                ""events"":[{""path"":""event:/Delayed"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000},
+                        {""instrument"":1,""start"":90000,""length"":6000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,""chance"":100,
+                        ""stopping"":true,""invertStopping"":true}]}]
+            }");
+            foreach (float minimum in new[] { 0.0625f, 0.03125f })
+            {
+                data.instruments[1].delayMin = minimum;
+                Setup(data);
+                var instance = Start();
+                Tick(instance, 1.56);
+                var original = Voices(instance).Find(v => v.Placement == 1);
+                Check(original != null && original.StartDsp >= 1.875 + minimum && original.StartDsp <= 1.9375,
+                    "delayed stream scheduled");
+                double onset = original.StartDsp;
+                instance.Volume = 0;
+                Tick(instance, 1.60);
+                instance.Volume = 1;
+                Tick(instance, 1.75);
+                var restored = Voices(instance).Find(v => v.Placement == 1);
+                Check(restored != null && restored.StartDsp == onset && restored.Source.timeSamples == 0,
+                    "expected delayed onset " + onset + ", got " + (restored == null ? "no voice" : restored.StartDsp.ToString()));
+                instance.Volume = 0;
+                Tick(instance, onset + 0.005);
+                instance.Volume = 1;
+                Tick(instance, onset + 0.01);
+                Check(Voices(instance).Exists(v => v.Placement == 1 && Math.Abs(v.Source.timeSamples - 480) <= 1),
+                    "elapsed stream samples exclude the start delay");
+                instance.Stop(true);
+            }
+        }
+
+        static void PausedStreamReturn(float delayMin, float delayMax, bool repeatPause, bool seek)
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/PausedReturn"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,
+                        ""chance"":100,""stopping"":true,""invertStopping"":true}]}]
+            }");
+            data.instruments[0].delayMin = delayMin;
+            data.instruments[0].delayMax = delayMax;
+            Setup(data);
+            var instance = Start();
+            double delay = Voices(instance)[0].StartDsp;
+            instance.SetPaused(true);
+            Tick(instance, seek ? 1.25 : 1.50);
+            if (seek) instance.Seek(1500);
+            instance.SetPaused(false);
+            Tick(instance, 1.75);
+            if (seek) delay = Voices(instance)[0].StartDsp - 1.75;
+            Check(delay >= delayMin - 1e-6 && delay <= delayMax + 1e-6, "stream start delay in range");
+            double resumed = (1.5 - (seek ? 0 : delay)) * 48000;
+            Check(Math.Abs(Voices(instance)[0].Source.timeSamples - resumed) <= 1,
+                "expected resume sample " + resumed + ", got " + Voices(instance)[0].Source.timeSamples);
+            Tick(instance, 1.81);
+            double extraPause = 0;
+            if (repeatPause)
+            {
+                instance.SetPaused(true);
+                Tick(instance, 1.82);
+                instance.SetPaused(false);
+                extraPause = 0.1;
+                Tick(instance, 1.82 + extraPause);
+                Check(Voices(instance).Exists(v => v.StartDsp <= 1.92 + 1e-6 &&
+                    Math.Abs(v.Source.timeSamples - (1.57 - delay) * 48000) <= 1),
+                    "second pause keeps the live occurrence's offset");
+            }
+            instance.Volume = 0;
+            Tick(instance, 1.85 + extraPause);
+            instance.Volume = 1;
+            double now = 2.00 + extraPause;
+            Tick(instance, now);
+            var current = Voices(instance).Find(v => v.StartDsp <= now);
+            double expected = (1.75 - delay) * 48000;
+            Check(current != null && Math.Abs(current.Source.timeSamples - expected) <= 1,
+                "paused stream expected " + expected + ", got " +
+                (current == null ? "no voice" : current.Source.timeSamples.ToString()));
+            Check(Math.Abs(current.EndDsp - (2.25 + extraPause)) < 1e-6, "paused return deadline");
+            instance.Stop(true);
+        }
+
+        static void PendingStreamDelay(float minimum, bool seek)
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100,""delayMax"":0.0625}],
+                ""events"":[{""path"":""event:/PendingReturn"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,
+                        ""chance"":100,""stopping"":true,""invertStopping"":true}]}]
+            }");
+            data.instruments[0].delayMin = minimum;
+            Setup(data);
+            AudioSettings.dspTime = 10;
+            var instance = Start(10);
+            double onset = Voices(instance)[0].StartDsp + 0.25;
+            instance.SetPaused(true);
+            Tick(instance, 10.02);
+            instance.SetPaused(true);
+            Tick(instance, 10.025);
+            if (seek) instance.Seek(500);
+            instance.SetPaused(false);
+            Tick(instance, 10.27);
+            Check(Voices(instance).Count == 1, "resuming before delayed onset keeps the pending voice");
+            if (seek)
+            {
+                onset = Voices(instance)[0].StartDsp;
+                Check(onset >= 10.27 + minimum && onset <= 10.3325, "paused seek schedules a fresh onset");
+            }
+            int initial = seek ? 24000 : 0;
+            Check(Math.Abs(Voices(instance)[0].StartDsp - onset) < 1e-6 && Voices(instance)[0].Source.timeSamples == initial,
+                "pending delay survives pause at a nonzero clock");
+            instance.Volume = 0;
+            Tick(instance, 10.271);
+            instance.Volume = 1;
+            Tick(instance, 10.272);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].StartDsp - onset) < 1e-6 &&
+                Voices(instance)[0].Source.timeSamples == initial, "mute before onset keeps remaining delay");
+            instance.Volume = 0;
+            Tick(instance, 10.2725);
+            instance.SetPaused(true);
+            Tick(instance, 10.273);
+            instance.Volume = 1;
+            instance.SetPaused(false);
+            Tick(instance, 10.373);
+            onset += 0.1;
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].StartDsp - onset) < 1e-6,
+                "second pause keeps the sampled delay");
+            instance.Volume = 0;
+            Tick(instance, onset - 0.003);
+            instance.Volume = 1;
+            Tick(instance, onset - 0.002);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.scheduledStart - onset) < 1e-6,
+                "unmuting just before onset schedules the exact remaining delay");
+            instance.Volume = 0;
+            Tick(instance, onset - 0.001);
+            instance.Volume = 1;
+            Tick(instance, onset + 0.01);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.timeSamples - initial - 480) <= 1,
+                "restore after onset advances only played samples");
+            instance.SetPaused(true);
+            Tick(instance, onset + 0.02);
+            instance.SetPaused(false);
+            Tick(instance, onset + 0.12);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.timeSamples - initial - 960) <= 1,
+                "paused after onset excludes paused time");
+            instance.Stop(true);
+
+            // Pause after the timeline wraps but before the incoming audio starts.
+            data.events[0].transitions[0].fadeOut = 48000;
+            Setup(data);
+            AudioSettings.dspTime = 10;
+            instance = Start(10);
+            Tick(instance, 11.60);
+            var incoming = Voices(instance).Find(v => v.StartDsp >= 12);
+            Check(incoming != null, "return queued with delay");
+            double returned = incoming.StartDsp;
+            instance.SetPaused(true);
+            Tick(instance, 12.01);
+            instance.SetPaused(false);
+            Tick(instance, 12.11);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.scheduledStart - returned - 0.1) < 1e-6 &&
+                Voices(instance)[0].Source.timeSamples == 24000, "returned occurrence retains its offset and pending onset");
+            instance.Stop(true);
+        }
+
+        static void SkippedStreamReturn(float delay, bool changeOdds)
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/SkippedReturn"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,
+                        ""chance"":100,""stopping"":true,""invertStopping"":true}]}]
+            }");
+            var instrument = data.instruments[0];
+            instrument.delayMin = instrument.delayMax = delay;
+            Setup(data);
+            var instance = Start();
+            Check(Voices(instance).Count == 1, "first occurrence started");
+            instrument.probability = 0;
+            Tick(instance, 1.60);
+            Check(Tick(instance, 2.10) && Voices(instance).Count == 0, "return failed its probability roll");
+            instance.SetPaused(true);
+            Tick(instance, 2.15);
+            if (changeOdds) instrument.probability = 100;
+            instance.SetPaused(false);
+            Check(Tick(instance, 2.25) && Voices(instance).Count == 0,
+                "resume cannot resurrect a skipped stream, delay " + delay + ", changed odds " + changeOdds);
+            instance.Volume = 0;
+            Tick(instance, 2.30);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.35) && Voices(instance).Count == 0, "revival cannot retry a skipped stream");
+            instrument.probability = 100;
+            Check(Tick(instance, 3.30) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].StartDsp - (3.60 + delay)) < 1e-6,
+                "the next return gets a fresh selection and delay");
+            instance.SetPaused(true);
+            Tick(instance, 3.31);
+            instance.SetPaused(false);
+            Check(Tick(instance, 3.41) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].StartDsp - (3.70 + delay)) < 1e-6,
+                "a queued success does not replace the current silent turn");
+            Check(Tick(instance, 3.80) && Voices(instance).Count == 1 &&
+                Voices(instance)[0].Source.timeSamples == 24000, "later successful occurrence plays");
+            instance.Stop(true);
+
+            // Conversely, a queued failure must not erase the live selection.
+            Setup(data);
+            instance = Start();
+            instrument.probability = 0;
+            Tick(instance, 1.60);
+            instance.SetPaused(true);
+            Tick(instance, 1.65);
+            instrument.probability = 100;
+            instance.SetPaused(false);
+            Check(Tick(instance, 1.75) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].Source.timeSamples - (1.65 - delay) * 48000) <= 1,
+                "pause before a skipped return preserves the active voice");
+            Check(Tick(instance, 2.20) && Voices(instance).Count == 0, "queued failure is not rolled again");
+            instance.Seek(0);
+            Check(Voices(instance).Count == 1, "a seek replaces the skipped turn");
+            instance.Stop(true);
+        }
+
         static void Main()
         {
             Links();
             Selectors();
             StopConditions();
+            StreamReturn(true, 1.51, false);
+            StreamReturn(true, 1.56, true);
+            StreamReturn(true, 1.75, true);
+            StreamReturn(false, 1.95, false);
+            ShortStreamReturn();
+            StreamReturnVoices();
+            DelayedStreamReturn();
+            SkippedStreamReturn(0, false);
+            SkippedStreamReturn(0, true);
+            SkippedStreamReturn(0.0625f, false);
+            SkippedStreamReturn(0.0625f, true);
+            PendingStreamDelay(0.0625f, false);
+            PendingStreamDelay(0.03125f, false);
+            PendingStreamDelay(0.03125f, true);
+            PausedStreamReturn(0.0625f, 0.0625f, false, false);
+            PausedStreamReturn(0.03125f, 0.0625f, true, false);
+            PausedStreamReturn(0.03125f, 0.0625f, true, true);
+            PausedStreamReturn(0, 0, true, false);
+            StreamReturnIntoExit();
+            MixedStreamReturn();
             RangeConditions();
             ShortClips();
             AutomatedPitch();

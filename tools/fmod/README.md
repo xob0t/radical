@@ -65,6 +65,26 @@ Regenerate `events.json` to expose authored Studio metadata. The scheduler still
 
 The mixer processes source EQ before track buses. The exporter therefore omits EQ that follows an active compressor, limiter, distortion or send anywhere along that track chain. It also omits EQ on nested event instruments because the child event allocates its own voices. The child's own placement EQ still applies. The exporter's `notes` count each affected placement once by reason, including controlled or modulated EQ, malformed settings and multiple active EQs. Event master EQ remains unsupported.
 
+## Playback behavior measured with FMOD Studio 2.01.09
+
+### Parameter scope and readback
+
+Studio `System` parameter calls by name or ID accept only globals. Local parameters return `ERR_EVENT_NOTFOUND`. Use the event instance for local values.
+
+System globals and unstarted instance locals report clamped writes immediately in `value`. Each Studio update publishes `finalValue`, truncating discrete values toward zero. A new instance reports zero for `finalValue` until its first update. For globals read through an unstarted instance, `value` stays at the slot default while `finalValue` follows the published global.
+
+The shim limits deferred instance readback to the period before first start. After that, both fields return the live playback value, including linked parameters.
+
+### Streamed loop returns
+
+Across three streams with and without crossfades, Studio committed to a loop return about 450 ms before the jump. A fade-out stop before that decision cancels the return. A later stop preserves the queued jump and lets playback exit on the next available path.
+
+The shim applies this estimate only to backward point transitions with 100% chance and a single inverted stopping condition (jump while running). Every placement must be a direct, unconditional, synchronous stream, with coverage at both the jump and its destination. Mixed placements, child events, snapshots and parameter sheets rule out early commitment.
+
+Loops shorter than the 500 ms stream lookahead, looping instruments and instruments with a positive `maxVoices` limit still decide at the jump.
+
+When muted voices revive, the shim restores each overlapping stream at its own playback position and fade level. This includes the outgoing tail and a queued loop return followed by a stop exit. Future voices keep their scheduled starts, and expired voices stay silent.
+
 ## Referencing `tools/fmod` in `game-pack.json`
 
 Ports resolve shared Radical paths relative to the Radical repo root (or pass them via a thin port-local wrapper).
@@ -127,17 +147,24 @@ python -I -m unittest discover -s tools/fmod/tests -v
 
 To also verify C# 5 compilation of `passes/FmodRedirect.cs`, point `RADICAL_CECIL` at `Mono.Cecil.dll` (or build `tools/recovered` tools first).
 
-### Optional offline condition comparison
+### Synthetic condition tests
 
-Use a local checkout of [boykopovar/OpenFmod 0.1.0](https://github.com/boykopovar/OpenFmod/blob/aa87c6a4ee36f502931b71e88e880bc161a7e4e9/core/src/Studio/Condition.cpp#L34-L111)
-([MIT](https://github.com/boykopovar/OpenFmod/blob/aa87c6a4ee36f502931b71e88e880bc161a7e4e9/LICENSE)) at `aa87c6a4ee36f502931b71e88e880bc161a7e4e9`.
-The probe requires g++ with C++17 (or `--cxx clang++`), csc or mcs, and Mono outside Windows.
+The default suite runs `test_fmod_conditions.py` with csc or mcs and requires Mono outside Windows.
+It sends synthetic range, inversion, stopping and conjunction predicates through Radical's parser,
+exporter, JSON reader and both managed gates (transition and placement). These regression tests
+run without banks or a native library and do not establish FMOD Studio parity.
+
+### Optional Studio condition comparison
+
+On Windows x64 with csc or mcs, set `RADICAL_FMOD_DLL` to the absolute local path of a trusted FMOD 2.01.09 x64 `fmodstudio.dll` and run
 
 ```sh
-python -I tools/fmod/tests/compare_openfmod_conditions.py /path/to/OpenFmod
+python -I -m unittest discover -s tools/fmod/tests -p test_fmod_studio_conditions.py -v
 ```
 
-The driver verifies five source and header hashes, then builds only the condition evaluator and binary reader with a small adapter in a temporary directory. It downloads nothing and uses no banks. Synthetic stop predicates, range boundaries and conjunctions pass through Radical's parser, exporter, JSON reader and both managed placement and transition gates. Agreement with this independent implementation does not establish FMOD Studio behavior or playback parity.
+The test builds a silent event in memory and observes whether Studio jumps at a timeline point. It compares that result with both managed gates. It needs no external banks, samples or audio device. The native observation covers transitions only.
+
+In Studio 2.01.09, parameter word `0x5320` passed on its own and left the other operand of an AND in control. Regenerate `events.json` to apply this behavior to format `0x87`. Format `0x92` keeps its previous interpretation pending a 2.03 measurement.
 
 ### Optional three-band EQ comparison
 

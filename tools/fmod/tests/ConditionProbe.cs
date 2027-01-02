@@ -4,6 +4,7 @@ using System.Reflection;
 namespace Radical.Fmod
 {
     // Exercise both managed gate types without playing a voice or opening a bank.
+    // Each line in: stopping (0/1), space, events JSON. Out: transition and placement (0/1).
     static class ConditionProbe
     {
         static void Main()

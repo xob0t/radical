@@ -112,7 +112,7 @@ namespace Radical.Fmod
         static readonly Dictionary<string, int> eventByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, int> busByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, int> vcaByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        static readonly Dictionary<string, int> parameterByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, int> globalByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<GuidKey, IntPtr> byGuid = new Dictionary<GuidKey, IntPtr>();
         static readonly Dictionary<string, GuidKey> guidByPath = new Dictionary<string, GuidKey>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, IntPtr> utf8Cache = new Dictionary<string, IntPtr>(StringComparer.Ordinal);
@@ -475,7 +475,7 @@ namespace Radical.Fmod
             busByPath.Clear();
             vcaByPath.Clear();
             guidByPath.Clear();
-            parameterByName.Clear();
+            globalByName.Clear();
             FmodRuntime.Initialize();
             FmodData data = FmodRuntime.Data;
             for (int i = 0; i < data.events.Length; i++)
@@ -502,9 +502,8 @@ namespace Radical.Fmod
             for (int i = 0; i < data.parameters.Length; i++)
             {
                 string name = data.parameters[i].name;
-                int known;
-                if (!parameterByName.TryGetValue(name, out known) || (!data.parameters[known].global && data.parameters[i].global))
-                    parameterByName[name] = i;
+                if (data.parameters[i].global && !globalByName.ContainsKey(name))
+                    globalByName[name] = i;
                 guidByPath["parameter:/" + name] = GuidKey.Of(data.parameters[i].guid);
             }
             parameterNames = new IntPtr[data.parameters.Length];
@@ -521,7 +520,7 @@ namespace Radical.Fmod
             busByPath.Clear();
             vcaByPath.Clear();
             guidByPath.Clear();
-            parameterByName.Clear();
+            globalByName.Clear();
             slots.Clear();
             generations.Clear();
             freeSlots.Clear();
@@ -740,7 +739,13 @@ namespace Radical.Fmod
         static int GlobalByName(string name)
         {
             int index;
-            return parameterByName.TryGetValue(name ?? "", out index) ? index : -1;
+            return globalByName.TryGetValue(name ?? "", out index) ? index : -1;
+        }
+
+        static int GlobalByID(IntPtr id)
+        {
+            int index = ParameterIndex(id);
+            return index >= 0 && FmodRuntime.Data.parameters[index].global ? index : -1;
         }
 
         public static int FMOD_Studio_System_GetParameterDescriptionByName(IntPtr system, byte[] name, IntPtr parameter)
@@ -751,14 +756,13 @@ namespace Radical.Fmod
         public static int M_System_GetParameterDescriptionByName(IntPtr system, string name, IntPtr parameter)
         {
             Initialize();
-            int index = GlobalByName(name);
-            return WriteParameter(index >= 0 && FmodRuntime.Data.parameters[index].global ? index : -1, parameter);
+            return WriteParameter(GlobalByName(name), parameter);
         }
 
         public static int FMOD_Studio_System_GetParameterDescriptionByID(IntPtr system, IntPtr id, IntPtr parameter)
         {
             Initialize();
-            return WriteParameter(ParameterIndex(id), parameter);
+            return WriteParameter(GlobalByID(id), parameter);
         }
 
         public static int FMOD_Studio_System_GetParameterDescriptionCount(IntPtr system, out int count)
@@ -777,6 +781,7 @@ namespace Radical.Fmod
             if (FmodRuntime.Globals[index] != clamped)
             {
                 FmodRuntime.Globals[index] = clamped;
+                FmodRuntime.GlobalsDirty = true;
                 if (FmodRuntime.MixerParameters[index]) FmodRuntime.BusesDirty = true;
                 FmodRuntime.StateRevision++;
             }
@@ -799,7 +804,7 @@ namespace Radical.Fmod
         public static int FMOD_Studio_System_SetParameterByID(IntPtr system, IntPtr id, float value, bool ignoreseekspeed)
         {
             Initialize();
-            return SetGlobal(ParameterIndex(id), value);
+            return SetGlobal(GlobalByID(id), value);
         }
 
         public static int FMOD_Studio_System_SetParameterByNameWithLabel(IntPtr system, byte[] name, byte[] label, bool ignoreseekspeed)
@@ -822,7 +827,7 @@ namespace Radical.Fmod
         public static int M_System_SetParameterByIDWithLabel(IntPtr system, IntPtr id, string label, bool ignoreseekspeed)
         {
             Initialize();
-            int index = ParameterIndex(id);
+            int index = GlobalByID(id);
             return SetGlobal(index, LabelValue(index, label));
         }
 
@@ -844,16 +849,19 @@ namespace Radical.Fmod
         public static int M_System_GetParameterByName(IntPtr system, string name, out float value, out float finalvalue)
         {
             Initialize();
-            int index = GlobalByName(name);
-            value = finalvalue = index >= 0 ? FmodRuntime.Globals[index] : 0f;
-            return index >= 0 ? OK : ERR_EVENT_NOTFOUND;
+            return GetGlobal(GlobalByName(name), out value, out finalvalue);
         }
 
         public static int FMOD_Studio_System_GetParameterByID(IntPtr system, IntPtr id, out float value, out float finalvalue)
         {
             Initialize();
-            int index = ParameterIndex(id);
-            value = finalvalue = index >= 0 ? FmodRuntime.Globals[index] : 0f;
+            return GetGlobal(GlobalByID(id), out value, out finalvalue);
+        }
+
+        static int GetGlobal(int index, out float value, out float finalvalue)
+        {
+            value = index >= 0 ? FmodRuntime.Globals[index] : 0f;
+            finalvalue = index >= 0 ? FmodRuntime.FinalGlobal(index) : 0f;
             return index >= 0 ? OK : ERR_EVENT_NOTFOUND;
         }
 
@@ -1534,7 +1542,7 @@ namespace Radical.Fmod
             if (instance == null) return ERR_INVALID_HANDLE;
             int slot = EventParameter(instance.Event, name ?? "");
             if (slot < 0) return ERR_EVENT_NOTFOUND;
-            value = finalvalue = instance.Parameter(slot);
+            instance.ReadParameter(slot, out value, out finalvalue);
             return OK;
         }
 
@@ -1577,7 +1585,7 @@ namespace Radical.Fmod
             if (instance == null) return ERR_INVALID_HANDLE;
             int slot = instance.SlotOf(ParameterIndex(id));
             if (slot < 0) return ERR_EVENT_NOTFOUND;
-            value = finalvalue = instance.Parameter(slot);
+            instance.ReadParameter(slot, out value, out finalvalue);
             return OK;
         }
 

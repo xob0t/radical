@@ -382,6 +382,9 @@ namespace Radical.Fmod
         internal static FmodEvent[] Events = new FmodEvent[0];
         internal static FmodBus[] Buses = new FmodBus[0];
         internal static float[] Globals = new float[0];
+        static float[] publishedGlobals = new float[0];
+        internal static bool GlobalsDirty;
+        internal static int ParameterUpdate;
         internal static bool[] MixerParameters = new bool[0];
         internal static float[] VcaVolumes = new float[0];
         static AudioClip[] clips = new AudioClip[0];
@@ -1149,6 +1152,10 @@ namespace Radical.Fmod
             Buses = newBuses;
             VcaVolumes = newVcaVolumes;
             Globals = newGlobals;
+            publishedGlobals = new float[newGlobals.Length];
+            Array.Copy(newGlobals, publishedGlobals, newGlobals.Length);
+            GlobalsDirty = false;
+            ParameterUpdate = 0;
             Events = new FmodEvent[Data.events.Length];
             for (int i = 0; i < Events.Length; i++) Events[i] = MakeEvent(Data.events[i], i);
             standbyEvents.Clear();
@@ -2166,10 +2173,30 @@ namespace Radical.Fmod
 
         // ------------------------------------------------------------ frame update
 
+        // Studio keeps fractional user values even for discrete parameters.
+        internal static float FinalParameterValue(int index, float published)
+        {
+            return Data.parameters[index].discrete ? (int)published : published;
+        }
+
+        internal static float FinalGlobal(int index)
+        {
+            return FinalParameterValue(index, publishedGlobals[index]);
+        }
+
         internal static void Update()
         {
+            if (Data == null || Quitting) return;
+            // Every Studio update publishes parameter writes, even when playback
+            // has already been ticked for this Unity frame.
+            ParameterUpdate++;
+            if (GlobalsDirty)
+            {
+                Array.Copy(Globals, publishedGlobals, Globals.Length);
+                GlobalsDirty = false;
+            }
             int frame = Time.frameCount;
-            if (Data == null || Quitting || lastUpdateFrame == frame) return;
+            if (lastUpdateFrame == frame) return;
             lastUpdateFrame = frame;
             TickSerial++;
             if (!SkipCleanBusUpdates() || BusesDirty || (Snapshots.Count > 0 && !Lean))

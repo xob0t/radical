@@ -6,7 +6,7 @@ using UnityEngine;
 
 namespace Radical.Fmod
 {
-    // Independent reference for tap position and ordering in the effect chain:
+    // Test inspiration for tap position and effect ordering (boykopovar/OpenFmod, MIT):
     // https://github.com/boykopovar/OpenFmod/blob/aa87c6a4ee36f502931b71e88e880bc161a7e4e9/core/src/Studio/Bus/Effects.cpp#L31-L38
     static class Sidechain
     {

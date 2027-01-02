@@ -60,6 +60,8 @@ namespace Radical.Fmod
             Check(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "initialize");
             Check(FmodNative.M_System_GetEvent(sys, "event:/Linked", out desc) == 0, "linked description");
             Check(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out instance) == 0, "linked instance");
+            // Linked playback reads live globals. Unstarted handles expose the raw user slot.
+            Check(FmodNative.FMOD_Studio_EventInstance_Start(instance) == 0, "start linked instance");
             Check(FmodNative.M_System_GetEvent(sys, "event:/Writable", out other) == 0, "writable description");
             Check(FmodNative.FMOD_Studio_EventDescription_CreateInstance(other, out writable) == 0, "writable instance");
 
