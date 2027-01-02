@@ -81,7 +81,9 @@ Across three streams with and without crossfades, Studio committed to a loop ret
 
 The shim applies this estimate only to backward point transitions with 100% chance and a single inverted stopping condition (jump while running). Every placement must be a direct, unconditional, synchronous stream, with coverage at both the jump and its destination. Mixed placements, child events, snapshots and parameter sheets rule out early commitment.
 
-Loops shorter than the 500 ms stream lookahead, looping instruments and instruments with a positive `maxVoices` limit still decide at the jump. If muted voices revive before a queued return, the outgoing stream resumes at its current position while the incoming stream keeps its scheduled start and fade.
+Loops shorter than the 500 ms stream lookahead, looping instruments and instruments with a positive `maxVoices` limit still decide at the jump.
+
+When muted voices revive, the shim restores each overlapping stream at its own playback position and fade level. This includes the outgoing tail and a queued loop return followed by a stop exit. Future voices keep their scheduled starts, and expired voices stay silent.
 
 ## Referencing `tools/fmod` in `game-pack.json`
 

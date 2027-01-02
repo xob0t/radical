@@ -397,9 +397,28 @@ namespace Radical.Fmod
             Check(Voices(instance).Count == 2, "ordinary stream placement at 480 ms uses full lookahead");
             Check(Tick(instance, 1.56) && Tick(instance, 1.75), "committed no-fade return");
             instance.Stop(false);
+            instance.Volume = 0;
+            Check(Tick(instance, 1.80) && Voices(instance).Count == 0, "exit planned while muted");
+            instance.Volume = 1;
+            Check(Tick(instance, 1.85) && Voices(instance).Count == 3, "restore outgoing, return and exit");
+            Check(Voices(instance).Exists(v => Math.Abs(v.StartDsp - 2) < 1e-6 &&
+                Math.Abs(v.EndDsp - 2.2) < 1e-6 && v.Source.timeSamples == 0), "restored return fills the gap");
+            instance.Volume = 0;
+            Tick(instance, 1.99);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.1) && Voices(instance).Count == 2 &&
+                Voices(instance).Exists(v => Math.Abs(v.EndDsp - 2.2) < 1e-6 && Math.Abs(v.Source.timeSamples - 4800) <= 1),
+                "second restore resumes inside the intermediate occurrence");
             Check(Tick(instance, 2.18) && Math.Abs(instance.TimelineMilliseconds - 180) <= 1,
                 "already planned prefix survives release");
-            Check(Tick(instance, 2.22) && Math.Abs(instance.TimelineMilliseconds - 1020) <= 1,
+            Check(Voices(instance).Count == 2 && Voices(instance).Exists(v => v.StartDsp < 2.18 && v.EndDsp > 2.18),
+                "return plays until the exit");
+            instance.Volume = 0;
+            Tick(instance, 2.19);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.2) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].Source.timeSamples - 48000) <= 1, "only the exit revives on its boundary");
+            Check(Tick(instance, 2.22) && Voices(instance).Count == 1 && Math.Abs(instance.TimelineMilliseconds - 1020) <= 1,
                 "stop-only region exits at the end of the planned prefix");
             Check(!Tick(instance, 4.21), "released tail ends without repeating");
 
@@ -519,6 +538,52 @@ namespace Radical.Fmod
             instance.Stop(false);
             Check(Tick(instance, 3.05) && Voices(instance).Count == 1, "only the incoming stream survives its fade");
             instance.Stop(true);
+
+            foreach (double restore in new[] { 2.01, 2.0, 2.99, 2.75 })
+            {
+                Setup(data);
+                instance = Start();
+                Tick(instance, 1.56);
+                instance.Volume = 0;
+                Check(Tick(instance, 1.99) && Voices(instance).Count == 0, "mute before the crossfade");
+                instance.Volume = 1;
+                Check(Tick(instance, restore) && Voices(instance).Count == 2, "restore across the edge at " + restore);
+                Check(Voices(instance).Exists(v => v.FadeOutEnd == 3 &&
+                    Math.Abs(v.Source.timeSamples - restore * 48000) <= 1 &&
+                    Math.Abs(v.Source.volume - (3 - restore)) < 0.002), "outgoing sample and fade at " + restore);
+                Check(Voices(instance).Exists(v => v.FadeInEnd == 3 &&
+                    Math.Abs(v.Source.timeSamples - (restore - 1.5) * 48000) <= 1 &&
+                    Math.Abs(v.Source.volume - (restore - 2)) < 0.002), "incoming sample and fade at " + restore);
+                instance.Stop(true);
+            }
+
+            // Recycle during the fade. Reviving the next event must not bring
+            // the previous return's overlapping occurrence back with it.
+            instance.Reset(FmodRuntime.Events[0]);
+            instance.StartAt(2.75, 0);
+            instance.Volume = 0;
+            Tick(instance, 2.8);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.85) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].Source.timeSamples - 4800) <= 1, "reused instance has no old fade");
+            instance.Stop(true);
+
+            // The outgoing clip expires before its nominal fade deadline.
+            data.clips[0].samples = 105600;
+            Setup(data);
+            instance = Start();
+            Tick(instance, 1.56);
+            instance.Volume = 0;
+            Tick(instance, 1.99);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.10) && Voices(instance).Exists(v => v.FadeOutEnd == 3 &&
+                v.EndDsp <= 2.25 + 1e-6), "short outgoing clip retains its natural deadline");
+            instance.Volume = 0;
+            Tick(instance, 2.12);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.3) && Voices(instance).Count == 1 && Voices(instance)[0].FadeInEnd == 3,
+                "expired outgoing clip cannot restart");
+            instance.Stop(true);
         }
 
         static void Main()
@@ -530,9 +595,9 @@ namespace Radical.Fmod
             StreamReturn(true, 1.56, true);
             StreamReturn(true, 1.75, true);
             StreamReturn(false, 1.95, false);
-            StreamReturnIntoExit();
             ShortStreamReturn();
             StreamReturnVoices();
+            StreamReturnIntoExit();
             MixedStreamReturn();
             RangeConditions();
             ShortClips();
