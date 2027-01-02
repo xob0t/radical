@@ -586,6 +586,46 @@ namespace Radical.Fmod
             instance.Stop(true);
         }
 
+        static void DelayedStreamReturn()
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true},
+                    {""samples"":2400,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100},
+                    {""kind"":0,""clip"":1,""probability"":100,""delayMin"":0.0625,""delayMax"":0.0625}],
+                ""events"":[{""path"":""event:/Delayed"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000},
+                        {""instrument"":1,""start"":90000,""length"":6000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,""chance"":100,
+                        ""stopping"":true,""invertStopping"":true}]}]
+            }");
+            foreach (float minimum in new[] { 0.0625f, 0.03125f })
+            {
+                data.instruments[1].delayMin = minimum;
+                Setup(data);
+                var instance = Start();
+                Tick(instance, 1.56);
+                var original = Voices(instance).Find(v => v.Placement == 1);
+                Check(original != null && original.StartDsp >= 1.875 + minimum && original.StartDsp <= 1.9375,
+                    "delayed stream scheduled");
+                double onset = original.StartDsp;
+                instance.Volume = 0;
+                Tick(instance, 1.60);
+                instance.Volume = 1;
+                Tick(instance, 1.75);
+                var restored = Voices(instance).Find(v => v.Placement == 1);
+                Check(restored != null && restored.StartDsp == onset && restored.Source.timeSamples == 0,
+                    "expected delayed onset " + onset + ", got " + (restored == null ? "no voice" : restored.StartDsp.ToString()));
+                instance.Volume = 0;
+                Tick(instance, onset + 0.005);
+                instance.Volume = 1;
+                Tick(instance, onset + 0.01);
+                Check(Voices(instance).Exists(v => v.Placement == 1 && Math.Abs(v.Source.timeSamples - 480) <= 1),
+                    "elapsed stream samples exclude the start delay");
+                instance.Stop(true);
+            }
+        }
+
         static void Main()
         {
             Links();
@@ -597,6 +637,7 @@ namespace Radical.Fmod
             StreamReturn(false, 1.95, false);
             ShortStreamReturn();
             StreamReturnVoices();
+            DelayedStreamReturn();
             StreamReturnIntoExit();
             MixedStreamReturn();
             RangeConditions();

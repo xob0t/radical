@@ -3221,9 +3221,17 @@ namespace Radical.Fmod
                 PlacementState state = placementState[i];
                 if (!state.Triggered || (!active[i] && state.EndDsp <= segmentDsp[segments - 1])) continue;
                 FmodPlacementData p = Event.Data.placements[i];
-                double origin = planDsp + (p.start - planPos) / Rate;
+                // The region ends on the timeline, but audio advances only after
+                // the chosen delay. A jump into the region already has an offset.
+                double regionOrigin = planDsp + (p.start - planPos) / Rate;
+                double playbackOrigin = regionOrigin;
+                if (Instrument(i).delayMax > 0f)
+                {
+                    double initialOffset = Math.Max(0, segmentPos[segments - 1] - p.start);
+                    playbackOrigin = state.AttackStartDsp - initialOffset / Rate;
+                }
                 double end = active[i] ? jumpDsp + fadeOut : state.EndDsp;
-                state.EndDsp = Math.Min(end, origin + p.length / Rate);
+                state.EndDsp = Math.Min(end, regionOrigin + p.length / Rate);
                 for (int v = 0; v < voices.Count; v++)
                 {
                     FmodVoice voice = voices[v];
@@ -3233,7 +3241,7 @@ namespace Radical.Fmod
                 if (state.EndDsp <= Math.Max(now, state.AttackStartDsp)) continue;
                 if (streamOccurrences == null) streamOccurrences = new List<StreamOccurrence>();
                 streamOccurrences.Add(new StreamOccurrence {
-                    Placement = i, State = state, OriginDsp = origin,
+                    Placement = i, State = state, OriginDsp = playbackOrigin,
                     FadeOutStart = jumpDsp, FadeOutEnd = state.EndDsp > jumpDsp ? jumpDsp + fadeOut : 0
                 });
             }
