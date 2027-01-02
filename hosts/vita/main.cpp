@@ -570,6 +570,424 @@ void probe_builtin_cg(gfx::Device* dev) {
                                            std::to_string(bad.size()) + " failed");
 }
 
+// Optional A/B shader compiler parity probe: runs only when both `app0:parity-psp2.bin` and
+// `app0:parity-vsc.bin` (RGXP packs built from the same Cg jobs by psp2cgc and vita-shaderc)
+// are packaged in the probe VPK. Compares rendered RGBA8 pixels across major built-in &
+// internal shaders (including D24S8/D32F depth/shadow sampling) and measures SGX543 ms/quad.
+void probe_shader_parity(gfx::Device* dev) {
+    auto read_pack = [](const char* path, std::vector<uint8_t>& bytes,
+                        std::vector<gfx::gxm::CachePackEntry>& idx) -> bool {
+        std::FILE* f = std::fopen(path, "rb");
+        if (!f) return false;
+        std::fseek(f, 0, SEEK_END);
+        long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (sz <= 12 || sz > (16 << 20)) {
+            std::fclose(f);
+            return false;
+        }
+        bytes.resize(size_t(sz));
+        const bool ok = std::fread(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        std::fclose(f);
+        std::string why;
+        return ok && gfx::gxm::parse_cache_pack_index(bytes.data(), bytes.size(), bytes.size(), idx, why);
+    };
+    std::vector<uint8_t> psp_bytes, vsc_bytes;
+    std::vector<gfx::gxm::CachePackEntry> psp_idx, vsc_idx;
+    if (!read_pack("app0:parity-psp2.bin", psp_bytes, psp_idx) ||
+        !read_pack("app0:parity-vsc.bin", vsc_bytes, vsc_idx))
+        return;
+
+    RLOG("parity", "running psp2cgc (%u) vs vita-shaderc (%u) pixel & GPU fill parity probe",
+         unsigned(psp_idx.size()), unsigned(vsc_idx.size()));
+
+    auto load_prog = [&](const std::vector<uint8_t>& pack, const std::vector<gfx::gxm::CachePackEntry>& idx,
+                         gfx::Stage stage, const std::string& src, const std::vector<std::string>& defs,
+                         const gfx::ProgramLayout& layout) -> std::unique_ptr<gfx::Program> {
+        const uint64_t key = gfx::gxm::cache_key(stage, src, defs);
+        const auto* e = gfx::gxm::find_in_cache_pack(idx, key);
+        if (!e) return nullptr;
+        std::vector<uint8_t> entry(pack.begin() + ptrdiff_t(e->offset), pack.begin() + ptrdiff_t(e->offset + e->size));
+        std::vector<uint8_t> gxp;
+        std::string why;
+        if (!gfx::gxm::unwrap_entry(entry, key, {}, false, gxp, why)) {
+            RERROR("parity", "unwrap %016llx failed: %s", (unsigned long long)key, why.c_str());
+            return nullptr;
+        }
+        return dev->create_program(stage, gxp.data(), gxp.size(), &layout);
+    };
+
+    constexpr int kS = 64;
+    std::vector<uint8_t> tex_px(kS * kS * 4);
+    for (int y = 0; y < kS; ++y) {
+        for (int x = 0; x < kS; ++x) {
+            const float fx = (x + 0.5f) / kS, fy = (y + 0.5f) / kS;
+            const float dx = fx - 0.5f, dy = fy - 0.5f;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const float sdf = std::clamp(0.85f - dist * 1.4f, 0.0f, 1.0f);
+            size_t o = size_t(y * kS + x) * 4;
+            tex_px[o + 0] = uint8_t(std::clamp(int(fx * 255.0f), 0, 255));
+            tex_px[o + 1] = uint8_t(std::clamp(int(fy * 255.0f), 0, 255));
+            tex_px[o + 2] = uint8_t(((x ^ y) & 31) * 8);
+            tex_px[o + 3] = uint8_t(std::clamp(int(sdf * 255.0f), 0, 255));
+        }
+    }
+    gfx::TextureDesc td{kS, kS, 1, gfx::Format::RGBA8, false};
+    auto test_tex = dev->create_texture(td);
+    dev->update_texture(test_tex.get(), 0, tex_px.data(), kS * 4);
+    gfx::TextureDesc rtd{kS, kS, 1, gfx::Format::RGBA8, true};
+    auto rt_a = dev->create_texture(rtd);
+    auto rt_b = dev->create_texture(rtd);
+    gfx::TextureDesc btd{960, 544, 1, gfx::Format::RGBA8, true};
+    auto rt_bench = dev->create_texture(btd);
+    gfx::TextureDesc bdsd{960, 544, 1, gfx::Format::D24S8, true};
+    auto ds_bench = dev->create_texture(bdsd);
+    gfx::TextureDesc pdsd{kS, kS, 1, gfx::Format::D24S8, true};
+    auto parity_ds = dev->create_texture(pdsd);
+    gfx::TextureDesc dtd{kS, kS, 1, gfx::Format::D24S8, true};
+    dtd.sample_depth = true;
+    auto gbuf_d = dev->create_texture(dtd);
+    gfx::TextureDesc std_d{kS, kS, 1, gfx::Format::D32F, true};
+    std_d.sample_depth = true;
+    auto smap_d = dev->create_texture(std_d);
+    auto norm_rt = dev->create_texture(rtd);
+
+    struct PV { float px, py, pz, nx, ny, nz, r, g, b, a, u, v, tw, tg; };
+    const PV quad_v[6] = {
+        {-1, -1, 0.5f, 0, 0, -1, 1.0f, 0.8f, 0.6f, 0.9f, 0, 0, 0, 24.0f},
+        { 1, -1, 0.5f, 0, 0, -1, 0.4f, 1.0f, 0.7f, 0.7f, 1, 0, 0, 24.0f},
+        {-1,  1, 0.5f, 0, 0, -1, 0.7f, 0.5f, 1.0f, 1.0f, 0, 1, 0, 24.0f},
+        { 1, -1, 0.5f, 0, 0, -1, 0.4f, 1.0f, 0.7f, 0.7f, 1, 0, 0, 24.0f},
+        { 1,  1, 0.5f, 0, 0, -1, 0.9f, 0.9f, 0.3f, 0.5f, 1, 1, 0, 24.0f},
+        {-1,  1, 0.5f, 0, 0, -1, 0.7f, 0.5f, 1.0f, 1.0f, 0, 1, 0, 24.0f},
+    };
+    auto quad_vb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof quad_v, quad_v, gfx::BufferUsage::Static);
+    const gfx::VertexAttrib quad_at[4] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::Normal,   0, gfx::AttribFormat::Float32, 3, 0, 12},
+        {gfx::Semantic::Color,    0, gfx::AttribFormat::Float32, 4, 0, 24},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 4, 0, 40},
+    };
+
+    // Prepare real D24S8 depth + D32F shadow map + normals RT for LegacyPrepass parity.
+    {
+        const float nrm[4] = {0.5f, 1.0f, 0.5f, 0.5f};
+        const float z0[4] = {0, 0, 0, 0};
+        const CgProgram* uc = find_cg_program("Unlit/Color", 0, {});
+        gfx::ProgramLayout dlay;
+        dlay.constants = {{"unity_ObjectToWorld", 0, 0, 64}, {"unity_MatrixVP", 0, 64, 64}};
+        gfx::ProgramLayout empty_lay{};
+        auto d_vs = uc ? load_prog(psp_bytes, psp_idx, gfx::Stage::Vertex, uc->vertex, {}, dlay) : nullptr;
+        auto d_fs = uc ? load_prog(psp_bytes, psp_idx, gfx::Stage::Fragment, uc->fragment, {}, empty_lay) : nullptr;
+        if (d_vs && d_fs) {
+            Matrix4 id = Matrix4::identity();
+            struct { Matrix4 o2w, vp; } dcb{id, id};
+            dev->retain_depth(gbuf_d.get());
+            dev->retain_depth(smap_d.get());
+            dev->set_render_target(norm_rt.get(), gbuf_d.get());
+            dev->set_viewport({0, 0, kS, kS});
+            dev->clear(true, nrm, true, 0.0f, false, 0);
+            dev->set_constants(gfx::Stage::Vertex, 0, &dcb, sizeof dcb);
+            gfx::DrawCall dc;
+            dc.vs = d_vs.get();
+            dc.ps = d_fs.get();
+            dc.state.ztest = 7;
+            dc.state.zwrite = true;
+            dc.state.cull = 0;
+            dc.state.blend.write_mask = 0;
+            dc.attribs = quad_at;
+            dc.attrib_count = 1;
+            dc.stream_count = 1;
+            dc.streams[0] = {quad_vb.get(), sizeof(PV), 0};
+            dc.index_count = 6;
+            dev->draw(dc);
+            const float svs[12 * 3] = {
+                -1, -1, 0.75f, 0, -1, 0.75f, -1, 1, 0.75f, 0, -1, 0.75f, 0, 1, 0.75f, -1, 1, 0.75f,
+                 0, -1, 0.25f, 1, -1, 0.25f,  0, 1, 0.25f, 1, -1, 0.25f, 1, 1, 0.25f,  0, 1, 0.25f,
+            };
+            auto svb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof svs, svs, gfx::BufferUsage::Static);
+            dev->set_render_target(nullptr, smap_d.get());
+            dev->set_viewport({0, 0, kS, kS});
+            dev->clear(false, z0, true, 0.0f, false, 0);
+            dev->set_constants(gfx::Stage::Vertex, 0, &dcb, sizeof dcb);
+            dc.streams[0] = {svb.get(), 12, 0};
+            dc.index_count = 12;
+            dev->draw(dc);
+        }
+    }
+    gfx::Texture* dsnap = dev->snapshot_depth(gbuf_d.get());
+    gfx::Texture* ssnap = dev->snapshot_depth(smap_d.get());
+
+    auto measure_scene_ms = [&](gfx::Program* vs, gfx::Program* ps, const void* vcb, size_t vsz,
+                                const void* fcb, size_t fsz, bool prepass_tex, int nquads) -> double {
+        const float z0[4] = {0.1f, 0.2f, 0.3f, 1.0f};
+        const gfx::Sampler smp{gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
+        const gfx::Sampler pt{gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
+        double times[5];
+        for (int rep = 0; rep < 5; ++rep) {
+            gfx::gxm::finish_for_tests();
+            const double t0 = platform::now();
+            dev->set_render_target(rt_bench.get(), ds_bench.get());
+            dev->set_viewport({0, 0, 960, 544});
+            dev->clear(true, z0, true, 0.0f, false, 0);
+            if (nquads > 0 && vs && ps) {
+                if (vcb && vsz) dev->set_constants(gfx::Stage::Vertex, 0, vcb, vsz);
+                if (fcb && fsz) dev->set_constants(gfx::Stage::Fragment, 0, fcb, fsz);
+                if (prepass_tex) {
+                    dev->set_texture_and_sampler(gfx::Stage::Fragment, 0, norm_rt.get(), 0, pt);
+                    dev->set_texture_and_sampler(gfx::Stage::Fragment, 1, dsnap, 1, pt);
+                    dev->set_texture_and_sampler(gfx::Stage::Fragment, 2, ssnap, 2, pt);
+                    dev->set_texture_and_sampler(gfx::Stage::Fragment, 3, ssnap, 3, pt);
+                    dev->set_texture_and_sampler(gfx::Stage::Fragment, 4, ssnap, 4, pt);
+                } else {
+                    dev->set_texture_and_sampler(gfx::Stage::Fragment, 0, test_tex.get(), 0, smp);
+                    dev->set_texture_and_sampler(gfx::Stage::Fragment, 1, test_tex.get(), 1, smp);
+                }
+                gfx::DrawCall dc;
+                dc.vs = vs;
+                dc.ps = ps;
+                dc.state.ztest = 8;
+                dc.state.zwrite = false;
+                dc.state.cull = 0;
+                if (!prepass_tex) {
+                    dc.state.blend.src = 1;
+                    dc.state.blend.dst = 10;
+                    dc.state.blend.src_alpha = 1;
+                    dc.state.blend.dst_alpha = 10;
+                }
+                dc.attribs = quad_at;
+                dc.attrib_count = 4;
+                dc.stream_count = 1;
+                dc.streams[0] = {quad_vb.get(), sizeof(PV), 0};
+                dc.index_count = 6;
+                for (int q = 0; q < nquads; ++q) dev->draw(dc);
+            }
+            gfx::gxm::finish_for_tests();
+            times[rep] = (platform::now() - t0) * 1000.0;
+        }
+        std::sort(times, times + 5);
+        return times[2];
+    };
+    const double base_scene_ms = measure_scene_ms(nullptr, nullptr, nullptr, 0, nullptr, 0, false, 0);
+
+    auto run_pair = [&](const char* label, const std::string& vs_src, const std::vector<std::string>& vdefs,
+                        const gfx::ProgramLayout& vlay, const void* vcb, size_t vsz,
+                        const std::string& fs_src, const std::vector<std::string>& fdefs,
+                        const gfx::ProgramLayout& flay, const void* fcb, size_t fsz,
+                        bool prepass_tex, int max_tol, bool do_bench, bool alpha_blend = false, bool zwrite = false) {
+        auto vs_p = load_prog(psp_bytes, psp_idx, gfx::Stage::Vertex, vs_src, vdefs, vlay);
+        auto fs_p = load_prog(psp_bytes, psp_idx, gfx::Stage::Fragment, fs_src, fdefs, flay);
+        auto vs_v = load_prog(vsc_bytes, vsc_idx, gfx::Stage::Vertex, vs_src, vdefs, vlay);
+        auto fs_v = load_prog(vsc_bytes, vsc_idx, gfx::Stage::Fragment, fs_src, fdefs, flay);
+        if (!vs_p || !fs_p || !vs_v || !fs_v) {
+            check(false, std::string("parity ") + label + ": missing program");
+            return;
+        }
+        auto draw_to = [&](gfx::Texture* rt, gfx::Program* vs, gfx::Program* ps, std::vector<uint8_t>& out) {
+            const float bg[4] = {0.125f, 0.25f, 0.375f, 1.0f};
+            const gfx::Sampler smp{gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
+            const gfx::Sampler pt{gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
+            dev->set_render_target(rt, parity_ds.get());
+            dev->set_viewport({0, 0, kS, kS});
+            dev->clear(true, bg, true, 0.0f, false, 0);
+            if (vcb && vsz) dev->set_constants(gfx::Stage::Vertex, 0, vcb, vsz);
+            if (fcb && fsz) dev->set_constants(gfx::Stage::Fragment, 0, fcb, fsz);
+            if (prepass_tex) {
+                dev->set_texture_and_sampler(gfx::Stage::Fragment, 0, norm_rt.get(), 0, pt);
+                dev->set_texture_and_sampler(gfx::Stage::Fragment, 1, dsnap, 1, pt);
+                dev->set_texture_and_sampler(gfx::Stage::Fragment, 2, ssnap, 2, pt);
+                dev->set_texture_and_sampler(gfx::Stage::Fragment, 3, ssnap, 3, pt);
+                dev->set_texture_and_sampler(gfx::Stage::Fragment, 4, ssnap, 4, pt);
+            } else {
+                dev->set_texture_and_sampler(gfx::Stage::Fragment, 0, test_tex.get(), 0, smp);
+                dev->set_texture_and_sampler(gfx::Stage::Fragment, 1, test_tex.get(), 1, smp);
+            }
+            gfx::DrawCall dc;
+            dc.vs = vs;
+            dc.ps = ps;
+            dc.state.ztest = zwrite ? 7 : 8;
+            dc.state.zwrite = zwrite;
+            dc.state.cull = 0;
+            if (alpha_blend) {
+                dc.state.blend.src = 1;
+                dc.state.blend.dst = 10;
+                dc.state.blend.src_alpha = 1;
+                dc.state.blend.dst_alpha = 10;
+            }
+            dc.attribs = quad_at;
+            dc.attrib_count = 4;
+            dc.stream_count = 1;
+            dc.streams[0] = {quad_vb.get(), sizeof(PV), 0};
+            dc.index_count = 6;
+            dev->draw(dc);
+            dev->read_pixels(rt, 0, 0, kS, kS, out);
+        };
+        std::vector<uint8_t> px_p, px_v;
+        draw_to(rt_a.get(), vs_p.get(), fs_p.get(), px_p);
+        draw_to(rt_b.get(), vs_v.get(), fs_v.get(), px_v);
+        int max_d = 0, ch_max[4] = {}, exact = 0, within1 = 0, nonbg = 0;
+        const int total = kS * kS;
+        if (px_p.size() == size_t(total) * 4 && px_v.size() == size_t(total) * 4) {
+            for (int i = 0; i < total; ++i) {
+                int pd = 0;
+                for (int c = 0; c < 4; ++c) {
+                    int d = std::abs(int(px_p[size_t(i) * 4 + c]) - int(px_v[size_t(i) * 4 + c]));
+                    if (d > pd) pd = d;
+                    if (d > ch_max[c]) ch_max[c] = d;
+                }
+                if (pd > max_d) max_d = pd;
+                if (pd == 0) ++exact;
+                if (pd <= 1) ++within1;
+                if (px_p[size_t(i) * 4 + 0] != 32 || px_p[size_t(i) * 4 + 1] != 64 || px_p[size_t(i) * 4 + 2] != 96)
+                    ++nonbg;
+            }
+        } else {
+            max_d = 255;
+        }
+        double ms_p = 0.0, ms_v = 0.0;
+        if (do_bench) {
+            constexpr int kQ = 6;
+            ms_p = (measure_scene_ms(vs_p.get(), fs_p.get(), vcb, vsz, fcb, fsz, prepass_tex, kQ) - base_scene_ms) / kQ;
+            ms_v = (measure_scene_ms(vs_v.get(), fs_v.get(), vcb, vsz, fcb, fsz, prepass_tex, kQ) - base_scene_ms) / kQ;
+        }
+        const int ci = (kS / 2 * kS + kS / 2) * 4;
+        const int c0 = 0;
+        RLOG("parity", "%-26s max=%2d(rgba=%d,%d,%d,%d) exact=%5.1f%% <=1=%5.1f%% drawn=%4d/%d ctr=(%u,%u,%u,%u)/(%u,%u,%u,%u) c0=(%u,%u,%u,%u) | psp2=%.3fms vsc=%.3fms",
+             label, max_d, ch_max[0], ch_max[1], ch_max[2], ch_max[3],
+             100.0 * exact / total, 100.0 * within1 / total, nonbg, total,
+             px_p.size() > size_t(ci + 3) ? px_p[ci] : 0u, px_p.size() > size_t(ci + 3) ? px_p[ci + 1] : 0u,
+             px_p.size() > size_t(ci + 3) ? px_p[ci + 2] : 0u, px_p.size() > size_t(ci + 3) ? px_p[ci + 3] : 0u,
+             px_v.size() > size_t(ci + 3) ? px_v[ci] : 0u, px_v.size() > size_t(ci + 3) ? px_v[ci + 1] : 0u,
+             px_v.size() > size_t(ci + 3) ? px_v[ci + 2] : 0u, px_v.size() > size_t(ci + 3) ? px_v[ci + 3] : 0u,
+             px_p.size() > size_t(c0 + 3) ? px_p[c0] : 0u, px_p.size() > size_t(c0 + 3) ? px_p[c0 + 1] : 0u,
+             px_p.size() > size_t(c0 + 3) ? px_p[c0 + 2] : 0u, px_p.size() > size_t(c0 + 3) ? px_p[c0 + 3] : 0u,
+             ms_p, ms_v);
+        check(max_d <= max_tol && nonbg > 0, std::string("parity ") + label + " (max_diff=" + std::to_string(max_d) + ")");
+    };
+
+    const Matrix4 id = Matrix4::identity();
+    if (const CgProgram* p = find_cg_program("Hidden/BlitCopy", 0, {})) {
+        struct { Matrix4 o2w, vp; Vector4 col; } cb{id, id, {0.8f, 0.9f, 1.0f, 1.0f}};
+        gfx::ProgramLayout vl{{{"unity_ObjectToWorld", 0, 0, 64}, {"unity_MatrixVP", 0, 64, 64}}, {}};
+        gfx::ProgramLayout fl{{{"_Color", 0, 128, 16}}, {{"_MainTex", 0, 0}}};
+        run_pair("Hidden/BlitCopy", p->vertex, {}, vl, &cb, sizeof cb, p->fragment, {"HAS__Color"}, fl, &cb, sizeof cb, false, 1, false);
+    }
+    if (const CgProgram* p = find_cg_program("Sprites/Default", 0, {})) {
+        struct { Matrix4 o2w, vp; Vector4 col, rcol, flip; } cb{id, id, {0.9f, 0.8f, 1.0f, 0.95f}, {1, 1, 0.85f, 1}, {1, 1, 0, 0}};
+        gfx::ProgramLayout vl{{{"unity_ObjectToWorld", 0, 0, 64}, {"unity_MatrixVP", 0, 64, 64},
+                               {"_Color", 0, 128, 16}, {"_RendererColor", 0, 144, 16}, {"_Flip", 0, 160, 8}}, {}};
+        gfx::ProgramLayout fl{{}, {{"_MainTex", 0, 0}}};
+        run_pair("Sprites/Default", p->vertex, {"HAS__Color", "HAS__RendererColor", "HAS__Flip"}, vl, &cb, sizeof cb,
+                 p->fragment, {}, fl, nullptr, 0, false, 2, true);
+    }
+    if (const CgProgram* p = find_cg_program("Sprites/Mask", 0, {})) {
+        struct { Matrix4 o2w, vp; Vector4 col, cut; } cb{id, id, {0.2f, 0.8f, 0.4f, 1.0f}, {0.5f, 0, 0, 0}};
+        gfx::ProgramLayout vl{{{"unity_ObjectToWorld", 0, 0, 64}, {"unity_MatrixVP", 0, 64, 64}}, {}};
+        gfx::ProgramLayout fl{{{"_Color", 0, 128, 16}, {"_Cutoff", 0, 144, 4}}, {{"_MainTex", 0, 0}}};
+        run_pair("Sprites/Mask", p->vertex, {}, vl, &cb, sizeof cb, p->fragment, {"HAS__Color", "HAS__Cutoff"}, fl, &cb, sizeof cb, false, 2, true, false, true);
+    }
+    if (const CgProgram* p = find_cg_program("UI/Default", 0, {})) {
+        struct { Matrix4 o2w, vp, proj; Vector4 scr, col, clip, add; } cb{
+            id, id, id, {64, 64, 0, 0}, {0.9f, 0.95f, 0.85f, 1.0f}, {-0.7f, -0.7f, 0.7f, 0.7f}, {0.05f, 0.02f, 0.0f, 0.0f}};
+        gfx::ProgramLayout vl{{{"unity_ObjectToWorld", 0, 0, 64}, {"unity_MatrixVP", 0, 64, 64},
+                               {"glstate_matrix_projection", 0, 128, 64}, {"_ScreenParams", 0, 192, 16},
+                               {"_Color", 0, 208, 16}, {"_ClipRect", 0, 224, 16}}, {}};
+        gfx::ProgramLayout fl{{{"_ClipRect", 0, 224, 16}, {"_TextureSampleAdd", 0, 240, 16}}, {{"_MainTex", 0, 0}}};
+        run_pair("UI/Default (CLIP+ALPHA)", p->vertex,
+                 {"UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP", "HAS_glstate_matrix_projection", "HAS__ScreenParams", "HAS__Color", "HAS__ClipRect"},
+                 vl, &cb, sizeof cb, p->fragment,
+                 {"UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP", "HAS__ClipRect", "HAS__TextureSampleAdd"},
+                 fl, &cb, sizeof cb, false, 2, true, true, false);
+    }
+    if (const CgProgram* p = find_cg_program("TextMeshPro/Mobile/Distance Field", 0, {})) {
+        struct { Matrix4 o2w, vp, proj; Vector4 scr, face, outc, underc; float outw, outs, udil, usoft, uox, uoy; } cb{
+            id, id, id, {64, 64, 0, 0}, {1, 0.9f, 0.8f, 1}, {0.1f, 0.2f, 0.9f, 1}, {0.05f, 0.05f, 0.05f, 0.8f},
+            0.15f, 0.05f, 0.1f, 0.15f, 0.4f, -0.4f};
+        gfx::ProgramLayout vl{{{"unity_ObjectToWorld", 0, 0, 64}, {"unity_MatrixVP", 0, 64, 64},
+                               {"glstate_matrix_projection", 0, 128, 64}, {"_ScreenParams", 0, 192, 16},
+                               {"_UnderlayOffsetX", 0, 272, 4}, {"_UnderlayOffsetY", 0, 276, 4}}, {}};
+        gfx::ProgramLayout fl{{{"_FaceColor", 0, 208, 16}, {"_OutlineColor", 0, 224, 16}, {"_UnderlayColor", 0, 240, 16},
+                               {"_OutlineWidth", 0, 256, 4}, {"_OutlineSoftness", 0, 260, 4},
+                               {"_UnderlayDilate", 0, 264, 4}, {"_UnderlaySoftness", 0, 268, 4}}, {{"_MainTex", 0, 0}}};
+        run_pair("TMP Mobile SDF (OUT+UND)", p->vertex,
+                 {"OUTLINE_ON", "UNDERLAY_ON", "HAS_glstate_matrix_projection", "HAS__ScreenParams", "HAS__UnderlayOffsetX", "HAS__UnderlayOffsetY"},
+                 vl, &cb, sizeof cb, p->fragment,
+                 {"OUTLINE_ON", "UNDERLAY_ON", "HAS__FaceColor", "HAS__OutlineColor", "HAS__UnderlayColor",
+                  "HAS__OutlineWidth", "HAS__OutlineSoftness", "HAS__UnderlayDilate", "HAS__UnderlaySoftness"},
+                 fl, &cb, sizeof cb, false, 3, true);
+    }
+    if (const CgProgram* p = find_cg_program("Sprites/Diffuse", 1, {})) {
+        struct { Matrix4 o2w, vp, w2l; Vector4 lpos, lcol; } cb{
+            id, id, id, {0.2f, 0.1f, -0.5f, 1.0f}, {1.0f, 0.85f, 0.6f, 1.0f}};
+        gfx::ProgramLayout vl{{{"unity_ObjectToWorld", 0, 0, 64}, {"unity_MatrixVP", 0, 64, 64},
+                               {"unity_WorldToLight", 0, 128, 64}, {"_WorldSpaceLightPos0", 0, 192, 16}}, {}};
+        gfx::ProgramLayout fl{{{"_LightColor0", 0, 208, 16}}, {{"_MainTex", 0, 0}}};
+        run_pair("Sprites/Diffuse Add SPOT", p->vertex, {"SPOT"}, vl, &cb, sizeof cb,
+                 p->fragment, {"SPOT", "HAS__LightColor0"}, fl, &cb, sizeof cb, false, 3, true);
+    }
+    if (const CgProgram* p = find_cg_program("Hidden/PostProcessing/Uber", 0, {})) {
+        struct { Vector4 scr, vcol, vset; float vcen[2]; } cb{
+            {64, 64, 0, 0}, {0.1f, 0.05f, 0.2f, 1.0f}, {1.8f, 2.0f, 1.5f, 1.0f}, {0.5f, 0.5f}};
+        gfx::ProgramLayout vl{{}, {}};
+        gfx::ProgramLayout fl{{{"_ScreenParams", 0, 0, 16}, {"_Vignette_Color", 0, 16, 16},
+                               {"_Vignette_Settings", 0, 32, 16}, {"_Vignette_Center", 0, 48, 8}},
+                              {{"_MainTex", 0, 0}, {"_Vignette_Mask", 1, 1}}};
+        run_pair("PostProcess/Uber VIGNETTE", p->vertex, {}, vl, nullptr, 0, p->fragment,
+                 {"VIGNETTE", "HAS__ScreenParams", "HAS__Vignette_Color", "HAS__Vignette_Settings", "HAS__Vignette_Center"},
+                 fl, &cb, sizeof cb, false, 3, true);
+    }
+    {
+        struct PreCB {
+            Matrix4 clip_to_world, cascade_w2c[4];
+            Vector4 cascade_bias[4], cascade_split[4];
+            Matrix4 spot_w2c;
+            Vector4 spot_bias, point_shadow, cascade_fade, shadow_meta, inv_map_sizes, inv_target_and_point;
+            Vector4 eye, viewport, luminance, pass_meta, light_source, light_color, light_cone;
+        } cb{};
+        cb.clip_to_world = id;
+        cb.cascade_w2c[0] = id;
+        cb.cascade_bias[0] = {0, 0, float(kS), 0};
+        cb.shadow_meta = {1, 0, 0, 0};
+        cb.inv_map_sizes = {1.0f / kS, 1.0f / kS, 1.0f / kS, 1.0f / kS};
+        cb.inv_target_and_point = {1.0f / kS, 1.0f / kS, 1.0f / kS, 1.0f / kS};
+        cb.eye = {0, 10, 0, 0.1f};
+        cb.viewport = {0, 0, float(kS), float(kS)};
+        cb.luminance = {0.22f, 0.707f, 0.071f, 0};
+        cb.pass_meta = {1, 1, 0, 1};
+        cb.light_source = {0, 1, 0, 0};
+        cb.light_color = {1, 0.9f, 0.8f, 0.5f};
+        gfx::ProgramLayout vl{};
+        gfx::ProgramLayout fl{};
+        auto add = [&](const char* nm, size_t off, size_t sz) { fl.constants.push_back({nm, 0, int(off), int(sz)}); };
+        add("clipToWorld", offsetof(PreCB, clip_to_world), sizeof(PreCB::clip_to_world));
+        add("cascadeW2C", offsetof(PreCB, cascade_w2c), sizeof(PreCB::cascade_w2c));
+        add("cascadeBias", offsetof(PreCB, cascade_bias), sizeof(PreCB::cascade_bias));
+        add("cascadeSplit", offsetof(PreCB, cascade_split), sizeof(PreCB::cascade_split));
+        add("spotW2C", offsetof(PreCB, spot_w2c), sizeof(PreCB::spot_w2c));
+        add("spotBias", offsetof(PreCB, spot_bias), sizeof(PreCB::spot_bias));
+        add("pointShadow", offsetof(PreCB, point_shadow), sizeof(PreCB::point_shadow));
+        add("cascadeFade", offsetof(PreCB, cascade_fade), sizeof(PreCB::cascade_fade));
+        add("shadowMeta", offsetof(PreCB, shadow_meta), sizeof(PreCB::shadow_meta));
+        add("invMapSizes", offsetof(PreCB, inv_map_sizes), sizeof(PreCB::inv_map_sizes));
+        add("invTargetAndPoint", offsetof(PreCB, inv_target_and_point), sizeof(PreCB::inv_target_and_point));
+        add("eye", offsetof(PreCB, eye), sizeof(PreCB::eye));
+        add("viewport", offsetof(PreCB, viewport), sizeof(PreCB::viewport));
+        add("luminance", offsetof(PreCB, luminance), sizeof(PreCB::luminance));
+        add("passMeta", offsetof(PreCB, pass_meta), sizeof(PreCB::pass_meta));
+        add("lightSource", offsetof(PreCB, light_source), sizeof(PreCB::light_source));
+        add("lightColor", offsetof(PreCB, light_color), sizeof(PreCB::light_color));
+        add("lightCone", offsetof(PreCB, light_cone), sizeof(PreCB::light_cone));
+        fl.textures = {{"normals", 0, 0}, {"depths", 1, 1}, {"shadowMap", 2, 2}, {"spotMap", 3, 3}, {"pointMap", 4, 4}};
+        // LegacyPrepass RGB (D24S8 depth + D32F shadow + diffuse) is bit-exact; A (pow(nh, 64.25))
+        // differs by up to 6 because vita-shaderc evaluates hv in F32 (matching IEEE-754 ~226.5)
+        // while psp2cgc evaluates Cg half3 hv in FP16 (~231).
+        run_pair("LegacyPrepass Unshadowed", gfx::gxm::kLegacyPrepassVertexCg, {}, vl, nullptr, 0,
+                 gfx::gxm::kLegacyPrepassUnshadowedFragmentCg, {}, fl, &cb, sizeof cb, true, 6, true);
+        run_pair("LegacyPrepass Shadowed", gfx::gxm::kLegacyPrepassVertexCg, {}, vl, nullptr, 0,
+                 gfx::gxm::kLegacyPrepassFragmentCg, {}, fl, &cb, sizeof cb, true, 6, true);
+    }
+}
+
 // The game's Cg programs, if the VPK carries them (tools/vita-engine/build.sh --cg).
 void load_game_cg() {
     SceIoStat st;
@@ -2108,6 +2526,11 @@ int main() {
     RLOG("host", "printf check: %lld %llu %zu %s", (long long)-5, 12345678901ull, size_t(7), "ok");
     log_memory("start");
     gfx::gxm::set_cache_dir(kOut + "/shader-cache");
+    {
+        SceIoStat st{};
+        if (sceIoGetstat("app0:shader-cache.bin", &st) >= 0)
+            gfx::gxm::set_precompiled_cache_dir("app0:shader-cache.bin");
+    }
     if (run_cg_jobs_batch(kOut + "/compile-jobs.bin")) {
         log_close();
         sceKernelExitProcess(0);
@@ -2161,6 +2584,7 @@ int main() {
     probe_depth_shadow(dev);
     probe_paletted(dev);
     probe_builtin_cg(dev);
+    probe_shader_parity(dev);
     load_game_cg();
     input::init();
     probe_touch();

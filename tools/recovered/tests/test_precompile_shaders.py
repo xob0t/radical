@@ -595,6 +595,87 @@ class PrecompileShadersTest(unittest.TestCase):
                 m_probe.assert_called_once()
                 m_v3k.assert_called_once()
 
+    def test_builtin_glsl_catalog_matches_builtin_cg(self):
+        mapping = precomp.builtin_glsl.build_cg_to_glsl_map(precomp.REPO)
+        self.assertGreaterEqual(len(mapping), 60)
+        for (_, _), shader in mapping.items():
+            self.assertTrue(precomp.builtin_glsl.is_glsl_source(shader.source), shader.label)
+
+    def test_vita_shaderc_discovery_and_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            vsc = t / "vita-shaderc.exe"
+            vsc.write_bytes(b"vsc-bin")
+            self.assertEqual(precomp.find_vita_shaderc(vita_shaderc=str(vsc), env={}, config={}), vsc)
+            self.assertEqual(precomp.find_vita_shaderc(env={"RADICAL_VITA_SHADERC": str(vsc)}, config={}), vsc)
+            self.assertEqual(precomp.find_vita_shaderc(env={}, config={"vita_shaderc": str(vsc)}), vsc)
+            self.assertEqual(
+                precomp.resolve_backend("vita-shaderc", vita_shaderc=str(vsc), env={}, config={}),
+                ("vita-shaderc", vsc),
+            )
+            with self.assertRaisesRegex(precomp.PrecompileError, "vita-shaderc not found"):
+                precomp.resolve_backend("vita-shaderc", env={"PATH": ""}, config={})
+
+    def test_compile_with_vita_shaderc_and_hang_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_vsc = t / "vita-shaderc.exe"
+            fake_vsc.write_bytes(b"vsc-v1")
+            mapping = precomp.builtin_glsl.build_cg_to_glsl_map(precomp.REPO)
+            # Pick a real built-in clear vertex Cg source and a raw GLSL fragment source.
+            exporter = precomp.builtin_glsl._load_export_builtin_cg(precomp.REPO)
+            doc = exporter.extract_builtin_cg(precomp.REPO)
+            clear_vs_cg = doc["internal_jobs"]["clear"][0]["source"].encode("utf-8")
+            raw_glsl_fs = b"#version 450\nlayout(location=0) out vec4 c;\nvoid main(){c=vec4(1.0);}\n"
+            jobs = [
+                {"key": 0x1111, "stage": 0, "label": b"<gxm-clear> vertex", "source": clear_vs_cg, "defines": [b"FOO"]},
+                {"key": 0x2222, "stage": 1, "label": b"Custom/Glsl fs", "source": raw_glsl_fs, "defines": []},
+            ]
+            seen_cmds = []
+
+            def ok_run(cmd, capture_output=True, text=True, timeout=None):
+                seen_cmds.append(cmd)
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(make_valid_gxp(param_names=("position",), primary_instrs=2))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            out_dir = t / "cache"
+            with mock.patch.object(subprocess, "run", side_effect=ok_run):
+                precomp.compile_with_vita_shaderc(jobs, out_dir, fake_vsc, jobs=1, quick=True, cg_to_glsl=mapping)
+
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("--quick", seen_cmds[0])
+            self.assertIn("-DFOO", seen_cmds[0])
+            ident = precomp.vita_shaderc_identity(fake_vsc, quick=True)
+            present, missing = precomp.select_missing_jobs(jobs, out_dir, require_identity=ident)
+            self.assertEqual(present, [0x1111, 0x2222])
+            self.assertEqual(missing, [])
+            # Changing mode (quick -> full) invalidates cached entries.
+            present2, missing2 = precomp.select_missing_jobs(
+                jobs, out_dir, require_identity=precomp.vita_shaderc_identity(fake_vsc, quick=False)
+            )
+            self.assertEqual(present2, [])
+            self.assertEqual(len(missing2), 2)
+
+            # GPU-hang warning from vita-shaderc must be refused as a hard error.
+            def hang_warn_run(cmd, capture_output=True, text=True, timeout=None):
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(make_valid_gxp(primary_instrs=2))
+                return subprocess.CompletedProcess(
+                    cmd, 0, "",
+                    "warning: s.frag: a texture is read with automatic level behind a branch, "
+                    "in a program that discards pixels or writes the depth; this has stopped the GPU, textureLod is safer\n",
+                )
+
+            hang_dir = t / "hang-cache"
+            with mock.patch.object(subprocess, "run", side_effect=hang_warn_run):
+                with self.assertRaisesRegex(precomp.PrecompileError, "refused GPU-hang warning"):
+                    precomp.compile_with_vita_shaderc([jobs[1]], hang_dir, fake_vsc, jobs=1, cg_to_glsl=mapping)
+            self.assertFalse((hang_dir / f"{jobs[1]['key']:016x}.gxp").exists())
+
+            # Unmapped custom Cg shader returns a clear error.
+            unmapped = [{"key": 0x3333, "stage": 1, "label": b"Custom/Cg", "source": b"float4 main():COLOR{return 1;}", "defines": []}]
+            with self.assertRaisesRegex(precomp.PrecompileError, "no GLSL 450 source for Cg shader"):
+                precomp.compile_with_vita_shaderc(unmapped, t / "u-cache", fake_vsc, jobs=1, cg_to_glsl=mapping)
+
 
 if __name__ == "__main__":
     unittest.main()

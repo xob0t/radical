@@ -48,8 +48,7 @@ inline std::vector<CameraCopy> camera_copies(const UniformBufferLayout& b, const
         if (!m.f32 || !m.components || m.components > 4 || (m.elements > 1 && m.components != 4) ||
             m.offset >= b.bytes || m.elements > (b.bytes - m.offset) / (4 * m.components)) continue;
         const auto dot = m.name.find('.');
-        if (dot == std::string::npos) continue;
-        const auto field = m.name.substr(dot + 1);
+        const std::string field = dot == std::string::npos ? m.name : m.name.substr(dot + 1);
         for (const auto& c : layout.constants) {
             if (c.name != field || c.slot < 0 || c.slot >= 16 || c.offset < 0 || c.bytes <= 0) continue;
             out.push_back({uint32_t(c.slot), uint32_t(c.offset), m.offset,
