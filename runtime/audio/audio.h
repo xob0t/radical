@@ -186,6 +186,7 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s);
 void route_source(AudioSourceComponent* s);
 // A zero cutoff restores that component filter, if any.
 void set_source_filters(AudioSourceComponent* s, float low_hz, float low_q, float high_hz, float high_q);
+void set_source_three_band_eq(AudioSourceComponent* s, ThreeBandEqParams eq);
 // Flushes a deferred 3D spatial sync (e.g. when a muted or zero-volume playing source becomes audible).
 void sync_source_spatial(AudioSourceComponent* s);
 // Stops any active voice (main and one-shots), cancels queued Play On Awake, and clears spatial motion

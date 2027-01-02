@@ -414,6 +414,7 @@ void start() {
     g.mode = kind;
 
     MixerConfig cfg;
+    cfg.trace_underruns = env_switch("RADICAL_AUDIO_UNDERRUNS", false);
     cfg.rate = 48000;
     if (am.sample_rate > 0) cfg.rate = am.sample_rate;
     if (int r = std::atoi(env("RADICAL_AUDIO_RATE").c_str()); r >= 8000 && r <= 192000) cfg.rate = r;
@@ -1086,6 +1087,7 @@ SourceFilters filters_on(const GameObject* go) {
 }
 
 void sync_filters(AudioSourceComponent* s, SourceFilters next) {
+    next.eq = s->port_filters.eq;
     if (s->port_filters.low_hz > 0) {
         next.low_hz = s->port_filters.low_hz;
         next.low_q = s->port_filters.low_q;
@@ -1098,7 +1100,7 @@ void sync_filters(AudioSourceComponent* s, SourceFilters next) {
     auto& current = s->source.filters;
     if (current.low_hz == next.low_hz && current.high_hz == next.high_hz &&
         current.low_q == next.low_q && current.high_q == next.high_q && current.distortion == next.distortion &&
-        current.low_after == next.low_after && current.high_after == next.high_after) return;
+        current.low_after == next.low_after && current.high_after == next.high_after && current.eq == next.eq) return;
     current = next;
     if (g.mixer && (s->source.paused || g.mixer->is_playing(s->source))) g.mixer->update_params(s->source);
 }
@@ -1738,6 +1740,12 @@ void set_source_filters(AudioSourceComponent* s, float low_hz, float low_q, floa
     sync_filters(s, filters_on(s->game_object));
 }
 
+void set_source_three_band_eq(AudioSourceComponent* s, ThreeBandEqParams eq) {
+    if (!s) return;
+    s->port_filters.eq = eq;
+    sync_filters(s, filters_on(s->game_object));
+}
+
 void route_source(AudioSourceComponent* s) {
     if (!s || !g.mixer) return;
     add_active_source(s);
@@ -2271,6 +2279,25 @@ void log_starts(const Mixer& m) {
              r.start_cached ? "its start in memory" : r.clip_ready ? "clip read, its start not in memory" : "clip not read");
 }
 
+void log_underruns(const Mixer& m) {
+    if (!m.config().trace_underruns) return;
+    const auto& rows = m.underrun_records();
+    const auto& starts = m.start_records();
+    RLOG("audio", "stream underruns: recorded=%zu dropped=%llu", rows.size(),
+         (unsigned long long)(m.stats().underruns.load() - rows.size()));
+    for (const auto& r : rows) {
+        const char* clip = r.start ? starts[r.start - 1].clip_name.c_str() : "<unrecorded>";
+        const char* owner = r.mixer_fills ? "mixer" : r.owner == Stream::Owner::MemWorker ? "memory" : "streamer";
+        RLOG("audio", "stream underrun: dsp_frame=%lld dspTime=%.6f voice=%llu start=%u clip='%s' owner=%s "
+             "rate=%d cursor=%lld missing_delta=%lld missing=%lld ring=%zu/%zu bus=%d dry_gain=%.7g "
+             "seek=%u stream_start=%lld last_resync_dsp=%lld resync_available=%zu",
+             (long long)r.dsp_frame, double(r.dsp_frame) / m.rate(), (unsigned long long)r.voice, r.start, clip, owner,
+             r.clip_rate, (long long)r.cursor, (long long)r.missing_delta, (long long)r.missing,
+             r.available, r.capacity, r.bus, r.dry_gain, r.seek, (long long)r.stream_start, (long long)r.last_resync_dsp,
+             r.resync_available);
+    }
+}
+
 }  // namespace
 
 void set_fail_output_thread_start_for_tests(bool fail) {
@@ -2285,6 +2312,7 @@ void shutdown() {
         if (g.output) g.output->close();
         g.mixer->collect();
         log_starts(*g.mixer);
+        log_underruns(*g.mixer);
         const Mixer::PrimeStats ps = g.mixer->prime_stats();
         if (ps.queued || !g_prime_backlog.empty())
             RLOG("audio", "primes: %llu queued, %llu primed (their start kept), %llu left for their first play (no room for "

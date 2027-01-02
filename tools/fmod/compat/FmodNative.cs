@@ -413,7 +413,7 @@ namespace Radical.Fmod
             return id.data2 == ParameterTag && index >= 0 && index < FmodRuntime.Data.parameters.Length ? index : -1;
         }
 
-        static int WriteParameter(int index, IntPtr address)
+        static int WriteParameter(int index, IntPtr address, bool readOnly = false)
         {
             if (address == IntPtr.Zero) return ERR_INVALID_PARAM;
             if (index < 0) return ERR_EVENT_NOTFOUND;
@@ -423,6 +423,7 @@ namespace Radical.Fmod
             FmodParameterId pid = new FmodParameterId { data1 = (uint)(index + 1), data2 = ParameterTag };
             int ptype = data.distance ? 1 : 0;
             uint pflags = (data.global ? 4u : 0u) | (data.discrete ? 8u : 0u) | (data.labeled ? 0x10u : 0u) | (data.distance ? 3u : 0u);
+            if (readOnly) pflags |= 1u;
             if (FmodConfig.AbiVersion == FmodAbiVersion.V201)
             {
                 *(FmodParameterDescription201*)address = new FmodParameterDescription201
@@ -776,6 +777,7 @@ namespace Radical.Fmod
             if (FmodRuntime.Globals[index] != clamped)
             {
                 FmodRuntime.Globals[index] = clamped;
+                if (FmodRuntime.MixerParameters[index]) FmodRuntime.BusesDirty = true;
                 FmodRuntime.StateRevision++;
             }
             return OK;
@@ -968,12 +970,31 @@ namespace Radical.Fmod
             return ev != null ? OK : ERR_INVALID_HANDLE;
         }
 
+        // A global is writable through System, but read-only on an event instance.
+        // A local can be driven on one event and writable on another.
+        static bool EventParameterReadOnly(FmodEvent ev, int slot)
+        {
+            FmodParameterData data = FmodRuntime.Data.parameters[ev.Data.parameters[slot]];
+            if (data.global || data.distance) return true;
+            FmodParameterLinkData[] links = ev.Data.parameterLinks;
+            if (links != null)
+                for (int i = 0; i < links.Length; i++)
+                    if (links[i] != null && links[i].target == slot) return true;
+            return false;
+        }
+
+        static int WriteEventParameter(FmodEvent ev, int slot, IntPtr address)
+        {
+            if (slot < 0) return ERR_EVENT_NOTFOUND;
+            return WriteParameter(ev.Data.parameters[slot], address, EventParameterReadOnly(ev, slot));
+        }
+
         public static int FMOD_Studio_EventDescription_GetParameterDescriptionByIndex(IntPtr eventdescription, int index, IntPtr parameter)
         {
             FmodEvent ev = EventOf(eventdescription);
             if (ev == null) return ERR_INVALID_HANDLE;
             if (index < 0 || index >= ev.Data.parameters.Length) return ERR_INVALID_PARAM;
-            return WriteParameter(ev.Data.parameters[index], parameter);
+            return WriteEventParameter(ev, index, parameter);
         }
 
         static int EventParameter(FmodEvent ev, string name)
@@ -1018,7 +1039,7 @@ namespace Radical.Fmod
             FmodEvent ev = EventOf(eventdescription);
             if (ev == null) return ERR_INVALID_HANDLE;
             int slot = EventParameter(ev, name ?? "");
-            return WriteParameter(slot >= 0 ? ev.Data.parameters[slot] : -1, parameter);
+            return WriteEventParameter(ev, slot, parameter);
         }
 
         public static int FMOD_Studio_EventDescription_GetParameterDescriptionByID(IntPtr eventdescription, IntPtr id, IntPtr parameter)
@@ -1026,7 +1047,7 @@ namespace Radical.Fmod
             FmodEvent ev = EventOf(eventdescription);
             if (ev == null) return ERR_INVALID_HANDLE;
             int index = ParameterIndex(id);
-            return WriteParameter(index >= 0 && Array.IndexOf(ev.Data.parameters, index) >= 0 ? index : -1, parameter);
+            return WriteEventParameter(ev, index >= 0 ? Array.IndexOf(ev.Data.parameters, index) : -1, parameter);
         }
 
         static int Label(int index, int labelindex, IntPtr label, int size, out int retrieved)
@@ -1525,6 +1546,7 @@ namespace Radical.Fmod
             if (instance == null) return ERR_INVALID_HANDLE;
             int slot = EventParameter(instance.Event, name ?? "");
             if (slot < 0) return ERR_EVENT_NOTFOUND;
+            if (EventParameterReadOnly(instance.Event, slot)) return ERR_INVALID_PARAM;
             instance.SetParameter(slot, value);
             return OK;
         }
@@ -1540,6 +1562,7 @@ namespace Radical.Fmod
             if (instance == null) return ERR_INVALID_HANDLE;
             int slot = EventParameter(instance.Event, name ?? "");
             if (slot < 0) return ERR_EVENT_NOTFOUND;
+            if (EventParameterReadOnly(instance.Event, slot)) return ERR_INVALID_PARAM;
             instance.SetParameter(slot, LabelValue(instance.Event.Data.parameters[slot], label));
             return OK;
         }
@@ -1561,7 +1584,8 @@ namespace Radical.Fmod
             if (instance == null) return ERR_INVALID_HANDLE;
             int index = ParameterIndex(id);
             int slot = instance.SlotOf(index);
-            if (slot < 0) return index >= 0 && FmodRuntime.Data.parameters[index].global ? SetGlobal(index, value) : ERR_EVENT_NOTFOUND;
+            if (slot < 0) return ERR_EVENT_NOTFOUND;
+            if (EventParameterReadOnly(instance.Event, slot)) return ERR_INVALID_PARAM;
             instance.SetParameter(slot, value);
             return OK;
         }
@@ -1578,6 +1602,7 @@ namespace Radical.Fmod
             int index = ParameterIndex(id);
             int slot = instance.SlotOf(index);
             if (slot < 0) return ERR_EVENT_NOTFOUND;
+            if (EventParameterReadOnly(instance.Event, slot)) return ERR_INVALID_PARAM;
             instance.SetParameter(slot, LabelValue(index, label));
             return OK;
         }

@@ -77,6 +77,7 @@
 
 #include "audio/clip.h"
 #include "audio/reverb.h"
+#include "audio/three_band_eq.h"
 #include "core/native_thread.h"
 #include "core/mutex.h"
 
@@ -282,7 +283,10 @@ public:
     // Mixer thread: request the owning worker to re-seek the decoder back to `target_frame` (lock-free,
     // zero allocations) if a concurrent pitch drop or pause caused the initial worker seek to overshoot
     // or a virtualized worker-backed voice is promoted back to real.
-    void request_reseek(int64_t target_frame, int64_t total_missed);
+    // A promoted voice gives the worker its current source-frame consumption per DSP block.
+    // A correction to an ordinary open leaves this zero.
+    void request_reseek(int64_t target_frame, int64_t total_missed, uint32_t resume_block = 0);
+    uint32_t resume_block() const { return resume_block_.load(std::memory_order_relaxed); }
     // Mixer thread: advance the pending reseek target while `state_ == kReseeking` so a worker that
     // has not started reseek_on_worker() yet seeks directly to the latest DSP position.
     void update_reseek_target(int64_t target_frame) { reseek_frame_.store(target_frame, std::memory_order_release); }
@@ -379,6 +383,7 @@ private:
     std::atomic<int64_t> catch_up_skipped_{0};
     std::atomic<int64_t> reseek_frame_{-1};
     std::atomic<int64_t> reseek_skipped_{0};
+    std::atomic<uint32_t> resume_block_{0};
     std::atomic<bool> prefill_skipped_{false};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
@@ -416,6 +421,7 @@ struct SourceFilters {
     float low_q = 1, high_q = 1;
     float distortion = 0;
     bool low_after = false, high_after = false;  // relative to the distortion component
+    ThreeBandEqParams eq;
 };
 
 // Listener-relative lateral directions of the two input channels after spread.
@@ -471,6 +477,7 @@ struct MixerConfig {
     int worker_idle_ms = 4;    // max idle sleep before streamer/mem_worker re-scan (ms)
     // Bus reverbs (reverb.h) off: their dry level only, no tail. RADICAL_AUDIO_REVERB=off; the PS Vita's default.
     bool reverbs_off = false;
+    bool trace_underruns = false;  // retain bounded per-voice diagnostics until shutdown
 };
 
 class Mixer {
@@ -685,6 +692,27 @@ public:
     // Delays the ring dropped (their records sounded, delay unknown), and plays past the records' cap (none kept).
     uint64_t start_delays_lost() const { return start_lost_.load(std::memory_order_relaxed); }
     uint64_t starts_unrecorded() const { return starts_unrecorded_; }
+
+    // Mixer thread writes only. Read after render has stopped. The start index resolves the clip
+    // name on the main thread even after the voice and clip have been released.
+    struct UnderrunRecord {
+        int64_t dsp_frame;  // block start in mixer frames
+        uint64_t voice;     // arrival sequence, distinct even for repeated plays of the same clip
+        uint32_t start;     // 1-based StartRecord, zero past the start record cap
+        uint32_t seek;
+        int64_t last_resync_dsp;  // mixer frame of last worker promotion on this stream, -1 if none
+        size_t resync_available;  // clip frames after promotion catch-up, before the first resumed pull
+        int64_t stream_start, cursor;
+        int64_t missing_delta, missing;  // net increase and outstanding skipped input, in clip frames
+        size_t available, capacity;       // ring snapshot after mixing the voice
+        int clip_rate, bus;
+        float dry_gain;  // target through parent faders and listener, excluding pan, ramps, sends and DSP
+        Stream::Owner owner;
+        bool mixer_fills;
+    };
+    static constexpr size_t kMaxUnderrunRecords = 256;
+    const std::vector<UnderrunRecord>& underrun_records() const { return underrun_records_; }
+
     // Tests: a lower cap than kMaxStartRecords.
     void set_start_record_cap(size_t n) { start_record_cap_ = std::min(n, kMaxStartRecords); }
     // Tests: hooks to deterministically exercise worker handoff and mem_worker_ start failures.
@@ -756,6 +784,7 @@ private:
                                         bool* decode_flag = nullptr, bool start_silent = false);
     void mix_block(float* out);
     void mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bool routed);
+    void note_underrun(const Voice& v, int64_t now, int64_t missing_before, float volume, bool routed);
     void mix_distorted(Voice& first, float* dst, int64_t now, int n, bool routed);
     void process_buses(float* out, int n);
     // Source pitch including Doppler, times its buses up the chain, at most kMaxVoicePitch (mixer thread).
@@ -947,6 +976,7 @@ private:
     // Start records (main thread), and the delays the mixer thread hands back for them (a ring it writes, collect()
     // reads; a full ring drops the figure, so the mixer never waits).
     std::vector<StartRecord> start_records_;
+    std::vector<UnderrunRecord> underrun_records_;
     size_t start_record_cap_ = kMaxStartRecords;
     uint64_t starts_unrecorded_ = 0;  // plays past the cap (main thread)
     std::atomic<uint32_t> start_sounded_[kMaxStartRecords / 32] = {};  // a bit a record (mixer thread sets)

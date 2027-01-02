@@ -53,6 +53,10 @@ namespace Radical
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void SetSourceFilters(AudioSource source, float lowHz, float lowQ, float highHz, float highQ);
 
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern void SetSourceThreeBandEq(
+            AudioSource source, float lowDb, float midDb, float highDb, float lowHz, float highHz, int slope);
+
         // FMOD's SFX Reverb on a bus: its 13 parameters in FMOD's order and units.
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void AddBusReverb(
@@ -88,6 +92,23 @@ namespace Radical
 
 namespace Radical.Fmod
 {
+    // Each source has one filter of each kind. Keep the stricter cutoff and
+    // its resonance when combining event filters with the mixer hierarchy.
+    struct FmodFilters
+    {
+        internal float LowHz, LowQ, HighHz, HighQ;
+
+        internal void IncludeLow(float hz, float q)
+        {
+            if (hz > 0f && (LowHz == 0f || hz < LowHz)) { LowHz = hz; LowQ = q; }
+        }
+
+        internal void IncludeHigh(float hz, float q)
+        {
+            if (hz > HighHz) { HighHz = hz; HighQ = q; }
+        }
+    }
+
     sealed class FmodBus
     {
         internal FmodBusData Data;
@@ -97,6 +118,8 @@ namespace Radical.Fmod
         internal float Vca = 1f;
         internal bool Paused, Muted;
         internal float SnapshotDb;
+        internal float SnapshotLowHz, SnapshotHighHz;
+        internal FmodFilters Filters;
         internal float OwnGain = 1f;
         internal float Gain;
         internal bool ChainPaused;
@@ -161,12 +184,15 @@ namespace Radical.Fmod
         internal int Placement;
         internal int Occurrence;
         internal int LeafInstrument = -1;
+        internal int LoopCount;
+        internal double OriginOffset;
         internal int Trim;
         internal float StartOffset;
         internal int TrackDynamics = -1;
         internal int BusId;
         internal float BusInputScale = 1f;
         internal float LowHz, HighHz, LowQ = 1f, HighQ = 1f;
+        internal FmodThreeBandEqData ThreeBandEq;
         internal bool Stream;
         internal bool EnvStream;
         internal bool Sync;
@@ -352,6 +378,7 @@ namespace Radical.Fmod
         internal static FmodEvent[] Events = new FmodEvent[0];
         internal static FmodBus[] Buses = new FmodBus[0];
         internal static float[] Globals = new float[0];
+        internal static bool[] MixerParameters = new bool[0];
         internal static float[] VcaVolumes = new float[0];
         static AudioClip[] clips = new AudioClip[0];
         static readonly List<FmodInstance> updating = new List<FmodInstance>();
@@ -406,6 +433,8 @@ namespace Radical.Fmod
         internal static Action<int, bool> TestClearBusEffectsSink = null;
         internal static Action<int, int, float, float> TestSetBusSink = null;
         internal static Action<AudioSource, int, float> TestSetSourceBusSink = null;
+        internal static Action<AudioSource, float, float, float, float> TestSetSourceFiltersSink = null;
+        internal static Action<AudioSource, FmodThreeBandEqData> TestSetSourceThreeBandEqSink = null;
         internal static Func<int, int, float, bool> TestSetBusSendSink = null;
 
         static bool DetectBusDsp()
@@ -941,10 +970,30 @@ namespace Radical.Fmod
             }
         }
 
+        // Placement EQ is immutable. Only write it when a pooled source changes tracks.
+        internal static void EqualizeVoice(FmodVoice voice, FmodThreeBandEqData eq)
+        {
+            if (voice.ThreeBandEq == eq || voice.Source == null) return;
+            if (TestSetSourceThreeBandEqSink != null) TestSetSourceThreeBandEqSink(voice.Source, eq);
+            else ApplyVoiceEq(voice.Source, eq);
+            voice.ThreeBandEq = eq;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void ApplyVoiceEq(AudioSource source, FmodThreeBandEqData eq)
+        {
+            if (eq == null) Radical.Audio.SetSourceThreeBandEq(source, 0f, 0f, 0f, 0f, 0f, 0);
+            else Radical.Audio.SetSourceThreeBandEq(source, eq.lowDb, eq.midDb, eq.highDb, eq.lowHz, eq.highHz, eq.slope);
+        }
+
         internal static void FilterVoice(FmodVoice voice, float lowHz, float lowQ, float highHz, float highQ)
         {
             if (voice.LowHz == lowHz && voice.HighHz == highHz && voice.LowQ == lowQ && voice.HighQ == highQ) return;
-            if (voice.Source != null) ApplyVoiceFilters(voice.Source, lowHz, lowQ, highHz, highQ);
+            if (voice.Source != null)
+            {
+                if (TestSetSourceFiltersSink != null) TestSetSourceFiltersSink(voice.Source, lowHz, lowQ, highHz, highQ);
+                else ApplyVoiceFilters(voice.Source, lowHz, lowQ, highHz, highQ);
+            }
             voice.LowHz = lowHz;
             voice.HighHz = highHz;
             voice.LowQ = lowQ;
@@ -1049,9 +1098,14 @@ namespace Radical.Fmod
             parsed = FmodJson.Normalize(parsed);
             AudioClip[] newClips = new AudioClip[parsed.clips.Length];
             FmodBus[] newBuses = new FmodBus[parsed.buses.Length];
+            MixerParameters = new bool[parsed.parameters.Length];
             for (int i = 0; i < newBuses.Length; i++)
             {
                 var bus = new FmodBus { Data = parsed.buses[i], Index = i };
+                foreach (FmodAutomationData curve in bus.Data.automation)
+                    if (curve != null && curve.parameter >= 0 && curve.parameter < MixerParameters.Length &&
+                        parsed.parameters[curve.parameter].global)
+                        MixerParameters[curve.parameter] = true;
                 if (bus.Data.parent >= 0 && bus.Data.parent < i) bus.Parent = newBuses[bus.Data.parent];
                 ClassifyBus(bus);
                 newBuses[i] = bus;
@@ -1106,18 +1160,8 @@ namespace Radical.Fmod
                 {
                     FmodPlacementData pl = ev.placements[p];
                     if (pl == null || pl.instrument < 0 || pl.instrument >= data.instruments.Length) continue;
-                    FmodInstrumentData inst = data.instruments[pl.instrument];
-                    if (inst == null) continue;
-                    float leafDb = 0f;
-                    if (inst.children != null)
-                    {
-                        for (int c = 0; c < inst.children.Length; c++)
-                        {
-                            int ci = inst.children[c];
-                            if (ci >= 0 && ci < data.instruments.Length && data.instruments[ci] != null && data.instruments[ci].volume > leafDb)
-                                leafDb = data.instruments[ci].volume;
-                        }
-                    }
+                    bool allStream;
+                    float instrumentDb = EstimateInstrumentDb(data, pl.instrument, out allStream);
                     float autoDb = 0f;
                     if (pl.automation != null && ev.automation != null)
                     {
@@ -1133,7 +1177,7 @@ namespace Radical.Fmod
                             autoDb += curveMax;
                         }
                     }
-                    float db = ev.volume + pl.volume + inst.volume + leafDb + autoDb;
+                    float db = ev.volume + pl.volume + instrumentDb + autoDb;
                     if (db > maxDb) maxDb = db;
                 }
             }
@@ -1203,7 +1247,6 @@ namespace Radical.Fmod
             FmodEventData data = ev.Data;
             if (data == null) return;
             FmodInstrumentData[] insts = Data != null ? Data.instruments : null;
-            FmodClipData[] allClips = Data != null ? Data.clips : null;
             int timelineCount = 0;
             bool hasRevivable = false;
             bool allStream = true;
@@ -1214,7 +1257,7 @@ namespace Radical.Fmod
                     FmodPlacementData p = data.placements[i];
                     if (p.sheet) ev.HasSheets = true;
                     else timelineCount++;
-                    if (insts != null && p.instrument >= 0 && p.instrument < insts.Length)
+                    if (insts != null && p.instrument >= 0 && p.instrument < insts.Length && insts[p.instrument] != null)
                     {
                         FmodInstrumentData inst = insts[p.instrument];
                         int kind = inst.kind;
@@ -1223,10 +1266,10 @@ namespace Radical.Fmod
                         else if (kind <= 1)
                         {
                             hasRevivable = true;
-                            if (allStream && !InstrumentAlwaysStreams(inst, insts, allClips))
-                                allStream = false;
+                            if (allStream) EstimateInstrumentDb(Data, p.instrument, out allStream);
                         }
                     }
+                    else allStream = false;
                 }
             }
             ev.HasTimelinePlacements = timelineCount > 0;
@@ -1247,19 +1290,41 @@ namespace Radical.Fmod
             }
         }
 
-        static bool InstrumentAlwaysStreams(FmodInstrumentData inst, FmodInstrumentData[] insts, FmodClipData[] allClips)
+        // Scheduler scratch. Track only ancestors so a shared leaf counts under every
+        // parent, without allocating a visited set or advancing Pick's sequence/RNG.
+        static readonly int[] estimatePath = new int[MaxSelectorDepth];
+
+        internal static float EstimateInstrumentDb(FmodData data, int index, out bool allStream, int depth = 0)
         {
-            if (inst == null || allClips == null) return false;
-            if (inst.clip >= 0) return inst.clip < allClips.Length && allClips[inst.clip].stream;
-            if (inst.children == null || inst.children.Length == 0) return false;
+            allStream = false;
+            if (index < 0 || index >= data.instruments.Length) return float.NegativeInfinity;
+            FmodInstrumentData inst = data.instruments[index];
+            if (inst == null) return float.NegativeInfinity;
+            if (inst.children == null || inst.children.Length == 0)
+            {
+                // Event and snapshot placements have their own gain but no clip.
+                if (depth == 0 && inst.kind >= 3) return inst.volume;
+                if (inst.clip < 0 || data.clips == null || inst.clip >= data.clips.Length)
+                    return float.NegativeInfinity;
+                FmodClipData clip = data.clips[inst.clip];
+                if (clip == null) return float.NegativeInfinity;
+                allStream = clip.stream;
+                return inst.volume - (clip.channels == 1 ? 3.0103f : 0f);
+            }
+            if (depth >= MaxSelectorDepth) return float.NegativeInfinity;
+            for (int i = 0; i < depth; i++)
+                if (estimatePath[i] == index) return float.NegativeInfinity;
+            estimatePath[depth] = index;
+            float best = float.NegativeInfinity;
+            allStream = true;
             for (int c = 0; c < inst.children.Length; c++)
             {
-                int ci = inst.children[c];
-                if (ci < 0 || ci >= insts.Length) return false;
-                int clipIdx = insts[ci].clip;
-                if (clipIdx < 0 || clipIdx >= allClips.Length || !allClips[clipIdx].stream) return false;
+                bool childStreams;
+                float db = EstimateInstrumentDb(data, inst.children[c], out childStreams, depth + 1);
+                allStream &= childStreams;
+                if (db > best) best = db;
             }
-            return true;
+            return inst.volume + best;
         }
 
         static double[] BuildTimelineEdges(FmodPlacementData[] placements, int timelineCount)
@@ -1363,24 +1428,8 @@ namespace Radical.Fmod
             if (pl == null || Data == null || Data.instruments == null ||
                 pl.instrument < 0 || pl.instrument >= Data.instruments.Length)
                 return float.NegativeInfinity;
-            FmodInstrumentData inst = Data.instruments[pl.instrument];
-            if (inst == null) return float.NegativeInfinity;
-            float leafDb = 0f;
-            if (inst.children != null && inst.children.Length > 0)
-            {
-                float best = float.NegativeInfinity;
-                for (int c = 0; c < inst.children.Length; c++)
-                {
-                    int ci = inst.children[c];
-                    if (ci >= 0 && ci < Data.instruments.Length && Data.instruments[ci] != null && Data.instruments[ci].volume > best)
-                        best = Data.instruments[ci].volume;
-                }
-                if (best > float.NegativeInfinity) leafDb = best;
-            }
-            float db = pl.volume + inst.volume + leafDb;
-            if (inst.clip >= 0 && Data.clips != null && inst.clip < Data.clips.Length && Data.clips[inst.clip].channels == 1)
-                db -= 3.0103f;
-            return db;
+            bool allStream;
+            return pl.volume + EstimateInstrumentDb(Data, pl.instrument, out allStream);
         }
 
         static int[] BuildPlacementOrder(FmodEvent ev)
@@ -1447,6 +1496,8 @@ namespace Radical.Fmod
             return maxInst > 0 ? maxInst : 0;
         }
 
+        internal const int MaxSelectorDepth = 32;
+
         static bool CollectClips(FmodEvent ev, List<int> found, HashSet<int> seen, int depth)
         {
             if (depth > 4) return false;
@@ -1456,18 +1507,26 @@ namespace Radical.Fmod
             return anyStream;
         }
 
-        static bool CollectInstrument(FmodInstrumentData instrument, List<int> found, HashSet<int> seen, int depth)
+        static bool CollectInstrument(FmodInstrumentData instrument, List<int> found, HashSet<int> seen, int depth,
+                                      int selectorDepth = 0, HashSet<int> visited = null)
         {
+            if (instrument == null) return false;
             bool anyStream = false;
             if (instrument.clip >= 0 && Data != null && Data.clips != null && instrument.clip < Data.clips.Length)
             {
                 if (seen.Add(instrument.clip)) found.Add(instrument.clip);
                 anyStream |= Data.clips[instrument.clip].stream;
             }
-            if (instrument.children != null)
+            if (instrument.children != null && instrument.children.Length > 0 && selectorDepth < MaxSelectorDepth)
+            {
+                // Keep the visited set local to one placement. Sharing it between
+                // placements would undercount their independent stream demand.
+                if (visited == null) visited = new HashSet<int>();
                 foreach (int child in instrument.children)
-                    anyStream |= CollectInstrument(Data.instruments[child], found, seen, depth);
-            if (instrument.kind == 3 && instrument.@event >= 0)
+                    if (child >= 0 && child < Data.instruments.Length && visited.Add(child))
+                        anyStream |= CollectInstrument(Data.instruments[child], found, seen, depth, selectorDepth + 1, visited);
+            }
+            if (instrument.kind == 3 && instrument.@event >= 0 && instrument.@event < Events.Length)
                 anyStream |= CollectClips(Events[instrument.@event], found, seen, depth + 1);
             return anyStream;
         }
@@ -1849,6 +1908,7 @@ namespace Radical.Fmod
             if (!usedVoices.Remove(voice)) return;
             if (voice.Source != null) voice.Source.Stop();
             FilterVoice(voice, 0f, 1f, 0f, 1f);
+            EqualizeVoice(voice, null);
             RouteVoice(voice, 0, 1f);
             voice.TrackDynamics = -1;
             voice.Occurrence = 0;
@@ -1898,7 +1958,19 @@ namespace Radical.Fmod
             {
                 FmodBus b = Buses[i];
                 b.SnapshotDb = b.Data.volume;
+                b.SnapshotLowHz = b.Data.lowPass == null ? 0f : b.Data.lowPass.cutoff;
+                b.SnapshotHighHz = b.Data.highPass == null ? 0f : b.Data.highPass.cutoff;
                 b.Vca = 1f;
+                if (b.Data.automation == null) continue;
+                foreach (FmodAutomationData curve in b.Data.automation)
+                {
+                    if (curve == null || curve.parameter < 0 || curve.parameter >= Globals.Length || !MixerParameters[curve.parameter] ||
+                        curve.x == null || curve.y == null || curve.x.Length == 0 || curve.x.Length != curve.y.Length) continue;
+                    float value = FmodInstance.Evaluate(curve, Globals[curve.parameter]);
+                    if (curve.property == 0) b.SnapshotDb = value;
+                    else if (curve.property == MixLowPass) b.SnapshotLowHz = value;
+                    else if (curve.property == MixHighPass) b.SnapshotHighHz = value;
+                }
             }
             for (int i = 0; i < fxBuses.Length; i++)
             {
@@ -1924,6 +1996,8 @@ namespace Radical.Fmod
                     FmodBus bus = Buses[use.Data.buses[i]];
                     float value = use.Data.values[i];
                     if (prop == 0) bus.SnapshotDb += (value - bus.SnapshotDb) * t;
+                    else if (prop == MixLowPass) bus.SnapshotLowHz += (value - bus.SnapshotLowHz) * t;
+                    else if (prop == MixHighPass) bus.SnapshotHighHz += (value - bus.SnapshotHighHz) * t;
                     else if (prop >= SnapSend)
                     {
                         float[] sends = bus.Data.sends;
@@ -1950,6 +2024,17 @@ namespace Radical.Fmod
                 float own = bus.Muted ? 0f : Decibels(bus.SnapshotDb) * bus.Fader * bus.Vca;
                 float newGain = (bus.Parent != null ? bus.Parent.Gain : 1f) * own;
                 bool newPaused = bus.Paused || (bus.Parent != null && bus.Parent.ChainPaused);
+                FmodFilters filters = bus.Parent != null ? bus.Parent.Filters : new FmodFilters();
+                // The fully open, unresonant mixer low-pass is the normal bypass state.
+                if (bus.Data.lowPass != null && (bus.SnapshotLowHz < 22000f || bus.Data.lowPass.resonance > 1f))
+                    filters.IncludeLow(bus.SnapshotLowHz, bus.Data.lowPass.resonance);
+                if (bus.Data.highPass != null) filters.IncludeHigh(bus.SnapshotHighHz, bus.Data.highPass.resonance);
+                if (filters.LowHz != bus.Filters.LowHz || filters.HighHz != bus.Filters.HighHz ||
+                    filters.LowQ != bus.Filters.LowQ || filters.HighQ != bus.Filters.HighQ)
+                {
+                    bus.Filters = filters;
+                    stateChanged = true;
+                }
                 if (bus.MixerBusId > 0)
                 {
                     float gainToParent = bus.Parent != null
@@ -1996,7 +2081,7 @@ namespace Radical.Fmod
             if (busDspAvailable) UpdateEffects();
         }
 
-        const int SnapReverb = 1000, SnapSend = 2000;
+        const int MixLowPass = 2, MixHighPass = 3, SnapReverb = 1000, SnapSend = 2000;
 
         internal static bool BusContains(FmodBus outer, FmodBus bus)
         {

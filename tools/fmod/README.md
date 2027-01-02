@@ -53,6 +53,12 @@ data, notes, project = fr.write_events_json(
 )
 ```
 
+### Three-band track EQ
+
+`placements[].threeBandEq` carries one static track EQ per voice. The exporter follows the instrument's track and parent groups up to the event master. The fields are `lowDb`, `midDb`, `highDb`, `lowHz`, `highHz` and `slope` (0, 1 or 2 for 12, 24 or 48 dB/octave). Missing or null EQ leaves the voice dry. Bypassed and flat EQs need no entry.
+
+The mixer processes source EQ before track buses. The exporter therefore omits EQ that follows an active compressor, limiter, distortion or send anywhere along that track chain. It also omits EQ on nested event instruments because the child event allocates its own voices. The child's own placement EQ still applies. The exporter's `notes` count each affected placement once by reason, including controlled or modulated EQ, malformed settings and multiple active EQs. Event master EQ remains unsupported.
+
 ## Referencing `tools/fmod` in `game-pack.json`
 
 Ports resolve shared Radical paths relative to the Radical repo root (or pass them via a thin port-local wrapper).

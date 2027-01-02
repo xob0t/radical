@@ -196,9 +196,10 @@ void Stream::configure_catch_up(double due_frame, double pitch, bool scheduled, 
     catch_up_due_.store(due_frame, std::memory_order_release);
 }
 
-void Stream::request_reseek(int64_t target_frame, int64_t total_missed) {
+void Stream::request_reseek(int64_t target_frame, int64_t total_missed, uint32_t resume_block) {
     reseek_frame_.store(target_frame, std::memory_order_relaxed);
     reseek_skipped_.store(total_missed, std::memory_order_relaxed);
+    resume_block_.store(resume_block, std::memory_order_relaxed);
     state_.store(kReseeking, std::memory_order_release);
 }
 
@@ -745,8 +746,13 @@ namespace {
 struct VoiceFilters {
     SourceFilters params;
     samples::FilterStage low1, low2, high;
+    std::optional<ThreeBandEq> eq;
 
     void configure(const SourceFilters& p, int rate) {
+        if (!(p.eq == params.eq)) {
+            if (p.eq.low_hz) eq.emplace(p.eq, rate);
+            else eq.reset();
+        }
         auto tangent = [rate](float hz) {
             return std::tan(3.14159265f * std::min(hz / float(rate), 0.499f));
         };
@@ -767,6 +773,7 @@ struct VoiceFilters {
     }
 
     void process(float& l, float& r, bool after = false) {
+        if (!after && eq) eq->process(l, r);
         if (params.low_hz && params.low_after == after) {
             low1.process(l, r, false);
             low2.process(l, r, false);
@@ -841,6 +848,8 @@ struct Mixer::Voice {
     bool waited_for_open = false;  // observed !st.opened() on at least one DSP block
     bool suppress_catch_up = false;  // explicit SetStream seek before start: play from sought frame without catch-up
     bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false, resync_pending = false;
+    int64_t last_resync_dsp = -1;  // block that accepted the worker's virtual-to-real reseek
+    size_t resync_available = 0;
     bool started_silent = false;  // started with mute or zero volume: virtualize immediately without decoding
     uint8_t silent_blocks = 0;    // consecutive steady zero-gain blocks while audible
     static constexpr uint8_t kSilentVirtualBlocks = 4;  // ~85 ms grace before virtualizing muted worker streams
@@ -1026,6 +1035,8 @@ struct Mixer::Voice {
         resync_stream = false;
         resync_pending = false;
         resync_retries = 0;
+        last_resync_dsp = -1;
+        resync_available = 0;
         silent_blocks = 0;
         waited_for_open = false;
         catch_up_frac = 0.0;
@@ -1293,6 +1304,7 @@ struct Mixer::CommandBatch {
 // --- Mixer ----------------------------------------------------------------------------------------
 
 Mixer::Mixer(const MixerConfig& config) : config_(config) {
+    if (config_.trace_underruns) underrun_records_.reserve(kMaxUnderrunRecords);
     ring_pool_ = std::make_shared<RingBufferPool>();
     streams_.reserve(64);
     batch_cmds_.reserve(256);
@@ -3024,6 +3036,7 @@ void Mixer::apply(Command& c) {
                     // (mix_block), whether it had started or not. An explicit seek establishes a new
                     // playback position rather than catching up pre-seek elapsed time.
                     v->reset_stream(c.stream, c.frame);
+                    if (v->filters.eq) v->filters.eq->clear_history();
                     v->seek = c.seek;
                     if (!v->started) {
                         if (!v->paused) v->due = std::max(v->start_at, now_f);
@@ -3422,7 +3435,7 @@ void Mixer::mix_block(float* out) {
                     v->first_frame = v->cur_index;
                     v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
                     v->resync_retries++;
-                    v->stream->request_reseek(v->cur_index, 0);
+                    v->stream->request_reseek(v->cur_index, 0, uint32_t(total_acc >> 32));
                     wake_reseek(st.owner());
                     order_[order_count_++] = v;
                     v->waited_for_open = true;
@@ -3440,6 +3453,10 @@ void Mixer::mix_block(float* out) {
                 v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
                 v->resync_pending = false;
                 v->resync_retries = 0;
+                if (config_.trace_underruns) {
+                    v->last_resync_dsp = now;
+                    v->resync_available = st.available();
+                }
             } else {
                 v->first_frame = v->cur_index = st.first_frame();
                 v->catch_up_frac = 0.0;
@@ -4209,6 +4226,26 @@ void Mixer::mix_distorted(Voice& first, float* dst, int64_t now, int n, bool rou
     }
 }
 
+void Mixer::note_underrun(const Voice& v, int64_t now, int64_t missing_before, float volume, bool routed) {
+    stats_.underruns++;
+    if (!config_.trace_underruns || underrun_records_.size() >= kMaxUnderrunRecords) return;
+
+    // volume already includes bus input scale and mute/virtualization. Unlike the priority
+    // estimate, the direct path includes post-faders even on buses with sends or sidechains.
+    float gain = volume * master_target_;
+    int id = routed ? v.bus_id : 0;
+    for (int i = 0; i < kMaxBuses && id > 0 && id < kMaxBuses && buses_[id].buf; ++i) {
+        const Bus& b = buses_[id];
+        gain *= b.target_gain * b.target_post_gain;
+        id = b.parent;
+    }
+    const Stream& st = *v.stream;
+    underrun_records_.push_back({now, v.seq, v.record, v.seek, v.last_resync_dsp, v.resync_available,
+                                 st.first_frame(), v.cur_index,
+                                 v.missing - missing_before, v.missing, st.available(), st.capacity(),
+                                 v.clip_rate, v.bus_id, gain, st.owner(), v.mixer_fills});
+}
+
 void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bool routed) {
     const int64_t k0 = v.started ? now : first_output(v, now);
     if (k0 >= now + n) return;
@@ -4312,6 +4349,9 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         zero_gain_steady && (v.mixer_fills || v.started_silent || v.silent_blocks >= Voice::kSilentVirtualBlocks);
     const bool fast_silent = !config_.frame_driven && !ramp && (!audible || silent_virtual);
     if (fast_silent) {
+        // The cursor advances without processing input. Discard the previous
+        // segment's filter state once. A pause leaves the cursor and state intact.
+        if (!v.resync_stream && v.filters.eq) v.filters.eq->clear_history();
         if (!v.mixer_fills) st.virtual_paused.store(true, std::memory_order_relaxed);
         const bool loop_now = st.loop.load(std::memory_order_relaxed);
         if (!v.primed) {
@@ -4417,7 +4457,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
             v.resync_retries = 0;
             v.gains = from;  // emitted silence this block; keep prior gain so resumption ramps smoothly
             if (!initial_wakeup) reseeks_started_++;
-            st.request_reseek(target, 0);
+            st.request_reseek(target, 0, uint32_t(total_acc >> 32));
             wake_reseek(st.owner());
             return;
         }
@@ -4469,7 +4509,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         }
         if (v.missing > missing_before) {
             if (st.drained()) finish_voice(v);
-            else stats_.underruns++;
+            else note_underrun(v, now, missing_before, vol, routed);
         }
         if (!v.done && ends_here) finish_voice(v);
         return;
@@ -4514,7 +4554,8 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         v.next[0] = v.next[1] = 0;
         v.next_wrapped = false;
     }
-    const bool has_filters = (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
+    const bool has_filters = v.filters.eq.has_value() ||
+                             (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
                              (v.filters.params.high_hz > 0.0f && !v.filters.params.high_after);
     const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
     // A deferred clip can open as mono after being panned as stereo. The mono
@@ -4610,7 +4651,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         // Behind: an underrun, unless the stream will never give more (a read or decode error, or the end of a
         // sound that doesn't loop): then the voice ends, rather than play silence for ever while it loops.
         if (st.drained()) finish_voice(v);
-        else stats_.underruns++;
+        else note_underrun(v, now, missing_before, vol, routed);
     }
     if (ends_here) finish_voice(v);
 }
@@ -4957,6 +4998,44 @@ void Mixer::streamer_main() {
         const Codec c = s.clip()->codec();
         return (c == Codec::Vorbis || c == Codec::IMAADPCM) ? kCompressedWorkerFillFrames : kWorkerFillFrames;
     };
+    auto other_stream_needs_service = [&](const Stream& current) {
+        // A live open may have completed or another ring drained while this worker was
+        // seeking. The earlier scan and wake flag alone can't describe current demand.
+        std::lock_guard<platform::Mutex> lock(streams_mutex_);
+        for (const auto& s : streams_) {
+            if (s.get() == &current || s->owner() != Stream::Owner::Streamer ||
+                s->prewarm_state() != Stream::PrewarmState::Live || s->cancelled.load() || s->released.load())
+                continue;
+            if (!s->settled()) return true;
+            if (!s->virtual_paused.load(std::memory_order_relaxed) && !s->prefill_skipped() &&
+                s->streamer_filled() && s->critical())
+                return true;
+        }
+        return false;
+    };
+    auto reseek = [&](Stream& s, int& bonus_chunks) {
+        // Publish the normal prefill immediately. Catch-up can spend most of it before the first
+        // resumed pull, and this stream wasn't in the scan's fill lists. Give it a bounded lead
+        // before the next seek or healthy refill. Keep yielding between compressed chunks.
+        const uint32_t block = s.resume_block();
+        s.note_worker(Stream::Owner::Streamer);
+        if (!s.reseek_on_worker(prefill(), capacity_for(*s.clip(), s.mixer_decodable_snapshot()))) return false;
+        platform::yield_thread();
+        if (!block || s.mixer_decodable_snapshot() || worker_fill_limit(s) != kCompressedWorkerFillFrames) return true;
+        // Allow two blocks for a moving seek target, four for playback, and both interpolation endpoints.
+        const uint64_t goal = uint64_t(block) * 6 + 2;
+        while (bonus_chunks > 0) {
+            if (quit_.load() || cached_pending_.load() || s.cancelled.load() || s.released.load() ||
+                s.virtual_paused.load(std::memory_order_relaxed) || !s.wants_fill() || s.available() >= goal ||
+                other_stream_needs_service(s))
+                break;
+            --bonus_chunks;
+            if (!s.fill(kCompressedWorkerFillFrames)) break;
+            s.topped_up = true;
+            platform::yield_thread();
+        }
+        return true;
+    };
     while (!quit_.load()) {
         urgent.clear();
         fresh.clear();
@@ -5030,6 +5109,9 @@ void Mixer::streamer_main() {
             opens_held++;
             continue;  // top up critically low playing streams before opening a new file
         }
+        // Both types of promotion can run in this pass. Share the extra fill budget and
+        // never spend it while an established stream still needs an urgent refill.
+        int bonus_chunks = critical ? 0 : 3;
         bool more_ready_opens = false;
         if (!opening.empty()) {
             opens_held = 0;
@@ -5042,11 +5124,9 @@ void Mixer::streamer_main() {
                         more_ready_opens = true;
                         break;
                     }
-                    s->note_worker(Stream::Owner::Streamer);
-                    if (s->reseek_on_worker(prefill(), capacity_for(*s->clip(), s->mixer_decodable_snapshot()))) {
+                    if (reseek(*s, bonus_chunks)) {
                         done++;
                         opened_one = true;
-                        platform::yield_thread();
                     }
                     continue;
                 }
@@ -5078,11 +5158,7 @@ void Mixer::streamer_main() {
                 if (s->cancelled.load() || s->released.load() ||
                     s->virtual_paused.load(std::memory_order_relaxed) || !s->needs_reseek())
                     continue;
-                s->note_worker(Stream::Owner::Streamer);
-                if (s->reseek_on_worker(prefill(), capacity_for(*s->clip(), s->mixer_decodable_snapshot()))) {
-                    done++;
-                    platform::yield_thread();
-                }
+                if (reseek(*s, bonus_chunks)) done++;
                 break;
             }
         }

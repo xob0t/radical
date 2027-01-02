@@ -71,6 +71,9 @@ namespace Radical.Fmod
         public int parent;
         public float volume;
         public int fader; // how many of its effects come before its fader
+        // Bus curves index system parameters directly, independent of event slots.
+        public FmodAutomationData[] automation;
+        public FmodFilterData lowPass, highPass;
         public FmodDynamicsData[] dynamics;
         // SFX reverbs, ReverbStride floats each: [order, bypass, FMOD's 13 SFX reverb parameters].
         public float[] reverbs;
@@ -136,6 +139,13 @@ namespace Radical.Fmod
         public int spawnCount;
     }
 
+    [Serializable] public class FmodThreeBandEqData
+    {
+        public float lowDb, midDb, highDb;
+        public float lowHz = 400f, highHz = 4000f;
+        public int slope = 1; // 0, 1, 2 = 12, 24, 48 dB/octave
+    }
+
     [Serializable] public class FmodPlacementData
     {
         public int instrument;
@@ -145,6 +155,7 @@ namespace Radical.Fmod
         public bool sheet;
         public float volume;
         public int trackDynamics = -1;
+        public FmodThreeBandEqData threeBandEq;
         public int[] automation;
         public int[] parameters;
         public float[] minimum;
@@ -174,6 +185,14 @@ namespace Radical.Fmod
     [Serializable] public class FmodTempoData { public int position; public float bpm; public int upper; public int lower; }
 
     [Serializable] public class FmodAutomationData { public int property; public int parameter; public float[] x; public float[] y; public bool[] step; }
+
+    [Serializable] public class FmodParameterLinkData
+    {
+        // Event-local slot indices, not global parameter table indices.
+        public int source = -1, target = -1;
+        public float[] x, y;
+        public bool[] step;
+    }
 
     [Serializable] public class FmodFilterData
     {
@@ -205,6 +224,7 @@ namespace Radical.Fmod
         public int length;
         public int snapshot;
         public int[] parameters;
+        public FmodParameterLinkData[] parameterLinks;
         public FmodPlacementData[] placements;
         public FmodMarkerData[] markers;
         public FmodTransitionData[] transitions;
@@ -236,6 +256,7 @@ namespace Radical.Fmod
         static readonly FmodTransitionData[] EmptyTransitions = new FmodTransitionData[0];
         static readonly FmodTempoData[] EmptyTempos = new FmodTempoData[0];
         static readonly FmodAutomationData[] EmptyAutomation = new FmodAutomationData[0];
+        static readonly FmodParameterLinkData[] EmptyParameterLinks = new FmodParameterLinkData[0];
         static readonly FmodDynamicsData[] EmptyDynamics = new FmodDynamicsData[0];
         static readonly FmodTrackDynamicsData[] EmptyTrackDynamics = new FmodTrackDynamicsData[0];
 
@@ -253,6 +274,7 @@ namespace Radical.Fmod
                 "intervalMax", "intervalMin", "invert", "is3D", "kind", "labeled", "labels", "length", "linked", "loopCount",
                 "lower", "makeup", "markers", "maxDistance", "maxInstances", "maxVoices", "maximum", "minDistance",
                 "minimum", "name", "oneshot", "order", "parameter", "parameters", "parent", "path", "pitch",
+                "parameterLinks", "source", "target",
                 "pitchRandom", "placements", "position", "preFader", "priority", "probability", "properties",
                 "property", "quantization", "quantizationCount", "rate", "ratio", "region", "release", "reverbs",
                 "rolloff", "samples", "sends", "sheet", "shuffle", "sidechainBus", "sidechainSender", "snapshot",
@@ -260,6 +282,7 @@ namespace Radical.Fmod
                 "stopping", "stream", "subsound", "tempo", "tempos", "threshold", "timeSignatureLower",
                 "timeSignatureUpper", "trackDynamics", "transitions", "trim", "upper", "useSidechain", "values",
                 "cutoff", "highPass", "lowPass", "resonance",
+                "threeBandEq", "lowDb", "midDb", "highDb", "lowHz", "highHz", "slope",
                 "vcas", "volume", "volumeRandom", "weights", "x", "y"
             };
             var table = new string[512]; // power of two, ~22% load factor
@@ -350,6 +373,14 @@ namespace Radical.Fmod
                 if (e.guid == null) e.guid = new int[4];
                 if (e.banks == null) e.banks = EmptyInt;
                 if (e.parameters == null) e.parameters = EmptyInt;
+                if (e.parameterLinks == null) e.parameterLinks = EmptyParameterLinks;
+                for (int j = 0; j < e.parameterLinks.Length; j++)
+                {
+                    FmodParameterLinkData link = e.parameterLinks[j] ?? (e.parameterLinks[j] = new FmodParameterLinkData());
+                    if (link.x == null) link.x = EmptyFloat;
+                    if (link.y == null) link.y = EmptyFloat;
+                    if (link.step == null) link.step = EmptyBool;
+                }
                 if (e.placements == null) e.placements = EmptyPlacements;
                 for (int j = 0; j < e.placements.Length; j++)
                 {
@@ -413,6 +444,7 @@ namespace Radical.Fmod
                 FmodBusData b = d.buses[i] ?? (d.buses[i] = new FmodBusData());
                 if (b.path == null) b.path = "";
                 if (b.guid == null) b.guid = new int[4];
+                if (b.automation == null) b.automation = EmptyAutomation;
                 if (b.dynamics == null) b.dynamics = EmptyDynamics;
                 for (int j = 0; j < b.dynamics.Length; j++)
                     if (b.dynamics[j] == null) b.dynamics[j] = new FmodDynamicsData();
@@ -559,6 +591,9 @@ namespace Radical.Fmod
                     case "parent": b.parent = r.ReadInt(); break;
                     case "volume": b.volume = r.ReadFloat(); break;
                     case "fader": b.fader = r.ReadInt(); break;
+                    case "automation": b.automation = ReadAutomationArray(ref r); break;
+                    case "lowPass": b.lowPass = ReadFilter(ref r); break;
+                    case "highPass": b.highPass = ReadFilter(ref r); break;
                     case "dynamics": b.dynamics = ReadDynamicsArray(ref r); break;
                     case "reverbs": b.reverbs = ReadFloatArray(ref r); break;
                     case "sends": b.sends = ReadFloatArray(ref r); break;
@@ -914,6 +949,7 @@ namespace Radical.Fmod
                     case "length": e.length = r.ReadInt(); break;
                     case "snapshot": e.snapshot = r.ReadInt(); break;
                     case "parameters": e.parameters = ReadIntArray(ref r); break;
+                    case "parameterLinks": e.parameterLinks = ReadParameterLinkArray(ref r); break;
                     case "placements": e.placements = ReadPlacementArray(ref r); break;
                     case "markers": e.markers = ReadMarkerArray(ref r); break;
                     case "transitions": e.transitions = ReadTransitionArray(ref r); break;
@@ -945,6 +981,32 @@ namespace Radical.Fmod
             return list.ToArray();
         }
 
+        static FmodThreeBandEqData ReadThreeBandEq(ref Reader r)
+        {
+            if (r.TryNull()) return null;
+            var eq = new FmodThreeBandEqData();
+            r.Expect('{');
+            bool first = true;
+            while (!r.TryClose('}'))
+            {
+                if (!first) r.Expect(',');
+                first = false;
+                string key = r.ReadKey();
+                r.Expect(':');
+                switch (key)
+                {
+                    case "lowDb": eq.lowDb = r.ReadFloat(); break;
+                    case "midDb": eq.midDb = r.ReadFloat(); break;
+                    case "highDb": eq.highDb = r.ReadFloat(); break;
+                    case "lowHz": eq.lowHz = r.ReadFloat(); break;
+                    case "highHz": eq.highHz = r.ReadFloat(); break;
+                    case "slope": eq.slope = r.ReadInt(); break;
+                    default: r.SkipValue(); break;
+                }
+            }
+            return eq;
+        }
+
         static FmodPlacementData ReadPlacement(ref Reader r)
         {
             if (r.TryNull()) return new FmodPlacementData();
@@ -966,6 +1028,7 @@ namespace Radical.Fmod
                     case "sheet": p.sheet = r.ReadBool(); break;
                     case "volume": p.volume = r.ReadFloat(); break;
                     case "trackDynamics": p.trackDynamics = r.ReadInt(); break;
+                    case "threeBandEq": p.threeBandEq = ReadThreeBandEq(ref r); break;
                     case "automation": p.automation = ReadIntArray(ref r); break;
                     case "parameters": p.parameters = ReadIntArray(ref r); break;
                     case "minimum": p.minimum = ReadFloatArray(ref r); break;
@@ -1103,6 +1166,45 @@ namespace Radical.Fmod
                 }
             }
             return t;
+        }
+
+        static FmodParameterLinkData[] ReadParameterLinkArray(ref Reader r)
+        {
+            if (r.TryNull()) return EmptyParameterLinks;
+            r.Expect('[');
+            if (r.TryClose(']')) return EmptyParameterLinks;
+            var list = new List<FmodParameterLinkData>();
+            while (true)
+            {
+                list.Add(ReadParameterLink(ref r));
+                if (r.TryClose(']')) return list.ToArray();
+                r.Expect(',');
+            }
+        }
+
+        static FmodParameterLinkData ReadParameterLink(ref Reader r)
+        {
+            var link = new FmodParameterLinkData();
+            if (r.TryNull()) return link;
+            r.Expect('{');
+            bool first = true;
+            while (!r.TryClose('}'))
+            {
+                if (!first) r.Expect(',');
+                first = false;
+                string key = r.ReadKey();
+                r.Expect(':');
+                switch (key)
+                {
+                    case "source": link.source = r.ReadInt(); break;
+                    case "target": link.target = r.ReadInt(); break;
+                    case "x": link.x = ReadFloatArray(ref r); break;
+                    case "y": link.y = ReadFloatArray(ref r); break;
+                    case "step": link.step = ReadBoolArray(ref r); break;
+                    default: r.SkipValue(); break;
+                }
+            }
+            return link;
         }
 
         static FmodAutomationData[] ReadAutomationArray(ref Reader r)
