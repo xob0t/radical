@@ -763,6 +763,66 @@ namespace Radical.Fmod
             instance.Stop(true);
         }
 
+        static void SkippedStreamReturn(float delay, bool changeOdds)
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100}],
+                ""events"":[{""path"":""event:/SkippedReturn"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,
+                        ""chance"":100,""stopping"":true,""invertStopping"":true}]}]
+            }");
+            var instrument = data.instruments[0];
+            instrument.delayMin = instrument.delayMax = delay;
+            Setup(data);
+            var instance = Start();
+            Check(Voices(instance).Count == 1, "first occurrence started");
+            instrument.probability = 0;
+            Tick(instance, 1.60);
+            Check(Tick(instance, 2.10) && Voices(instance).Count == 0, "return failed its probability roll");
+            instance.SetPaused(true);
+            Tick(instance, 2.15);
+            if (changeOdds) instrument.probability = 100;
+            instance.SetPaused(false);
+            Check(Tick(instance, 2.25) && Voices(instance).Count == 0,
+                "resume cannot resurrect a skipped stream, delay " + delay + ", changed odds " + changeOdds);
+            instance.Volume = 0;
+            Tick(instance, 2.30);
+            instance.Volume = 1;
+            Check(Tick(instance, 2.35) && Voices(instance).Count == 0, "revival cannot retry a skipped stream");
+            instrument.probability = 100;
+            Check(Tick(instance, 3.30) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].StartDsp - (3.60 + delay)) < 1e-6,
+                "the next return gets a fresh selection and delay");
+            instance.SetPaused(true);
+            Tick(instance, 3.31);
+            instance.SetPaused(false);
+            Check(Tick(instance, 3.41) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].StartDsp - (3.70 + delay)) < 1e-6,
+                "a queued success does not replace the current silent turn");
+            Check(Tick(instance, 3.80) && Voices(instance).Count == 1 &&
+                Voices(instance)[0].Source.timeSamples == 24000, "later successful occurrence plays");
+            instance.Stop(true);
+
+            // Conversely, a queued failure must not erase the live selection.
+            Setup(data);
+            instance = Start();
+            instrument.probability = 0;
+            Tick(instance, 1.60);
+            instance.SetPaused(true);
+            Tick(instance, 1.65);
+            instrument.probability = 100;
+            instance.SetPaused(false);
+            Check(Tick(instance, 1.75) && Voices(instance).Count == 1 &&
+                Math.Abs(Voices(instance)[0].Source.timeSamples - (1.65 - delay) * 48000) <= 1,
+                "pause before a skipped return preserves the active voice");
+            Check(Tick(instance, 2.20) && Voices(instance).Count == 0, "queued failure is not rolled again");
+            instance.Seek(0);
+            Check(Voices(instance).Count == 1, "a seek replaces the skipped turn");
+            instance.Stop(true);
+        }
+
         static void Main()
         {
             Links();
@@ -775,6 +835,10 @@ namespace Radical.Fmod
             ShortStreamReturn();
             StreamReturnVoices();
             DelayedStreamReturn();
+            SkippedStreamReturn(0, false);
+            SkippedStreamReturn(0, true);
+            SkippedStreamReturn(0.0625f, false);
+            SkippedStreamReturn(0.0625f, true);
             PendingStreamDelay(0.0625f, false);
             PendingStreamDelay(0.03125f, false);
             PendingStreamDelay(0.03125f, true);
