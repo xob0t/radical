@@ -1131,6 +1131,37 @@ namespace Radical.Fmod
                     "resumed gain at " + pauseAt + " must be ~0.3981, got " + VoicesOf(m)[0].Volume);
             }
 
+            // A lookahead selection can have a different loop count and origin from the audible voice.
+            // Enter the outgoing selection one second into the region, then pause just before the jump.
+            data.instruments = new[]
+            {
+                new FmodInstrumentData { kind = 1, clip = -1, children = new[] { 1, 2 }, probability = 100 },
+                new FmodInstrumentData { clip = 0, loopCount = -1 },
+                new FmodInstrumentData { clip = 0, loopCount = 0 }
+            };
+            SetupPool(4, data, clips);
+            UnityEngine.AudioSettings.dspTime = 0;
+            var alternating = new FmodInstance();
+            alternating.Reset(FmodRuntime.Events[0]);
+            alternating.StartAt(0, 48000);
+            UnityEngine.AudioSettings.dspTime = 106.12;
+            Assert(alternating.Update(106.12), "alternating selector before boundary");
+            Assert(VoicesOf(alternating).Count == 2 && VoicesOf(alternating)[0].Loop &&
+                   !VoicesOf(alternating)[1].Loop, "looping outgoing and one-shot incoming");
+            alternating.SetPaused(true);
+            Assert(alternating.Update(106.12), "pause alternating selector");
+            alternating.SetPaused(false);
+            UnityEngine.AudioSettings.dspTime = 108.12;
+            Assert(alternating.Update(108.12), "resume alternating selector");
+            FmodVoice restored = VoicesOf(alternating)[0];
+            Assert(restored.StartDsp <= 108.12 && restored.LeafInstrument == 1 && restored.Source.loop,
+                "audible selection keeps its own loop count");
+            Assert(Math.Abs(restored.Source.timeSamples - 106.12 * 48000) <= 1,
+                "audible selection keeps its own origin, got " + restored.Source.timeSamples);
+            Assert(VoicesOf(alternating).Count == 2 && VoicesOf(alternating)[1].LeafInstrument == 2 &&
+                !VoicesOf(alternating)[1].Loop, "incoming selection survives pause without reroll");
+            alternating.Stop(true);
+
             // Also verify pausing during an active crossfade when BOTH crossfade voices were stolen right before pause:
             // FadeInEnd must still be cleared unconditionally so resuming after slots free up restores full ~0.3981 gain.
             var stealData = FmodJson.Deserialize(@"{

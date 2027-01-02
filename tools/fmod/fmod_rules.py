@@ -29,7 +29,10 @@ DYN_KIND = {fb.DSP_COMPRESSOR: 0, fb.DSP_LIMITER: 1, fb.DSP_DISTORTION: 2}
 EVENT_FILTERS = {3: "lowPass", 5: "highPass"}  # FMOD_DSP_TYPE_LOWPASS / HIGHPASS
 DSP_SFX_REVERB = 19
 DSP_GAIN = 7  # FMOD Studio's Gain effect (the fader DSP)
-# Snapshot properties on a bus beyond volume (0) and pitch (1): a send's level (SNAP_SEND + the send's target bus) and a
+DSP_THREE_EQ = 28
+# Mixer automation and snapshots share property IDs for volume (0) and filter cutoffs.
+MIXER_CUTOFF = {"lowPass": 2, "highPass": 3}
+# Further snapshot properties include a send's level (SNAP_SEND + the send's target bus) and a
 # parameter of the bus's SFX reverb (SNAP_REVERB + FMOD's parameter index, 0..12).
 SNAP_REVERB, SNAP_SEND = 1000, 2000
 # FMOD's SFX Reverb on a 5.1 bus spreads its output over six channels, and stereo downmix gives ~3.1 dB less than the
@@ -66,6 +69,7 @@ class Builder:
         self.notes = Counter()
         self._snapshot_cache = {}
         self._event_buses = None
+        self._controlled_targets = None
         self.sidechain_sources = {}
         for bus_guid, bus in project.buses.items():
             for effect_guid in bus.effects:
@@ -74,7 +78,8 @@ class Builder:
                     for target_guid in effect.sidechain_targets:
                         self.sidechain_sources[target_guid] = bus_guid
         self._bus_dyn_refs = []  # (dyn_dict, sender_bus_guid) resolved after all mixer buses exist
-        # Which bus each mixer effect (sends, reverbs) is on, for snapshots that change them.
+        # Resolve snapshot and global automation targets to their owning mixer buses.
+        self.mixer_cutoffs = {}
         self.effect_bus = {}
         for bus_guid, bus in project.buses.items():
             for effect_guid in bus.effects:
@@ -208,6 +213,50 @@ class Builder:
                     found.append((idx, float(effect.params[0])))
         return sum(g for _, g in found), found
 
+    def track_eq(self, tracks, first_send=None):
+        """One static three-band EQ per source, following the placement up to (excluding) the master."""
+        eq = None
+        # A source EQ precedes every track bus. Moving it across dynamics changes
+        # their input, and moving it across a send also filters the tapped signal.
+        upstream = None
+        for track in tracks:
+            for guid in self.p.buses[track].effects:
+                effect = self.p.effects.get(guid)
+                if not effect or effect.bypass:
+                    continue
+                if guid == first_send:
+                    upstream = "send"
+                if effect.kind == "dsp" and effect.dsp in DYN_KIND:
+                    upstream = "dynamics"
+                if effect.kind != "dsp" or effect.dsp != DSP_THREE_EQ:
+                    continue
+                if self._controlled_targets is None:
+                    self._controlled_targets = {c.target for c in self.p.controllers.values()}
+                    self._controlled_targets.update(m.owner for m in self.p.modulators.values())
+                    self._controlled_targets.update(t for s in self.p.snapshots.values() for t, *_ in s.entries)
+                props = self.p.props.get(guid, {})
+                if guid in self._controlled_targets or any(p.controllers or p.modulators for p in props.values()):
+                    self.notes["placement EQ left out: controlled or modulated"] += 1
+                    return None
+                # PMEF stores three gains in dB, both crossovers in Hz, then the slope enum.
+                values = effect.params
+                if (len(values) != 6 or not all(type(v) in (int, float) for v in values)
+                        or not all(-80 <= v <= 10 for v in values[:3])
+                        or not 10 <= values[3] < values[4] <= 22000 or values[5] not in (0, 1, 2)):
+                    self.notes["placement EQ left out: invalid parameters"] += 1
+                    return None
+                if not any(values[:3]):
+                    continue
+                if eq is not None:
+                    self.notes["placement EQ left out: multiple active EQs"] += 1
+                    return None
+                if upstream:
+                    self.notes[f"placement EQ left out: after track {upstream}"] += 1
+                    return None
+                eq = dict(lowDb=values[0], midDb=values[1], highDb=values[2],
+                          lowHz=values[3], highHz=values[4], slope=int(values[5]))
+        return eq
+
     def bus_sends(self, guid, fader_counts: bool):
         """An event bus's sends to mixer buses: (effect index, target bus, level dB, dB after the send on this bus)."""
         bus = self.p.buses.get(guid)
@@ -241,12 +290,21 @@ class Builder:
             return self.bus_index[guid]
         bus = self.p.buses[guid]
         parent = self.mixer_bus(bus.parent) if bus.parent != fb.ZERO and bus.parent in self.p.buses else -1
-        reverbs, sends = [], []
+        reverbs, sends, filters = [], [], {}
         for idx, effect_guid in enumerate(bus.effects):
             effect = self.p.effects.get(effect_guid)
             if effect and effect.kind == "dsp" and effect.dsp == DSP_SFX_REVERB and len(effect.params) >= 13:
                 reverbs += [float(idx), 1.0 if effect.bypass else 0.0, *(float(v) for v in effect.params[:13])]
                 reverbs[-15 + REVERB_WET] += self.reverb_offset(guid)
+            elif effect and effect.kind == "dsp" and effect.dsp in EVENT_FILTERS:
+                key = EVENT_FILTERS[effect.dsp]
+                if effect.bypass:
+                    continue
+                if key in filters or len(effect.params) < 2 or not all(isinstance(x, (int, float)) for x in effect.params[:2]):
+                    self.notes[f"duplicate or malformed mixer {key} left out"] += 1
+                    continue
+                filters[key] = {"cutoff": effect.params[0], "resonance": effect.params[1]}
+                self.mixer_cutoffs[effect_guid] = MIXER_CUTOFF[key]
             elif effect and effect.kind == "dsp" and effect.dsp not in (
                 fb.DSP_PAN, fb.DSP_OBJECTPAN, DSP_GAIN, *DYN_KIND
             ):
@@ -270,11 +328,34 @@ class Builder:
             "reverbs": reverbs,
             "sends": [],
             "sidechainSender": False,
+            **filters,
         }
         self.buses.append(entry)
         for idx, target, level in sends:
             entry["sends"] += [float(idx), float(self.mixer_bus(target)), level]
         return self.bus_index[guid]
+
+    def mixer_automation(self):
+        # Mixer layouts have no event parameter slots. Bind after event export so
+        # adding a bus curve doesn't renumber existing system parameters.
+        for ctrl in self.p.controllers.values():
+            if ctrl.prop == fb.PROP_VOLUME and ctrl.target in self.bus_index:
+                owner, prop = ctrl.target, fb.PROP_VOLUME
+            elif ctrl.prop == fb.PROP_EFFECT and ctrl.target in self.mixer_cutoffs:
+                owner, prop = self.effect_bus[ctrl.target], self.mixer_cutoffs[ctrl.target]
+            else:
+                continue
+            layout = self.p.layouts.get(ctrl.source)
+            parameter = self.p.parameters.get(layout.parameter) if layout else None
+            curve = self.p.curves.get(ctrl.curve)
+            if not parameter or not parameter.is_global or not curve:
+                self.notes["mixer automation without a global parameter or curve left out"] += 1
+                continue
+            points = fb.curve_points(curve, False)
+            xs, ys, steps = mapped_curve(points, self.value_map(ctrl.target, ctrl.prop))
+            self.buses[self.bus_index[owner]].setdefault("automation", []).append({
+                "property": prop, "parameter": self.parameter(layout.parameter), "x": xs, "y": ys, "step": steps,
+            })
 
     def prop(self, owner, index):
         return self.p.props.get(owner, {}).get(index)
@@ -448,6 +529,19 @@ class Builder:
                 stopping = True
         return params, lows, highs, inverts, stopping
 
+    @staticmethod
+    def validate_parameter_links(links):
+        # Keep valid exports within the managed evaluator's recursion limit.
+        for slot in links:
+            seen = set()
+            while slot in links:
+                if slot in seen:
+                    raise ValueError("Cyclic FMOD parameter links")
+                if len(seen) >= 32:
+                    raise ValueError("FMOD parameter chain exceeds 32 links")
+                seen.add(slot)
+                slot = links[slot]["source"]
+
     def event(self, guid):
         if guid in self.event_index:
             return self.event_index[guid]
@@ -504,6 +598,8 @@ class Builder:
                 effect = p.effects.get(effect_guid)
                 if effect_guid in filter_by_guid:
                     continue
+                if effect and effect.dsp == DSP_THREE_EQ and bus_guid != e.master_bus:
+                    continue  # Count unsupported track EQs on retained placements below.
                 if effect and effect.kind == "dsp" and effect.dsp not in (
                     *PAN_PARAMS, DSP_GAIN, *DYN_KIND
                 ):
@@ -573,12 +669,15 @@ class Builder:
                 continue
             dyn_track = next((t for t in tracks if self.dynamics_for_bus(t)), None)
             sends = []
+            first_send = None
             for k, t in enumerate(tracks):
-                for _, target, level_db, after_db in self.bus_sends(t, t not in automated_vol_targets):
+                for order, target, level_db, after_db in self.bus_sends(t, t not in automated_vol_targets):
                     after_db += sum(
                         (p.buses[u].volume if u not in automated_vol_targets else 0.0) + self.bus_gains(u)[0]
                         for u in tracks[k + 1:]
                     )
+                    if first_send is None and level_db - after_db > -80:  # FmodRuntime.Decibels
+                        first_send = p.buses[t].effects[order]
                     sends += [self.mixer_bus(target), level_db - after_db]
             track_dyn = track_bus(dyn_track, sends) if dyn_track is not None or sends else -1
             cparams, lows, highs, inverts, _ = self.conditions(inst.trigger, slots)
@@ -595,6 +694,12 @@ class Builder:
                 "minimum": lows,
                 "maximum": highs,
             }
+            eq = self.track_eq(tracks, first_send)
+            if eq is not None and inst.kind == "event":
+                # StartChild runs another event, whose voices bind its own placements.
+                self.notes["placement EQ left out: nested event instrument"] += 1
+            elif eq is not None:
+                placement_entry["threeBandEq"] = eq
             if any(inverts):
                 placement_entry["invert"] = inverts
             placements.append(placement_entry)
@@ -636,14 +741,20 @@ class Builder:
             if t.timeline and t.timeline.placements:
                 self.notes["transition timeline instruments left out"] += 1
 
+        parameter_links = {}
         automation = []
         for controller_guid, slot in ctrl_sources:
             controller = p.controllers.get(controller_guid)
             curve = p.curves.get(controller.curve) if controller else None
             if controller is None or curve is None:
                 continue
+            # A driven parameter belongs to the event, not an individual placement.
+            target = None
+            if controller.prop == fb.PROP_PARAMETER and slot >= 0 and curve and controller.target in slots:
+                if not p.parameters[controller.target].is_global:
+                    target = slots[controller.target]
             cutoff = filter_by_guid.get(controller.target) if controller.prop == fb.PROP_EFFECT else None
-            if cutoff is None and controller.prop not in PROP_USED:
+            if target is None and cutoff is None and controller.prop not in PROP_USED:
                 self.notes[f"automation of property {controller.prop} left out"] += 1
                 continue
             points = fb.curve_points(curve, slot < 0)
@@ -651,6 +762,11 @@ class Builder:
             xs, ys, steps = mapped_curve(points, value_map)
             if len(xs) > len(points):
                 self.notes["automation segments split at their property map's corners"] += 1
+            if target is not None:
+                if target in parameter_links:
+                    raise ValueError(f"Multiple drivers for FMOD parameter slot {target}")
+                parameter_links[target] = {"source": slot, "target": target, "x": xs, "y": ys, "step": steps}
+                continue
             if controller.prop == fb.PROP_INTENSITY:
                 ys = [y / 100.0 if value_map and max(abs(v) for v in ys) > 1.5 else y for y in ys]
             a = len(automation)
@@ -666,6 +782,7 @@ class Builder:
             if not hit:
                 self.notes["automation of an object no instrument plays through"] += 1
 
+        self.validate_parameter_links(parameter_links)
         tempos = [
             {
                 "position": t.position,
@@ -717,6 +834,7 @@ class Builder:
             "length": length,
             "snapshot": -1,
             "parameters": params,
+            **({"parameterLinks": list(parameter_links.values())} if parameter_links else {}),
             "placements": placements,
             "markers": markers,
             "transitions": transitions,
@@ -744,6 +862,16 @@ class Builder:
                 buses.append(self.mixer_bus(owner))
                 props.append(SNAP_SEND + self.mixer_bus(effect.send_to))
                 values.append(value)
+            elif (effect and owner and effect.kind == "dsp" and effect.dsp in EVENT_FILTERS and
+                  prop == fb.PROP_EFFECT and not self.event_owned(owner)):
+                # A snapshot can be the first reference to an unnamed mixer bus.
+                bus = self.mixer_bus(owner)
+                if target not in self.mixer_cutoffs:
+                    self.notes["snapshot entry on an omitted mixer filter left out"] += 1
+                    continue
+                buses.append(bus)
+                props.append(self.mixer_cutoffs[target])
+                values.append(value)
             elif effect and owner and effect.kind == "dsp" and effect.dsp == DSP_SFX_REVERB and 0 <= prop - fb.PROP_EFFECT < 13:
                 buses.append(self.mixer_bus(owner))
                 props.append(SNAP_REVERB + prop - fb.PROP_EFFECT)
@@ -761,6 +889,43 @@ class Builder:
             "values": values,
         })
         return index
+
+    def vca_assignments(self):
+        """Resolve VCA-to-VCA edges into bus targets so existing mixers can apply the parent gain."""
+        resolved = {}
+        visiting = set()
+
+        def expand(guid):
+            if guid in resolved:
+                return resolved[guid]
+            if guid in visiting:
+                raise ValueError("Cyclic FMOD VCA assignments")
+            visiting.add(guid)
+            direct, inherited = [], set()
+            for target in dict.fromkeys(self.p.vcas[guid].buses):
+                if target in self.p.buses:
+                    direct.append(self.mixer_bus(target))
+                elif target in self.p.vcas:
+                    inherited.update(expand(target))
+                else:
+                    self.notes["VCA assignment left out (missing target)"] += 1
+
+            # Buses already inherit their parent's gain. Collapse overlaps introduced
+            # by VCA nesting but retain multiple explicit levels on a direct VCA.
+            covered = inherited.union(direct)
+            targets = []
+            for index in [*direct, *sorted(inherited.difference(direct))]:
+                parent = self.buses[index]["parent"]
+                ancestors = inherited if index in direct else covered
+                while parent >= 0 and parent not in ancestors:
+                    parent = self.buses[parent]["parent"]
+                if parent < 0:
+                    targets.append(index)
+            visiting.remove(guid)
+            resolved[guid] = targets
+            return targets
+
+        return [expand(guid) for guid in self.p.vcas]
 
     def build(self):
         p = self.p
@@ -785,10 +950,11 @@ class Builder:
                 "path": self.path(v.guid),
                 "guid": fmod_guid(v.guid),
                 "volume": v.volume,
-                "buses": [self.mixer_bus(b) for b in v.buses if b in p.buses],
+                "buses": assignments,
             }
-            for v in p.vcas.values()
+            for v, assignments in zip(p.vcas.values(), self.vca_assignments())
         ]
+        self.mixer_automation()
         return {
             "banks": self.banks,
             "events": self.events,

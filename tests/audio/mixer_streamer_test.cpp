@@ -5,6 +5,91 @@ namespace {
 
 using namespace radical::audio_test;
 
+void check_underrun_records(bool start_silent) {
+    // At 2:1 the four-block input prefill lasts two output blocks, including the last
+    // output sample. The first underrun is just the resampler looking two frames ahead.
+    BankSpec spec;
+    spec.rate_index = 9;  // 48000
+    spec.samples = 60000;
+    auto gated = std::make_shared<GatedBytes>(make_bank(spec));
+    const int dsp_start = start_silent ? 1024 : 0;  // one virtual block and one handoff block
+    const int clip_start = 2 * dsp_start;
+    gated->allowed = 0x3c + 8 + (clip_start + 2048) * 4;
+    ClipAudio::set_read_ahead(4096, 8 << 20);
+    std::string err;
+    Source s;
+    s.clip = ClipAudio::load("starved", gated, LoadType::Streaming, &err);
+    ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+    MixerConfig cfg;
+    cfg.rate = 24000;
+    cfg.block = 512;
+    cfg.trace_underruns = true;
+    Mixer m(cfg);
+    m.set_listener_volume(0.5f);
+    m.set_bus(1, 0, 1, 0.5f);
+    m.set_bus(2, 1, 0.5f, 1);
+    s.bus_id = 2;
+    s.bus_input_scale = 0.5f;
+    s.volume = start_silent ? 0.0f : 0.5f;
+    s.loop = true;
+    m.play(s);
+    float out[1024];
+    if (start_silent) {
+        check(wait_for([&] { return s.stream && s.stream->opened() && s.stream->prefill_skipped(); }),
+              "underrun trace: silent start defers prefill");
+        m.render(out, cfg.block);
+        s.volume = 0.5f;
+        m.update_params(s);
+        m.render(out, cfg.block);
+        m.collect();
+    }
+    const bool ready = wait_for([&] { return s.stream && s.stream->available() == 2048; });
+    check(ready, "underrun trace: only the prefill is available");
+    if (!ready) {
+        gated->open_all = true;
+        return;
+    }
+    m.render(out, cfg.block);
+    m.render(out, cfg.block);
+    const bool last_sample = out[1022] != 0;
+    s.mute = true;
+    m.update_params(s);
+    m.render(out, cfg.block);  // ramp down
+    m.render(out, cfg.block);  // muted path, before silent virtualization
+    s.mute = false;
+    m.update_params(s);
+    bool no_heap;
+    {
+        TrackHeap heap;
+        for (size_t i = 0; i < Mixer::kMaxUnderrunRecords; ++i) m.render(out, cfg.block);
+        no_heap = !heap.allocs() && !heap.frees();
+    }
+    gated->open_all = true;
+    const auto& rows = m.underrun_records();
+    check(no_heap && rows.size() == Mixer::kMaxUnderrunRecords && m.stats().underruns == rows.size() + 3,
+          "underrun trace: bounded without render heap activity, aggregate keeps counting");
+    if (rows.size() < 4) return;
+    const auto& first = rows.front();
+    check(first.start == s.record && first.start && m.start_records()[first.start - 1].clip_name == "starved" &&
+              first.owner == Stream::Owner::Streamer && !first.mixer_fills && !first.seek &&
+              !first.available && first.capacity == s.stream->capacity() && first.bus == 2 && first.dry_gain == 0.03125f,
+          "underrun trace: identifies stream, seek state, ring and routed gain");
+    check(first.last_resync_dsp == (start_silent ? dsp_start : -1) && first.stream_start == clip_start &&
+              rows.back().last_resync_dsp == first.last_resync_dsp,
+          "underrun trace: distinguishes completed worker promotion from ordinary start");
+    check(last_sample && first.dsp_frame == dsp_start + 512 && first.clip_rate == 48000 && first.cursor == clip_start + 2048 &&
+              first.missing_delta == 2 && first.missing == 2,
+          "underrun trace: prefetch miss with the last output sample still present");
+    check(rows[2].voice == first.voice && rows[2].dsp_frame == dsp_start + 1536 && rows[2].missing_delta == 1024 &&
+              rows[2].missing == 2050 && rows[2].dry_gain == 0 && rows[3].dry_gain == first.dry_gain,
+          "underrun trace: muted and resumed blocks retain voice and count clip frames");
+}
+
+void test_underrun_records() {
+    check_underrun_records(false);
+    check_underrun_records(true);
+}
+
 void test_stream_underrun() {
     std::printf("Underrun of a streamed clip (a disk that falls behind):\n");
     BankSpec spec;
@@ -42,6 +127,7 @@ void test_stream_underrun() {
         }
     };
     render(22528 + 10240, false);  // a starts at 22050, has 4096 frames, then starves
+    check(m.stats().underruns > 0 && m.underrun_records().empty(), "underrun trace: off by default");
     gated->open_all = true;
     wait_for([&] { return a.stream->available() >= 8192 || a.stream->producer_done(); });
     render(int64_t(out.size() / 2) - at - 1024, true);
@@ -6946,6 +7032,7 @@ int main() {
     run_case("test_decode_once_tight_budget_and_shutdown", test_decode_once_tight_budget_and_shutdown);
     run_case("test_decode_once_hot_vs_cold_stream", test_decode_once_hot_vs_cold_stream);
     run_case("test_stream_underrun", test_stream_underrun);
+    run_case("test_underrun_records", test_underrun_records);
     run_case("first_play_tests", first_play_tests);
     run_case("first_play_review_tests", first_play_review_tests);
     run_case("start_record_tests", start_record_tests);

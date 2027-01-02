@@ -1039,6 +1039,17 @@ RADICAL_ICALL("Radical.Audio::SetSourceFilters(UnityEngine.AudioSource,System.Si
         audio::set_source_filters(source_of(managed::cached_ptr(source_obj)), low_hz, low_q, high_hz, high_q);
 }
 
+// Pooled sources can share one GameObject. Unity's component filters cannot give
+// each playing source its own pair of crossovers and three independent gains.
+RADICAL_ICALL("Radical.Audio::SetSourceThreeBandEq(UnityEngine.AudioSource,System.Single,System.Single,System.Single,System.Single,System.Single,System.Int32)",
+              void, radical_audio_set_source_three_band_eq,
+              (Il2CppObject* source_obj, float low_db, float mid_db, float high_db, float low_hz, float high_hz, int32_t slope)) {
+    audio::MainCall timed;
+    if (source_obj)
+        audio::set_source_three_band_eq(source_of(managed::cached_ptr(source_obj)),
+            audio::ThreeBandEqParams::from_db(low_db, mid_db, high_db, low_hz, high_hz, slope));
+}
+
 RADICAL_ICALL("Radical.Audio::SetBusTap(System.Int32,System.Boolean)", void, radical_audio_set_bus_tap,
               (int32_t bus_id, bool enabled)) {
     audio::MainCall timed;

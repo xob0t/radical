@@ -745,8 +745,13 @@ namespace {
 struct VoiceFilters {
     SourceFilters params;
     samples::FilterStage low1, low2, high;
+    std::optional<ThreeBandEq> eq;
 
     void configure(const SourceFilters& p, int rate) {
+        if (!(p.eq == params.eq)) {
+            if (p.eq.low_hz) eq.emplace(p.eq, rate);
+            else eq.reset();
+        }
         auto tangent = [rate](float hz) {
             return std::tan(3.14159265f * std::min(hz / float(rate), 0.499f));
         };
@@ -767,6 +772,7 @@ struct VoiceFilters {
     }
 
     void process(float& l, float& r, bool after = false) {
+        if (!after && eq) eq->process(l, r);
         if (params.low_hz && params.low_after == after) {
             low1.process(l, r, false);
             low2.process(l, r, false);
@@ -841,6 +847,7 @@ struct Mixer::Voice {
     bool waited_for_open = false;  // observed !st.opened() on at least one DSP block
     bool suppress_catch_up = false;  // explicit SetStream seek before start: play from sought frame without catch-up
     bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false, resync_pending = false;
+    int64_t last_resync_dsp = -1;  // block that accepted the worker's virtual-to-real reseek
     bool started_silent = false;  // started with mute or zero volume: virtualize immediately without decoding
     uint8_t silent_blocks = 0;    // consecutive steady zero-gain blocks while audible
     static constexpr uint8_t kSilentVirtualBlocks = 4;  // ~85 ms grace before virtualizing muted worker streams
@@ -1026,6 +1033,7 @@ struct Mixer::Voice {
         resync_stream = false;
         resync_pending = false;
         resync_retries = 0;
+        last_resync_dsp = -1;
         silent_blocks = 0;
         waited_for_open = false;
         catch_up_frac = 0.0;
@@ -1293,6 +1301,7 @@ struct Mixer::CommandBatch {
 // --- Mixer ----------------------------------------------------------------------------------------
 
 Mixer::Mixer(const MixerConfig& config) : config_(config) {
+    if (config_.trace_underruns) underrun_records_.reserve(kMaxUnderrunRecords);
     ring_pool_ = std::make_shared<RingBufferPool>();
     streams_.reserve(64);
     batch_cmds_.reserve(256);
@@ -3024,6 +3033,7 @@ void Mixer::apply(Command& c) {
                     // (mix_block), whether it had started or not. An explicit seek establishes a new
                     // playback position rather than catching up pre-seek elapsed time.
                     v->reset_stream(c.stream, c.frame);
+                    if (v->filters.eq) v->filters.eq->clear_history();
                     v->seek = c.seek;
                     if (!v->started) {
                         if (!v->paused) v->due = std::max(v->start_at, now_f);
@@ -3440,6 +3450,7 @@ void Mixer::mix_block(float* out) {
                 v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
                 v->resync_pending = false;
                 v->resync_retries = 0;
+                if (config_.trace_underruns) v->last_resync_dsp = now;
             } else {
                 v->first_frame = v->cur_index = st.first_frame();
                 v->catch_up_frac = 0.0;
@@ -4209,6 +4220,25 @@ void Mixer::mix_distorted(Voice& first, float* dst, int64_t now, int n, bool rou
     }
 }
 
+void Mixer::note_underrun(const Voice& v, int64_t now, int64_t missing_before, float volume, bool routed) {
+    stats_.underruns++;
+    if (!config_.trace_underruns || underrun_records_.size() >= kMaxUnderrunRecords) return;
+
+    // volume already includes bus input scale and mute/virtualization. Unlike the priority
+    // estimate, the direct path includes post-faders even on buses with sends or sidechains.
+    float gain = volume * master_target_;
+    int id = routed ? v.bus_id : 0;
+    for (int i = 0; i < kMaxBuses && id > 0 && id < kMaxBuses && buses_[id].buf; ++i) {
+        const Bus& b = buses_[id];
+        gain *= b.target_gain * b.target_post_gain;
+        id = b.parent;
+    }
+    const Stream& st = *v.stream;
+    underrun_records_.push_back({now, v.seq, v.record, v.seek, v.last_resync_dsp, st.first_frame(), v.cur_index,
+                                 v.missing - missing_before, v.missing, st.available(), st.capacity(),
+                                 v.clip_rate, v.bus_id, gain, st.owner(), v.mixer_fills});
+}
+
 void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bool routed) {
     const int64_t k0 = v.started ? now : first_output(v, now);
     if (k0 >= now + n) return;
@@ -4312,6 +4342,9 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         zero_gain_steady && (v.mixer_fills || v.started_silent || v.silent_blocks >= Voice::kSilentVirtualBlocks);
     const bool fast_silent = !config_.frame_driven && !ramp && (!audible || silent_virtual);
     if (fast_silent) {
+        // The cursor advances without processing input. Discard the previous
+        // segment's filter state once. A pause leaves the cursor and state intact.
+        if (!v.resync_stream && v.filters.eq) v.filters.eq->clear_history();
         if (!v.mixer_fills) st.virtual_paused.store(true, std::memory_order_relaxed);
         const bool loop_now = st.loop.load(std::memory_order_relaxed);
         if (!v.primed) {
@@ -4469,7 +4502,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         }
         if (v.missing > missing_before) {
             if (st.drained()) finish_voice(v);
-            else stats_.underruns++;
+            else note_underrun(v, now, missing_before, vol, routed);
         }
         if (!v.done && ends_here) finish_voice(v);
         return;
@@ -4514,7 +4547,8 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         v.next[0] = v.next[1] = 0;
         v.next_wrapped = false;
     }
-    const bool has_filters = (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
+    const bool has_filters = v.filters.eq.has_value() ||
+                             (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
                              (v.filters.params.high_hz > 0.0f && !v.filters.params.high_after);
     const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
     // A deferred clip can open as mono after being panned as stereo. The mono
@@ -4610,7 +4644,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         // Behind: an underrun, unless the stream will never give more (a read or decode error, or the end of a
         // sound that doesn't loop): then the voice ends, rather than play silence for ever while it loops.
         if (st.drained()) finish_voice(v);
-        else stats_.underruns++;
+        else note_underrun(v, now, missing_before, vol, routed);
     }
     if (ends_here) finish_voice(v);
 }

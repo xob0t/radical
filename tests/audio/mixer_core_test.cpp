@@ -1,6 +1,7 @@
 // Core audio mixer, playback, scheduling, FSB5 validation, Vorbis setup, and output recovery tests.
 #include "mixer_test_common.h"
 #include "sample_kernels_test.h"
+#include "three_band_eq_test.h"
 #include "audio/fp_flush.h"
 #include "audio/reverb.h"
 
@@ -238,6 +239,64 @@ void test_zone_send() {
         }
         check(std::all_of(rig.out.begin(), rig.out.end(), [](float v) { return v == 0; }),
               "removing a zone clears its tail");
+    }
+}
+
+void test_three_band_eq() {
+    const int response = three_band_eq_response();
+    check(response == 0, "three-band EQ response (failure code %d)", response);
+
+    // A pooled source can change tracks. Enable and clear the EQ on an already
+    // playing voice, and verify the low band operates before distortion.
+    Rig rig(48000);
+    Source s;
+    s.clip = ClipAudio::from_pcm16("dc", std::vector<int16_t>(8192, 4096), 1, 48000);
+    s.filters.distortion = .5f;
+    rig.mixer.play(s);
+    rig.run(1024);
+    s.filters.eq = ThreeBandEqParams::from_db(-6.0206f, 0, -12, 375, 3750, 1);
+    rig.mixer.update_params(s);
+    rig.run(4096);
+    s.filters.eq = {};
+    rig.mixer.update_params(s);
+    rig.run(1024);
+    check(std::abs(rig.l(5000) - 1.f / 6.f) < 2e-5f, "EQ halves DC before distortion (got %g)", double(rig.l(5000)));
+    check(std::abs(rig.l(900) - .3f) < 2e-5f && rig.l(6000) == rig.l(900), "reset clears EQ and leaves distortion");
+
+    // Seek away from a nonzero segment, or discard it while the clock advances
+    // without decoding. Neither may carry old integrator values into silence.
+    for (bool seek : {true, false}) {
+        MixerConfig cfg = Rig::cfg(48000, 2, 4);
+        cfg.frame_driven = seek;
+        Rig cut(cfg);
+        Source input;
+        std::vector<int16_t> data(16384);
+        std::fill_n(data.begin(), 4096, 4096);
+        input.clip = ClipAudio::from_pcm16("cut", std::move(data), 1, 48000);
+        input.filters.eq = ThreeBandEqParams::from_db(0, -80, -80, 150, 3000, 1);
+        cut.mixer.play(input);
+        cut.run(2048);
+        check(std::abs(cut.l(2000) - .125f) < 1e-4f, "EQ established DC before discontinuity");
+        if (seek) {
+            cut.mixer.pause(input);
+            cut.run(1024);
+            input.priority = 1;
+            cut.mixer.update_params(input);
+            cut.mixer.unpause(input);
+            cut.run(1024);
+            check(std::abs(cut.l(3072) - .125f) < 1e-4f, "pause and parameter update preserve EQ history");
+            cut.mixer.set_position(input, 8192);
+        } else {
+            input.mute = true;
+            cut.mixer.update_params(input);
+            cut.run(6144);
+            input.mute = false;
+            cut.mixer.update_params(input);
+        }
+        const size_t from = cut.out.size();
+        cut.run(1024);
+        check(std::all_of(cut.out.begin() + from, cut.out.end(), [](float v) { return v == 0; }),
+              "EQ clears after %s", seek ? "seek" : "silent skip");
     }
 }
 
@@ -2527,6 +2586,7 @@ int main() {
     run_case("test_pause_loop_params_listener_delayed", test_pause_loop_params_listener_delayed);
     run_case("test_voice_limits", test_voice_limits);
     run_case("test_distortion_mix", test_distortion_mix);
+    run_case("test_three_band_eq", test_three_band_eq);
     run_case("test_zone_send", test_zone_send);
     run_case("test_realtime_in_memory_stream", test_realtime_in_memory_stream);
     run_case("test_fsb5_bad_banks", test_fsb5_bad_banks);
