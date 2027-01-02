@@ -2290,10 +2290,11 @@ void log_underruns(const Mixer& m) {
         const char* owner = r.mixer_fills ? "mixer" : r.owner == Stream::Owner::MemWorker ? "memory" : "streamer";
         RLOG("audio", "stream underrun: dsp_frame=%lld dspTime=%.6f voice=%llu start=%u clip='%s' owner=%s "
              "rate=%d cursor=%lld missing_delta=%lld missing=%lld ring=%zu/%zu bus=%d dry_gain=%.7g "
-             "seek=%u stream_start=%lld last_resync_dsp=%lld",
+             "seek=%u stream_start=%lld last_resync_dsp=%lld resync_available=%zu",
              (long long)r.dsp_frame, double(r.dsp_frame) / m.rate(), (unsigned long long)r.voice, r.start, clip, owner,
              r.clip_rate, (long long)r.cursor, (long long)r.missing_delta, (long long)r.missing,
-             r.available, r.capacity, r.bus, r.dry_gain, r.seek, (long long)r.stream_start, (long long)r.last_resync_dsp);
+             r.available, r.capacity, r.bus, r.dry_gain, r.seek, (long long)r.stream_start, (long long)r.last_resync_dsp,
+             r.resync_available);
     }
 }
 

@@ -283,7 +283,10 @@ public:
     // Mixer thread: request the owning worker to re-seek the decoder back to `target_frame` (lock-free,
     // zero allocations) if a concurrent pitch drop or pause caused the initial worker seek to overshoot
     // or a virtualized worker-backed voice is promoted back to real.
-    void request_reseek(int64_t target_frame, int64_t total_missed);
+    // A promoted voice gives the worker its current source-frame consumption per DSP block.
+    // A correction to an ordinary open leaves this zero.
+    void request_reseek(int64_t target_frame, int64_t total_missed, uint32_t resume_block = 0);
+    uint32_t resume_block() const { return resume_block_.load(std::memory_order_relaxed); }
     // Mixer thread: advance the pending reseek target while `state_ == kReseeking` so a worker that
     // has not started reseek_on_worker() yet seeks directly to the latest DSP position.
     void update_reseek_target(int64_t target_frame) { reseek_frame_.store(target_frame, std::memory_order_release); }
@@ -380,6 +383,7 @@ private:
     std::atomic<int64_t> catch_up_skipped_{0};
     std::atomic<int64_t> reseek_frame_{-1};
     std::atomic<int64_t> reseek_skipped_{0};
+    std::atomic<uint32_t> resume_block_{0};
     std::atomic<bool> prefill_skipped_{false};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
@@ -697,6 +701,7 @@ public:
         uint32_t start;     // 1-based StartRecord, zero past the start record cap
         uint32_t seek;
         int64_t last_resync_dsp;  // mixer frame of last worker promotion on this stream, -1 if none
+        size_t resync_available;  // clip frames after promotion catch-up, before the first resumed pull
         int64_t stream_start, cursor;
         int64_t missing_delta, missing;  // net increase and outstanding skipped input, in clip frames
         size_t available, capacity;       // ring snapshot after mixing the voice

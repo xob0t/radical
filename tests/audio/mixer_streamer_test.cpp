@@ -75,6 +75,7 @@ void check_underrun_records(bool start_silent) {
               !first.available && first.capacity == s.stream->capacity() && first.bus == 2 && first.dry_gain == 0.03125f,
           "underrun trace: identifies stream, seek state, ring and routed gain");
     check(first.last_resync_dsp == (start_silent ? dsp_start : -1) && first.stream_start == clip_start &&
+              first.resync_available == (start_silent ? 2048u : 0u) &&
               rows.back().last_resync_dsp == first.last_resync_dsp,
           "underrun trace: distinguishes completed worker promotion from ordinary start");
     check(last_sample && first.dsp_frame == dsp_start + 512 && first.clip_rate == 48000 && first.cursor == clip_start + 2048 &&
@@ -2494,6 +2495,194 @@ static std::vector<uint8_t> make_vorbis_bank_custom(int channels, int rate, floa
     bank.insert(bank.end(), sh.begin(), sh.end());
     bank.insert(bank.end(), packets.begin(), packets.end());
     return bank;
+}
+
+void test_streamer_promotion_reserve() {
+    // A late 48 kHz reseek can consume an entire 2048-frame chunk just catching up
+    // to a 24 kHz mixer. The next 2048 frames then leave the interpolator two short
+    // at the end of the second block, and the third block loses all its input.
+    struct SeekBytes : GatedBytes {
+        explicit SeekBytes(std::vector<uint8_t> bytes) : GatedBytes(std::move(bytes)) { open_all = true; }
+        std::atomic<bool> armed{false};
+        TestGate seek;
+        bool read(uint64_t off, void* dst, size_t len) override {
+            if (armed.exchange(false)) seek.arrive_and_wait();
+            return GatedBytes::read(off, dst, len);
+        }
+    };
+    constexpr int block = 512, input = block * 2, virtual_blocks = 599;
+    constexpr int target = (virtual_blocks + 1) * input;
+    uint32_t crc = 0;
+    auto file = std::make_shared<SeekBytes>(make_vorbis_bank_custom(2, 48000, 0.4f, 16 * 48000, crc));
+    std::string err;
+    Source s, other;
+    ClipAudio::set_read_ahead(4096, 8 << 20);
+    s.clip = ClipAudio::load("promoted", file, LoadType::Streaming, &err);
+    ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+    check(bool(s.clip), "reserve: synthetic streaming Vorbis loaded (%s)", err.c_str());
+    if (!s.clip) return;
+    other.clip = s.clip;
+    MixerConfig cfg;
+    cfg.block = block;
+    cfg.rate = 24000;
+    cfg.stream_buffer_ms = 1500;
+    cfg.trace_underruns = true;
+    Mixer m(cfg);
+    s.volume = other.volume = 0;
+    m.play(s);
+    m.play(other);
+    const bool ready = wait_for([&] {
+        return s.stream && other.stream && s.stream->opened() && other.stream->opened() &&
+               s.stream->prefill_skipped() && other.stream->prefill_skipped();
+    });
+    check(ready, "reserve: two silent streams started without prefill");
+    if (!ready) return;
+    float out[2 * block];
+    for (int i = 0; i < virtual_blocks; ++i) m.render(out, block);
+    auto hold = std::make_shared<TestGate>();
+    // Simulate a worker occupied with other I/O after the first ordinary refill.
+    // Keep the worker parked for three render calls, independent of machine speed.
+    m.set_streamer_scan_hook([stream = s.stream, hold](bool cached) {
+        if (!cached && stream->available() >= 4096) hold->arrive_and_wait();
+    });
+    file->armed = true;
+    s.volume = 0.09f;
+    m.update_params(s);
+    m.render(out, block);
+    m.collect();
+    check(file->seek.wait_hit(), "reserve: first seek started at deep virtual cursor");
+    other.volume = 0.05f;
+    m.update_params(other);
+    m.render(out, block);
+    m.render(out, block);
+    m.collect();
+    check(s.stream->needs_reseek() && other.stream->needs_reseek(), "reserve: two elapsed blocks and competing reseek");
+    file->seek.release();
+    const bool parked = hold->wait_hit();
+    const size_t reserve = s.stream->available();
+    check(parked && s.stream->first_frame() == target && reserve >= 6144,
+          "reserve: catch-up and three blocks ready (first=%lld buffered=%llu)",
+          (long long)s.stream->first_frame(), (unsigned long long)reserve);
+    float peaks[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        s.volume -= 0.005f;
+        m.update_params(s);
+        m.render(out, block);
+        for (float sample : out) peaks[i] = std::max(peaks[i], std::fabs(sample));
+    }
+    const auto& misses = m.underrun_records();
+    check(peaks[0] > 0.01f && peaks[1] > 0.01f && peaks[2] > 0.01f &&
+              m.position(s) == target + 5 * input && misses.empty() && m.stats().underruns.load() == 0,
+          "reserve: resumed on time through third block (peaks=%.4f/%.4f/%.4f cursor=%lld deficits=%lld/%lld)",
+          double(peaks[0]), double(peaks[1]), double(peaks[2]), (long long)m.position(s),
+          misses.empty() ? 0LL : (long long)misses[0].missing_delta,
+          misses.size() < 2 ? 0LL : (long long)misses[1].missing_delta);
+    // Replace the pending competitor while the worker is blocked. An explicit
+    // seek must cancel its stale promotion and keep the paused cursor intact.
+    m.stop(s);
+    m.pause(other);
+    const int64_t tail = other.clip->length() - 3 * input / 2;
+    m.set_position(other, tail);
+    m.render(out, block);
+    hold->release();
+    m.set_streamer_scan_hook(nullptr);
+    check(wait_for([&] { return other.stream->opened() && other.stream->producer_done(); }),
+          "reserve: explicit seek opens a short tail without waiting for the full reserve");
+    m.render(out, block);
+    check(m.position(other) == tail, "reserve: paused seek stays at requested sample");
+    m.unpause(other);
+    m.render(out, block);
+    check(m.position(other) == tail + input, "reserve: sought tail resumes on the first available block");
+    m.render(out, block);
+    check(!m.is_playing(other), "reserve: short tail finishes at EOF");
+    m.collect();
+
+    // The promotion itself can also have less than one normal prefill left.
+    Source short_tail;
+    short_tail.clip = s.clip;
+    short_tail.start_frame = short_tail.clip->length() - 7 * input / 2;
+    short_tail.volume = 0;
+    m.play(short_tail);
+    check(wait_for([&] { return short_tail.stream->opened() && short_tail.stream->prefill_skipped(); }),
+          "reserve: silent start near EOF");
+    m.render(out, block);
+    short_tail.volume = 0.5f;
+    m.update_params(short_tail);
+    m.render(out, block);
+    check(wait_for([&] { return short_tail.stream->opened() && short_tail.stream->producer_done(); }) &&
+              short_tail.stream->available() == 3 * input / 2,
+          "reserve: final partial chunk is published");
+    m.render(out, block);
+    check(m.position(short_tail) == short_tail.clip->length() - input / 2, "reserve: no late onset at EOF");
+    m.render(out, block);
+    check(!m.is_playing(short_tail), "reserve: final partial block is consumed");
+    m.collect();
+    m.stop_workers();
+
+    // Protect pending opens, established critical streams, and an ordinary open
+    // completed earlier in the same scan as a previously audible voice's reseek.
+    enum class Rival { Queued, Critical, JustOpened };
+    for (auto rival : {Rival::Queued, Rival::Critical, Rival::JustOpened}) {
+        const bool just_opened = rival == Rival::JustOpened;
+        Mixer worker(cfg);
+        Source silent, live;
+        silent.clip = live.clip = s.clip;
+        silent.volume = just_opened ? 0.5f : 0.f;
+        live.pitch = 0.5f;
+        live.start_frame = 360 * input;
+        check(!live.clip->start_cached(live.start_frame, 2048), "reserve: competing open needs file I/O");
+        worker.play(silent);
+        check(wait_for([&] {
+            return silent.stream && silent.stream->opened() && (!just_opened || silent.stream->available() >= 16384);
+        }), "reserve: priority control ready");
+        worker.render(out, block);
+        if (just_opened) {
+            silent.volume = 0;
+            worker.update_params(silent);
+            for (int i = 0; i < 6; ++i) worker.render(out, block);
+            check(silent.stream->virtual_paused.load() && !silent.stream->prefill_skipped(),
+                  "reserve: previously audible stream virtualized");
+        }
+        auto before = std::make_shared<TestGate>();
+        auto opened = std::make_shared<TestGate>();
+        auto promoted = std::make_shared<TestGate>();
+        worker.set_streamer_scan_hook([before](bool cached) {
+            if (!cached) before->arrive_and_wait();
+        });
+        check(before->wait_hit(), "reserve: worker parked before scan");
+        worker.play(live);
+        worker.set_streamer_scan_hook([a = silent.stream, b = live.stream, opened, promoted](bool cached) {
+            if (cached) return;
+            if (a->available()) promoted->arrive_and_wait();
+            else if (b->available()) opened->arrive_and_wait();
+        });
+        if (rival == Rival::Critical) {
+            before->release();
+            check(opened->wait_hit() && live.stream->available() == 2048,
+                  "reserve: ordinary open publishes the usual prefill");
+            worker.render(out, block);
+        }
+        silent.volume = 0.5f;
+        worker.update_params(silent);
+        worker.render(out, block);
+        before->release();
+        opened->release();
+        const bool observed = promoted->wait_hit();
+        const bool competing = rival == Rival::Queued ? !live.stream->opened() :
+                               just_opened ? live.stream->available() == 2048 : live.stream->critical();
+        check(observed && competing && silent.stream->available() == 2048,
+              "reserve: defer optional fills for %s (promotion=%llu live=%llu)",
+              just_opened ? "same-pass open" : rival == Rival::Critical ? "critical playback" : "queued open",
+              (unsigned long long)silent.stream->available(), (unsigned long long)live.stream->available());
+        promoted->release();
+        worker.set_streamer_scan_hook(nullptr);
+        check(wait_for([&] { return live.stream->available() >= 4096; }) && !worker.stats().underruns.load(),
+              "reserve: competing stream serviced without underrun");
+        worker.stop(silent);
+        worker.stop(live);
+        worker.render(out, block);
+        worker.stop_workers();
+    }
 }
 
 void test_vorbis_setup_prewarm() {
@@ -7033,6 +7222,7 @@ int main() {
     run_case("test_decode_once_hot_vs_cold_stream", test_decode_once_hot_vs_cold_stream);
     run_case("test_stream_underrun", test_stream_underrun);
     run_case("test_underrun_records", test_underrun_records);
+    run_case("test_streamer_promotion_reserve", test_streamer_promotion_reserve);
     run_case("first_play_tests", first_play_tests);
     run_case("first_play_review_tests", first_play_review_tests);
     run_case("start_record_tests", start_record_tests);
