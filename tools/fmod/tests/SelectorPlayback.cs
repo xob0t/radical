@@ -678,6 +678,91 @@ namespace Radical.Fmod
             instance.Stop(true);
         }
 
+        static void PendingStreamDelay(float minimum, bool seek)
+        {
+            var data = FmodJson.Deserialize(@"{
+                ""clips"":[{""samples"":144000,""rate"":48000,""stream"":true}],
+                ""instruments"":[{""kind"":0,""clip"":0,""probability"":100,""delayMax"":0.0625}],
+                ""events"":[{""path"":""event:/PendingReturn"",""snapshot"":-1,""length"":144000,
+                    ""placements"":[{""instrument"":0,""length"":144000}],
+                    ""transitions"":[{""start"":96000,""end"":96000,""destination"":24000,
+                        ""chance"":100,""stopping"":true,""invertStopping"":true}]}]
+            }");
+            data.instruments[0].delayMin = minimum;
+            Setup(data);
+            AudioSettings.dspTime = 10;
+            var instance = Start(10);
+            double onset = Voices(instance)[0].StartDsp + 0.25;
+            instance.SetPaused(true);
+            Tick(instance, 10.02);
+            instance.SetPaused(true);
+            Tick(instance, 10.025);
+            if (seek) instance.Seek(500);
+            instance.SetPaused(false);
+            Tick(instance, 10.27);
+            Check(Voices(instance).Count == 1, "resuming before delayed onset keeps the pending voice");
+            if (seek)
+            {
+                onset = Voices(instance)[0].StartDsp;
+                Check(onset >= 10.27 + minimum && onset <= 10.3325, "paused seek schedules a fresh onset");
+            }
+            int initial = seek ? 24000 : 0;
+            Check(Math.Abs(Voices(instance)[0].StartDsp - onset) < 1e-6 && Voices(instance)[0].Source.timeSamples == initial,
+                "pending delay survives pause at a nonzero clock");
+            instance.Volume = 0;
+            Tick(instance, 10.271);
+            instance.Volume = 1;
+            Tick(instance, 10.272);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].StartDsp - onset) < 1e-6 &&
+                Voices(instance)[0].Source.timeSamples == initial, "mute before onset keeps remaining delay");
+            instance.Volume = 0;
+            Tick(instance, 10.2725);
+            instance.SetPaused(true);
+            Tick(instance, 10.273);
+            instance.Volume = 1;
+            instance.SetPaused(false);
+            Tick(instance, 10.373);
+            onset += 0.1;
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].StartDsp - onset) < 1e-6,
+                "second pause keeps the sampled delay");
+            instance.Volume = 0;
+            Tick(instance, onset - 0.003);
+            instance.Volume = 1;
+            Tick(instance, onset - 0.002);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.scheduledStart - onset) < 1e-6,
+                "unmuting just before onset schedules the exact remaining delay");
+            instance.Volume = 0;
+            Tick(instance, onset - 0.001);
+            instance.Volume = 1;
+            Tick(instance, onset + 0.01);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.timeSamples - initial - 480) <= 1,
+                "restore after onset advances only played samples");
+            instance.SetPaused(true);
+            Tick(instance, onset + 0.02);
+            instance.SetPaused(false);
+            Tick(instance, onset + 0.12);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.timeSamples - initial - 960) <= 1,
+                "paused after onset excludes paused time");
+            instance.Stop(true);
+
+            // Pause after the timeline wraps but before the incoming audio starts.
+            data.events[0].transitions[0].fadeOut = 48000;
+            Setup(data);
+            AudioSettings.dspTime = 10;
+            instance = Start(10);
+            Tick(instance, 11.60);
+            var incoming = Voices(instance).Find(v => v.StartDsp >= 12);
+            Check(incoming != null, "return queued with delay");
+            double returned = incoming.StartDsp;
+            instance.SetPaused(true);
+            Tick(instance, 12.01);
+            instance.SetPaused(false);
+            Tick(instance, 12.11);
+            Check(Voices(instance).Count == 1 && Math.Abs(Voices(instance)[0].Source.scheduledStart - returned - 0.1) < 1e-6 &&
+                Voices(instance)[0].Source.timeSamples == 24000, "returned occurrence retains its offset and pending onset");
+            instance.Stop(true);
+        }
+
         static void Main()
         {
             Links();
@@ -690,6 +775,9 @@ namespace Radical.Fmod
             ShortStreamReturn();
             StreamReturnVoices();
             DelayedStreamReturn();
+            PendingStreamDelay(0.0625f, false);
+            PendingStreamDelay(0.03125f, false);
+            PendingStreamDelay(0.03125f, true);
             PausedStreamReturn(0.0625f, 0.0625f, false, false);
             PausedStreamReturn(0.03125f, 0.0625f, true, false);
             PausedStreamReturn(0.03125f, 0.0625f, true, true);
