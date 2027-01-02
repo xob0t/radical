@@ -47,8 +47,9 @@ VOLUME_MAP = [
 PITCH_MAP = [(-1.0, -24.0), (1.0, 24.0)]
 SILENCE_DB = -80.0
 PARAM_GLOBAL, PARAM_DISCRETE, PARAM_BUILTIN, PARAM_LABELED = 0x1, 0x8, 0x10, 0x20
-OP_PARAMETER, OP_JOIN, OP_UNKNOWN_3, OP_AND = 0x11, 0x02, 0x03, 0x30
+OP_PARAMETER, OP_JOIN, OP_STOPPING, OP_AND = 0x11, 0x02, 0x03, 0x30
 COND_INVERT = 0x100
+COND_EXCLUSIVE_MAXIMUM = 0x200
 MOD_AHDSR, MOD_RANDOM = 0, 1
 READ_LISTS = {
     b"IBSS", b"GBSS", b"RBSS", b"MBSS", b"BEFX", b"SEFX", b"SCFX", b"PEFX", b"VCAS", b"EVTS", b"TLNS", b"PMLS",
@@ -399,7 +400,7 @@ class Condition:
     ops: list
 
     def parameters(self):
-        if any(op[0] == "unknown" for op in self.ops):
+        if any(op[0] in ("stopping", "unknown") for op in self.ops):
             return None
         return [(op[1], op[3], op[4], bool(op[2] & COND_INVERT)) for op in self.ops if op[0] == "parameter"]
 
@@ -775,6 +776,10 @@ def read_condition(r: Reader):
             parameter = r.guid()
             flags, low, high = r.take("Iff")
             ops.append(("parameter", parameter, flags, low, high))
+        elif word in (OP_STOPPING, OP_STOPPING | COND_INVERT, OP_STOPPING | 0x1000):
+            # A direct boolean AND (0x1003) appends the same positive
+            # stopping predicate as a separate group joined by AND.
+            ops.append(("stopping", bool(word & COND_INVERT)))
         elif op == OP_JOIN:
             ops.append(("join", word >> 8))
         elif op == OP_AND:

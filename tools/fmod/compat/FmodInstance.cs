@@ -494,16 +494,23 @@ namespace Radical.Fmod
             }
         }
 
-        bool Holds(int[] slots, float[] minimum, float[] maximum, bool[] invert)
+        bool Holds(int[] slots, float[] minimum, float[] maximum, bool[] invert, bool[] exclusiveMaximum)
         {
             for (int c = 0; c < slots.Length; c++)
             {
                 float value = Parameter(slots[c]);
-                FmodParameterData data = FmodRuntime.Data.parameters[Event.Data.parameters[slots[c]]];
                 float low = minimum[c], high = maximum[c];
-                bool inside = data.discrete
-                    ? value >= low && (value < high || (high <= low && value == low))
-                    : value >= low && value <= high;
+                bool inside;
+                if (exclusiveMaximum != null && c < exclusiveMaximum.Length)
+                    inside = value >= low && (exclusiveMaximum[c] ? value < high : value <= high);
+                else
+                {
+                    // Legacy exports didn't record the bound. Keep their discrete single-value gates.
+                    bool discrete = FmodRuntime.Data.parameters[Event.Data.parameters[slots[c]]].discrete;
+                    inside = discrete
+                        ? value >= low && (value < high || (high <= low && value == low))
+                        : value >= low && value <= high;
+                }
                 if (invert != null && c < invert.Length && invert[c]) inside = !inside;
                 if (!inside) return false;
             }
@@ -1372,7 +1379,7 @@ namespace Radical.Fmod
                 Finish();
                 return;
             }
-            if (immediate || effectivePaused || (voices.Count == 0 && LiveChildren() == 0 && !Event.HasStopping))
+            if (immediate || effectivePaused || (voices.Count == 0 && LiveChildren() == 0 && !Event.HasStoppingTransition))
             {
                 Finish();
                 return;
@@ -1381,7 +1388,7 @@ namespace Radical.Fmod
             State = STOPPING;
             for (int c = 0; c < children.Count; c++)
                 if (ChildAlive(c)) children[c].Stop(false);
-            if (Event.HasStopping)
+            if (Event.HasStoppingTransition)
             {
                 stopping = true;
                 return;
@@ -2234,7 +2241,7 @@ namespace Radical.Fmod
             }
             if (!fading)
             {
-                Plan(now + (Event.Streams ? FmodRuntime.StreamLookahead : FmodRuntime.Lookahead));
+                Plan(now, now + (Event.Streams ? FmodRuntime.StreamLookahead : FmodRuntime.Lookahead));
                 if (Event.HasSheets) Sheets(now);
                 if (Event.HasScatter) Scatter(now);
                 if (resuming && pausedAsyncVoices.Count > 0) RestorePausedAsyncVoices(now);
@@ -2408,8 +2415,9 @@ namespace Radical.Fmod
             FmodBus b = root.Event != null ? root.Event.Bus : null;
             while (b != null)
             {
-                if (b.InputTapRefCount > 0) return true;
+                if (b.InputTapRefCount > 0 || b.ActiveSidechainTap == 1) return true;
                 if (b.OwnGain <= 0f) return false;
+                if (b.ActiveSidechainTap == 2) return true;
                 if (b.TapRefCount > 0 && (b.Parent == null || b.Parent.GainBelowNativeBus > 0f))
                     return true;
                 b = b.Parent;
@@ -2760,12 +2768,13 @@ namespace Radical.Fmod
 
         // ------------------------------------------------------------ timeline
 
-        void Plan(double horizon)
+        void Plan(double now, double horizon)
         {
             FmodEventData data = Event.Data;
             for (int guard = 0; guard < 8 && planDsp < horizon && !timelineDone; guard++)
             {
                 double windowEnd = planPos + (horizon - planDsp) * Rate;
+                double playedThrough = planPos + (now - planDsp) * Rate;
                 double jumpAt = double.MaxValue;
                 int jump = -1;
                 for (int t = 0; t < data.transitions.Length; t++)
@@ -2776,7 +2785,10 @@ namespace Radical.Fmod
                         double at = transition.start;
                         bool crossed = includeStart ? at >= planPos : at > planPos;
                         if (!crossed || at > windowEnd || at >= jumpAt) continue;
-                        if (TransitionHolds(transition))
+                        // A stop-only point may win over a later unconditional return
+                        // at the same tick if Stop(false) arrives inside lookahead.
+                        if (PendingReleaseDecision(transition, at, playedThrough) ||
+                            (TransitionConditionsHold(transition) && TransitionChanceHolds(transition)))
                         {
                             jumpAt = at;
                             jump = t;
@@ -2788,7 +2800,7 @@ namespace Radical.Fmod
                     {
                         double at = Math.Max(planPos, transition.start);
                         if (at >= transition.end || at > windowEnd || at >= jumpAt) continue;
-                        if (TransitionChanceHolds(transition))
+                        if (PendingReleaseDecision(transition, at, playedThrough) || TransitionChanceHolds(transition))
                         {
                             jumpAt = at;
                             jump = t;
@@ -2800,7 +2812,7 @@ namespace Radical.Fmod
                     double qAt = Quantize(qPos, transition, atInclusive);
                     while (qAt < transition.end && qAt <= windowEnd && qAt < jumpAt)
                     {
-                        if (TransitionChanceHolds(transition))
+                        if (PendingReleaseDecision(transition, qAt, playedThrough) || TransitionChanceHolds(transition))
                         {
                             jumpAt = qAt;
                             jump = t;
@@ -2808,6 +2820,16 @@ namespace Radical.Fmod
                         }
                         qAt = Quantize(qAt, transition, false);
                     }
+                }
+                // A release can still change the selected branch inside lookahead.
+                // Plan through the preceding tick, preserving active voices, and
+                // re-evaluate the boundary before scheduling either branch.
+                if (jump >= 0 && PendingReleaseDecision(data.transitions[jump], jumpAt, playedThrough))
+                {
+                    windowEnd = Math.Ceiling(jumpAt) - 1;
+                    if (windowEnd <= planPos) return;
+                    horizon = planDsp + (windowEnd - planPos) / Rate;
+                    jump = -1;
                 }
                 double until = jump >= 0 ? jumpAt : windowEnd;
                 jumpTo = jump >= 0 ? data.transitions[jump].destination : -1;
@@ -2900,18 +2922,25 @@ namespace Radical.Fmod
 
         bool TransitionConditionsHold(FmodTransitionData transition)
         {
-            if (transition.stopping && !stopping) return false;
-            return Holds(transition.parameters, transition.minimum, transition.maximum, transition.invert);
+            if (transition.stopping && stopping == transition.invertStopping) return false;
+            return Holds(transition.parameters, transition.minimum, transition.maximum, transition.invert,
+                         transition.exclusiveMaximum);
+        }
+
+        bool PlacementConditionsHold(FmodPlacementData p)
+        {
+            if (p.stopping && stopping == p.invertStopping) return false;
+            return Holds(p.parameters, p.minimum, p.maximum, p.invert, p.exclusiveMaximum);
+        }
+
+        bool PendingReleaseDecision(FmodTransitionData transition, double at, double playedThrough)
+        {
+            return transition.stopping && !stopping && transition.chance > 0f && at > playedThrough + 1e-6;
         }
 
         static bool TransitionChanceHolds(FmodTransitionData transition)
         {
             return transition.chance >= 100f || FmodRuntime.Rng.NextDouble() * 100.0 < transition.chance;
-        }
-
-        bool TransitionHolds(FmodTransitionData transition)
-        {
-            return TransitionConditionsHold(transition) && TransitionChanceHolds(transition);
         }
 
         bool LoopsOver(int placement, double at, double destination)
@@ -3189,7 +3218,7 @@ namespace Radical.Fmod
             {
                 FmodPlacementData p = placements[i];
                 if (!p.sheet || !active[i]) continue;
-                if (!Holds(p.parameters, p.minimum, p.maximum, p.invert))
+                if (!PlacementConditionsHold(p))
                     EndPlacement(i, now, 0);
             }
             int[] order = (InstanceVoiceCap() > 0 || (IsEnvironment && FmodRuntime.MaxEnvStreams > 0))
@@ -3200,7 +3229,7 @@ namespace Radical.Fmod
                 int i = order != null ? order[idx] : idx;
                 FmodPlacementData p = placements[i];
                 if (!p.sheet || active[i]) continue;
-                if (!Holds(p.parameters, p.minimum, p.maximum, p.invert)) continue;
+                if (!PlacementConditionsHold(p)) continue;
                 active[i] = true;
                 placementState[i].Epoch++;
                 placementState[i].EndDsp = 0;
@@ -3230,7 +3259,7 @@ namespace Radical.Fmod
                 FmodInstrumentData instrument = Instrument(i);
                 if (instrument.kind != 2) continue;
                 FmodPlacementData p = placements[i];
-                if (p.parameters.Length > 0 && !Holds(p.parameters, p.minimum, p.maximum, p.invert)) continue;
+                if (!PlacementConditionsHold(p)) continue;
                 if (now < spawnAt[i]) continue;
                 if (!p.sheet && !placementState[i].Triggered)
                 {
@@ -3276,7 +3305,7 @@ namespace Radical.Fmod
             FmodInstrumentData instrument = Instrument(placement);
             bool resumeKeep = resuming && landed && segments == 1 && jumpFadeIn == 0 && placementState[placement].Leaf >= 0;
             if (instrument.kind == 2) spawnAt[placement] = double.PositiveInfinity;
-            if (!where.sheet && where.parameters.Length > 0 && !Holds(where.parameters, where.minimum, where.maximum, where.invert))
+            if (!where.sheet && !PlacementConditionsHold(where))
             {
                 if (instrument.kind == 2) spawnAt[placement] = dsp;
                 return;
@@ -3488,17 +3517,46 @@ namespace Radical.Fmod
             float ratio = (spawnPitchKey == 0f ? 1f : Mathf.Pow(2f, spawnPitchKey / 12f)) * Pitch;
             long frames = clipData.samples > 0 ? clipData.samples : clip.samples;
             int freq = clipData.rate > 0 ? clipData.rate : clip.frequency;
-            long sample = (long)((clipOffset * ratio + trim) * freq / Rate);
-            if (startOffset > 0f) sample += (long)(frames * Mathf.Clamp(startOffset, 0f, 100f) / 100f);
+            double now = AudioSettings.dspTime;
+            // A deferred branch can be resolved after its timeline edge. Play() starts
+            // now, so advance the new synchronous voice through the elapsed interval.
+            // Revive already supplies the cursor offset. Future PlayScheduled calls
+            // have their own DSP deadline and the mixer handles late decoder opens.
+            double late = sync && !reviving && dsp < now ? now - dsp : 0;
+            if (late > 0)
+            {
+                offset += late * Rate;
+                // Match Mix at the intended onset before deciding that a clip has elapsed.
+                float key = semitones;
+                for (int i = 0; i < where.automation.Length; i++)
+                {
+                    FmodAutomationData curve = Event.Data.automation[where.automation[i]];
+                    if (curve.property == 1)
+                        key += Evaluate(curve, curve.parameter < 0 ? (float)Cursor(dsp) : Parameter(curve.parameter));
+                }
+                key += randomPitch + Event.Data.pitch;
+                ratio = (key == 0f ? 1f : Mathf.Pow(2f, key / 12f)) * Pitch;
+            }
+            double initial = (clipOffset * ratio + trim) * freq / Rate;
+            if (startOffset > 0f) initial += (long)(frames * Mathf.Clamp(startOffset, 0f, 100f) / 100f);
+            long sample = (long)(initial + (late > 0 ? late * freq * ratio + 1e-6 : 0));
             bool loop = loopCount != 0;
             // The tail cutoff is for reviving a nearly finished voice. A complete
             // new sound can legitimately be shorter than one update interval.
             if (frames <= 0 || freq <= 0 || sample < 0) return;
             if (sync && (offset >= where.length || (reviving && where.length - offset < MinVoice))) return;
-            if (loop) sample %= frames;
+            long remainingLoops = loopCount;
+            if (loop)
+            {
+                if (loopCount > 0 && late > 0)
+                {
+                    remainingLoops -= sample / frames - (long)initial / frames;
+                    if (remainingLoops < 0) return;
+                }
+                sample %= frames;
+            }
             else if (sample >= frames || (reviving && sample >= frames - MinVoice * freq / Rate)) return;
             bool stream = clipData.stream;
-            double now = AudioSettings.dspTime;
             if (cacheChoice && placementState[placement].LoopEndDsp > 0 &&
                 placementState[placement].LoopEndDsp <= Math.Max(now, dsp)) return;
             double attackStartDsp = instrument.kind <= 1 ? placementState[placement].AttackStartDsp : dsp;
@@ -3626,7 +3684,7 @@ namespace Radical.Fmod
                 }
                 if (loopCount > 0 && ratio > 0f)
                 {
-                    double turns = (frames * (double)loopCount + (frames - sample)) / (double)freq / ratio;
+                    double turns = (frames * (double)remainingLoops + (frames - sample)) / (double)freq / ratio;
                     double deadline = Math.Max(now, dsp) + turns;
                     if (cacheChoice)
                     {

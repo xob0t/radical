@@ -71,11 +71,14 @@ class Builder:
         self._event_buses = None
         self._controlled_targets = None
         self.sidechain_sources = {}
+        self.mixed_sidechains = set()
         for bus_guid, bus in project.buses.items():
             for effect_guid in bus.effects:
                 effect = project.effects.get(effect_guid)
-                if effect and effect.kind == "sidechain":
+                if effect and effect.kind == "sidechain" and not effect.bypass:
                     for target_guid in effect.sidechain_targets:
+                        if target_guid in self.sidechain_sources:
+                            self.mixed_sidechains.add(target_guid)
                         self.sidechain_sources[target_guid] = bus_guid
         self._bus_dyn_refs = []  # (dyn_dict, sender_bus_guid) resolved after all mixer buses exist
         # Resolve snapshot and global automation targets to their owning mixer buses.
@@ -284,6 +287,24 @@ class Builder:
         """dB to add to the wet level of an SFX reverb on this bus (see REVERB_51_DB)."""
         bus = self.p.buses.get(bus_guid)
         return REVERB_51_DB if bus is not None and bus.channels == SPEAKERS_51 else 0.0
+
+    def sidechain_tap(self, guid):
+        # One detector buffer per sender. Only split at the fader when all processing
+        # precedes one final tap, with no intermediate effects or feedback to this bus.
+        bus = self.p.buses[guid]
+        taps = [(i, fx) for i, key in enumerate(bus.effects)
+                if (fx := self.p.effects.get(key)) and fx.kind == "sidechain"
+                and not fx.bypass and fx.sidechain_targets]
+        if len(taps) == 1:
+            i, fx = taps[0]
+            ambiguous = any(t in bus.effects or t in self.mixed_sidechains for t in fx.sidechain_targets)
+            if i == len(bus.effects) - 1 and not ambiguous:
+                if i + 1 == bus.prefader:
+                    return 1  # before own fader
+                if i == bus.prefader:
+                    return 2  # after own fader
+        self.notes["sidechain left at legacy tap: unsupported effect order or multiple taps"] += 1
+        return 0
 
     def mixer_bus(self, guid):
         if guid in self.bus_index:
@@ -515,19 +536,37 @@ class Builder:
         return found
 
     def conditions(self, condition: fb.Condition, slots):
-        params, lows, highs, inverts, stopping = [], [], [], [], False
+        params, lows, highs, inverts, exclusive = [], [], [], [], []
+        result = {"parameters": params, "minimum": lows, "maximum": highs}
         for op in condition.ops:
             if op[0] == "parameter":
                 if op[1] not in slots:
                     self.notes["condition on a parameter the event lacks"] += 1
                     continue
+                if op[2] not in (0x5020, 0x5120, 0x5220, 0x5320):
+                    self.notes[f"condition {op[2]:#x} approximated as a range"] += 1
                 params.append(slots[op[1]])
                 lows.append(op[3])
                 highs.append(op[4])
                 inverts.append(bool(op[2] & fb.COND_INVERT))
-            elif op[0] == "unknown" and op[1] & 0xFF == fb.OP_UNKNOWN_3:
-                stopping = True
-        return params, lows, highs, inverts, stopping
+                exclusive.append(bool(op[2] & fb.COND_EXCLUSIVE_MAXIMUM))
+            elif op[0] == "stopping":
+                if result.get("stopping") and result.get("invertStopping", False) != op[1]:
+                    raise ValueError("Contradictory FMOD stopping conditions")
+                result["stopping"] = True
+                if op[1]:
+                    result["invertStopping"] = True
+            elif op[0] == "join" and op[1] not in (0, 0x10):
+                self.notes[f"condition group {op[1]:#x} approximated as conjunction"] += 1
+            elif op[0] == "unknown":
+                self.notes[f"unsupported condition word {op[1]:#x} left out"] += 1
+        if params:
+            # Even a closed range needs an explicit flag. Older data inferred the upper
+            # bound from whether a parameter was discrete.
+            result["exclusiveMaximum"] = exclusive
+        if any(inverts):
+            result["invert"] = inverts
+        return result
 
     @staticmethod
     def validate_parameter_links(links):
@@ -552,6 +591,48 @@ class Builder:
         self.events.append(entry)
         entry.update(self.event_body(e))
         return index
+
+    def event_timing(self, timeline, placements, transitions):
+        # Keep the scheduler's playable extent and voice-budget classification
+        # independent of the public description of the authored timeline.
+        length = max(
+            [pl["start"] + pl["length"] for pl in placements]
+            + [m.position + m.length for m in (timeline.markers if timeline else [])]
+            + [t["end"] for t in transitions]
+            + [0]
+        )
+        # Muted placements still occupy time. A transition fades in on the
+        # destination timeline, even when its last instrument has already ended.
+        description_length = max(
+            [length]
+            + [pl.start + pl.length for pl in (timeline.placements if timeline else [])]
+            + [t["destination"] + t["fadeIn"] for t in transitions]
+        )
+        loops = description_loops = False
+        for t in transitions:
+            if t["destination"] <= t["start"]:
+                loops |= not t["parameters"] and not t["stopping"]
+                # A conditional return can repeat during playback. A return
+                # that only fires when stopping cannot keep the event alive.
+                description_loops |= not t["stopping"] or t.get("invertStopping", False)
+        for pl in placements:
+            inst = self.instruments[pl["instrument"]]
+            if inst["loopCount"] != 0 or inst["kind"] in (KIND["scatterer"], KIND["snapshot"]):
+                loops = description_loops = True
+            elif inst["kind"] == KIND["event"] and inst["event"] >= 0:
+                child = self.events[inst["event"]]
+                loops |= not child.get("oneshot", True)
+                # A finite timeline region bounds a nested event, even when
+                # the child loops. Sheet instruments have no such boundary.
+                if pl["sheet"] or pl["length"] == 0:
+                    description_loops |= not child.get("descriptionOneshot", child.get("oneshot", True))
+
+        fields = {"length": length, "oneshot": not loops}
+        if description_length != length:
+            fields["descriptionLength"] = description_length
+        if description_loops != loops:
+            fields["descriptionOneshot"] = not description_loops
+        return fields
 
     def event_body(self, e: fb.Event):
         p = self.p
@@ -680,7 +761,6 @@ class Builder:
                         first_send = p.buses[t].effects[order]
                     sends += [self.mixer_bus(target), level_db - after_db]
             track_dyn = track_bus(dyn_track, sends) if dyn_track is not None or sends else -1
-            cparams, lows, highs, inverts, _ = self.conditions(inst.trigger, slots)
             placement_entry = {
                 "instrument": self.instrument(inst_guid),
                 "start": start,
@@ -690,9 +770,7 @@ class Builder:
                 "volume": track_db,
                 "trackDynamics": track_dyn,
                 "automation": [],
-                "parameters": cparams,
-                "minimum": lows,
-                "maximum": highs,
+                **self.conditions(inst.trigger, slots),
             }
             eq = self.track_eq(tracks, first_send)
             if eq is not None and inst.kind == "event":
@@ -700,8 +778,6 @@ class Builder:
                 self.notes["placement EQ left out: nested event instrument"] += 1
             elif eq is not None:
                 placement_entry["threeBandEq"] = eq
-            if any(inverts):
-                placement_entry["invert"] = inverts
             placements.append(placement_entry)
             controllers_for[len(placements) - 1] = {inst_guid, *tracks, e.master_bus, e.input_bus}
 
@@ -719,24 +795,19 @@ class Builder:
             if t.destination not in marker_at:
                 self.notes["transition to no marker left out"] += 1
                 continue
-            cparams, lows, highs, inverts, stopping = self.conditions(t.condition, slots)
             unit, count = t.quantization
             transition_entry = {
                 "start": t.start,
                 "end": t.end,
                 "destination": marker_at[t.destination],
-                "parameters": cparams,
-                "minimum": lows,
-                "maximum": highs,
-                "stopping": stopping,
+                "stopping": False,
+                **self.conditions(t.condition, slots),
                 "quantization": unit,
                 "quantizationCount": count,
                 "chance": t.chance,
                 "fadeOut": t.timeline.fade_out if t.timeline else 0,
                 "fadeIn": t.timeline.fade_in if t.timeline else 0,
             }
-            if any(inverts):
-                transition_entry["invert"] = inverts
             transitions.append(transition_entry)
             if t.timeline and t.timeline.placements:
                 self.notes["transition timeline instruments left out"] += 1
@@ -792,22 +863,6 @@ class Builder:
             }
             for t in (timeline.tempos if timeline else [])
         ]
-        length = max(
-            [pl["start"] + pl["length"] for pl in placements]
-            + [m.position + m.length for m in (timeline.markers if timeline else [])]
-            + [t["end"] for t in transitions]
-            + [0]
-        )
-        loops = any(t["destination"] <= t["start"] and not t["parameters"] and not t["stopping"] for t in transitions)
-        loops |= any(self.instruments[pl["instrument"]]["loopCount"] != 0 for pl in placements)
-        loops |= any(self.instruments[pl["instrument"]]["kind"] in (2, 4) for pl in placements)
-        loops |= any(
-            self.instruments[pl["instrument"]]["kind"] == 3
-            and self.instruments[pl["instrument"]]["event"] >= 0
-            and not self.events[self.instruments[pl["instrument"]]["event"]].get("oneshot", True)
-            for pl in placements
-        )
-
         master_vol = 0.0 if e.master_bus in automated_vol_targets else (master.volume if master else 0.0)
         input_vol = 0.0 if e.input_bus in automated_vol_targets else (input_bus.volume if input_bus else 0.0)
         master_gain, _ = self.bus_gains(e.master_bus)
@@ -830,8 +885,12 @@ class Builder:
             "maxInstances": e.max_instances if 0 < e.max_instances < 0x7FFFFFFF else 0,
             "cooldown": e.cooldown,
             "priority": e.priority,
-            "oneshot": not loops,
-            "length": length,
+            **self.event_timing(timeline, placements, transitions),
+            # Studio reports authored streaming, including instruments omitted
+            # from playback. Clip loading still follows the port's size policy.
+            "descriptionStream": any(
+                p.waveforms[g].stream for g in p.event_waveforms(e) if g in p.waveforms
+            ),
             "snapshot": -1,
             "parameters": params,
             **({"parameterLinks": list(parameter_links.values())} if parameter_links else {}),
@@ -936,8 +995,12 @@ class Builder:
             if sender_guid in self.p.buses:
                 sender_idx = self.mixer_bus(sender_guid)
                 dyn_entry["sidechainBus"] = sender_idx
-                if not dyn_entry["bypass"]:
-                    self.buses[sender_idx]["sidechainSender"] = True
+                sender = self.buses[sender_idx]
+                if not dyn_entry["bypass"] and not sender["sidechainSender"]:
+                    sender["sidechainSender"] = True
+                    tap = self.sidechain_tap(sender_guid)
+                    if tap:
+                        sender["sidechainTap"] = tap
         for guid, path in sorted(p.strings.items(), key=lambda kv: kv[1]):
             if guid in p.events and path.startswith(("event:/", "snapshot:/")):
                 index = self.event(guid)

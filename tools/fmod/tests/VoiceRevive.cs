@@ -275,7 +275,7 @@ namespace Radical.Fmod
                 FmodEventData ed = data.events[i];
                 var ev = new FmodEvent { Data = ed, Index = i, Gain = FmodRuntime.Decibels(ed.volume) };
                 if (ed.transitions != null)
-                    for (int t = 0; t < ed.transitions.Length; t++) ev.HasStopping |= ed.transitions[t].stopping;
+                    for (int t = 0; t < ed.transitions.Length; t++) ev.HasStoppingTransition |= ed.transitions[t].stopping;
                 if (ed.bus >= 0 && ed.bus < buses.Length)
                 {
                     ev.Bus = buses[ed.bus];

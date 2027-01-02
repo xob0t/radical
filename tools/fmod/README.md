@@ -53,6 +53,12 @@ data, notes, project = fr.write_events_json(
 )
 ```
 
+### Event descriptions
+
+Regenerate `events.json` to expose authored Studio metadata. The scheduler still uses `length` and `oneshot` for playback and voice limits. When Studio reports different values, `descriptionLength` includes muted placements and destination fade-ins in 48 kHz ticks, and `descriptionOneshot` accounts for conditional loops and bounded child events. Snapshots always report false for `isOneshot`.
+
+`descriptionStream` reports whether any reachable source waveform uses streaming, including muted instruments. The port's duration threshold still controls clip loading. Older exports without description fields fall back to the scheduler and clip settings. A GUID-only event remains accessible by ID and returns `ERR_EVENT_NOTFOUND` from `getPath`.
+
 ### Three-band track EQ
 
 `placements[].threeBandEq` carries one static track EQ per voice. The exporter follows the instrument's track and parent groups up to the event master. The fields are `lowDb`, `midDb`, `highDb`, `lowHz`, `highHz` and `slope` (0, 1 or 2 for 12, 24 or 48 dB/octave). Missing or null EQ leaves the voice dry. Bypassed and flat EQs need no entry.
@@ -120,3 +126,22 @@ python -I -m unittest discover -s tools/fmod/tests -v
 ```
 
 To also verify C# 5 compilation of `passes/FmodRedirect.cs`, point `RADICAL_CECIL` at `Mono.Cecil.dll` (or build `tools/recovered` tools first).
+
+### Optional offline condition comparison
+
+Use a local checkout of [boykopovar/OpenFmod 0.1.0](https://github.com/boykopovar/OpenFmod/blob/aa87c6a4ee36f502931b71e88e880bc161a7e4e9/core/src/Studio/Condition.cpp#L34-L111)
+([MIT](https://github.com/boykopovar/OpenFmod/blob/aa87c6a4ee36f502931b71e88e880bc161a7e4e9/LICENSE)) at `aa87c6a4ee36f502931b71e88e880bc161a7e4e9`.
+The probe requires g++ with C++17 (or `--cxx clang++`), csc or mcs, and Mono outside Windows.
+
+```sh
+python -I tools/fmod/tests/compare_openfmod_conditions.py /path/to/OpenFmod
+```
+
+The driver verifies five source and header hashes, then builds only the condition evaluator and binary reader with a small adapter in a temporary directory. It downloads nothing and uses no banks. Synthetic stop predicates, range boundaries and conjunctions pass through Radical's parser, exporter, JSON reader and both managed placement and transition gates. Agreement with this independent implementation does not establish FMOD Studio behavior or playback parity.
+
+### Optional three-band EQ comparison
+
+Run `python -I tools/fmod/tests/test_fmod_eq_response.py -v` to check the gain comparator.
+For a live response comparison, use Windows x64 Python with g++ on PATH and set
+`RADICAL_FMOD_DLL` to the absolute local path of a trusted FMOD 2.01.09 x64
+`fmod.dll` or `fmodstudio.dll` exporting the Core API. The test uses synthetic tones and requires no banks or audio device.

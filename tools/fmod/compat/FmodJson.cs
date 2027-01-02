@@ -80,6 +80,7 @@ namespace Radical.Fmod
         // Sends, SendStride floats each: [order, target bus, level dB].
         public float[] sends;
         public bool sidechainSender;
+        public int sidechainTap; // 0 = legacy mixer buffer, 1 = before own fader, 2 = after own fader
         public const int ReverbStride = 15, SendStride = 3;
     }
 
@@ -161,6 +162,8 @@ namespace Radical.Fmod
         public float[] minimum;
         public float[] maximum;
         public bool[] invert;
+        public bool[] exclusiveMaximum;
+        public bool stopping, invertStopping;
     }
 
     [Serializable] public class FmodMarkerData { public string name; public int position; public bool region; }
@@ -174,7 +177,8 @@ namespace Radical.Fmod
         public float[] minimum;
         public float[] maximum;
         public bool[] invert;
-        public bool stopping;
+        public bool[] exclusiveMaximum;
+        public bool stopping, invertStopping;
         public int quantization;
         public int quantizationCount;
         public float chance;
@@ -222,6 +226,10 @@ namespace Radical.Fmod
         public int priority;
         public bool oneshot;
         public int length;
+        // Public Studio metadata can differ from the scheduler's oneshot and length.
+        public bool descriptionOneshot;
+        public int descriptionLength;
+        public bool descriptionStream, hasDescriptionStream;
         public int snapshot;
         public int[] parameters;
         public FmodParameterLinkData[] parameterLinks;
@@ -269,6 +277,7 @@ namespace Radical.Fmod
             {
                 "async", "attack", "automation", "bank", "bankFile", "banks", "bpm", "bus", "buses", "bypass",
                 "ceiling", "chance", "channels", "children", "clip", "clips", "cooldown", "defaultValue",
+                "descriptionLength", "descriptionOneshot", "descriptionStream",
                 "delayMax", "delayMin", "destination", "discrete", "distance", "distortion", "dynamics", "end", "event",
                 "events", "fadeIn", "fadeOut", "fader", "global", "guid", "instrument", "instruments", "intensity",
                 "intervalMax", "intervalMin", "invert", "is3D", "kind", "labeled", "labels", "length", "linked", "loopCount",
@@ -277,9 +286,9 @@ namespace Radical.Fmod
                 "parameterLinks", "source", "target",
                 "pitchRandom", "placements", "position", "preFader", "priority", "probability", "properties",
                 "property", "quantization", "quantizationCount", "rate", "ratio", "region", "release", "reverbs",
-                "rolloff", "samples", "sends", "sheet", "shuffle", "sidechainBus", "sidechainSender", "snapshot",
+                "rolloff", "samples", "sends", "sheet", "shuffle", "sidechainBus", "sidechainSender", "sidechainTap", "snapshot",
                 "snapshots", "spawnCount", "spawnRate", "start", "startOffset", "startOffsetRandom", "step",
-                "stopping", "stream", "subsound", "tempo", "tempos", "threshold", "timeSignatureLower",
+                "stopping", "invertStopping", "exclusiveMaximum", "stream", "subsound", "tempo", "tempos", "threshold", "timeSignatureLower",
                 "timeSignatureUpper", "trackDynamics", "transitions", "trim", "upper", "useSidechain", "values",
                 "cutoff", "highPass", "lowPass", "resonance",
                 "threeBandEq", "lowDb", "midDb", "highDb", "lowHz", "highHz", "slope",
@@ -598,6 +607,7 @@ namespace Radical.Fmod
                     case "reverbs": b.reverbs = ReadFloatArray(ref r); break;
                     case "sends": b.sends = ReadFloatArray(ref r); break;
                     case "sidechainSender": b.sidechainSender = r.ReadBool(); break;
+                    case "sidechainTap": b.sidechainTap = r.ReadInt(); break;
                     default: r.SkipValue(); break;
                 }
             }
@@ -918,6 +928,7 @@ namespace Radical.Fmod
         {
             if (r.TryNull()) return new FmodEventData();
             var e = new FmodEventData();
+            bool hasDescriptionOneshot = false, hasDescriptionLength = false;
             r.Expect('{');
             bool first = true;
             while (!r.TryClose('}'))
@@ -947,6 +958,9 @@ namespace Radical.Fmod
                     case "priority": e.priority = r.ReadInt(); break;
                     case "oneshot": e.oneshot = r.ReadBool(); break;
                     case "length": e.length = r.ReadInt(); break;
+                    case "descriptionOneshot": e.descriptionOneshot = r.ReadBool(); hasDescriptionOneshot = true; break;
+                    case "descriptionLength": e.descriptionLength = r.ReadInt(); hasDescriptionLength = true; break;
+                    case "descriptionStream": e.descriptionStream = r.ReadBool(); e.hasDescriptionStream = true; break;
                     case "snapshot": e.snapshot = r.ReadInt(); break;
                     case "parameters": e.parameters = ReadIntArray(ref r); break;
                     case "parameterLinks": e.parameterLinks = ReadParameterLinkArray(ref r); break;
@@ -963,6 +977,8 @@ namespace Radical.Fmod
                     default: r.SkipValue(); break;
                 }
             }
+            if (!hasDescriptionOneshot) e.descriptionOneshot = e.oneshot;
+            if (!hasDescriptionLength) e.descriptionLength = e.length;
             return e;
         }
 
@@ -1034,6 +1050,9 @@ namespace Radical.Fmod
                     case "minimum": p.minimum = ReadFloatArray(ref r); break;
                     case "maximum": p.maximum = ReadFloatArray(ref r); break;
                     case "invert": p.invert = ReadBoolArray(ref r); break;
+                    case "exclusiveMaximum": p.exclusiveMaximum = ReadBoolArray(ref r); break;
+                    case "stopping": p.stopping = r.ReadBool(); break;
+                    case "invertStopping": p.invertStopping = r.ReadBool(); break;
                     default: r.SkipValue(); break;
                 }
             }
@@ -1114,7 +1133,9 @@ namespace Radical.Fmod
                     case "minimum": t.minimum = ReadFloatArray(ref r); break;
                     case "maximum": t.maximum = ReadFloatArray(ref r); break;
                     case "invert": t.invert = ReadBoolArray(ref r); break;
+                    case "exclusiveMaximum": t.exclusiveMaximum = ReadBoolArray(ref r); break;
                     case "stopping": t.stopping = r.ReadBool(); break;
+                    case "invertStopping": t.invertStopping = r.ReadBool(); break;
                     case "quantization": t.quantization = r.ReadInt(); break;
                     case "quantizationCount": t.quantizationCount = r.ReadInt(); break;
                     case "chance": t.chance = r.ReadFloat(); break;

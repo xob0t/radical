@@ -757,6 +757,8 @@ class FmodBankFormatTests(unittest.TestCase):
 
         cond_norm_5220 = fb.read_condition(fb.Reader(encode_condition([(g_p0, 0x5220, 1.0, 3.0)])))
         self.assertEqual(cond_norm_5220.parameters(), [(g_p0, 1.0, 3.0, False)])
+        stopping, running = [fb.read_condition(fb.Reader(struct.pack("<II", 4, word))) for word in (3, 0x103)]
+        self.assertIsNone(running.parameters())
 
         cond_mixed = fb.read_condition(
             fb.Reader(encode_condition([(g_p0, 0x5020, 0.0, 1.0), (g_p1, 0x5120, 2.0, 5.0)]))
@@ -794,6 +796,8 @@ class FmodBankFormatTests(unittest.TestCase):
             fb.Transition(_guid(61), g_m0, 48000, 96000, cond_norm_5020, (0, 0), 100.0, 0, None),
             fb.Transition(_guid(62), g_m0, 48000, 96000, cond_norm_5220, (0, 0), 100.0, 0, None),
             fb.Transition(_guid(63), g_m1, 0, 48000, cond_mixed, (0, 0), 100.0, 0, None),
+            fb.Transition(_guid(64), g_m1, 0, 48000, stopping, (0, 0), 100.0, 0, None),
+            fb.Transition(_guid(65), g_m0, 48000, 48000, running, (0, 0), 100.0, 2, None),
         ]
         bank.timelines[g_tl] = fb.Timeline(
             g_tl,
@@ -818,11 +822,27 @@ class FmodBankFormatTests(unittest.TestCase):
         self.assertNotIn("invert", ev["transitions"][1])
         self.assertNotIn("invert", ev["transitions"][2])
         self.assertEqual(ev["transitions"][3].get("invert"), [False, True])
+        self.assertEqual(ev["transitions"][1]["exclusiveMaximum"], [False])
+        self.assertEqual(ev["transitions"][2]["exclusiveMaximum"], [True])
+        self.assertTrue(ev["transitions"][4]["stopping"])
+        self.assertNotIn("invertStopping", ev["transitions"][4])
+        self.assertTrue(ev["transitions"][5]["stopping"])
+        self.assertTrue(ev["transitions"][5]["invertStopping"])
 
         # Placements (sync trigger + parameter sheet): inverted has "invert", normal omits it
         self.assertNotIn("invert", ev["placements"][0])
         self.assertEqual(ev["placements"][1].get("invert"), [True])
         self.assertEqual(ev["placements"][2].get("invert"), [False, True])
+        self.assertEqual(ev["placements"][2]["exclusiveMaximum"], [False, False])
+        builder = fr.Builder(proj)
+        raw = encode_condition([(g_p0, 0x5020, 0.0, 2.0)])[4:] + struct.pack("<I", 0x1003)
+        joined = fb.read_condition(fb.Reader(struct.pack("<I", len(raw)) + raw))
+        gate = builder.conditions(joined, {g_p0: 0})
+        self.assertEqual(gate, {"parameters": [0], "minimum": [0], "maximum": [2],
+                                "exclusiveMaximum": [False], "stopping": True})
+        builder.conditions(fb.Condition([("join", 0x11), ("unknown", 0x99)]), {})
+        self.assertEqual(builder.notes["condition group 0x11 approximated as conjunction"], 1)
+        self.assertEqual(builder.notes["unsupported condition word 0x99 left out"], 1)
 
 
 class FmodCSharpRuntimeTests(unittest.TestCase):

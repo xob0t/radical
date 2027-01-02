@@ -124,6 +124,8 @@ namespace Radical.Fmod
         internal float Gain;
         internal bool ChainPaused;
         internal int MixerBusId;
+        internal int PostFaderBusId;
+        internal int ActiveSidechainTap;
         internal bool DynamicNativeBus;
         internal int TapRefCount, InputTapRefCount;
         internal FmodBus EffectiveMixerBus;
@@ -153,7 +155,9 @@ namespace Radical.Fmod
         internal bool IsEnvironment;
         internal bool IsPlayerFeedback;
         internal float Gain;
-        internal bool HasStopping;
+        // Placement gates only control a trigger. Continuing the timeline on
+        // Stop(false) requires a transition that can change the playback path.
+        internal bool HasStoppingTransition;
         internal bool HasActiveDynamics;
         internal bool HasSends;
         internal bool CapabilitiesReady;
@@ -710,7 +714,15 @@ namespace Radical.Fmod
                 {
                     int scBus = 0;
                     if (d.useSidechain && d.sidechainBus >= 0 && d.sidechainBus < Buses.Length)
-                        scBus = Buses[d.sidechainBus].MixerBusId;
+                    {
+                        FmodBus sender = Buses[d.sidechainBus];
+                        scBus = sender.PostFaderBusId > 0 ? sender.PostFaderBusId : sender.MixerBusId;
+                        // Only retain voices for a bound compressor with a realized tap.
+                        // Older metadata and the bus-pool fallback keep legacy virtualization.
+                        if (scBus > 0 && sender.Data.sidechainSender &&
+                            (sender.Data.sidechainTap == 1 || !sender.FaderAfterEffects || sender.PostFaderBusId > 0))
+                            sender.ActiveSidechainTap = sender.Data.sidechainTap;
+                    }
                     Radical.Audio.AddBusCompressor(
                         busId, d.threshold, d.ratio, d.attack, d.release, d.makeup, d.linked, d.useSidechain, scBus);
                 }
@@ -786,6 +798,24 @@ namespace Radical.Fmod
                 {
                     b.ParentNativeBus = null;
                     b.EffectiveMixerBus = b.MixerBusId > 0 ? b : null;
+                }
+            }
+            // A compressor reads its key bus after effects but before native post gain.
+            // Reserve ordinary mixer buses first, and leave the dynamic bus reserve intact.
+            foreach (FmodBus b in Buses)
+            {
+                if (b.MixerBusId <= 0 || !b.Data.sidechainSender) continue;
+                if (b.Data.sidechainTap == 1)
+                    b.FaderAfterEffects = true;
+                else if (b.Data.sidechainTap == 2 && b.FaderAfterEffects)
+                {
+                    if (nextId > MaxNativeBusId - SendBusReserve)
+                    {
+                        Debug.LogWarning(Tag + " no post-fader bus left for " + b.Data.path + ", using pre-fader sidechain");
+                        continue;
+                    }
+                    b.PostFaderBusId = nextId++;
+                    ClearNativeBusEffects(b.PostFaderBusId, true);
                 }
             }
             for (int id = MaxNativeBusId; id >= nextId; id--) freeDynamicBuses.Push(id);
@@ -1235,7 +1265,7 @@ namespace Radical.Fmod
             ev.HasActiveDynamics = HasActiveDynamics(data.dynamics);
             if (data.sends == null) data.sends = new float[0];
             ev.HasSends = data.sends.Length > 0;
-            foreach (FmodTransitionData t in data.transitions) ev.HasStopping |= t.stopping;
+            foreach (FmodTransitionData t in data.transitions) ev.HasStoppingTransition |= t.stopping;
             EnsureEventCapabilities(ev);
             return ev;
         }
@@ -2045,17 +2075,27 @@ namespace Radical.Fmod
                         float postGain = bus.ParentNativeBus != null
                             ? gainToParent
                             : (VoiceHeadroom > 0f ? gainToParent / VoiceHeadroom : 0f);
-                        float pre = own;
-                        if (bus.FaderAfterEffects)
+                        float busGain = own;
+                        if (bus.FaderAfterEffects && bus.PostFaderBusId == 0)
                         {
-                            pre = 1f;
+                            busGain = 1f;
                             postGain *= own;
                         }
-                        if (Math.Abs(pre - bus.LastNativeGain) > 1e-4f || Math.Abs(postGain - bus.LastNativePostGain) > 1e-4f)
+                        bool gainChanged = Math.Abs(busGain - bus.LastNativeGain) > 1e-4f;
+                        bool postChanged = Math.Abs(postGain - bus.LastNativePostGain) > 1e-4f;
+                        if (gainChanged || postChanged)
                         {
-                            ApplyNativeBus(bus.MixerBusId, bus.ParentNativeBus != null ? bus.ParentNativeBus.MixerBusId : 0, pre, postGain);
-                            bus.LastNativeGain = pre;
-                            bus.LastNativePostGain = postGain;
+                            int parent = bus.ParentNativeBus != null ? bus.ParentNativeBus.MixerBusId : 0;
+                            if (bus.PostFaderBusId > 0)
+                            {
+                                // Keep input FFT, DSP and sends on the original bus. The key receives
+                                // own gain only. Ancestor gain and listener headroom belong downstream.
+                                if (postChanged) ApplyNativeBus(bus.PostFaderBusId, parent, 1f, postGain);
+                                if (gainChanged) ApplyNativeBus(bus.MixerBusId, bus.PostFaderBusId, 1f, busGain);
+                            }
+                            else ApplyNativeBus(bus.MixerBusId, parent, busGain, postGain);
+                            if (gainChanged || bus.PostFaderBusId == 0) bus.LastNativeGain = busGain;
+                            if (postChanged || bus.PostFaderBusId == 0) bus.LastNativePostGain = postGain;
                         }
                     }
                     bus.GainBelowNativeBus = 1f;
